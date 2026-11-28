@@ -64,7 +64,7 @@ pub use chunk_assigner::BlockChunk;
 use download::{download_chunk, is_snapshot_sourced_peer, local_disk_peer_ids};
 use feeder::{new_feeder_state, run_feeder_thread};
 use local_block::{
-    body_warehouse_enabled, contiguous_body_range_tip, coordinator_inject_local_gap,
+    body_warehouse_enabled, coordinator_inject_local_gap, seed_wan_body_tip_at_ibd_start,
     flush_path_body_tip, ibd_local_gap_fill_enabled, ibd_local_gap_fill_max_height,
     probe_confirmed_body_height, probe_highest_stored_body_height,
 };
@@ -10039,7 +10039,11 @@ impl ParallelIBD {
         // disarmed GetData). Derive from the store's actual contiguous body range,
         // not height 1 (height-key slice / 500k seed have no genesis bodies).
         // Mutable: flush-path tip copies the write-path atomic as bodies hit disk.
-        let contiguous_local_tip = contiguous_body_range_tip(&blockstore).unwrap_or(0);
+        // Bounded resume seed only — never contiguous_body_range_tip here.
+        // Live 2026-11-28 mainnet: full-store walk (hole at 78120) sat in
+        // folio_wait ~8 min before validation spawned; workers spun tip_missing.
+        let contiguous_local_tip =
+            seed_wan_body_tip_at_ibd_start(&blockstore, start_height).unwrap_or(0);
         let mut live_body_tip_for_coord = synthetic_wan::effective_wan_body_tip(wan_live_body_tip(
             confirmed_body_height_at_start,
             contiguous_local_tip,
@@ -10054,7 +10058,7 @@ impl ParallelIBD {
                 );
             } else {
                 info!(
-                    "[IBD_LOCAL_AHEAD] live body tip={} (confirmed={}, sparse={}, contiguous={}) — max_ahead capped at {} while next_needed ≤ tip",
+                    "[IBD_LOCAL_AHEAD] live body tip={} (confirmed={}, sparse={}, seed_contiguous={}) — max_ahead capped at {} while next_needed ≤ tip",
                     live_body_tip_for_coord,
                     confirmed_body_height_at_start,
                     sparse_local_body_max,

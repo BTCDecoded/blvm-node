@@ -290,12 +290,53 @@ pub fn first_stored_body_height(blockstore: &BlockStore) -> Result<u64> {
 ///
 /// Finds the first stored body (any start height), then walks until the first
 /// hole. Does not assume contiguity from height 1 and does not use sparse-max.
+///
+/// **Not for the IBD spawn critical path.** A cold walk of tens of thousands of
+/// heights is O(contiguous_len) LMDB hits (`folio_wait`); mainnet resume blocked
+/// validation spawn ~8 min while download workers spun tip-missing. Use
+/// [`seed_wan_body_tip_at_ibd_start`] at spawn instead.
 pub fn contiguous_body_range_tip(blockstore: &BlockStore) -> Result<u64> {
     let start = first_stored_body_height(blockstore)?;
     if start == 0 {
         return Ok(0);
     }
     contiguous_body_tip_from(blockstore, start)
+}
+
+/// Spawn seed for coordinator `live_body_tip` / LOCAL_AHEAD.
+///
+/// Mid-chain resume probes the island at `start_height` and extends at most
+/// `SEED_MAX_STEPS` — enough to arm local-ahead without a full-store discovery
+/// walk. Genesis (`start_height ≤ 1`) returns the flush-path tip (usually 0);
+/// the warehouse publishes growth as bodies land.
+///
+/// Does **not** call [`contiguous_body_range_tip`] (closed body_tip cascade:
+/// discovery walks are not tip authorities).
+pub fn seed_wan_body_tip_at_ibd_start(
+    blockstore: &BlockStore,
+    start_height: u64,
+) -> Result<u64> {
+    // Cap cold LMDB probes on the validation-spawn path (~few ms even on HDD).
+    const SEED_MAX_STEPS: u64 = 512;
+    if start_height <= 1 {
+        return Ok(flush_path_body_tip());
+    }
+    let Some(hash) = blockstore.get_hash_by_height(start_height)? else {
+        return Ok(0);
+    };
+    if !blockstore.has_block_body(&hash)? {
+        return Ok(0);
+    }
+    let tip = extend_contiguous_body_tip(blockstore, start_height, SEED_MAX_STEPS)?;
+    if tip > start_height.saturating_add(SEED_MAX_STEPS.saturating_sub(1)) {
+        // extend clamps to SEED_MAX_STEPS; tip == start + steps when the island
+        // continues — log so operators know warehouse must finish the climb.
+        info!(
+            "[IBD_BODY_TIP_SEED] start_h={start_height} seed_tip={tip} (capped at {SEED_MAX_STEPS} steps; \
+             warehouse catch-up extends further)"
+        );
+    }
+    Ok(tip)
 }
 
 pub fn contiguous_body_tip_from(blockstore: &BlockStore, from: u64) -> Result<u64> {
