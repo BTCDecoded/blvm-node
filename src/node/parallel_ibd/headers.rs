@@ -191,20 +191,22 @@ pub(crate) fn ibd_target_height(
 }
 
 /// Highest stored height whose header links back to `synced_tip`.
+///
+/// Uses [`contiguous_stored_header_tip`] so a resume with headers near tip does
+/// not walk every height with `get_header` (live: synced_tip≈200k → 978k sat in
+/// `folio_wait` here before parallel IBD even started).
 pub(crate) fn highest_extending_height(blockstore: &BlockStore, synced_tip: u64) -> Result<u64> {
-    let mut height = synced_tip;
-    loop {
-        let next = height.saturating_add(1);
-        if next == height {
-            return Ok(height);
-        }
-        let Some(hash) = blockstore.get_hash_by_height(next)? else {
-            return Ok(height);
-        };
-        if !stored_height_extends_active_parent(blockstore, next, &hash)? {
-            return Ok(height);
-        }
-        height = next;
+    let end = blockstore
+        .highest_stored_height()?
+        .unwrap_or(synced_tip)
+        .max(synced_tip);
+    let start = synced_tip.saturating_add(1);
+    if start > end {
+        return Ok(synced_tip);
+    }
+    match contiguous_stored_header_tip(blockstore, start, end)? {
+        Some((tip, _)) => Ok(tip),
+        None => Ok(synced_tip),
     }
 }
 
