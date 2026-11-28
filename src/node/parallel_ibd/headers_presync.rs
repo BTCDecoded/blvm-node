@@ -99,7 +99,6 @@ impl HeadersPresync {
         self.releases_assigner()
     }
 
-
     /// Contiguous headers already in the height index were accepted in a prior
     /// session. Releasing avoids re-summing ~10^5–10^6 header proofs on resume
     /// (live: dirty UTXO replay with headers at tip).

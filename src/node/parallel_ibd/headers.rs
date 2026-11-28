@@ -227,7 +227,6 @@ pub(crate) fn stored_height_extends_active_parent(
     Ok(header.prev_block_hash == parent)
 }
 
-
 /// Contiguous on-disk tip in `[start_height, end_height]`, if any.
 ///
 /// Uses [`BlockStore::highest_stored_height`] (exponential + binary search) instead of
@@ -571,8 +570,7 @@ pub(crate) async fn download_headers(
         if !super::synthetic_wan::allow_zero_real_peers() {
             return Err(anyhow::anyhow!("No peers available for header download"));
         }
-        if let Some((tip, _)) =
-            contiguous_stored_header_tip(blockstore, start_height, end_height)?
+        if let Some((tip, _)) = contiguous_stored_header_tip(blockstore, start_height, end_height)?
         {
             info!(
                 "IBD header sync: zero-peer local-replay — using {} already-stored headers (tip={})",
@@ -1183,7 +1181,11 @@ mod n13_tests {
         let db: Arc<dyn Database> =
             Arc::from(create_database(dir.path(), default_backend(), None).unwrap());
         let store = BlockStore::new(db).unwrap();
-        assert!(contiguous_stored_header_tip(&store, 1, 100).unwrap().is_none());
+        assert!(
+            contiguous_stored_header_tip(&store, 1, 100)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
