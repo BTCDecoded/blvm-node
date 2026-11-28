@@ -1009,6 +1009,26 @@ impl Heed3Tree {
         }
         Ok(())
     }
+
+    /// Copy `start..end` in one read transaction. Keys are ordered, so a big-endian
+    /// height prefix walks consecutive blocks without a transaction per key.
+    pub fn copy_key_range(&self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let _permit = self.txn_gate.enter();
+        let rtxn = self.env.read_txn().context("heed3 range read_txn failed")?;
+        let mut out = Vec::new();
+        let range = self.db.range(
+            &rtxn,
+            &(
+                std::ops::Bound::Included(start),
+                std::ops::Bound::Excluded(end),
+            ),
+        )?;
+        for item in range {
+            let (k, v) = item?;
+            out.push((k.to_vec(), v.to_vec()));
+        }
+        Ok(out)
+    }
 }
 
 impl Tree for Heed3Tree {

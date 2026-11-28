@@ -322,6 +322,14 @@ pub fn block_height_row_key(height: u64, block_hash: &Hash) -> [u8; BLOCK_HEIGHT
     k
 }
 
+/// Heights prefetched for one gap-inject chain. One LMDB read transaction per tree.
+#[derive(Debug, Default)]
+pub(crate) struct GapRows {
+    pub hashes: std::collections::BTreeMap<u64, Hash>,
+    pub bodies: std::collections::BTreeMap<u64, Vec<u8>>,
+    pub witnesses: std::collections::BTreeMap<u64, Vec<u8>>,
+}
+
 /// Block storage manager
 pub struct BlockStore {
     #[allow(dead_code)]
@@ -837,19 +845,7 @@ impl BlockStore {
         if let Some(h) = self.get_height_by_hash(block_hash)? {
             let k = block_height_row_key(h, block_hash);
             if let Some(data) = self.witnesses.get(&k)? {
-                #[cfg(feature = "witness-compression")]
-                let witness_data = if Self::is_compressed(&data) {
-                    crate::storage::zstd_limit::decode_bounded(&data[..])
-                        .map_err(|e| anyhow::anyhow!("Witness decompression failed: {}", e))?
-                } else {
-                    data
-                };
-
-                #[cfg(not(feature = "witness-compression"))]
-                let witness_data = data;
-
-                let witnesses: Vec<Vec<Witness>> = bincode::deserialize(&witness_data)?;
-                return Ok(Some(witnesses));
+                return Ok(Some(Self::decode_witness_blob(&data)?));
             }
             // W5 wire body embeds witnesses — no separate tree row.
             if let Some(body) = self.blocks.get(&k)?
@@ -862,21 +858,120 @@ impl BlockStore {
             }
         }
         if let Some(data) = self.witnesses.get(block_hash.as_slice())? {
-            // Decompress if data is compressed (auto-detect via zstd magic bytes)
-            #[cfg(feature = "witness-compression")]
-            let witness_data = if Self::is_compressed(&data) {
-                crate::storage::zstd_limit::decode_bounded(&data[..])
+            Ok(Some(Self::decode_witness_blob(&data)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn decode_witness_blob(data: &[u8]) -> Result<Vec<Vec<Witness>>> {
+        #[cfg(feature = "witness-compression")]
+        {
+            let bytes = if Self::is_compressed(data) {
+                crate::storage::zstd_limit::decode_bounded(data)
                     .map_err(|e| anyhow::anyhow!("Witness decompression failed: {}", e))?
             } else {
-                data
+                data.to_vec()
             };
+            return Ok(bincode::deserialize(&bytes)?);
+        }
+        #[cfg(not(feature = "witness-compression"))]
+        {
+            Ok(bincode::deserialize(data)?)
+        }
+    }
 
-            #[cfg(not(feature = "witness-compression"))]
-            let witness_data = data;
+    /// Body plus witness bytes already read. Wire bodies carry their own witnesses.
+    pub(crate) fn pair_from_stored_rows(
+        body: &[u8],
+        witness_row: Option<&[u8]>,
+    ) -> Result<(Block, Vec<Vec<Witness>>)> {
+        if let Some(payload) = decode_wire_body_blob(body) {
+            let (block, witnesses) =
+                blvm_protocol::serialization::deserialize_block_with_witnesses(payload)
+                    .map_err(|e| anyhow::anyhow!("wire body deserialize: {e}"))?;
+            return Ok((block, witnesses));
+        }
+        let block = Self::decode_block_blob(body)?;
+        let witnesses = match witness_row {
+            Some(row) => Self::decode_witness_blob(row)?,
+            None => Vec::new(),
+        };
+        Ok((block, witnesses))
+    }
 
-            let witnesses: Vec<Vec<Witness>> = bincode::deserialize(&witness_data)?;
-            Ok(Some(witnesses))
-        } else {
+    /// One read transaction per tree for `start..end` (end exclusive).
+    ///
+    /// `None` when the trees are not heed3. Callers then use per-key gets.
+    pub(crate) fn read_gap_rows(&self, start: u64, end: u64) -> Result<Option<GapRows>> {
+        if start >= end {
+            return Ok(Some(GapRows::default()));
+        }
+        #[cfg(feature = "heed3")]
+        {
+            let (Some(heights), Some(blocks), Some(witnesses)) = (
+                self.height_index.as_heed3_tree(),
+                self.blocks.as_heed3_tree(),
+                self.witnesses.as_heed3_tree(),
+            ) else {
+                return Ok(None);
+            };
+            let start_b = start.to_be_bytes();
+            let end_b = end.to_be_bytes();
+            let height_rows = heights.copy_key_range(&start_b, &end_b)?;
+            let body_rows = blocks.copy_key_range(&start_b, &end_b)?;
+            let witness_rows = witnesses.copy_key_range(&start_b, &end_b)?;
+
+            let mut hashes = std::collections::BTreeMap::new();
+            for (k, v) in height_rows {
+                if k.len() != 8 || v.len() != 32 {
+                    continue;
+                }
+                let mut height_b = [0u8; 8];
+                height_b.copy_from_slice(&k);
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&v);
+                hashes.insert(u64::from_be_bytes(height_b), hash);
+            }
+            let mut bodies = std::collections::BTreeMap::new();
+            for (k, v) in body_rows {
+                if k.len() != BLOCK_HEIGHT_ROW_KEY_LEN {
+                    continue;
+                }
+                let mut height_b = [0u8; 8];
+                height_b.copy_from_slice(&k[..8]);
+                let h = u64::from_be_bytes(height_b);
+                let Some(expected) = hashes.get(&h) else {
+                    continue;
+                };
+                if &k[8..] == expected.as_slice() {
+                    bodies.insert(h, v);
+                }
+            }
+            let mut witness_map = std::collections::BTreeMap::new();
+            for (k, v) in witness_rows {
+                if k.len() != BLOCK_HEIGHT_ROW_KEY_LEN {
+                    continue;
+                }
+                let mut height_b = [0u8; 8];
+                height_b.copy_from_slice(&k[..8]);
+                let h = u64::from_be_bytes(height_b);
+                let Some(expected) = hashes.get(&h) else {
+                    continue;
+                };
+                if &k[8..] == expected.as_slice() {
+                    witness_map.insert(h, v);
+                }
+            }
+            return Ok(Some(GapRows {
+                hashes,
+                bodies,
+                witnesses: witness_map,
+            }));
+        }
+        #[cfg(not(feature = "heed3"))]
+        {
+            let _ = (start, end);
             Ok(None)
         }
     }
