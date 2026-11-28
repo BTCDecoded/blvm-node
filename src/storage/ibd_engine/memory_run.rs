@@ -110,6 +110,17 @@ pub fn gc_fence_snapshot() -> i32 {
     CHECKPOINT_GC_FENCE.load(Ordering::Acquire)
 }
 
+/// A spend may cancel its create only after a checkpoint height has been stored
+/// and the spend is at or below that height.
+///
+/// `i32::MAX` is the initial fence: no checkpoint has been stored. Comparing
+/// `delete_height <= i32::MAX` is true for every block, so that value must not
+/// cancel pairs.
+#[inline]
+pub fn delete_is_at_or_below_fence(delete_height: i32, fence: i32) -> bool {
+    fence != i32::MAX && delete_height <= fence
+}
+
 /// Highest **finite** fence ever applied in this process (`i32::MAX` = "no fence" is not
 /// recorded). Pairs with `Delete.height <= high_water` may already be gone, so no snapshot
 /// may ever be labelled **below** this height — the export scheduler checks it (R-352).
@@ -918,8 +929,8 @@ impl MemoryRun {
                         // Cancelling here would make it invisible, producing an incomplete
                         // checkpoint and "UTXO not found" errors on resume.
                         let fence = CHECKPOINT_GC_FENCE.load(Ordering::Acquire);
-                        if d.height <= fence {
-                            continue; // drop both (safe: spent at or before checkpoint)
+                        if delete_is_at_or_below_fence(d.height, fence) {
+                            continue; // drop both (spent at or before a stored checkpoint)
                         }
                         // Delete is after fence — keep both to preserve checkpoint correctness.
                         gc.push(d);
@@ -1244,24 +1255,27 @@ mod tests {
         // Other --lib tests mutate the process-wide fence (`set_gc_fence` / `UtxoDatabase::open`).
         set_gc_fence(i32::MAX);
         let k = make_key(1);
-        // UTXO created at h=100, spent at h=290000 — different heights.
+        // Created at 100, spent at 290000. No stored fence must not drop the coin.
         let run_a = Arc::new(MemoryRun::build(vec![OutputKV::new_add(k, 100, 42)]));
         let run_b = Arc::new(MemoryRun::build(vec![OutputKV::new_delete(k, 290_000)]));
+        let open = MemoryRun::merge(&[Arc::clone(&run_a), Arc::clone(&run_b)]);
+        assert_eq!(open.entries.len(), 2, "open fence keeps the pair");
+        set_gc_fence(290_000);
         let merged = MemoryRun::merge(&[run_a, run_b]);
-        // Both dead — the UTXO lifecycle is fully committed.
         assert!(
             merged.entries.is_empty(),
-            "cross-height cancel failed: {:?}",
+            "spend at the fence cancels, got {}",
             merged.entries.len()
         );
+        set_gc_fence(i32::MAX);
     }
 
     #[serial_test::serial(ibd)]
     #[test]
     fn a_spend_above_the_next_checkpoint_survives_when_the_fence_is_set_first() {
         // 2026-11-18: export labeled 200000 while the engine was already at
-        // 200562. Fence MAX drops Delete(200100). Fence 200000 keeps the Add
-        // so the snapshot at 200000 still contains the coin block 200001 spends.
+        // 200562. An unset fence must keep Delete(200100). Fence 200000 keeps
+        // the Add so the snapshot at 200000 still contains the coin block 200001 spends.
         struct RestoreFence;
         impl Drop for RestoreFence {
             fn drop(&mut self) {
@@ -1274,11 +1288,12 @@ mod tests {
         let delete = Arc::new(MemoryRun::build(vec![OutputKV::new_delete(k, 200_100)]));
 
         set_gc_fence(i32::MAX);
-        let dropped = MemoryRun::merge(&[Arc::clone(&add), Arc::clone(&delete)]);
-        assert!(
-            dropped.entries.is_empty(),
-            "fence MAX must drop the spend, got {:?}",
-            dropped.entries.len()
+        let open = MemoryRun::merge(&[Arc::clone(&add), Arc::clone(&delete)]);
+        assert_eq!(
+            open.entries.len(),
+            2,
+            "fence MAX is unset and must keep the spend, got {:?}",
+            open.entries.len()
         );
 
         set_gc_fence(200_000);
@@ -1328,7 +1343,7 @@ mod tests {
             "delete above the fence stays, got {:?}",
             blocked.entries
         );
-        set_gc_fence(i32::MAX);
+        set_gc_fence(200);
         let merged = MemoryRun::merge(&[run_a]);
         // Add(h=100) + Delete(h=200) cancel; Add(h=300) survives as the live UTXO.
         assert_eq!(

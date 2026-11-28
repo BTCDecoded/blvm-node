@@ -111,7 +111,7 @@ pub struct UtxoTable {
 
 impl UtxoTable {
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Arc<Self>> {
-        let write_file = OpenOptions::new()
+        let mut write_file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -119,6 +119,9 @@ impl UtxoTable {
             .open(path.as_ref())?;
         let read_file = OpenOptions::new().read(true).open(path.as_ref())?;
         let existing_len = write_file.metadata()?.len();
+        // The next append is at `existing_len`. A handle left at offset 0
+        // overwrites the front of a reopened table.
+        write_file.seek(SeekFrom::Start(existing_len))?;
         let (tx, rx) = crossbeam_channel::bounded::<FlushMsg>(4);
 
         let table = Arc::new(Self {
@@ -195,6 +198,7 @@ impl UtxoTable {
         use std::sync::atomic::Ordering;
         let mut f = self.write_file.lock();
         f.set_len(len)?;
+        f.seek(SeekFrom::Start(len))?;
         f.sync_all()?;
         self.next_offset.store(len, Ordering::Release);
         self.committed_fence.store(len, Ordering::Release);

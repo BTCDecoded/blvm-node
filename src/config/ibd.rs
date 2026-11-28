@@ -412,28 +412,71 @@ pub fn ibd_engine_checkpoint_interval_for_repair() -> u64 {
 }
 
 /// Stable on-disk path for the engine flat table (not `/tmp` when `data_dir` is known).
+///
+/// `BLVM_IBD_ENGINE_PATH` may point to a fast scratch mount outside `data_dir` (for example
+/// NVMe while `heed3/` lives on bulk HDD) when given as an explicit absolute file path inside a
+/// non-root directory without `..` traversal.
 pub fn ibd_engine_path(data_dir: Option<&std::path::Path>) -> std::path::PathBuf {
     let default_path = if let Some(dd) = data_dir {
         dd.join("ibd_engine").join("utxo_table.bin")
     } else {
         std::env::temp_dir().join(format!("blvm_ibd_engine_{}.bin", std::process::id()))
     };
-    if let Ok(p) = std::env::var("BLVM_IBD_ENGINE_PATH") {
-        let candidate = std::path::PathBuf::from(&p);
-        if let Some(root) = data_dir {
-            if super::path_is_within(root, &candidate) {
-                return candidate;
-            }
-            tracing::warn!(
-                "BLVM_IBD_ENGINE_PATH {p} is outside data_dir {}; using {}",
-                root.display(),
-                default_path.display()
-            );
+    if let Ok(raw) = std::env::var("BLVM_IBD_ENGINE_PATH") {
+        let p = raw.trim();
+        if p.is_empty() {
             return default_path;
         }
-        return candidate;
+        let candidate = std::path::PathBuf::from(p);
+        let has_parent_dir = candidate
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        let valid_file = candidate.file_name().is_some();
+        if !has_parent_dir && valid_file {
+            if let Some(root) = data_dir
+                && super::path_is_within(root, &candidate)
+            {
+                return candidate;
+            }
+            let non_root_parent = candidate.parent().is_some_and(|parent| {
+                !parent.as_os_str().is_empty() && parent != std::path::Path::new("/")
+            });
+            if candidate.is_absolute() && non_root_parent {
+                return candidate;
+            }
+        }
+        tracing::warn!(
+            "BLVM_IBD_ENGINE_PATH {p} is not a valid absolute engine file path; using {}",
+            default_path.display()
+        );
+        return default_path;
     }
     default_path
+}
+
+/// Remove flat UTXO engine artifacts (`utxo_table.bin`, sidecars, commit slots, and `.segs/`)
+/// at `engine_path` without touching unrelated files in the parent directory.
+pub fn clear_ibd_engine_artifacts(engine_path: &std::path::Path) {
+    if engine_path.file_name().is_none() {
+        return;
+    }
+    let _ = std::fs::remove_file(engine_path);
+    for suffix in [
+        ".contiguous_length",
+        ".dirty",
+        ".epoch",
+        ".commit_a",
+        ".commit_b",
+        ".commit_wal",
+        ".commit_undo",
+    ] {
+        let mut os = engine_path.as_os_str().to_owned();
+        os.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(os));
+    }
+    let mut segs = engine_path.as_os_str().to_owned();
+    segs.push(".segs");
+    let _ = std::fs::remove_dir_all(std::path::PathBuf::from(segs));
 }
 
 fn default_ibd_chunk_size() -> u64 {
@@ -913,6 +956,40 @@ mod ibd_engine_config_tests {
             assert_eq!(
                 p,
                 std::path::PathBuf::from("/data/mainnet/ibd_engine/utxo_table.bin")
+            );
+        });
+    }
+
+    #[serial_test::serial(ibd)]
+    #[test]
+    fn ibd_engine_path_allows_explicit_external_mount_and_rejects_traversal() {
+        with_env(
+            "BLVM_IBD_ENGINE_PATH",
+            Some("/mnt/nvme/blvm-engine/utxo_table.bin"),
+            || {
+                let p = ibd_engine_path(Some(std::path::Path::new("/mnt/hdd/mainnet")));
+                assert_eq!(
+                    p,
+                    std::path::PathBuf::from("/mnt/nvme/blvm-engine/utxo_table.bin")
+                );
+            },
+        );
+        with_env(
+            "BLVM_IBD_ENGINE_PATH",
+            Some("/mnt/nvme/../etc/utxo_table.bin"),
+            || {
+                let p = ibd_engine_path(Some(std::path::Path::new("/mnt/hdd/mainnet")));
+                assert_eq!(
+                    p,
+                    std::path::PathBuf::from("/mnt/hdd/mainnet/ibd_engine/utxo_table.bin")
+                );
+            },
+        );
+        with_env("BLVM_IBD_ENGINE_PATH", Some("/utxo_table.bin"), || {
+            let p = ibd_engine_path(Some(std::path::Path::new("/mnt/hdd/mainnet")));
+            assert_eq!(
+                p,
+                std::path::PathBuf::from("/mnt/hdd/mainnet/ibd_engine/utxo_table.bin")
             );
         });
     }

@@ -6,6 +6,9 @@ pub(crate) fn duplicate_coinbase_serial_height(height: u64) -> bool {
 }
 
 /// Run the IBD validation loop. Called from std::thread::spawn.
+/// Skip-path undo rows queued per background LMDB batch.
+const SKIP_UNDO_BATCH: usize = 1024;
+
 pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     let feeder_state = params.feeder_state;
     let ibd_store_v2_for_validation = params.ibd_store;
@@ -976,6 +979,32 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
         info!("IBD: tip sync thread enabled (ibd-tip-sync; force_sync off the orchestrator)");
         TipSyncer::spawn(storage_clone.clone())
     };
+    let mut pending_skip_undos: Vec<(
+        blvm_protocol::Hash,
+        blvm_consensus::reorganization::BlockUndoLog,
+    )> = Vec::new();
+    // Blocks flushed below `durable_tip - 1024` already wrote undo with the body.
+    // Verify that boundary once so replay does not probe LMDB on every block.
+    #[cfg(feature = "production")]
+    let verified_skip_undo_floor: u64 = {
+        const SKIP_UNDO_REPAIR_TAIL: u64 = 1024;
+        let durable_tip = storage_clone.chain().get_height().ok().flatten().unwrap_or(0);
+        let candidate = durable_tip.saturating_sub(SKIP_UNDO_REPAIR_TAIL);
+        if candidate > 0
+            && let Ok(Some(floor_hash)) = blockstore.get_hash_by_height(candidate)
+            && blockstore.has_undo_log(&floor_hash).unwrap_or(false)
+        {
+            info!(
+                "[IBD_SKIP_UNDO] verified undo present at floor h={} (durable_tip={});                  skipping redundant undo probes for replay heights <={}",
+                candidate, durable_tip, candidate
+            );
+            candidate
+        } else {
+            0
+        }
+    };
+    #[cfg(feature = "production")]
+    let mut skip_undo_flusher = SkipUndoFlusher::spawn(Arc::clone(&blockstore));
     let mut _validate_workers: Vec<JoinHandle<()>> = Vec::with_capacity(n_validate_workers);
     for i in 0..n_validate_workers {
         let rx = valjob_rx.clone();
@@ -2545,7 +2574,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         Err(e) => Err(e),
                     };
                 }
-                shared_empty_witness_stacks(block_arc_d.transactions.len())
+                shared_empty_witness_stacks(block_arc_d.as_ref())
             } else if witnesses_d.len() != block_arc_d.transactions.len() {
                 return match retire_thread_shutdown(&mut _retire_dispatcher, &retire_err) {
                     Ok(()) => Err(anyhow::anyhow!(
@@ -3297,17 +3326,16 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     // undo never runs. Keep the undo this connect just built or a reorg
                     // cannot disconnect the block (live: missing undo for 157910).
                     #[cfg(feature = "production")]
-                    if already_persisted {
-                        let Some(undo) = undo_log_opt.as_ref() else {
+                    if already_persisted && next_height > verified_skip_undo_floor {
+                        let Some(undo) = undo_log_opt.take() else {
                             return Err(anyhow::anyhow!(
                                 "connected height {next_height} has no undo log; not advancing the tip"
                             ));
                         };
-                        blockstore
-                            .store_undo_log_if_absent(&block_hash, undo)
-                            .map_err(|e| {
-                                anyhow::anyhow!("height {next_height} undo was not stored: {e:#}")
-                            })?;
+                        pending_skip_undos.push((block_hash, undo));
+                        if pending_skip_undos.len() >= SKIP_UNDO_BATCH {
+                            skip_undo_flusher.submit(&mut pending_skip_undos)?;
+                        }
                     }
                     // Skip path: body already on disk, so `do_flush_to_storage` (and its
                     // `update_tip`) never runs. Without advancing `chain_info` here, durable tip
@@ -3333,6 +3361,9 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             .flatten()
                             .unwrap_or(0);
                         if next_height > durable {
+                            // Undo for this tip must be durable before chain_info moves.
+                            #[cfg(feature = "production")]
+                            skip_undo_flusher.sync(&mut pending_skip_undos)?;
                             storage_clone
                                 .ensure_parent_chainwork(&block_arc.header, next_height)?;
                             if let Err(e) = storage_clone.chain().update_tip(
@@ -3705,6 +3736,8 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 }
             }
             Err(e) => {
+                #[cfg(feature = "production")]
+                let _ = skip_undo_flusher.close_and_join(&mut pending_skip_undos);
                 for handle in utxo_flush_handles.lock().drain(..) {
                     let _ = handle.join();
                 }
@@ -4110,6 +4143,11 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
         }
     }
 
+    // Drain skip-path undo before the tip sync thread observes chain_info.
+    #[cfg(feature = "production")]
+    skip_undo_flusher.close_and_join(&mut pending_skip_undos)?;
+    #[cfg(not(feature = "production"))]
+    let _ = &mut pending_skip_undos;
     // Signal append thread (if any), then validation workers, then the retire thread.
     info!("IBD shutdown: signaling engine append / validation workers");
     // Close append queue + join before dropping valjob_tx so in-flight appends can enqueue.
