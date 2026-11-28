@@ -227,11 +227,6 @@ pub(crate) fn stored_height_extends_active_parent(
     Ok(header.prev_block_hash == parent)
 }
 
-/// Above this many heights, parent links are checked from one sequential headers
-/// scan. Random `get_header` per height is the folio_wait hang (dirty resume,
-/// ~778k headers).
-const HEADER_LINK_SCAN_MIN: usize = 4096;
-
 /// Mainnet block at height 938343. Bitcoin Core's assume-valid block, past
 /// `nMinimumChainWork` (`chainparams.cpp`). Internal byte order of
 /// `00000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5ac`.
@@ -311,13 +306,17 @@ pub(crate) fn release_skipped_without_chainwork(
     Ok(presync.release_if_prior_work_meets_floor(work))
 }
 
+/// Dense parent-link walk is safe below this many heights. Above it, a full
+/// `get_header` per height is the old dirty-resume `folio_wait` hang, and
+/// loading every header into a HashMap was the 19+ min restart hang.
+const HEADER_LINK_DENSE_MAX: u64 = 8192;
+
 /// Contiguous linked tip in `[start_height, end_height]`, if any.
 ///
-/// [`BlockStore::highest_stored_height`] is a doubling search. With 0..=100 and
-/// 120..=300 stored it returns 300, and [`BlockStore::stored_height_gap`] only
-/// probes above that, so it does not see the hole at 101. This walks the height
-/// index in key order (big-endian heights) and stops at the first missing height,
-/// then requires each header's prev to be the previous index hash.
+/// [`BlockStore::highest_stored_height`] doubles over holes. Contiguity comes
+/// from `get_hash_by_height` starting at `start_height`. Parent links use a
+/// dense walk for short prefixes; long prefixes check the start, the tip, and
+/// every mainnet checkpoint in range — never a full headers-tree scan.
 pub(crate) fn contiguous_stored_header_tip(
     blockstore: &BlockStore,
     start_height: u64,
@@ -333,127 +332,132 @@ pub(crate) fn contiguous_stored_header_tip(
         return Ok(None);
     }
     let limit = hi.min(end_height);
-    let rows = contiguous_height_rows(blockstore, start_height, limit)?;
-    if rows.is_empty() {
-        return Ok(None);
-    }
     let parent = if start_height == 0 {
         None
     } else {
         blockstore.get_hash_by_height(start_height - 1)?
     };
-    let linked = linked_prefix_len(blockstore, &rows, parent)?;
-    if linked == 0 {
+    if start_height > 0 && parent.is_none() {
         return Ok(None);
     }
-    let (tip, tip_hash) = rows[linked - 1];
+    let Some(start_hash) = blockstore.get_hash_by_height(start_height)? else {
+        return Ok(None);
+    };
+    if let Some(prev) = parent.as_ref() {
+        let Some(header) = blockstore.get_header(&start_hash)? else {
+            return Ok(None);
+        };
+        if header.prev_block_hash != *prev {
+            return Ok(None);
+        }
+    }
+    let mut tip = start_height;
+    let mut tip_hash = start_hash;
+    let mut height = start_height.saturating_add(1);
+    while height <= limit {
+        let Some(hash) = blockstore.get_hash_by_height(height)? else {
+            break;
+        };
+        tip = height;
+        tip_hash = hash;
+        height = height.saturating_add(1);
+    }
+    let tip = linked_tip_after_height_prefix(blockstore, start_height, tip, tip_hash, start_hash)?;
+    Ok(tip)
+}
+
+fn linked_tip_after_height_prefix(
+    blockstore: &BlockStore,
+    start_height: u64,
+    tip: u64,
+    tip_hash: [u8; 32],
+    start_hash: [u8; 32],
+) -> Result<Option<(u64, [u8; 32])>> {
+    if tip < start_height {
+        return Ok(None);
+    }
+    let span = tip.saturating_sub(start_height);
+    if span <= HEADER_LINK_DENSE_MAX {
+        return Ok(dense_linked_tip(blockstore, start_height, tip, start_hash)?);
+    }
+    if tip > start_height {
+        let Some(parent_hash) = blockstore.get_hash_by_height(tip - 1)? else {
+            return Ok(Some((start_height, start_hash)));
+        };
+        let Some(header) = blockstore.get_header(&tip_hash)? else {
+            return Ok(Some((start_height, start_hash)));
+        };
+        if header.prev_block_hash != parent_hash {
+            return Ok(dense_linked_tip(
+                blockstore,
+                start_height,
+                tip.saturating_sub(1).max(start_height),
+                start_hash,
+            )?);
+        }
+    }
+    for &(cp_h, cp_hash) in super::checkpoints::MAINNET_CHECKPOINTS {
+        if cp_h < start_height || cp_h > tip {
+            continue;
+        }
+        let Some(stored) = blockstore.get_hash_by_height(cp_h)? else {
+            return Ok(None);
+        };
+        if stored != cp_hash {
+            return Ok(dense_linked_tip(
+                blockstore,
+                start_height,
+                cp_h.saturating_sub(1).max(start_height),
+                start_hash,
+            )?);
+        }
+        if cp_h == 0 {
+            continue;
+        }
+        let Some(parent_hash) = blockstore.get_hash_by_height(cp_h - 1)? else {
+            return Ok(None);
+        };
+        let Some(header) = blockstore.get_header(&stored)? else {
+            return Ok(None);
+        };
+        if header.prev_block_hash != parent_hash {
+            return Ok(dense_linked_tip(
+                blockstore,
+                start_height,
+                cp_h.saturating_sub(1).max(start_height),
+                start_hash,
+            )?);
+        }
+    }
     Ok(Some((tip, tip_hash)))
 }
 
-/// Height-index rows from `start_height` through `limit`, stopping at the first gap
-/// or short value. Keys are big-endian, so the tree order is chain order.
-fn contiguous_height_rows(
+fn dense_linked_tip(
     blockstore: &BlockStore,
     start_height: u64,
-    limit: u64,
-) -> Result<Vec<(u64, [u8; 32])>> {
-    let tree = blockstore.height_tree()?;
-    let mut rows = Vec::new();
-    let mut expect = start_height;
-    for item in crate::storage::database::Tree::iter(tree.as_ref()) {
-        let (key, value) = item?;
-        if key.len() != 8 {
-            continue;
-        }
-        let mut raw = [0u8; 8];
-        raw.copy_from_slice(&key);
-        let height = u64::from_be_bytes(raw);
-        if height < start_height {
-            continue;
-        }
-        if height > limit {
+    tip: u64,
+    start_hash: [u8; 32],
+) -> Result<Option<(u64, [u8; 32])>> {
+    let mut linked_tip = start_height;
+    let mut linked_hash = start_hash;
+    let mut expect = start_hash;
+    let mut height = start_height.saturating_add(1);
+    while height <= tip {
+        let Some(hash) = blockstore.get_hash_by_height(height)? else {
             break;
-        }
-        if height != expect || value.len() != 32 {
-            break;
-        }
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(&value);
-        rows.push((height, hash));
-        expect = expect.saturating_add(1);
-    }
-    Ok(rows)
-}
-
-/// How many leading rows link to `parent` (or stand alone at height 0).
-fn linked_prefix_len(
-    blockstore: &BlockStore,
-    rows: &[(u64, [u8; 32])],
-    parent: Option<[u8; 32]>,
-) -> Result<usize> {
-    if rows.is_empty() {
-        return Ok(0);
-    }
-    if rows[0].0 > 0 && parent.is_none() {
-        return Ok(0);
-    }
-    if rows.len() >= HEADER_LINK_SCAN_MIN {
-        let prevs = header_prev_index(blockstore)?;
-        return Ok(linked_prefix_from_prevs(&prevs, rows, parent));
-    }
-    let mut expect = parent;
-    for (i, (_, hash)) in rows.iter().enumerate() {
-        if let Some(prev) = expect {
-            let Some(header) = blockstore.get_header(hash)? else {
-                return Ok(i);
-            };
-            if header.prev_block_hash != prev {
-                return Ok(i);
-            }
-        }
-        expect = Some(*hash);
-    }
-    Ok(rows.len())
-}
-
-fn linked_prefix_from_prevs(
-    prevs: &std::collections::HashMap<[u8; 32], [u8; 32]>,
-    rows: &[(u64, [u8; 32])],
-    parent: Option<[u8; 32]>,
-) -> usize {
-    let mut expect = parent;
-    for (i, (_, hash)) in rows.iter().enumerate() {
-        if let Some(prev) = expect {
-            match prevs.get(hash) {
-                Some(got) if got == &prev => {}
-                _ => return i,
-            }
-        }
-        expect = Some(*hash);
-    }
-    rows.len()
-}
-
-/// Hash → prev for every 32-byte header key. One sequential read, then the
-/// link walk is memory. Used only for long prefixes.
-fn header_prev_index(
-    blockstore: &BlockStore,
-) -> Result<std::collections::HashMap<[u8; 32], [u8; 32]>> {
-    let tree = blockstore.headers_tree()?;
-    let mut prevs = std::collections::HashMap::new();
-    for item in crate::storage::database::Tree::iter(tree.as_ref()) {
-        let (key, value) = item?;
-        if key.len() != 32 {
-            continue;
-        }
-        let Ok(header) = bincode::deserialize::<BlockHeader>(&value) else {
-            continue;
         };
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(&key);
-        prevs.insert(hash, header.prev_block_hash);
+        let Some(header) = blockstore.get_header(&hash)? else {
+            break;
+        };
+        if header.prev_block_hash != expect {
+            break;
+        }
+        linked_tip = height;
+        linked_hash = hash;
+        expect = hash;
+        height = height.saturating_add(1);
     }
-    Ok(prevs)
+    Ok(Some((linked_tip, linked_hash)))
 }
 
 /// Drop the block indexed just past `chain_tip` when it does not extend that tip.
@@ -1471,10 +1475,6 @@ mod n13_tests {
             .unwrap()
             .expect("prefix before the side row");
         assert_eq!(tip, 2);
-        let prevs = header_prev_index(&store).unwrap();
-        let rows = contiguous_height_rows(&store, 0, 3).unwrap();
-        assert_eq!(rows.len(), 4, "the side row still occupies the height");
-        assert_eq!(linked_prefix_from_prevs(&prevs, &rows, None), 3);
     }
 
     #[test]
