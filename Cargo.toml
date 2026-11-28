@@ -30,6 +30,13 @@ field_reassign_with_default = "allow"
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
+# Governance stays in the crate and leaves `default`. jemalloc stays on
+# `default` and is not implied by `production`, so `minimal` does not pull it.
+# cargo-semver-checks treats both as a major break while the version stays 0.1.
+[package.metadata.cargo-semver-checks.lints]
+feature_not_enabled_by_default = "allow"
+feature_no_longer_enables_feature = "allow"
+
 [dependencies]
 # Protocol / consensus from crates.io (monorepo: checkout siblings for local iteration).
 blvm-protocol = { version = ">=0.1, <1" }
