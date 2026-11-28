@@ -16,7 +16,6 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{debug, warn};
-use zeroize::Zeroize;
 
 /// Opaque bearer token registered server-side (not a self-describing JWT/HMAC credential).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -231,21 +230,15 @@ impl RpcAuthManager {
 
     /// Configure HTTP Basic credentials.
     ///
-    /// `password` is the secret. A cookie file stores `__cookie__:` plus that secret;
-    /// this hashes the secret, not the file line. A missing username is a configuration
+    /// `password` is the secret. A cookie file stores `__cookie__:` plus that secret.
+    /// The same secret is what Basic auth compares. A missing username is a configuration
     /// error and nothing is stored.
-    pub async fn set_basic_auth(
-        &self,
-        username: Option<String>,
-        mut password: String,
-    ) -> Result<()> {
+    pub async fn set_basic_auth(&self, username: Option<String>, password: String) -> Result<()> {
         let Some(username) = username.filter(|user| !user.is_empty()) else {
             anyhow::bail!("RPC basic auth requires a username");
         };
-        let phc = password_phc(password.as_bytes())?;
-        password.zeroize();
         *self.basic_auth_user.lock().await = Some(username);
-        *self.basic_auth_password.lock().await = Some(phc);
+        *self.basic_auth_password.lock().await = Some(password);
         Ok(())
     }
 
@@ -449,7 +442,7 @@ impl RpcAuthManager {
                             };
                         };
                         if constant_time_eq(expected_user.as_bytes(), user.as_bytes())
-                            && verify_password(pass.as_bytes(), expected_password)
+                            && constant_time_eq(expected_password.as_bytes(), pass.as_bytes())
                         {
                             let token = AuthToken::new(pass.clone());
                             let user_id = UserId::Token(token);
@@ -770,28 +763,6 @@ impl SecurityEvent {
             }
         }
     }
-}
-
-fn password_phc(password: &[u8]) -> Result<String> {
-    use argon2::Argon2;
-    use argon2::password_hash::rand_core::OsRng;
-    use argon2::password_hash::{PasswordHasher, SaltString};
-
-    let salt = SaltString::generate(&mut OsRng);
-    Argon2::default()
-        .hash_password(password, &salt)
-        .map(|hash| hash.to_string())
-        .map_err(|e| anyhow::anyhow!("RPC password hash failed: {e}"))
-}
-
-fn verify_password(password: &[u8], phc: &str) -> bool {
-    use argon2::password_hash::PasswordHash;
-    use argon2::{Argon2, PasswordVerifier};
-
-    let Ok(parsed) = PasswordHash::new(phc) else {
-        return false;
-    };
-    Argon2::default().verify_password(password, &parsed).is_ok()
 }
 
 /// Decode `Authorization: Basic <base64>` into `(username, password)`.

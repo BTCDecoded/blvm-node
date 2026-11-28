@@ -54,7 +54,9 @@ pub async fn handle_get_module(
     message: GetModuleMessage,
     registry: Option<Arc<ModuleRegistry>>,
     node_api: Option<Arc<dyn crate::module::traits::NodeAPI>>,
-    encryption: Option<std::sync::Arc<crate::module::encryption::ModuleEncryption>>,
+    #[cfg(feature = "module-encryption")] encryption: Option<
+        std::sync::Arc<crate::module::encryption::ModuleEncryption>,
+    >,
     modules_dir: Option<std::path::PathBuf>,
     _node_script: Option<Vec<u8>>, // Reserved: node payment address for 10% payment split when implemented
 ) -> Result<ModuleMessage> {
@@ -105,6 +107,7 @@ pub async fn handle_get_module(
             };
 
             // If payment confirmed, decrypt module; otherwise serve encrypted
+            #[cfg(feature = "module-encryption")]
             if payment_confirmed {
                 // Payment confirmed - decrypt module
                 if let (Some(ref enc), Some(ref modules_dir_path)) = (encryption, modules_dir) {
@@ -416,9 +419,17 @@ mod tests {
             payment_id: None,
         };
         assert!(
-            handle_get_module(msg, None, None, None, None, None)
-                .await
-                .is_err()
+            handle_get_module(
+                msg,
+                None,
+                None,
+                #[cfg(feature = "module-encryption")]
+                None,
+                None,
+                None,
+            )
+            .await
+            .is_err()
         );
     }
 

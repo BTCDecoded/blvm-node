@@ -1377,11 +1377,14 @@ impl Node {
                 info!("Module registry initialized and connected to network and module manager");
 
                 // Paid module download decrypts here. Payment state lives in blvm-payment.
-                let module_encryption =
-                    Arc::new(crate::module::encryption::ModuleEncryption::new());
-                self.network
-                    .set_module_encryption(Arc::clone(&module_encryption))
-                    .await;
+                #[cfg(feature = "module-encryption")]
+                {
+                    let module_encryption =
+                        Arc::new(crate::module::encryption::ModuleEncryption::new());
+                    self.network
+                        .set_module_encryption(Arc::clone(&module_encryption))
+                        .await;
+                }
                 if let Some(module_config) = self.config_sub(|c| c.modules.as_ref()) {
                     self.network
                         .set_modules_dir(PathBuf::from(&module_config.modules_dir))

@@ -23,18 +23,14 @@ impl ModuleLoader {
     ) -> Result<(), ModuleError> {
         info!("Loading module: {}", discovered.manifest.name);
 
-        #[cfg(feature = "governance")]
+        #[cfg(feature = "module-bootstrap")]
         {
             let is_wasm =
                 discovered.binary_path.extension().and_then(|s| s.to_str()) == Some("wasm");
 
             if !is_wasm {
                 if let Some(registry_url) = manager.registry_url() {
-                    let client = reqwest::Client::builder()
-                        .timeout(std::time::Duration::from_secs(60))
-                        .user_agent(concat!("blvm-node/", env!("CARGO_PKG_VERSION")))
-                        .build()
-                        .map_err(|e| ModuleError::op_err("Failed to build HTTP client", e))?;
+                    let client = crate::module::github_release_install::ReleaseClient::new()?;
 
                     match crate::module::github_release_install::try_fetch_expected_sha_for_native_module(
                         &client,
@@ -97,7 +93,7 @@ impl ModuleLoader {
             }
         }
 
-        #[cfg(not(feature = "governance"))]
+        #[cfg(not(feature = "module-bootstrap"))]
         {
             Self::verify_manifest_binary_hash_if_present(
                 &discovered.manifest,

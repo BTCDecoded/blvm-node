@@ -18,7 +18,6 @@ features = [
     "nix",
     "libc",
     "production",
-    "governance",
     "utxo-commitments",
     "protocol-verification",
 ]
