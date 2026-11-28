@@ -701,15 +701,41 @@ pub(crate) async fn download_headers(
     {
         let skip_count = tip.saturating_sub(current_height).saturating_add(1);
         last_hash = tip_hash;
-        if let Some(stored_header) = blockstore.get_header(&tip_hash)? {
-            header_presync.note(&stored_header);
-        }
         current_height = tip.saturating_add(1);
+        // Do not note() each skipped header — that was the O(n) hang. Credit the
+        // durable chainwork already stored for the tip so pre-sync can leave the
+        // floor (counting only the tip header proof stays under minimum work).
+        let prior = network
+            .storage()
+            .as_ref()
+            .and_then(|storage| storage.chain().get_chainwork(&tip_hash).ok().flatten());
+        match prior {
+            Some(work) if header_presync.release_if_prior_work_meets_floor(work) => {
+                info!(
+                    "header pre-sync: stored chainwork at skipped tip height {} meets the floor",
+                    tip
+                );
+            }
+            Some(_) => warn!(
+                "header pre-sync: stored chainwork at skipped tip height {} is still below the floor",
+                tip
+            ),
+            None => warn!(
+                "header pre-sync: no stored chainwork at skipped tip height {}",
+                tip
+            ),
+        }
         info!(
             "IBD header sync: skipped {} already-stored headers (now at height {});              only fetching new headers from peers",
             skip_count, current_height
         );
         last_progress_log = current_height;
+        if current_height > end_height {
+            return Ok(HeaderSyncResult {
+                tip_height: tip,
+                may_assign: header_presync.releases_assigner(),
+            });
+        }
     }
 
     let now = crate::utils::current_timestamp();
