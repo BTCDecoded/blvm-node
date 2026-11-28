@@ -232,6 +232,35 @@ pub(crate) fn stored_height_extends_active_parent(
 /// ~778k headers).
 const HEADER_LINK_SCAN_MIN: usize = 4096;
 
+/// Mainnet block at height 938343. Bitcoin Core's assume-valid block, past
+/// `nMinimumChainWork` (`chainparams.cpp`). Internal byte order of
+/// `00000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5ac`.
+const MAINNET_PRESYNC_RELEASE_HEIGHT: u64 = 938_343;
+const MAINNET_PRESYNC_RELEASE_HASH: [u8; 32] = [
+    0xac, 0xa5, 0x1b, 0xd5, 0xfa, 0x4b, 0x09, 0x8e, 0x47, 0x7c, 0x17, 0x1d, 0xdc, 0xdc, 0xd8, 0x94,
+    0x91, 0x4d, 0xd7, 0xd6, 0xeb, 0xcc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// The skipped prefix may leave pre-sync without a chainwork row only when it
+/// still contains this checkpoint. Headers are stored before the work floor, so
+/// a height-index hit alone is not enough.
+pub(crate) fn stored_prefix_meets_presync_floor(
+    blockstore: &BlockStore,
+    network: &str,
+    tip: u64,
+) -> Result<bool> {
+    if network != "mainnet" && network != "bitcoinv1" {
+        return Ok(false);
+    }
+    if tip < MAINNET_PRESYNC_RELEASE_HEIGHT {
+        return Ok(false);
+    }
+    let Some(hash) = blockstore.get_hash_by_height(MAINNET_PRESYNC_RELEASE_HEIGHT)? else {
+        return Ok(false);
+    };
+    Ok(hash == MAINNET_PRESYNC_RELEASE_HASH)
+}
+
 /// Contiguous linked tip in `[start_height, end_height]`, if any.
 ///
 /// [`BlockStore::highest_stored_height`] is a doubling search. With 0..=100 and
@@ -817,10 +846,10 @@ pub(crate) async fn download_headers(
         let skip_count = tip.saturating_sub(current_height).saturating_add(1);
         last_hash = tip_hash;
         current_height = tip.saturating_add(1);
-        // The prefix is contiguous and parent-linked. Credit stored chainwork when
-        // the row exists. This resume often has no chainwork rows (live warn at
-        // 977981); those headers were accepted in a prior session, so release
-        // rather than re-summing ~10^6 proofs under swap.
+        // The prefix is contiguous and parent-linked. Stored chainwork decides
+        // when the row exists. Headers are indexed before pre-sync reaches the
+        // floor, so a missing chainwork row releases only if the prefix still
+        // contains the mainnet assume-valid checkpoint.
         let prior = network
             .storage()
             .as_ref()
@@ -840,11 +869,19 @@ pub(crate) async fn download_headers(
                 }
             }
             None => {
-                header_presync.release_for_stored_contiguous_tip();
-                info!(
-                    "header pre-sync: released assigner after skipping linked stored tip {} (no chainwork row)",
-                    tip
-                );
+                let network_name = super::headers_presync::network_key(consensus_network);
+                if stored_prefix_meets_presync_floor(blockstore, network_name, tip)? {
+                    header_presync.release_for_stored_contiguous_tip();
+                    info!(
+                        "header pre-sync: released assigner; linked tip {} covers the mainnet assume-valid checkpoint",
+                        tip
+                    );
+                } else {
+                    warn!(
+                        "header pre-sync: linked tip {} has no chainwork row and does not cover the floor checkpoint",
+                        tip
+                    );
+                }
             }
         }
         info!(
@@ -1373,6 +1410,38 @@ mod n13_tests {
         let rows = contiguous_height_rows(&store, 0, 3).unwrap();
         assert_eq!(rows.len(), 4, "the side row still occupies the height");
         assert_eq!(linked_prefix_from_prevs(&prevs, &rows, None), 3);
+    }
+
+    #[test]
+    fn presync_floor_needs_the_assume_valid_checkpoint() {
+        let store = temp_store();
+        assert!(!stored_prefix_meets_presync_floor(&store, "mainnet", 977_983).unwrap());
+        store
+            .store_height(
+                MAINNET_PRESYNC_RELEASE_HEIGHT,
+                &MAINNET_PRESYNC_RELEASE_HASH,
+            )
+            .unwrap();
+        assert!(
+            !stored_prefix_meets_presync_floor(
+                &store,
+                "mainnet",
+                MAINNET_PRESYNC_RELEASE_HEIGHT - 1
+            )
+            .unwrap()
+        );
+        assert!(
+            stored_prefix_meets_presync_floor(&store, "mainnet", MAINNET_PRESYNC_RELEASE_HEIGHT)
+                .unwrap()
+        );
+        assert!(
+            !stored_prefix_meets_presync_floor(&store, "signet", MAINNET_PRESYNC_RELEASE_HEIGHT)
+                .unwrap()
+        );
+        store
+            .store_height(MAINNET_PRESYNC_RELEASE_HEIGHT, &[1u8; 32])
+            .unwrap();
+        assert!(!stored_prefix_meets_presync_floor(&store, "mainnet", 977_983).unwrap());
     }
 
     #[test]
