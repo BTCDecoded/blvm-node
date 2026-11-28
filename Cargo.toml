@@ -197,7 +197,8 @@ windows-sys = { version = "=0.59", features = ["Win32_System_JobObjects", "Win32
 
 [features]
 # Storage: `database_backend = "auto"` picks heed3 when the `heed3` feature is enabled
-# (see `storage/database/mod.rs::default_backend`). Redb, sled, and rocksdb stay optional.
+# (see `storage/database/mod.rs::default_backend`). RocksDB is on so Bitcoin Core
+# import builds by default. It is not part of `minimal`. Redb and sled stay optional.
 default = [
     "sysinfo",
     "heed3",
@@ -212,9 +213,10 @@ default = [
     "dandelion",
     "sigop",
     "rest-api",
+    "rocksdb",
 ]
 # Audit-surface subset. Not part of `default`. Excludes the module loader,
-# iroh, governance, utxo-commitments, dandelion, rest-api, and sigop.
+# iroh, governance, utxo-commitments, dandelion, rest-api, sigop, and rocksdb.
 minimal = [
     "sysinfo",
     "heed3",
@@ -222,7 +224,6 @@ minimal = [
     "production",
     "protocol-verification",
 ]
-# Note: rocksdb and erlay are mutually exclusive due to clang-sys version conflicts
 iroh = ["dep:iroh", "dep:rustls", "dep:h2", "dep:quinn-proto"]
 quinn = ["dep:quinn", "dep:rcgen", "dep:rustls", "dep:quinn-proto", "dep:h3", "dep:h3-quinn"]
 utxo-commitments = ["blvm-protocol/utxo-commitments"]
@@ -234,7 +235,7 @@ sysinfo = ["dep:sysinfo"]
 # Storage backends
 sled = ["blvm-storage-fence/sled"]
 redb = ["blvm-storage-fence/redb"]
-# Note: rocksdb and erlay are mutually exclusive due to clang-sys version conflicts
+# Bitcoin Core chainstate import and block-file reuse. On `default`, off `minimal`.
 rocksdb = ["blvm-storage-fence/rocksdb", "dep:rusty-leveldb", "dep:clap"]
 heed3 = ["blvm-storage-fence/heed3", "dep:rkyv"]
 # Process sandboxing (Unix)
@@ -365,14 +366,6 @@ codegen-units = 16
 # See: https://github.com/BTCDecoded/blvm-bench
 
 # Local development: use .cargo/config.toml or [patch.crates-io] in this file to point at sibling repos.
-
-# IMPORTANT: rocksdb and erlay features are mutually exclusive
-# Due to clang-sys version conflicts, you cannot enable both features simultaneously.
-# To use rocksdb, you must exclude erlay from your build:
-#   cargo build --features rocksdb --no-default-features
-# Then manually add back other needed features (e.g., --features rocksdb,production)
-# The build script (build.rs) will catch this conflict at build time.
-
 
 # Examples
 [[example]]
