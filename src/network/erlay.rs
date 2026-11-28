@@ -14,9 +14,10 @@ use std::collections::HashSet;
 #[cfg(feature = "erlay")]
 use std::hash::Hasher;
 
-#[cfg(feature = "erlay")]
+// Minisketch is not a dependency. This sketch code stays uncompiled.
+#[cfg(any())]
 use anyhow::{Context, Result};
-#[cfg(feature = "erlay")]
+#[cfg(any())]
 use minisketch_rs::Minisketch;
 
 const ERLAY_SHORT_ID_MOD: u64 = 0xFFFF_FFFF;
@@ -218,12 +219,12 @@ pub struct ErlayReconcileDiff {
     pub peer_has_we_missing: Vec<u32>,
 }
 
-#[cfg(feature = "erlay")]
+#[cfg(any())]
 pub struct ErlayReconciler {
     config: ErlayConfig,
 }
 
-#[cfg(feature = "erlay")]
+#[cfg(any())]
 impl ErlayReconciler {
     pub fn new(config: ErlayConfig) -> Self {
         Self { config }
@@ -308,13 +309,13 @@ impl ErlayReconciler {
 }
 
 /// Erlay transaction set manager (requires `erlay` feature).
-#[cfg(feature = "erlay")]
+#[cfg(any())]
 pub struct ErlayTxSet {
     txs: HashSet<Hash>,
     reconciler: ErlayReconciler,
 }
 
-#[cfg(feature = "erlay")]
+#[cfg(any())]
 impl ErlayTxSet {
     pub fn new() -> Self {
         Self {
@@ -364,7 +365,7 @@ impl ErlayTxSet {
     }
 }
 
-#[cfg(feature = "erlay")]
+#[cfg(any())]
 impl Default for ErlayTxSet {
     fn default() -> Self {
         Self::new()
@@ -429,7 +430,7 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "erlay")]
+    #[cfg(any())]
     mod minisketch_tests {
         use super::*;
 

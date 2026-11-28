@@ -1340,13 +1340,13 @@ impl ProtocolParser {
             cmd::MODULELIST => Ok(ProtocolMessage::ModuleList(bincode::deserialize(payload)?)),
             // Mesh networking packets
             cmd::MESH => Ok(ProtocolMessage::MeshPacket(payload.to_vec())),
-            #[cfg(feature = "erlay")]
+            #[cfg(any())]
             cmd::SENDTXRCNCL => Ok(ProtocolMessage::SendTxRcncl(bincode::deserialize(payload)?)),
-            #[cfg(feature = "erlay")]
+            #[cfg(any())]
             cmd::REQRECON => Ok(ProtocolMessage::ReqRecon(bincode::deserialize(payload)?)),
-            #[cfg(feature = "erlay")]
+            #[cfg(any())]
             cmd::REQSKT => Ok(ProtocolMessage::ReqSkt(bincode::deserialize(payload)?)),
-            #[cfg(feature = "erlay")]
+            #[cfg(any())]
             cmd::SKETCH => Ok(ProtocolMessage::Sketch(bincode::deserialize(payload)?)),
             _ => Err(anyhow::anyhow!("Unknown command: {command}")),
         }
@@ -1633,13 +1633,13 @@ impl ProtocolParser {
             ProtocolMessage::MeshPacket(_) => {
                 return Err(anyhow::anyhow!("MeshPacket handled separately"));
             }
-            #[cfg(feature = "erlay")]
+            #[cfg(any())]
             ProtocolMessage::SendTxRcncl(msg) => (cmd::SENDTXRCNCL, bincode::serialize(msg)?),
-            #[cfg(feature = "erlay")]
+            #[cfg(any())]
             ProtocolMessage::ReqRecon(msg) => (cmd::REQRECON, bincode::serialize(msg)?),
-            #[cfg(feature = "erlay")]
+            #[cfg(any())]
             ProtocolMessage::ReqSkt(msg) => (cmd::REQSKT, bincode::serialize(msg)?),
-            #[cfg(feature = "erlay")]
+            #[cfg(any())]
             ProtocolMessage::Sketch(msg) => (cmd::SKETCH, bincode::serialize(msg)?),
         };
 

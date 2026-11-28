@@ -381,7 +381,7 @@ pub fn deserialize_utxo_proof(data: &[u8]) -> Result<crate::network::protocol::U
 /// Handle SendTxRcncl message (Erlay negotiation)
 ///
 /// Stores negotiated salts and field size for subsequent reconciliation rounds.
-#[cfg(feature = "erlay")]
+#[cfg(any())]
 pub async fn handle_send_tx_rcncl(
     message: crate::network::protocol::SendTxRcnclMessage,
     negotiation: &mut crate::network::erlay::ErlayPeerNegotiation,
@@ -408,7 +408,7 @@ pub async fn handle_send_tx_rcncl(
 /// Handle ReqRecon message (Erlay reconciliation request)
 ///
 /// Initiates transaction set reconciliation with a peer.
-#[cfg(feature = "erlay")]
+#[cfg(any())]
 pub async fn handle_req_recon(
     message: crate::network::protocol::ReqReconMessage,
     negotiation: &crate::network::erlay::ErlayPeerNegotiation,
@@ -429,7 +429,7 @@ pub async fn handle_req_recon(
 /// Handle ReqSkt message (Erlay sketch request)
 ///
 /// Responds with reconciliation sketch.
-#[cfg(feature = "erlay")]
+#[cfg(any())]
 pub async fn handle_req_skt(
     message: crate::network::protocol::ReqSktMessage,
     negotiation: &crate::network::erlay::ErlayPeerNegotiation,
@@ -451,7 +451,7 @@ pub async fn handle_req_skt(
 /// Handle Sketch message (Erlay reconciliation sketch)
 ///
 /// Processes reconciliation sketch and identifies set differences.
-#[cfg(feature = "erlay")]
+#[cfg(any())]
 pub async fn handle_sketch(
     message: crate::network::protocol::SketchMessage,
     negotiation: &crate::network::erlay::ErlayPeerNegotiation,
@@ -475,7 +475,7 @@ pub async fn handle_sketch(
     Ok(diff)
 }
 
-#[cfg(feature = "erlay")]
+#[cfg(any())]
 fn erlay_tx_set_from_mempool(
     negotiation: &crate::network::erlay::ErlayPeerNegotiation,
     mempool: Option<Arc<MempoolManager>>,
