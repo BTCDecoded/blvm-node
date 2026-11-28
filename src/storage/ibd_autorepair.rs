@@ -333,6 +333,8 @@ pub(crate) fn reconcile_ibd_utxo_watermark_with_disk(
         // contiguous_length while metadata says export_h=0 reopens CL ahead of validation
         // (live 2026-07-14: CL=49716 → poisoned export at 40000).
         if let Some(root) = storage.data_dir() {
+            let engine_path = crate::config::ibd::ibd_engine_path(Some(root.as_path()));
+            crate::config::ibd::clear_ibd_engine_artifacts(&engine_path);
             let engine_dir = root.join("ibd_engine");
             if engine_dir.exists() {
                 match std::fs::remove_dir_all(&engine_dir) {
@@ -407,6 +409,8 @@ pub fn apply_ibd_utxo_autorepair_if_needed(
     )?;
     if watermark == 0 {
         if let Some(root) = storage.data_dir() {
+            let engine_path = crate::config::ibd::ibd_engine_path(Some(root.as_path()));
+            crate::config::ibd::clear_ibd_engine_artifacts(&engine_path);
             let engine_dir = root.join("ibd_engine");
             let _ = std::fs::remove_dir_all(&engine_dir);
         }
@@ -501,6 +505,8 @@ pub fn apply_ibd_utxo_autorepair_if_needed(
                     .force_set_engine_export_utxo_count(good_len)?;
                 storage.chain().force_set_ibd_utxo_watermark(good_height)?;
                 if let Some(root) = storage.data_dir() {
+                    let engine_path = crate::config::ibd::ibd_engine_path(Some(root.as_path()));
+                    crate::config::ibd::clear_ibd_engine_artifacts(&engine_path);
                     let engine_dir = root.join("ibd_engine");
                     let _ = std::fs::remove_dir_all(&engine_dir);
                 }
@@ -527,6 +533,8 @@ pub fn apply_ibd_utxo_autorepair_if_needed(
             storage.chain().force_reset_engine_checkpoint_metadata()?;
             storage.chain().force_set_ibd_utxo_watermark(0)?;
             if let Some(root) = storage.data_dir() {
+                let engine_path = crate::config::ibd::ibd_engine_path(Some(root.as_path()));
+                crate::config::ibd::clear_ibd_engine_artifacts(&engine_path);
                 let engine_dir = root.join("ibd_engine");
                 if engine_dir.exists() {
                     match std::fs::remove_dir_all(&engine_dir) {
@@ -572,6 +580,8 @@ pub fn apply_ibd_utxo_autorepair_if_needed(
             );
         }
         if let Some(root) = storage.data_dir() {
+            let engine_path = crate::config::ibd::ibd_engine_path(Some(root.as_path()));
+            crate::config::ibd::clear_ibd_engine_artifacts(&engine_path);
             let engine_dir = root.join("ibd_engine");
             let _ = std::fs::remove_dir_all(&engine_dir);
         }

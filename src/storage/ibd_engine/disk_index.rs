@@ -1520,17 +1520,18 @@ impl DiskIndex {
                         // Sort order: key ASC, height DESC, Add before Delete for same h.
                         // Case 1: same-height Add + Delete  →  [Add(h), Delete(h)]
                         // Case 2: cross-height Delete + Add  →  [Delete(hd), Add(ha)] hd>ha
-                        if (a.is_add() && b.is_delete() && a.height == b.height)
-                            || (a.is_delete() && b.is_add() && a.height > b.height)
+                        if a.is_add() && b.is_delete() && a.height == b.height {
+                            // Created and spent in one block: dead at the end of that block.
+                        } else if a.is_delete()
+                            && b.is_add()
+                            && a.height > b.height
+                            && !super::memory_run::delete_is_at_or_below_fence(a.height, self.fence)
                         {
-                            if a.height > self.fence {
-                                self.out_buf.push_back(a);
-                                self.out_buf.push_back(b);
-                            }
-                            // else: cancel both (Delete at or below fence)
-                        }
-                        // Unexpected ordering — keep both defensively.
-                        else {
+                            // Spend is after the stored fence, or no fence is stored yet.
+                            self.out_buf.push_back(a);
+                            self.out_buf.push_back(b);
+                        } else if !(a.is_delete() && b.is_add() && a.height > b.height) {
+                            // Unexpected ordering — keep both defensively.
                             self.out_buf.push_back(a);
                             self.out_buf.push_back(b);
                         }

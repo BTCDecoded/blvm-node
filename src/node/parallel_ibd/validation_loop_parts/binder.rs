@@ -12,19 +12,12 @@ fn mtp_parent_headers<H>(height: u64, headers: &[H]) -> Result<&[H]> {
     Ok(headers)
 }
 
-fn shared_empty_witness_stacks(n_tx: usize) -> Arc<Vec<Vec<Witness>>> {
-    EMPTY_WITNESS_STACKS.with(|cell| {
-        let mut g = cell.borrow_mut();
-        if let Some(a) = g.get(&n_tx) {
-            return Arc::clone(a);
-        }
-        let arc = Arc::new(vec![Vec::new(); n_tx]);
-        if g.len() > 512 {
-            g.clear();
-        }
-        g.insert(n_tx, Arc::clone(&arc));
-        arc
-    })
+fn shared_empty_witness_stacks(block: &Block) -> Arc<Vec<Vec<Witness>>> {
+    // The thread-local map is keyed only by transaction count. Two blocks with
+    // the same count can have different input counts, and a zero-length row
+    // fails the weight check. Build one empty stack per input instead.
+    EMPTY_WITNESS_STACKS.with(|_| {});
+    Arc::new(super::local_block::empty_witness_stacks_for_block(block))
 }
 
 
@@ -650,6 +643,150 @@ impl TipSyncer {
 impl Drop for TipSyncer {
     fn drop(&mut self) {
         self.close_and_join();
+    }
+}
+
+type SkipUndoBatch = Vec<(
+    blvm_protocol::Hash,
+    blvm_consensus::reorganization::BlockUndoLog,
+)>;
+
+enum SkipUndoMsg {
+    Batch(SkipUndoBatch),
+    Barrier(crossbeam_channel::Sender<anyhow::Result<()>>),
+}
+
+/// Owns the `ibd-skip-undo` worker thread so skip-path undo-log checks and LMDB commits
+/// never stall `WallState::Drain` on the single-threaded orchestrator.
+struct SkipUndoFlusher {
+    tx: Option<crossbeam_channel::Sender<SkipUndoMsg>>,
+    first_err: Arc<Mutex<Option<String>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl SkipUndoFlusher {
+    #[cfg(feature = "production")]
+    fn spawn(blockstore: Arc<BlockStore>) -> Self {
+        Self::spawn_with(move |batch| {
+            let refs: Vec<_> = batch.iter().map(|(hash, undo)| (hash, undo)).collect();
+            blockstore
+                .store_undo_logs_batch_if_absent(&refs)
+                .map(|_| ())
+                .map_err(|e| anyhow::anyhow!("skip-path undo batch was not stored: {e:#}"))
+        })
+    }
+
+    fn spawn_with<F>(write_batch: F) -> Self
+    where
+        F: Fn(&SkipUndoBatch) -> anyhow::Result<()> + Send + 'static,
+    {
+        let (tx, rx) = crossbeam_channel::bounded::<SkipUndoMsg>(16);
+        let first_err = Arc::new(Mutex::new(None::<String>));
+        let err_slot = Arc::clone(&first_err);
+        let handle = std::thread::Builder::new()
+            .name("ibd-skip-undo".into())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        SkipUndoMsg::Batch(batch) => {
+                            if batch.is_empty() || err_slot.lock().is_some() {
+                                continue;
+                            }
+                            if let Err(e) = write_batch(&batch) {
+                                *err_slot.lock() = Some(format!("{e:#}"));
+                            }
+                        }
+                        SkipUndoMsg::Barrier(ack) => {
+                            let res = match err_slot.lock().as_ref() {
+                                Some(msg) => Err(anyhow::anyhow!("{msg}")),
+                                None => Ok(()),
+                            };
+                            let _ = ack.send(res);
+                        }
+                    }
+                }
+            })
+            .expect("spawn IBD skip-undo thread");
+        Self {
+            tx: Some(tx),
+            first_err,
+            handle: Some(handle),
+        }
+    }
+
+    fn check_err(&self) -> anyhow::Result<()> {
+        if let Some(msg) = self.first_err.lock().as_ref() {
+            return Err(anyhow::anyhow!("{msg}"));
+        }
+        Ok(())
+    }
+
+    fn submit(&self, pending: &mut SkipUndoBatch) -> anyhow::Result<()> {
+        self.check_err()?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::take(pending);
+        let Some(tx) = self.tx.as_ref() else {
+            return Err(anyhow::anyhow!("ibd-skip-undo channel already closed"));
+        };
+        if tx.send(SkipUndoMsg::Batch(batch)).is_err() {
+            self.check_err()?;
+            return Err(anyhow::anyhow!(
+                "ibd-skip-undo worker disconnected unexpectedly"
+            ));
+        }
+        Ok(())
+    }
+
+    fn sync(&self, pending: &mut SkipUndoBatch) -> anyhow::Result<()> {
+        self.submit(pending)?;
+        let Some(tx) = self.tx.as_ref() else {
+            return self.check_err();
+        };
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        if tx.send(SkipUndoMsg::Barrier(ack_tx)).is_err() {
+            self.check_err()?;
+            return Err(anyhow::anyhow!(
+                "ibd-skip-undo worker disconnected before barrier"
+            ));
+        }
+        match ack_rx.recv() {
+            Ok(res) => res,
+            Err(_) => {
+                self.check_err()?;
+                Err(anyhow::anyhow!(
+                    "ibd-skip-undo worker dropped barrier acknowledgement"
+                ))
+            }
+        }
+    }
+
+    fn close_and_join(&mut self, pending: &mut SkipUndoBatch) -> anyhow::Result<()> {
+        let sync_res = if self.tx.is_some() {
+            self.sync(pending)
+        } else {
+            Ok(())
+        };
+        drop(self.tx.take());
+        if let Some(h) = self.handle.take()
+            && let Err(p) = h.join()
+        {
+            return Err(anyhow::anyhow!("ibd-skip-undo worker panicked: {p:?}"));
+        }
+        sync_res?;
+        self.check_err()
+    }
+}
+
+impl Drop for SkipUndoFlusher {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(h) = self.handle.take()
+            && let Err(e) = h.join()
+        {
+            warn!("IBD skip-undo join error: {:?}", e);
+        }
     }
 }
 

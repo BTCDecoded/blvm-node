@@ -1692,11 +1692,43 @@ impl BlockStore {
         hash: &Hash,
         undo: &blvm_consensus::reorganization::BlockUndoLog,
     ) -> Result<bool> {
-        if self.get_undo_log(hash)?.is_some() {
+        if self.has_undo_log(hash)? {
             return Ok(false);
         }
         self.store_undo_log(hash, undo)?;
         Ok(true)
+    }
+
+    /// True when an undo row exists. Does not read the flat-file body or deserialize it.
+    #[cfg(feature = "production")]
+    pub fn has_undo_log(&self, hash: &Hash) -> Result<bool> {
+        self.block_undo.contains_key(hash.as_slice())
+    }
+
+    /// Persist undo rows that are not already stored.
+    ///
+    /// One LMDB commit for the missing rows. An existing row is left as it was,
+    /// matching [`Self::store_undo_log_if_absent`].
+    #[cfg(feature = "production")]
+    pub fn store_undo_logs_batch_if_absent(
+        &self,
+        entries: &[(&Hash, &blvm_consensus::reorganization::BlockUndoLog)],
+    ) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut missing = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if !self.has_undo_log(entry.0)? {
+                missing.push(*entry);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let n = missing.len();
+        self.store_undo_logs_batch(&missing)?;
+        Ok(n)
     }
 
     /// Persist connect undo for a block hash (required for disconnect on reorg).

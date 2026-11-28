@@ -1019,6 +1019,47 @@ fn wire_persist_stores_witness_blob_for_commitment_block() {
 }
 
 #[test]
+fn local_load_rewrites_zero_length_witness_rows() {
+    let blockstore = temp_blockstore();
+    let height = 100u64;
+    let block = Block {
+        header: BlockHeader {
+            version: 1,
+            timestamp: 1_231_006_505,
+            ..Default::default()
+        },
+        transactions: vec![Transaction {
+            version: 1,
+            inputs: blvm_protocol::tx_inputs![TransactionInput {
+                prevout: OutPoint {
+                    hash: [0u8; 32],
+                    index: 0xffff_ffff,
+                },
+                script_sig: vec![0x04, 0xff, 0xff, 0x00, 0x1d],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: blvm_protocol::tx_outputs![TransactionOutput {
+                value: 50_0000_0000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+        }]
+        .into(),
+    };
+    let hash = blockstore.get_block_hash(&block);
+    blockstore.store_height(height, &hash).unwrap();
+    blockstore
+        .store_block_with_witness(&block, &[vec![]], height)
+        .unwrap();
+    let loaded = try_load_local_ibd_block(&blockstore, height, hash, ProtocolVersion::BitcoinV1)
+        .unwrap()
+        .expect("pre-segwit body loads");
+    assert_eq!(loaded.1.len(), 1);
+    assert_eq!(loaded.1[0].len(), 1, "one empty stack per input");
+    assert!(loaded.1[0][0].is_empty());
+}
+
+#[test]
 fn local_load_synthesizes_empty_witness_without_commitment() {
     let blockstore = temp_blockstore();
     let height = 500_001u64;

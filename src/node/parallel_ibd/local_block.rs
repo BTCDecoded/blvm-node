@@ -472,9 +472,14 @@ pub fn empty_witness_unacceptable(
     segwit_on && !has_real_witnesses(witnesses) && coinbase_has_witness_commitment(block)
 }
 
-/// Per-tx empty witness stacks for blocks that need no witness data.
+/// One empty stack per input. A zero-length row is not a legacy block: the weight
+/// check rejects `stacks.len() != inputs.len()`.
 pub fn empty_witness_stacks_for_block(block: &Block) -> Vec<Vec<Witness>> {
-    vec![Vec::new(); block.transactions.len()]
+    block
+        .transactions
+        .iter()
+        .map(|tx| vec![Witness::new(); tx.inputs.len()])
+        .collect()
 }
 
 /// Backfill witness blob when block body is already on disk but witness row is missing/stale.
@@ -820,6 +825,18 @@ pub fn try_load_local_ibd_block_with_reason(
         (_, true) => Ok(Ok((block, witnesses))),
         (false, false) if segwit_on && coinbase_has_witness_commitment(&block) => {
             Ok(Err(LocalBlockMiss::WitnessEmptyStale))
+        }
+        (false, false)
+            if witnesses
+                .iter()
+                .zip(block.transactions.iter())
+                .any(|(row, tx)| row.len() != tx.inputs.len()) =>
+        {
+            // Stored pre-segwit rows are sometimes zero-length. Weight checks need
+            // one empty stack per input. A row that already holds witness items
+            // was returned above.
+            let stacks = empty_witness_stacks_for_block(&block);
+            Ok(Ok((block, stacks)))
         }
         (false, false) => Ok(Ok((block, witnesses))),
         (true, _) if !segwit_on => Ok(Ok((block, Vec::new()))),

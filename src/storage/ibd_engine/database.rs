@@ -501,30 +501,14 @@ impl UtxoDatabase {
 }
 
 fn fresh_commit_dir(table_path: &Path, already: bool) -> bool {
+    let _ = table_path;
     if already {
         return false;
     }
-    if std::env::var("BLVM_ENGINE_COMMIT").ok().as_deref() == Some("1") {
-        return true;
-    }
-    // Unit tests open an empty directory per case. Arming those would turn the
-    // commit path on for every engine test. The node binary still arms a
-    // directory that has no table and no segments.
-    #[cfg(test)]
-    {
-        let _ = table_path;
-        return false;
-    }
-    #[cfg(not(test))]
-    {
-        let table_empty = std::fs::metadata(table_path)
-            .map(|m| m.len() == 0)
-            .unwrap_or(true);
-        let mut seg_dir = table_path.as_os_str().to_owned();
-        seg_dir.push(".segs");
-        let no_segs = super::commit::segment_names(Path::new(&seg_dir)).is_empty();
-        table_empty && no_segs
-    }
+    // A dirty reseed wipes the engine directory on purpose. An empty table is
+    // that wipe, not a request to publish a commit per block. Commit mode is
+    // opt-in so a failed resume cannot ratchet the coin tip.
+    std::env::var("BLVM_ENGINE_COMMIT").ok().as_deref() == Some("1")
 }
 
 fn replay_wal(

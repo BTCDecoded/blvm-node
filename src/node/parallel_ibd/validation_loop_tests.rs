@@ -575,3 +575,38 @@ fn join_all_utxo_flush_handles_empty_queue_is_noop() {
         blvm_muhash::MuHash3072::new().finalize()
     );
 }
+
+#[test]
+fn skip_undo_flusher_drains_in_order_and_surfaces_errors() {
+    use blvm_consensus::reorganization::BlockUndoLog;
+
+    let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let seen_bg = Arc::clone(&seen);
+    let mut flusher = SkipUndoFlusher::spawn_with(move |batch| {
+        for (h, _) in batch {
+            seen_bg.lock().push(h[0]);
+        }
+        Ok(())
+    });
+    let mut pending = vec![([1u8; 32], BlockUndoLog { entries: vec![] })];
+    flusher.submit(&mut pending).expect("submit batch 1");
+    assert!(pending.is_empty());
+    pending.push(([2u8; 32], BlockUndoLog { entries: vec![] }));
+    flusher.sync(&mut pending).expect("sync barrier");
+    assert_eq!(*seen.lock(), vec![1, 2]);
+    pending.push(([3u8; 32], BlockUndoLog { entries: vec![] }));
+    flusher
+        .close_and_join(&mut pending)
+        .expect("close_and_join");
+    assert_eq!(*seen.lock(), vec![1, 2, 3]);
+
+    let mut failing = SkipUndoFlusher::spawn_with(|_| anyhow::bail!("disk full"));
+    let mut bad = vec![([9u8; 32], BlockUndoLog { entries: vec![] })];
+    failing
+        .submit(&mut bad)
+        .expect("async submit before error observed");
+    let err = failing
+        .sync(&mut bad)
+        .expect_err("barrier must propagate background write failure");
+    assert!(err.to_string().contains("disk full"));
+}

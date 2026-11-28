@@ -1978,18 +1978,7 @@ impl Node {
                         }
                         let engine_path =
                             crate::config::ibd::ibd_engine_path(Some(data_dir.as_path()));
-                        if engine_path.exists() && confined(&engine_path) {
-                            let _ = std::fs::remove_file(&engine_path);
-                            crate::storage::ibd_engine::remove_contiguous_length_sidecar(
-                                &engine_path,
-                            );
-                            let mut segs = engine_path.as_os_str().to_owned();
-                            segs.push(".segs");
-                            let segs = std::path::PathBuf::from(segs);
-                            if confined(&segs) {
-                                let _ = std::fs::remove_dir_all(&segs);
-                            }
-                        }
+                        crate::config::ibd::clear_ibd_engine_artifacts(&engine_path);
                     }
                     self.storage.clear_ibd_snapshot_trees();
                     let _ = self.storage.chain().force_set_ibd_utxo_watermark(0);

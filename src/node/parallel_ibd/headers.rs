@@ -844,21 +844,44 @@ pub(crate) async fn download_headers(
                     if !header_links_to_parent(blockstore, header, current_height, &last_hash)? {
                         // Live 2026-08-20: skip-to-tip + one-hash locator → genesis-start.
                         // leftover-c1t-recv0: peer rotate never rewound last_hash (5976×).
+                        // Cap rewind to shallow tip reorgs (≤ 6 blocks); deeper divergence is
+                        // a competing fork peer that would otherwise ping-pong `current_height`.
                         if let Ok(Some(attach_h)) =
                             blockstore.get_height_by_hash(&header.prev_block_hash)
                             && attach_h > 0
                             && attach_h + 1 < current_height
                         {
-                            warn!(
-                                "[IBD_HEADER_REWIND] attach prev height {} → ask {} (was {}) peer={}",
+                            const MAX_IBD_HEADER_REWIND_BLOCKS: u64 = 6;
+                            if ibd_header_rewind_allowed(
                                 attach_h,
-                                attach_h + 1,
                                 current_height,
-                                peer_addr
+                                MAX_IBD_HEADER_REWIND_BLOCKS,
+                            ) {
+                                warn!(
+                                    "[IBD_HEADER_REWIND] attach prev height {} → ask {} (was {}) peer={}",
+                                    attach_h,
+                                    attach_h + 1,
+                                    current_height,
+                                    peer_addr
+                                );
+                                last_hash = header.prev_block_hash;
+                                current_height = attach_h + 1;
+                                consecutive_failures = 0;
+                                batch_entries.clear();
+                                pending_work.clear();
+                                break;
+                            }
+                            warn!(
+                                "[IBD_HEADER_DEEP_FORK] peer={} attaches at height {} ({} blocks behind {}); evicting from header sync",
+                                peer_addr,
+                                attach_h,
+                                current_height.saturating_sub(attach_h + 1),
+                                current_height
                             );
-                            last_hash = header.prev_block_hash;
-                            current_height = attach_h + 1;
-                            consecutive_failures = 0;
+                            peer_fault = true;
+                            current_peer_idx =
+                                remove_header_peer(&mut peer_addrs, &peer_addr, current_peer_idx);
+                            consecutive_failures += 1;
                             batch_entries.clear();
                             pending_work.clear();
                             break;
@@ -925,11 +948,14 @@ pub(crate) async fn download_headers(
                     };
                     if !meets_work {
                         warn!(
-                            "[IBD_HEADER_WORK] height {} bits {:#x} are not the required work from {} — not storing",
+                            "[IBD_HEADER_WORK] height {} bits {:#x} are not the required work from {} — evicting peer and discarding batch",
                             current_height, header.bits, peer_addr
                         );
                         peer_fault = true;
-                        current_peer_idx += 1;
+                        batch_entries.clear();
+                        pending_work.clear();
+                        current_peer_idx =
+                            remove_header_peer(&mut peer_addrs, &peer_addr, current_peer_idx);
                         consecutive_failures += 1;
                         if consecutive_failures >= headers_max_failures {
                             return Err(anyhow::anyhow!(
@@ -1117,9 +1143,23 @@ pub(crate) async fn download_headers(
     })
 }
 
+fn ibd_header_rewind_allowed(attach_h: u64, current_height: u64, max_rewind_blocks: u64) -> bool {
+    attach_h > 0
+        && attach_h + 1 < current_height
+        && current_height.saturating_sub(attach_h + 1) <= max_rewind_blocks
+}
+
 #[cfg(test)]
 mod n13_tests {
     use super::*;
+
+    #[test]
+    fn deep_fork_peer_rewind_is_rejected() {
+        assert!(ibd_header_rewind_allowed(977_952, 977_954, 6));
+        assert!(ibd_header_rewind_allowed(977_947, 977_954, 6));
+        assert!(!ibd_header_rewind_allowed(961_561, 977_954, 6));
+        assert!(!ibd_header_rewind_allowed(977_946, 977_954, 6));
+    }
 
     #[test]
     fn n13_checkpoint_ranges_not_capped_by_peer_count() {
