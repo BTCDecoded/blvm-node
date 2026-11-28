@@ -99,6 +99,16 @@ impl HeadersPresync {
         self.releases_assigner()
     }
 
+
+    /// Contiguous headers already in the height index were accepted in a prior
+    /// session. Releasing avoids re-summing ~10^5–10^6 header proofs on resume
+    /// (live: dirty UTXO replay with headers at tip).
+    pub(crate) fn release_for_stored_contiguous_tip(&mut self) {
+        if self.phase == HeadersSyncPhase::Presync {
+            self.phase = HeadersSyncPhase::Final;
+        }
+    }
+
     pub(crate) fn note(&mut self, header: &BlockHeader) {
         self.accept(std::slice::from_ref(header), |_| {});
     }
@@ -249,6 +259,15 @@ mod tests {
         let mut below = HeadersPresync::new("signet");
         assert!(!below.release_if_prior_work_meets_floor(U256::from_u128(1)));
         assert!(!below.releases_assigner());
+    }
+
+    #[test]
+    fn release_for_stored_contiguous_tip_leaves_presync() {
+        let mut sync = HeadersPresync::new("mainnet");
+        assert!(!sync.releases_assigner());
+        sync.release_for_stored_contiguous_tip();
+        assert!(sync.releases_assigner());
+        assert_eq!(sync.phase(), HeadersSyncPhase::Final);
     }
 
     #[test]

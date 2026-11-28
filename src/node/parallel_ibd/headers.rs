@@ -702,29 +702,14 @@ pub(crate) async fn download_headers(
         let skip_count = tip.saturating_sub(current_height).saturating_add(1);
         last_hash = tip_hash;
         current_height = tip.saturating_add(1);
-        // Do not note() each skipped header — that was the O(n) hang. Credit the
-        // durable chainwork already stored for the tip so pre-sync can leave the
-        // floor (counting only the tip header proof stays under minimum work).
-        let prior = network
-            .storage()
-            .as_ref()
-            .and_then(|storage| storage.chain().get_chainwork(&tip_hash).ok().flatten());
-        match prior {
-            Some(work) if header_presync.release_if_prior_work_meets_floor(work) => {
-                info!(
-                    "header pre-sync: stored chainwork at skipped tip height {} meets the floor",
-                    tip
-                );
-            }
-            Some(_) => warn!(
-                "header pre-sync: stored chainwork at skipped tip height {} is still below the floor",
-                tip
-            ),
-            None => warn!(
-                "header pre-sync: no stored chainwork at skipped tip height {}",
-                tip
-            ),
-        }
+        // Skipped headers are already in the durable height index from a prior
+        // session — do not note() each one (O(n) folio_wait hang) and do not
+        // require stored chainwork rows (often absent). Release pre-sync.
+        header_presync.release_for_stored_contiguous_tip();
+        info!(
+            "header pre-sync: released assigner after skipping contiguous stored tip {}",
+            tip
+        );
         info!(
             "IBD header sync: skipped {} already-stored headers (now at height {});              only fetching new headers from peers",
             skip_count, current_height
