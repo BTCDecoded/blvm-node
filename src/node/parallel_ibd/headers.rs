@@ -306,17 +306,17 @@ pub(crate) fn release_skipped_without_chainwork(
     Ok(presync.release_if_prior_work_meets_floor(work))
 }
 
-/// Dense parent-link walk is safe below this many heights. Above it, a full
-/// `get_header` per height is the old dirty-resume `folio_wait` hang, and
-/// loading every header into a HashMap was the 19+ min restart hang.
+/// Dense parent-link walk is safe below this many heights. Longer resumes use
+/// tip + checkpoint checks — a linear walk over ~10^5–10^6 heights is the
+/// dirty-resume `folio_wait` hang (HashMap scan and per-height probes both).
 const HEADER_LINK_DENSE_MAX: u64 = 8192;
 
 /// Contiguous linked tip in `[start_height, end_height]`, if any.
 ///
-/// [`BlockStore::highest_stored_height`] doubles over holes. Contiguity comes
-/// from `get_hash_by_height` starting at `start_height`. Parent links use a
-/// dense walk for short prefixes; long prefixes check the start, the tip, and
-/// every mainnet checkpoint in range — never a full headers-tree scan.
+/// [`BlockStore::highest_stored_height`] doubles over holes.
+/// [`BlockStore::stored_height_gap`] is the first missing height after the
+/// contiguous-from-genesis prefix, so the tip is `gap - 1` (or `hi` when there
+/// is no gap). Point lookups at `start`, `tip`, and mainnet checkpoints follow.
 pub(crate) fn contiguous_stored_header_tip(
     blockstore: &BlockStore,
     start_height: u64,
@@ -331,7 +331,15 @@ pub(crate) fn contiguous_stored_header_tip(
     if hi < start_height {
         return Ok(None);
     }
-    let limit = hi.min(end_height);
+    let contig_end = match blockstore.stored_height_gap()? {
+        Some(0) => return Ok(None),
+        Some(gap) => gap.saturating_sub(1),
+        None => hi,
+    };
+    if contig_end < start_height {
+        return Ok(None);
+    }
+    let tip = contig_end.min(hi).min(end_height);
     let parent = if start_height == 0 {
         None
     } else {
@@ -351,19 +359,10 @@ pub(crate) fn contiguous_stored_header_tip(
             return Ok(None);
         }
     }
-    let mut tip = start_height;
-    let mut tip_hash = start_hash;
-    let mut height = start_height.saturating_add(1);
-    while height <= limit {
-        let Some(hash) = blockstore.get_hash_by_height(height)? else {
-            break;
-        };
-        tip = height;
-        tip_hash = hash;
-        height = height.saturating_add(1);
-    }
-    let tip = linked_tip_after_height_prefix(blockstore, start_height, tip, tip_hash, start_hash)?;
-    Ok(tip)
+    let Some(tip_hash) = blockstore.get_hash_by_height(tip)? else {
+        return Ok(None);
+    };
+    linked_tip_after_height_prefix(blockstore, start_height, tip, tip_hash, start_hash)
 }
 
 fn linked_tip_after_height_prefix(
