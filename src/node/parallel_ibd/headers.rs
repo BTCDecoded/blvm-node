@@ -227,11 +227,18 @@ pub(crate) fn stored_height_extends_active_parent(
     Ok(header.prev_block_hash == parent)
 }
 
-/// Contiguous on-disk tip in `[start_height, end_height]`, if any.
+/// Above this many heights, parent links are checked from one sequential headers
+/// scan. Random `get_header` per height is the folio_wait hang (dirty resume,
+/// ~778k headers).
+const HEADER_LINK_SCAN_MIN: usize = 4096;
+
+/// Contiguous linked tip in `[start_height, end_height]`, if any.
 ///
-/// Uses [`BlockStore::highest_stored_height`] (exponential + binary search) instead of
-/// walking every height. Live dirty-resume from export_h≈200k with headers already at
-/// ~978k spent 20+ min in `folio_wait` on a linear LMDB walk under swap pressure.
+/// [`BlockStore::highest_stored_height`] is a doubling search. With 0..=100 and
+/// 120..=300 stored it returns 300, and [`BlockStore::stored_height_gap`] only
+/// probes above that, so it does not see the hole at 101. This walks the height
+/// index in key order (big-endian heights) and stops at the first missing height,
+/// then requires each header's prev to be the previous index hash.
 pub(crate) fn contiguous_stored_header_tip(
     blockstore: &BlockStore,
     start_height: u64,
@@ -246,18 +253,128 @@ pub(crate) fn contiguous_stored_header_tip(
     if hi < start_height {
         return Ok(None);
     }
-    let tip = hi.min(end_height);
-    let Some(tip_hash) = blockstore.get_hash_by_height(tip)? else {
+    let limit = hi.min(end_height);
+    let rows = contiguous_height_rows(blockstore, start_height, limit)?;
+    if rows.is_empty() {
         return Ok(None);
+    }
+    let parent = if start_height == 0 {
+        None
+    } else {
+        blockstore.get_hash_by_height(start_height - 1)?
     };
-    if !stored_height_extends_active_parent(blockstore, tip, &tip_hash)? {
+    let linked = linked_prefix_len(blockstore, &rows, parent)?;
+    if linked == 0 {
         return Ok(None);
     }
-    // Contiguous-prefix property of highest_stored_height: start_height is present.
-    if tip > start_height && blockstore.get_hash_by_height(start_height)?.is_none() {
-        return Ok(None);
-    }
+    let (tip, tip_hash) = rows[linked - 1];
     Ok(Some((tip, tip_hash)))
+}
+
+/// Height-index rows from `start_height` through `limit`, stopping at the first gap
+/// or short value. Keys are big-endian, so the tree order is chain order.
+fn contiguous_height_rows(
+    blockstore: &BlockStore,
+    start_height: u64,
+    limit: u64,
+) -> Result<Vec<(u64, [u8; 32])>> {
+    let tree = blockstore.height_tree()?;
+    let mut rows = Vec::new();
+    let mut expect = start_height;
+    for item in crate::storage::database::Tree::iter(tree.as_ref()) {
+        let (key, value) = item?;
+        if key.len() != 8 {
+            continue;
+        }
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&key);
+        let height = u64::from_be_bytes(raw);
+        if height < start_height {
+            continue;
+        }
+        if height > limit {
+            break;
+        }
+        if height != expect || value.len() != 32 {
+            break;
+        }
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&value);
+        rows.push((height, hash));
+        expect = expect.saturating_add(1);
+    }
+    Ok(rows)
+}
+
+/// How many leading rows link to `parent` (or stand alone at height 0).
+fn linked_prefix_len(
+    blockstore: &BlockStore,
+    rows: &[(u64, [u8; 32])],
+    parent: Option<[u8; 32]>,
+) -> Result<usize> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    if rows[0].0 > 0 && parent.is_none() {
+        return Ok(0);
+    }
+    if rows.len() >= HEADER_LINK_SCAN_MIN {
+        let prevs = header_prev_index(blockstore)?;
+        return Ok(linked_prefix_from_prevs(&prevs, rows, parent));
+    }
+    let mut expect = parent;
+    for (i, (_, hash)) in rows.iter().enumerate() {
+        if let Some(prev) = expect {
+            let Some(header) = blockstore.get_header(hash)? else {
+                return Ok(i);
+            };
+            if header.prev_block_hash != prev {
+                return Ok(i);
+            }
+        }
+        expect = Some(*hash);
+    }
+    Ok(rows.len())
+}
+
+fn linked_prefix_from_prevs(
+    prevs: &std::collections::HashMap<[u8; 32], [u8; 32]>,
+    rows: &[(u64, [u8; 32])],
+    parent: Option<[u8; 32]>,
+) -> usize {
+    let mut expect = parent;
+    for (i, (_, hash)) in rows.iter().enumerate() {
+        if let Some(prev) = expect {
+            match prevs.get(hash) {
+                Some(got) if got == &prev => {}
+                _ => return i,
+            }
+        }
+        expect = Some(*hash);
+    }
+    rows.len()
+}
+
+/// Hash → prev for every 32-byte header key. One sequential read, then the
+/// link walk is memory. Used only for long prefixes.
+fn header_prev_index(
+    blockstore: &BlockStore,
+) -> Result<std::collections::HashMap<[u8; 32], [u8; 32]>> {
+    let tree = blockstore.headers_tree()?;
+    let mut prevs = std::collections::HashMap::new();
+    for item in crate::storage::database::Tree::iter(tree.as_ref()) {
+        let (key, value) = item?;
+        if key.len() != 32 {
+            continue;
+        }
+        let Ok(header) = bincode::deserialize::<BlockHeader>(&value) else {
+            continue;
+        };
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&key);
+        prevs.insert(hash, header.prev_block_hash);
+    }
+    Ok(prevs)
 }
 
 /// Drop the block indexed just past `chain_tip` when it does not extend that tip.
@@ -700,14 +817,36 @@ pub(crate) async fn download_headers(
         let skip_count = tip.saturating_sub(current_height).saturating_add(1);
         last_hash = tip_hash;
         current_height = tip.saturating_add(1);
-        // Skipped headers are already in the durable height index from a prior
-        // session — do not note() each one (O(n) folio_wait hang) and do not
-        // require stored chainwork rows (often absent). Release pre-sync.
-        header_presync.release_for_stored_contiguous_tip();
-        info!(
-            "header pre-sync: released assigner after skipping contiguous stored tip {}",
-            tip
-        );
+        // The prefix is contiguous and parent-linked. Credit stored chainwork when
+        // the row exists. This resume often has no chainwork rows (live warn at
+        // 977981); those headers were accepted in a prior session, so release
+        // rather than re-summing ~10^6 proofs under swap.
+        let prior = network
+            .storage()
+            .as_ref()
+            .and_then(|storage| storage.chain().get_chainwork(&tip_hash).ok().flatten());
+        match prior {
+            Some(work) => {
+                if header_presync.release_if_prior_work_meets_floor(work) {
+                    info!(
+                        "header pre-sync: stored chainwork at linked tip {} meets the floor",
+                        tip
+                    );
+                } else {
+                    warn!(
+                        "header pre-sync: stored chainwork at linked tip {} is still below the floor",
+                        tip
+                    );
+                }
+            }
+            None => {
+                header_presync.release_for_stored_contiguous_tip();
+                info!(
+                    "header pre-sync: released assigner after skipping linked stored tip {} (no chainwork row)",
+                    tip
+                );
+            }
+        }
         info!(
             "IBD header sync: skipped {} already-stored headers (now at height {});              only fetching new headers from peers",
             skip_count, current_height
@@ -1168,6 +1307,72 @@ mod n13_tests {
         assert!(ibd_header_rewind_allowed(977_947, 977_954, 6));
         assert!(!ibd_header_rewind_allowed(961_561, 977_954, 6));
         assert!(!ibd_header_rewind_allowed(977_946, 977_954, 6));
+    }
+
+    fn put_header(store: &BlockStore, height: u64, prev: [u8; 32], nonce: u64) -> [u8; 32] {
+        let header = BlockHeader {
+            version: 1,
+            prev_block_hash: prev,
+            merkle_root: [0u8; 32],
+            timestamp: 1_600_000_000,
+            bits: 0x1d00ffff,
+            nonce,
+        };
+        let hash = blvm_consensus::block::block_header_hash(&header);
+        store.store_header(&hash, &header).unwrap();
+        store.store_height(height, &hash).unwrap();
+        hash
+    }
+
+    fn temp_store() -> BlockStore {
+        use crate::storage::database::{Database, create_database, default_backend};
+        use std::sync::Arc;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let db: Arc<dyn Database> =
+            Arc::from(create_database(dir.path(), default_backend(), None).unwrap());
+        // Keep the dir alive for the store. BlockStore owns the db, which owns the path.
+        std::mem::forget(dir);
+        BlockStore::new(db).unwrap()
+    }
+
+    #[test]
+    fn contiguous_stored_header_tip_stops_at_a_hole() {
+        let store = temp_store();
+        let mut prev = [0u8; 32];
+        for height in 0u64..=4 {
+            prev = put_header(&store, height, prev, height);
+        }
+        // 8 is the next doubling probe after 4, so highest_stored_height lands on 9
+        // and never inspects the hole at 5..=7.
+        let mut later = [9u8; 32];
+        for height in 8u64..=9 {
+            later = put_header(&store, height, later, height);
+        }
+        assert_eq!(store.highest_stored_height().unwrap(), Some(9));
+        let (tip, _) = contiguous_stored_header_tip(&store, 0, 100)
+            .unwrap()
+            .expect("prefix before the hole");
+        assert_eq!(tip, 4, "doubling search returns 9 and skips the hole");
+    }
+
+    #[test]
+    fn contiguous_stored_header_tip_stops_at_a_side_row() {
+        let store = temp_store();
+        let mut prev = [0u8; 32];
+        for height in 0u64..=2 {
+            prev = put_header(&store, height, prev, height);
+        }
+        put_header(&store, 3, [7u8; 32], 99u64);
+        let (tip, _) = contiguous_stored_header_tip(&store, 0, 100)
+            .unwrap()
+            .expect("prefix before the side row");
+        assert_eq!(tip, 2);
+        let prevs = header_prev_index(&store).unwrap();
+        let rows = contiguous_height_rows(&store, 0, 3).unwrap();
+        assert_eq!(rows.len(), 4, "the side row still occupies the height");
+        assert_eq!(linked_prefix_from_prevs(&prevs, &rows, None), 3);
     }
 
     #[test]
