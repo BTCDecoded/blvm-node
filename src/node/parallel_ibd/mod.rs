@@ -373,6 +373,24 @@ pub(crate) fn wan_live_body_tip(confirmed: u64, contiguous: u64) -> u64 {
     contiguous.min(confirmed)
 }
 
+/// Default coordinator gap-poll interval (ms) when `BLVM_IBD_GAP_POLL_MS` is unset.
+///
+/// Fast (50 ms ≈ 20 Hz) whenever a confirmed body watermark exists — both
+/// mid-chain resume **under** that watermark (local refill) and tip past it
+/// (true WAN catch-up). Slow (250 ms) only when the probe found no bodies
+/// (`confirmed == 0`), matching the cold-fixture path in `IBD_GAP_POLL.md`.
+///
+/// Live 2026-11-28 mainnet resume: `confirmed=384998`, `next_needed≈233k` took the
+/// old `wan_catchup`-only-50 branch’s else → FEEDER_MISS `timer_park` ~93%,
+/// `lat_avg_ms≈525`, ~50 BPS with `store=1`.
+pub(crate) fn default_gap_poll_ms(_next_needed: u64, confirmed_body_height: u64) -> u64 {
+    if confirmed_body_height > 0 {
+        50
+    } else {
+        250
+    }
+}
+
 /// Drop warehouse tip to just below a proven disk miss so GetData owns the hole.
 pub(crate) fn pull_wan_body_tip_for_hole(live_tip: u64, next_needed: u64) -> u64 {
     if next_needed == 0 {
@@ -7896,18 +7914,18 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 continue;
             }
         }
-        // A2/A3: WAN catch-up (past bodies-on-disk tip) uses a tighter gap poll so
-        // inject/requeue runs ~20 Hz instead of ~4 Hz (default 250ms).
-        let wan_catchup = {
-            let next_needed = validation_height_for_coord
-                .load(Ordering::Relaxed)
-                .saturating_add(1);
-            next_needed > confirmed_body_height_for_coord && confirmed_body_height_for_coord > 0
-        };
+        // A2/A3: with a confirmed body watermark, gap poll is 50 ms (~20 Hz) so
+        // inject/requeue keeps up — including mid-chain resume *under* confirmed
+        // (old code only sped up tip *past* confirmed → 250 ms park + ~50 BPS).
+        let next_needed_for_poll = validation_height_for_coord
+            .load(Ordering::Relaxed)
+            .saturating_add(1);
         let gap_poll_ms: u64 = std::env::var("BLVM_IBD_GAP_POLL_MS")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(if wan_catchup { 50 } else { 250 })
+            .unwrap_or_else(|| {
+                default_gap_poll_ms(next_needed_for_poll, confirmed_body_height_for_coord)
+            })
             .clamp(1, 5_000);
         // Synth bulk: never park on the 90s single-peer stall recv. When tip sits in
         // reorder with a non-empty feeder, gap_poll=false and tip_handoff_urgent=false

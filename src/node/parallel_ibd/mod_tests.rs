@@ -68,6 +68,21 @@ fn a4_tip_admit_tight_opt_in_ignores_bulk_catchup() {
 
 #[serial_test::serial(ibd)]
 #[test]
+fn default_gap_poll_ms_fast_under_or_past_confirmed_bodies() {
+    // Live 2026-11-28: resume at 200001 with confirmed=384998 sat on 250 ms because
+    // wan_catchup required next_needed > confirmed. Under-confirmed is local refill.
+    assert_eq!(default_gap_poll_ms(233_000, 384_998), 50);
+    assert_eq!(default_gap_poll_ms(384_998, 384_998), 50);
+    assert_eq!(default_gap_poll_ms(400_000, 384_998), 50);
+    assert_eq!(
+        default_gap_poll_ms(1, 0),
+        250,
+        "no body watermark → keep cold 250 ms park"
+    );
+}
+
+#[serial_test::serial(ibd)]
+#[test]
 fn hole_under_sparse_confirmed_does_not_hide_wan_gap() {
     // Live 2026-08-20: confirmed=185817 (binary-search cheese) / contiguous=70669 /
     // hole at 70713. Using confirmed as live_body_tip made wan_gap=false and
