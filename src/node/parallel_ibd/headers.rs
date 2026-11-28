@@ -243,7 +243,8 @@ const MAINNET_PRESYNC_RELEASE_HASH: [u8; 32] = [
 
 /// The skipped prefix may leave pre-sync without a chainwork row only when it
 /// still contains this checkpoint. Headers are stored before the work floor, so
-/// a height-index hit alone is not enough.
+/// a height-index hit alone is not enough. Testnet and signet are too short
+/// for that checkpoint; [`release_skipped_without_chainwork`] sums their proofs.
 pub(crate) fn stored_prefix_meets_presync_floor(
     blockstore: &BlockStore,
     network: &str,
@@ -259,6 +260,55 @@ pub(crate) fn stored_prefix_meets_presync_floor(
         return Ok(false);
     };
     Ok(hash == MAINNET_PRESYNC_RELEASE_HASH)
+}
+
+/// Sum header proofs from `start_height` through `tip`. Non-mainnet resumes
+/// have no assume-valid checkpoint, and a missing chainwork row used to leave
+/// pre-sync closed after the skip (the old walk `note()`d each header).
+pub(crate) fn skipped_prefix_work(
+    blockstore: &BlockStore,
+    start_height: u64,
+    tip: u64,
+) -> Result<blvm_consensus::pow::U256> {
+    let mut work = blvm_consensus::pow::U256::zero();
+    let mut height = start_height;
+    while height <= tip {
+        let Some(hash) = blockstore.get_hash_by_height(height)? else {
+            break;
+        };
+        let Some(header) = blockstore.get_header(&hash)? else {
+            break;
+        };
+        let proof = blvm_consensus::pow::get_block_proof(header.bits)
+            .unwrap_or_else(|_| blvm_consensus::pow::U256::zero());
+        work = work.saturating_add(proof);
+        if height == tip {
+            break;
+        }
+        height = height.saturating_add(1);
+    }
+    Ok(work)
+}
+
+/// No stored chainwork for the skipped tip. Mainnet releases only when the
+/// assume-valid checkpoint is inside the linked prefix. Other networks credit
+/// the prefix proofs and use the same floor check as a stored chainwork row.
+pub(crate) fn release_skipped_without_chainwork(
+    presync: &mut super::headers_presync::HeadersPresync,
+    blockstore: &BlockStore,
+    network: &str,
+    start_height: u64,
+    tip: u64,
+) -> Result<bool> {
+    if stored_prefix_meets_presync_floor(blockstore, network, tip)? {
+        presync.release_for_stored_contiguous_tip();
+        return Ok(presync.releases_assigner());
+    }
+    if network == "mainnet" || network == "bitcoinv1" {
+        return Ok(false);
+    }
+    let work = skipped_prefix_work(blockstore, start_height, tip)?;
+    Ok(presync.release_if_prior_work_meets_floor(work))
 }
 
 /// Contiguous linked tip in `[start_height, end_height]`, if any.
@@ -847,9 +897,9 @@ pub(crate) async fn download_headers(
         last_hash = tip_hash;
         current_height = tip.saturating_add(1);
         // The prefix is contiguous and parent-linked. Stored chainwork decides
-        // when the row exists. Headers are indexed before pre-sync reaches the
-        // floor, so a missing chainwork row releases only if the prefix still
-        // contains the mainnet assume-valid checkpoint.
+        // when the row exists. A missing row releases on mainnet only through
+        // the assume-valid checkpoint. Testnet and signet credit the prefix
+        // proofs instead, which is what the old per-header note() did.
         let prior = network
             .storage()
             .as_ref()
@@ -870,16 +920,21 @@ pub(crate) async fn download_headers(
             }
             None => {
                 let network_name = super::headers_presync::network_key(consensus_network);
-                if stored_prefix_meets_presync_floor(blockstore, network_name, tip)? {
-                    header_presync.release_for_stored_contiguous_tip();
+                if release_skipped_without_chainwork(
+                    &mut header_presync,
+                    blockstore,
+                    network_name,
+                    current_height.saturating_sub(skip_count),
+                    tip,
+                )? {
                     info!(
-                        "header pre-sync: released assigner; linked tip {} covers the mainnet assume-valid checkpoint",
-                        tip
+                        "header pre-sync: released assigner after skipping linked tip {} ({})",
+                        tip, network_name
                     );
                 } else {
                     warn!(
-                        "header pre-sync: linked tip {} has no chainwork row and does not cover the floor checkpoint",
-                        tip
+                        "header pre-sync: linked tip {} has no chainwork row and does not meet the floor ({})",
+                        tip, network_name
                     );
                 }
             }
@@ -1347,12 +1402,22 @@ mod n13_tests {
     }
 
     fn put_header(store: &BlockStore, height: u64, prev: [u8; 32], nonce: u64) -> [u8; 32] {
+        put_header_bits(store, height, prev, nonce, 0x1d00ffff)
+    }
+
+    fn put_header_bits(
+        store: &BlockStore,
+        height: u64,
+        prev: [u8; 32],
+        nonce: u64,
+        bits: u64,
+    ) -> [u8; 32] {
         let header = BlockHeader {
             version: 1,
             prev_block_hash: prev,
             merkle_root: [0u8; 32],
             timestamp: 1_600_000_000,
-            bits: 0x1d00ffff,
+            bits,
             nonce,
         };
         let hash = blvm_consensus::block::block_header_hash(&header);
@@ -1442,6 +1507,28 @@ mod n13_tests {
             .store_height(MAINNET_PRESYNC_RELEASE_HEIGHT, &[1u8; 32])
             .unwrap();
         assert!(!stored_prefix_meets_presync_floor(&store, "mainnet", 977_983).unwrap());
+    }
+
+    #[test]
+    fn signet_resume_without_chainwork_credits_prefix_work() {
+        use super::super::headers_presync::HeadersPresync;
+
+        let store = temp_store();
+        // 0x1b00ffff is 2^16 times difficulty-1, above the signet floor in two blocks.
+        let mut prev = [0u8; 32];
+        for height in 0..2u64 {
+            prev = put_header_bits(&store, height, prev, height, 0x1b00ffff);
+        }
+        let mut sync = HeadersPresync::new("signet");
+        assert!(!sync.releases_assigner());
+        assert!(release_skipped_without_chainwork(&mut sync, &store, "signet", 0, 1).unwrap());
+        assert!(sync.releases_assigner());
+
+        let low = temp_store();
+        put_header_bits(&low, 0, [0u8; 32], 0, 0x207fffff);
+        let mut held = HeadersPresync::new("signet");
+        assert!(!release_skipped_without_chainwork(&mut held, &low, "signet", 0, 0).unwrap());
+        assert!(!held.releases_assigner());
     }
 
     #[test]
