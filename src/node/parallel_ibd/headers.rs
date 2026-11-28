@@ -308,9 +308,9 @@ pub(crate) fn release_skipped_without_chainwork(
     Ok(presync.release_if_prior_work_meets_floor(work))
 }
 
-/// Dense parent-link walk is safe below this many heights. Longer resumes use
-/// tip + checkpoint checks — a linear walk over ~10^5–10^6 heights is the
-/// dirty-resume `folio_wait` hang (HashMap scan and per-height probes both).
+/// Dense parent-link walk is safe below this many heights. Longer resumes check
+/// only the start and tip parent links — a linear walk over ~10^5–10^6 heights
+/// is the dirty-resume `folio_wait` hang.
 const HEADER_LINK_DENSE_MAX: u64 = 8192;
 
 /// Contiguous linked tip in `[start_height, end_height]`, if any.
@@ -318,7 +318,7 @@ const HEADER_LINK_DENSE_MAX: u64 = 8192;
 /// [`BlockStore::highest_stored_height`] doubles over holes.
 /// [`BlockStore::stored_height_gap`] is the first missing height after the
 /// contiguous-from-genesis prefix, so the tip is `gap - 1` (or `hi` when there
-/// is no gap). Point lookups at `start`, `tip`, and mainnet checkpoints follow.
+/// is no gap). Point lookups at `start` and `tip` follow.
 pub(crate) fn contiguous_stored_header_tip(
     blockstore: &BlockStore,
     start_height: u64,
@@ -381,6 +381,9 @@ fn linked_tip_after_height_prefix(
     if span <= HEADER_LINK_DENSE_MAX {
         return Ok(dense_linked_tip(blockstore, start_height, tip, start_hash)?);
     }
+    // Long prefix: start and tip parent links only. Do not require
+    // MAINNET_CHECKPOINTS hashes — that table is stale at 210000 (live skip
+    // truncated there and left pre-sync under the floor).
     if tip > start_height {
         let Some(parent_hash) = blockstore.get_hash_by_height(tip - 1)? else {
             return Ok(Some((start_height, start_hash)));
@@ -393,39 +396,6 @@ fn linked_tip_after_height_prefix(
                 blockstore,
                 start_height,
                 tip.saturating_sub(1).max(start_height),
-                start_hash,
-            )?);
-        }
-    }
-    for &(cp_h, cp_hash) in super::checkpoints::MAINNET_CHECKPOINTS {
-        if cp_h < start_height || cp_h > tip {
-            continue;
-        }
-        let Some(stored) = blockstore.get_hash_by_height(cp_h)? else {
-            return Ok(None);
-        };
-        if stored != cp_hash {
-            return Ok(dense_linked_tip(
-                blockstore,
-                start_height,
-                cp_h.saturating_sub(1).max(start_height),
-                start_hash,
-            )?);
-        }
-        if cp_h == 0 {
-            continue;
-        }
-        let Some(parent_hash) = blockstore.get_hash_by_height(cp_h - 1)? else {
-            return Ok(None);
-        };
-        let Some(header) = blockstore.get_header(&stored)? else {
-            return Ok(None);
-        };
-        if header.prev_block_hash != parent_hash {
-            return Ok(dense_linked_tip(
-                blockstore,
-                start_height,
-                cp_h.saturating_sub(1).max(start_height),
                 start_hash,
             )?);
         }
