@@ -10,9 +10,9 @@ RocksDB file settings follow environment, then file, then the built-in default. 
 
 ## Assume-valid
 
-`[block_validation]` has `assume_valid_height` and `assume_valid_hash`. Signatures skip only when the connected block is below that height, chainwork is at least the minimum, and the hash is set. A height with no hash does not skip.
+`[block_validation]` has `assume_valid_height` and `assume_valid_hash`. Signatures skip only when the connected block is below that height, the block is on that pin's chain, chainwork is at least the minimum, the hash is set, and the pin is more than two weeks of proof-equivalent time behind the best header. A height with no hash does not skip. A build without the `production` feature does not skip.
 
-With no `[block_validation]` table, the binary seeds mainnet `912683` with the checked header hash, testnet `4550000`, and signet `267665`. Testnet and signet leave the hash unset. Their log says script checks still run until a hash is set. Testnet4 and regtest seed `0`.
+With no `[block_validation]` table, the binary seeds mainnet `912683` with the checked header hash, testnet `4550000`, and signet `267665`. `local` and `minimal-hardened` do not get that seed. Testnet and signet leave the hash unset. Their log says script checks still run until a hash is set. Testnet4 and regtest seed `0`.
 
 `BLVM_ASSUME_VALID_HEIGHT` overrides the height only. There is no hash environment variable. `--assumevalid` with 64 hex digits sets the hash and keeps the seeded or file height. `--noassumevalid` and `--assumevalid 0` clear both. A 64-character block id in the file or on the CLI is stored in the internal byte order `connect_block` compares.
 
