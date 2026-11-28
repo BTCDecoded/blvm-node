@@ -4080,19 +4080,36 @@ where
                     cooloff.as_secs()
                 );
             } else {
-                // W30: clear (H,H) failover claims and force deep-owner re-arm —
-                // do NOT arm failover (live: perpetual covering=2/2 treadmill).
-                tip_stage::clear_tip_failover();
-                assigner_for_coord.clear_all_tip_cover_claims();
-                assigner_for_coord.open_tip_owner_slot();
-                tip_stage::rearm_tip_sla();
-                // W73: force tip hole requeue on WAN when covering collapsed.
-                assigner_for_coord.requeue_stall_gaps_force(next_needed, None);
-                warn!(
-                    "[IBD_TIP_SLA] cleared failover claims — forcing deep owner re-arm after {}s (tip={})",
-                    tip_stage::tip_sla_secs(),
-                    next_needed
-                );
+                // W30 / EMPTY_TIP @384999: preferred=None used to clear tip covers
+                // every floor SLA (~15s) and rearm wiped NEEDED_MS → mute-cover
+                // treadmill (healthy GetData aborted, await clocks never escalated).
+                // Hold any live tip cover; only wipe when covering truly collapsed.
+                let tip_covers = assigner_for_coord.healthy_tip_cover_count(next_needed);
+                let (flight_covers, _, _) = assigner_for_coord.tip_flight_diag();
+                let covers = tip_covers.max(flight_covers);
+                if covers > 0 {
+                    tip_stage::rearm_tip_sla();
+                    warn!(
+                        "[IBD_TIP_SLA] hold tip cover={} — skip clear after {}s (tip={})",
+                        covers,
+                        tip_stage::tip_sla_secs_for_owner_score(owner_score),
+                        next_needed
+                    );
+                } else {
+                    // Clear (H,H) failover claims and force deep-owner re-arm —
+                    // do NOT arm failover (live: perpetual covering=2/2 treadmill).
+                    tip_stage::clear_tip_failover();
+                    assigner_for_coord.clear_all_tip_cover_claims();
+                    assigner_for_coord.open_tip_owner_slot();
+                    tip_stage::rearm_tip_sla();
+                    // W73: force tip hole requeue on WAN when covering collapsed.
+                    assigner_for_coord.requeue_stall_gaps_force(next_needed, None);
+                    warn!(
+                        "[IBD_TIP_SLA] cleared failover claims — forcing deep owner re-arm after {}s (tip={})",
+                        tip_stage::tip_sla_secs_for_owner_score(owner_score),
+                        next_needed
+                    );
+                }
             }
         }
 
