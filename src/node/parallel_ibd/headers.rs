@@ -227,6 +227,40 @@ pub(crate) fn stored_height_extends_active_parent(
     Ok(header.prev_block_hash == parent)
 }
 
+
+/// Contiguous on-disk tip in `[start_height, end_height]`, if any.
+///
+/// Uses [`BlockStore::highest_stored_height`] (exponential + binary search) instead of
+/// walking every height. Live dirty-resume from export_h≈200k with headers already at
+/// ~978k spent 20+ min in `folio_wait` on a linear LMDB walk under swap pressure.
+pub(crate) fn contiguous_stored_header_tip(
+    blockstore: &BlockStore,
+    start_height: u64,
+    end_height: u64,
+) -> Result<Option<(u64, [u8; 32])>> {
+    if start_height > end_height {
+        return Ok(None);
+    }
+    let Some(hi) = blockstore.highest_stored_height()? else {
+        return Ok(None);
+    };
+    if hi < start_height {
+        return Ok(None);
+    }
+    let tip = hi.min(end_height);
+    let Some(tip_hash) = blockstore.get_hash_by_height(tip)? else {
+        return Ok(None);
+    };
+    if !stored_height_extends_active_parent(blockstore, tip, &tip_hash)? {
+        return Ok(None);
+    }
+    // Contiguous-prefix property of highest_stored_height: start_height is present.
+    if tip > start_height && blockstore.get_hash_by_height(start_height)?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some((tip, tip_hash)))
+}
+
 /// Drop the block indexed just past `chain_tip` when it does not extend that tip.
 ///
 /// A crash can leave a body and a height-index row for a block the parent header
@@ -537,23 +571,9 @@ pub(crate) async fn download_headers(
         if !super::synthetic_wan::allow_zero_real_peers() {
             return Err(anyhow::anyhow!("No peers available for header download"));
         }
-        let mut h = start_height;
-        while h <= end_height {
-            match blockstore.get_hash_by_height(h) {
-                Ok(Some(stored_hash)) => {
-                    if !stored_height_extends_active_parent(blockstore, h, &stored_hash)? {
-                        warn!(
-                            "[IBD_HEADER_LINK] height {h} does not extend the active parent — not replaying"
-                        );
-                        break;
-                    }
-                    h += 1;
-                }
-                _ => break,
-            }
-        }
-        if h > start_height {
-            let tip = h.saturating_sub(1);
+        if let Some((tip, _)) =
+            contiguous_stored_header_tip(blockstore, start_height, end_height)?
+        {
             info!(
                 "IBD header sync: zero-peer local-replay — using {} already-stored headers (tip={})",
                 tip.saturating_sub(start_height).saturating_add(1),
@@ -672,44 +692,24 @@ pub(crate) async fn download_headers(
     let mut last_progress_event = start_height;
     let start_time = std::time::Instant::now();
 
-    // Fast-forward through headers already on disk.  During local replay after a UTXO repair,
-    // `start_height` may be well below `highest_stored_height`.  For every contiguous run of
-    // already-stored headers we can advance without any network round-trip — reading 2000 hashes
-    // from LMDB is orders of magnitude faster than one getheaders/headers RTT.
+    // Fast-forward through headers already on disk. During local replay after a UTXO
+    // repair, `start_height` may be well below `highest_stored_height`. Jump via the
+    // contiguous-prefix search — do not walk every height (dirty resume from export_h
+    // with a near-tip header index hung 20+ min in folio_wait under swap pressure).
+    if let Some((tip, tip_hash)) =
+        contiguous_stored_header_tip(blockstore, current_height, end_height)?
     {
-        let mut skip_count: u64 = 0;
-        while current_height <= end_height {
-            match blockstore.get_hash_by_height(current_height) {
-                Ok(Some(stored_hash)) => {
-                    if !stored_height_extends_active_parent(
-                        blockstore,
-                        current_height,
-                        &stored_hash,
-                    )? {
-                        warn!(
-                            "[IBD_HEADER_LINK] height {current_height} hash {} does not extend the active parent — not skipping",
-                            hex::encode(stored_hash)
-                        );
-                        break;
-                    }
-                    last_hash = stored_hash;
-                    if let Some(stored_header) = blockstore.get_header(&stored_hash)? {
-                        header_presync.note(&stored_header);
-                    }
-                    skip_count += 1;
-                    current_height += 1;
-                }
-                _ => break,
-            }
+        let skip_count = tip.saturating_sub(current_height).saturating_add(1);
+        last_hash = tip_hash;
+        if let Some(stored_header) = blockstore.get_header(&tip_hash)? {
+            header_presync.note(&stored_header);
         }
-        if skip_count > 0 {
-            info!(
-                "IBD header sync: skipped {} already-stored headers (now at height {}); \
-                 only fetching new headers from peers",
-                skip_count, current_height
-            );
-            last_progress_log = current_height;
-        }
+        current_height = tip.saturating_add(1);
+        info!(
+            "IBD header sync: skipped {} already-stored headers (now at height {});              only fetching new headers from peers",
+            skip_count, current_height
+        );
+        last_progress_log = current_height;
     }
 
     let now = crate::utils::current_timestamp();
@@ -1159,6 +1159,20 @@ mod n13_tests {
         assert!(ibd_header_rewind_allowed(977_947, 977_954, 6));
         assert!(!ibd_header_rewind_allowed(961_561, 977_954, 6));
         assert!(!ibd_header_rewind_allowed(977_946, 977_954, 6));
+    }
+
+    #[test]
+    fn contiguous_stored_header_tip_none_on_empty_store() {
+        use crate::storage::blockstore::BlockStore;
+        use crate::storage::database::{Database, create_database, default_backend};
+        use std::sync::Arc;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let db: Arc<dyn Database> =
+            Arc::from(create_database(dir.path(), default_backend(), None).unwrap());
+        let store = BlockStore::new(db).unwrap();
+        assert!(contiguous_stored_header_tip(&store, 1, 100).unwrap().is_none());
     }
 
     #[test]
