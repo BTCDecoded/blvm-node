@@ -100,7 +100,7 @@ async fn test_generatetoaddress_regtest_smoke() {
     let hashes = rpc
         .generate_to_address(&json!([
             2u64,
-            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
             2_000_000u64
         ]))
         .await

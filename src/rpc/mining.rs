@@ -817,7 +817,8 @@ impl MiningRpc {
             && let Some(addr) = template_request.get("coinbaseaddress")
             && let Some(addr_str) = addr.as_str()
         {
-            return address_string_to_script_pubkey(addr_str)
+            let network = self.consensus_network()?;
+            return address_string_to_script_pubkey(addr_str, network)
                 .map_err(|e| RpcError::invalid_params(format!("coinbaseaddress: {e}")));
         }
         Ok(vec![])
@@ -1056,7 +1057,8 @@ impl MiningRpc {
         }
 
         let address = param_str_required(params, 1, "generatetoaddress")?;
-        let coinbase_address = address_string_to_script_pubkey(&address)?;
+        let network = self.consensus_network()?;
+        let coinbase_address = address_string_to_script_pubkey(&address, network)?;
         let max_tries = param_u64_default(params, 2, 2_000_000);
 
         let mut coord = SyncCoordinator::new();

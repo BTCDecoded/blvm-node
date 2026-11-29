@@ -31,7 +31,7 @@ async fn generatetoaddress_regtest_extends_chain() -> anyhow::Result<()> {
 
     let params = json!([
         3u64,
-        "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+        "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
         2_000_000u64
     ]);
     let result = mining.generate_to_address(&params).await?;
@@ -105,7 +105,7 @@ impl CommonsGbtCaller for ScriptCommons {
 fn generate_params() -> serde_json::Value {
     json!([
         1u64,
-        "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+        "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
         2_000_000u64
     ])
 }
