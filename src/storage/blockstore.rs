@@ -1170,11 +1170,11 @@ impl BlockStore {
         let Some(data) = self.load_block_blob(hash)? else {
             #[cfg(feature = "rocksdb")]
             {
-                if let Some(reader) = &self.bitcoin_core_reader {
-                    if let Some(block) = reader.read_block(hash)? {
-                        let w = self.get_witness(hash)?.unwrap_or_default();
-                        return Ok(Some((block, w)));
-                    }
+                if let Some(reader) = &self.bitcoin_core_reader
+                    && let Some(block) = reader.read_block(hash)?
+                {
+                    let w = self.get_witness(hash)?.unwrap_or_default();
+                    return Ok(Some((block, w)));
                 }
             }
             return Ok(None);
@@ -1220,10 +1220,10 @@ impl BlockStore {
         }
         #[cfg(feature = "rocksdb")]
         {
-            if let Some(reader) = &self.bitcoin_core_reader {
-                if let Some(bytes) = reader.read_block_payload(hash)? {
-                    return Ok(Some(wire_output_spans(bytes)?));
-                }
+            if let Some(reader) = &self.bitcoin_core_reader
+                && let Some(bytes) = reader.read_block_payload(hash)?
+            {
+                return Ok(Some(wire_output_spans(bytes)?));
             }
         }
         Ok(None)
