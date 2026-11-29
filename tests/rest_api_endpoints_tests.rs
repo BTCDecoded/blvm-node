@@ -13,6 +13,7 @@ mod tests {
         node, transactions,
     };
     use blvm_node::storage::Storage;
+    use blvm_protocol::{BitcoinProtocolEngine, ProtocolVersion};
     use serde_json::Value;
     use std::sync::Arc;
     use tempfile::TempDir;
@@ -21,6 +22,39 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let storage = Arc::new(Storage::new(temp_dir.path()).unwrap());
         Arc::new(BlockchainRpc::with_dependencies(storage))
+    }
+
+    /// Production RPC has no protocol handle. Address decode uses the network stored
+    /// with the chain. The fixture address is mainnet, so the datadir must be too.
+    fn blockchain_on_mainnet(
+        indexing: Option<blvm_node::config::IndexingConfig>,
+    ) -> (TempDir, Arc<BlockchainRpc>) {
+        let dir = TempDir::new().unwrap();
+        let storage = Arc::new(match indexing {
+            Some(indexing) => Storage::with_backend_pruning_and_indexing(
+                dir.path(),
+                blvm_node::storage::database::default_backend(),
+                None,
+                Some(indexing),
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+            None => Storage::new(dir.path()).unwrap(),
+        });
+        let protocol = BitcoinProtocolEngine::new(ProtocolVersion::BitcoinV1).unwrap();
+        let params = protocol.get_network_params();
+        storage
+            .chain()
+            .initialize_from_network_metadata(
+                &params.genesis_block.header,
+                &params.network_name,
+                params.max_target as u64,
+                params.halving_interval,
+            )
+            .unwrap();
+        (dir, Arc::new(BlockchainRpc::with_dependencies(storage)))
     }
 
     fn create_test_mempool_rpc() -> Arc<MempoolRpc> {
@@ -81,7 +115,7 @@ mod tests {
     // Address endpoints
     #[tokio::test]
     async fn test_addresses_get_balance() {
-        let blockchain = create_test_blockchain_rpc();
+        let (_dir, blockchain) = blockchain_on_mainnet(None);
         let address = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"; // Genesis block coinbase
 
         let err = addresses::get_address_balance(&blockchain, address)
@@ -95,7 +129,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_addresses_get_transactions() {
-        let blockchain = create_test_blockchain_rpc();
+        let (_dir, blockchain) = blockchain_on_mainnet(None);
         let address = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
 
         let err = addresses::get_address_transactions(&blockchain, address)
@@ -109,22 +143,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_addresses_get_utxos() {
-        let temp_dir = TempDir::new().unwrap();
         let mut indexing = blvm_node::config::IndexingConfig::default();
         indexing.enable_address_index = true;
-        let storage = Arc::new(
-            Storage::with_backend_pruning_and_indexing(
-                temp_dir.path(),
-                blvm_node::storage::database::default_backend(),
-                None,
-                Some(indexing),
-                None,
-                None,
-                None,
-            )
-            .unwrap(),
-        );
-        let blockchain = Arc::new(BlockchainRpc::with_dependencies(storage));
+        let (_dir, blockchain) = blockchain_on_mainnet(Some(indexing));
         let address = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
 
         let utxos = addresses::get_address_utxos(&blockchain, address)
