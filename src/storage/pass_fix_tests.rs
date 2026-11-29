@@ -255,9 +255,68 @@ fn tip_update_stores_the_header_with_the_index() {
     );
 }
 
+const COUNT_SYNC_C: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <unistd.h>
+static int (*real_fdatasync)(int);
+static int (*real_fsync)(int);
+static int (*real_msync)(void *, size_t, int);
+static int fd_count;
+static int fs_count;
+static int ms_count;
+int fdatasync(int fd) {
+    if (!real_fdatasync) real_fdatasync = dlsym(RTLD_NEXT, "fdatasync");
+    fd_count++;
+    fprintf(stderr, "SYNC fdatasync\n");
+    return real_fdatasync(fd);
+}
+int fsync(int fd) {
+    if (!real_fsync) real_fsync = dlsym(RTLD_NEXT, "fsync");
+    fs_count++;
+    fprintf(stderr, "SYNC fsync\n");
+    return real_fsync(fd);
+}
+int msync(void *addr, size_t len, int flags) {
+    if (!real_msync) real_msync = dlsym(RTLD_NEXT, "msync");
+    ms_count++;
+    fprintf(stderr, "SYNC msync\n");
+    return real_msync(addr, len, flags);
+}
+__attribute__((destructor)) static void report(void) {
+    fprintf(stderr, "SYNC_TOTAL fdatasync=%d fsync=%d msync=%d\n", fd_count, fs_count, ms_count);
+}
+"#;
+
+fn count_sync_so() -> std::path::PathBuf {
+    if let Ok(path) = std::env::var("COUNT_SYNC_SO") {
+        return std::path::PathBuf::from(path);
+    }
+    let dir = std::env::temp_dir().join(format!("count-sync-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("count-sync dir");
+    let source = dir.join("count-sync.c");
+    let so = dir.join("count-sync.so");
+    if !so.exists() {
+        std::fs::write(&source, COUNT_SYNC_C).expect("count-sync source");
+        let output = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(&so)
+            .arg(&source)
+            .arg("-ldl")
+            .output()
+            .expect("cc");
+        assert!(
+            output.status.success(),
+            "cc failed to build count-sync.so\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    so
+}
+
 fn fdatasync_total(mode: &str) -> i32 {
-    let so = std::env::var("COUNT_SYNC_SO")
-        .unwrap_or_else(|_| "/home/josh/tmp/count-sync.so".to_string());
+    let so = count_sync_so();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .arg("storage::pass_fix_tests::update_tip_syncs_once")
         .arg("--exact")
