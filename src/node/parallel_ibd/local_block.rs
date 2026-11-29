@@ -290,12 +290,50 @@ pub fn first_stored_body_height(blockstore: &BlockStore) -> Result<u64> {
 ///
 /// Finds the first stored body (any start height), then walks until the first
 /// hole. Does not assume contiguity from height 1 and does not use sparse-max.
+///
+/// **Not for the IBD spawn critical path.** A cold walk of tens of thousands of
+/// heights is O(contiguous_len) LMDB hits (`folio_wait`); mainnet resume blocked
+/// validation spawn ~8 min while download workers spun tip-missing. Use
+/// [`seed_wan_body_tip_at_ibd_start`] at spawn instead.
 pub fn contiguous_body_range_tip(blockstore: &BlockStore) -> Result<u64> {
     let start = first_stored_body_height(blockstore)?;
     if start == 0 {
         return Ok(0);
     }
     contiguous_body_tip_from(blockstore, start)
+}
+
+/// Spawn seed for coordinator `live_body_tip` / LOCAL_AHEAD.
+///
+/// Mid-chain resume probes the island at `start_height` and extends at most
+/// `SEED_MAX_STEPS` — enough to arm local-ahead without a full-store discovery
+/// walk. Genesis (`start_height ≤ 1`) returns the flush-path tip (usually 0);
+/// the warehouse publishes growth as bodies land.
+///
+/// Does **not** call [`contiguous_body_range_tip`] (closed body_tip cascade:
+/// discovery walks are not tip authorities).
+pub fn seed_wan_body_tip_at_ibd_start(blockstore: &BlockStore, start_height: u64) -> Result<u64> {
+    // Cap cold LMDB probes on the validation-spawn path (~few ms even on HDD).
+    const SEED_MAX_STEPS: u64 = 512;
+    if start_height <= 1 {
+        return Ok(flush_path_body_tip());
+    }
+    let Some(hash) = blockstore.get_hash_by_height(start_height)? else {
+        return Ok(0);
+    };
+    if !blockstore.has_block_body(&hash)? {
+        return Ok(0);
+    }
+    let tip = extend_contiguous_body_tip(blockstore, start_height, SEED_MAX_STEPS)?;
+    if tip > start_height.saturating_add(SEED_MAX_STEPS.saturating_sub(1)) {
+        // extend clamps to SEED_MAX_STEPS; tip == start + steps when the island
+        // continues — log so operators know warehouse must finish the climb.
+        info!(
+            "[IBD_BODY_TIP_SEED] start_h={start_height} seed_tip={tip} (capped at {SEED_MAX_STEPS} steps; \
+             warehouse catch-up extends further)"
+        );
+    }
+    Ok(tip)
 }
 
 pub fn contiguous_body_tip_from(blockstore: &BlockStore, from: u64) -> Result<u64> {
@@ -814,17 +852,35 @@ pub fn try_load_local_ibd_block_with_reason(
     let Some((block, witnesses)) = blockstore.get_block_and_witnesses(&expected_hash)? else {
         return Ok(Err(LocalBlockMiss::NotInStore));
     };
+    Ok(accept_loaded_block(
+        blockstore,
+        height,
+        expected_hash,
+        protocol_version,
+        block,
+        witnesses,
+    ))
+}
+
+fn accept_loaded_block(
+    blockstore: &BlockStore,
+    height: u64,
+    expected_hash: Hash,
+    protocol_version: ProtocolVersion,
+    block: Block,
+    witnesses: Vec<Vec<Witness>>,
+) -> Result<(Block, Vec<Vec<Witness>>), LocalBlockMiss> {
     let computed = blockstore.get_block_hash(&block);
     if computed != expected_hash {
-        return Ok(Err(LocalBlockMiss::HashMismatch { computed }));
+        return Err(LocalBlockMiss::HashMismatch { computed });
     }
     let registry = cached_feature_registry(protocol_version);
     let segwit_on = registry.is_feature_active("segwit", height, block.header.timestamp);
 
     match (witnesses.is_empty(), has_real_witnesses(&witnesses)) {
-        (_, true) => Ok(Ok((block, witnesses))),
+        (_, true) => Ok((block, witnesses)),
         (false, false) if segwit_on && coinbase_has_witness_commitment(&block) => {
-            Ok(Err(LocalBlockMiss::WitnessEmptyStale))
+            Err(LocalBlockMiss::WitnessEmptyStale)
         }
         (false, false)
             if witnesses
@@ -836,16 +892,14 @@ pub fn try_load_local_ibd_block_with_reason(
             // one empty stack per input. A row that already holds witness items
             // was returned above.
             let stacks = empty_witness_stacks_for_block(&block);
-            Ok(Ok((block, stacks)))
+            Ok((block, stacks))
         }
-        (false, false) => Ok(Ok((block, witnesses))),
-        (true, _) if !segwit_on => Ok(Ok((block, Vec::new()))),
-        (true, _) if coinbase_has_witness_commitment(&block) => {
-            Ok(Err(LocalBlockMiss::WitnessMissing))
-        }
+        (false, false) => Ok((block, witnesses)),
+        (true, _) if !segwit_on => Ok((block, Vec::new())),
+        (true, _) if coinbase_has_witness_commitment(&block) => Err(LocalBlockMiss::WitnessMissing),
         (true, _) => {
             let empty = empty_witness_stacks_for_block(&block);
-            Ok(Ok((block, empty)))
+            Ok((block, empty))
         }
     }
 }
@@ -1022,16 +1076,56 @@ fn gap_inject_lookahead() -> u64 {
     })
 }
 
+/// Decode a height already copied by [`BlockStore::read_gap_rows`].
+///
+/// A bincode body with no height-keyed witness row falls back to one hash get so
+/// legacy witness rows still load. Wire bodies carry their witnesses in the body.
+fn load_from_gap_rows(
+    blockstore: &BlockStore,
+    rows: &crate::storage::blockstore::GapRows,
+    height: u64,
+    protocol_version: ProtocolVersion,
+) -> Result<Result<(Block, Vec<Vec<Witness>>), LocalBlockMiss>> {
+    let Some(expected_hash) = rows.hashes.get(&height).copied() else {
+        return Ok(Err(LocalBlockMiss::HeightHashUnavailable));
+    };
+    let Some(body) = rows.bodies.get(&height) else {
+        return Ok(Err(LocalBlockMiss::NotInStore));
+    };
+    let witness_row = rows.witnesses.get(&height).map(Vec::as_slice);
+    let (block, witnesses) = if witness_row.is_none()
+        && crate::storage::blockstore::decode_wire_body_blob(body).is_none()
+    {
+        // Legacy rows keyed only by hash are outside the height cursor.
+        match blockstore.get_block_and_witnesses(&expected_hash)? {
+            Some(pair) => pair,
+            None => return Ok(Err(LocalBlockMiss::NotInStore)),
+        }
+    } else {
+        crate::storage::blockstore::BlockStore::pair_from_stored_rows(body, witness_row)?
+    };
+    Ok(accept_loaded_block(
+        blockstore,
+        height,
+        expected_hash,
+        protocol_version,
+        block,
+        witnesses,
+    ))
+}
+
 /// Try to load exactly `height` from disk and insert into the coordinator reorder buffer.
 ///
 /// Returns `true` when a block was injected (dispatch can proceed on the next loop pass).
-/// Use [`coordinator_inject_local_gap_chain`] from coordinator call sites — it wraps this
+/// Use [`coordinator_inject_local_gap`] from coordinator call sites — it wraps this
 /// function and chains up to `gap_inject_lookahead()` consecutive on-disk heights.
 ///
 /// `already_dispatched`: heights already handed to prefetch/bridge. Must not be re-loaded
 /// from disk — under COMPACTER_GATE / RSS pauses the reorder buffer is empty while the
 /// block is still alive in the OrderedReadyBridge/feeder; re-injecting allocated a fresh
 /// `Arc<Block>` thousands of times per height (observed: 1753× at h≈539651 → OOM).
+///
+/// `rows`: when set, the height was prefetched in one read transaction per tree.
 fn coordinator_inject_one(
     blockstore: &BlockStore,
     protocol_version: ProtocolVersion,
@@ -1042,6 +1136,7 @@ fn coordinator_inject_one(
     log_miss: &mut rustc_hash::FxHashSet<u64>,
     // When true, ignore `already_dispatched` and attempt a disk load (W24 tip recovery).
     reload_if_dispatched: bool,
+    rows: Option<&crate::storage::blockstore::GapRows>,
 ) -> Result<bool> {
     if reorder_buffer.contains_key(&height) {
         log_miss.remove(&height);
@@ -1055,18 +1150,22 @@ fn coordinator_inject_one(
     if !height_eligible_for_local_gap_fill(height, confirmed_body_height_at_start) {
         return Ok(false);
     }
-    let Some(expected_hash) = blockstore.get_hash_by_height(height)? else {
-        if log_miss.insert(height) {
-            warn!(
-                "[IBD_LOCAL_GAP] height {}: {}",
-                height,
-                LocalBlockMiss::HeightHashUnavailable
-            );
-        }
-        return Ok(false);
+    let loaded = if let Some(rows) = rows {
+        load_from_gap_rows(blockstore, rows, height, protocol_version)?
+    } else {
+        let Some(expected_hash) = blockstore.get_hash_by_height(height)? else {
+            if log_miss.insert(height) {
+                warn!(
+                    "[IBD_LOCAL_GAP] height {}: {}",
+                    height,
+                    LocalBlockMiss::HeightHashUnavailable
+                );
+            }
+            return Ok(false);
+        };
+        try_load_local_ibd_block_with_reason(blockstore, height, expected_hash, protocol_version)?
     };
-    match try_load_local_ibd_block_with_reason(blockstore, height, expected_hash, protocol_version)?
-    {
+    match loaded {
         Ok((block, witnesses)) => {
             ARC_BLOCK_CREATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             reorder_buffer.insert(height, (Arc::new(block), Arc::new(witnesses)));
@@ -1125,6 +1224,33 @@ pub fn coordinator_inject_local_gap(
     }
     log_miss.retain(|h| *h >= height);
     let lookahead = gap_inject_lookahead();
+    // Cursor only heights this pass will actually load. Already queued or dispatched
+    // heights are stepped over without a disk read; including them would re-fault
+    // a full lookahead on every coordinator loop once the reorder buffer is full.
+    let mut prefetch_lo: Option<u64> = None;
+    let mut prefetch_hi = height;
+    let mut projected_len = reorder_buffer.len();
+    for i in 0..lookahead {
+        let h = height + i;
+        if !reorder_buffer.contains_key(&h) && projected_len >= reorder_limit {
+            break;
+        }
+        let reload_if_dispatched = i == 0 && !tip_in_pipeline;
+        let skip = reorder_buffer.contains_key(&h)
+            || (already_dispatched.contains(&h) && !reload_if_dispatched);
+        if skip {
+            continue;
+        }
+        if prefetch_lo.is_none() {
+            prefetch_lo = Some(h);
+        }
+        prefetch_hi = h.saturating_add(1);
+        projected_len = projected_len.saturating_add(1);
+    }
+    let rows = match prefetch_lo {
+        Some(lo) => blockstore.read_gap_rows(lo, prefetch_hi)?,
+        None => None,
+    };
     let mut any_success = false;
     // Only count heights newly inserted into reorder. Already-dispatched / already-queued
     // heights also return Ok(true) from inject_one (so chaining can continue past them), but
@@ -1152,6 +1278,7 @@ pub fn coordinator_inject_local_gap(
             already_dispatched,
             log_miss,
             reload_if_dispatched,
+            rows.as_ref(),
         )? {
             true => {
                 any_success = true;

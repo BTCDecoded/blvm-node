@@ -18,6 +18,7 @@ fn reset_tracker() {
     GETDATA_BODY_EWMA_MS.store(0, Ordering::Relaxed);
     GETDATA_BODY_EWMA_N.store(0, Ordering::Relaxed);
     TIP_SLA_FIRED.store(false, Ordering::Relaxed);
+    TIP_SLA_WINDOW_MS.store(0, Ordering::Relaxed);
     HANDOFF_SLA_FIRED.store(false, Ordering::Relaxed);
     AHEAD_FREEZE_SOFT.store(false, Ordering::Relaxed);
     TIP_FAILOVER_ARMED.store(false, Ordering::Relaxed);
@@ -361,6 +362,59 @@ fn w170_floor_sla_covers_mid_band_sticky() {
         !tip_sla_breached_for_owner_score(0.50),
         "W170: mid/high sticky still needs full SLA"
     );
+    reset_tracker();
+}
+
+#[test]
+fn rearm_tip_sla_preserves_needed_await_clock() {
+    // Live EMPTY_TIP @384999: rearm rewrote NEEDED_MS every floor SLA → mute treadmill.
+    let _lock = test_lock();
+    reset_tracker();
+    mark_needed(384_999);
+    test_backdate_awaiting_ms(20_000);
+    let needed_before = NEEDED_MS.load(Ordering::Relaxed);
+    assert!(
+        tip_awaiting_secs_for_cap() >= 19,
+        "await clock must be aged before rearm"
+    );
+    crate::node::parallel_ibd::IBD_TIP_GAP_MISSING.store(true, Ordering::Relaxed);
+    assert!(
+        tip_ahead_frozen_for_late_body(),
+        "late-body freeze armed from needed age"
+    );
+    TIP_SLA_FIRED.store(true, Ordering::Relaxed);
+    rearm_tip_sla();
+    assert_eq!(
+        NEEDED_MS.load(Ordering::Relaxed),
+        needed_before,
+        "rearm must not rewrite NEEDED_MS"
+    );
+    assert!(
+        tip_awaiting_secs_for_cap() >= 19,
+        "await clock must survive rearm"
+    );
+    assert!(
+        tip_ahead_frozen_for_late_body(),
+        "late-body freeze must survive rearm"
+    );
+    assert!(
+        TIP_SLA_WINDOW_MS.load(Ordering::Relaxed) != 0,
+        "rearm arms a fresh SLA window stamp"
+    );
+    // Fresh SLA window: floor owner must not breach immediately.
+    TIP_SLA_FIRED.store(false, Ordering::Relaxed);
+    assert!(
+        !tip_sla_breached_for_owner_score(0.100),
+        "fresh SLA window blocks immediate re-breach"
+    );
+    // Backdate the SLA window alone — await clock stays old.
+    TIP_SLA_WINDOW_MS.store(wall_ms().saturating_sub(16_000), Ordering::Relaxed);
+    assert!(
+        tip_sla_breached_for_owner_score(0.100),
+        "aged SLA window allows floor breach without touching NEEDED"
+    );
+    assert_eq!(NEEDED_MS.load(Ordering::Relaxed), needed_before);
+    crate::node::parallel_ibd::IBD_TIP_GAP_MISSING.store(false, Ordering::Relaxed);
     reset_tracker();
 }
 

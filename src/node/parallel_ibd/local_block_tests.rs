@@ -504,6 +504,59 @@ fn contiguous_body_range_tip_does_not_require_genesis() {
 }
 
 #[test]
+fn seed_wan_body_tip_at_ibd_start_is_resume_island_not_full_walk() {
+    let blockstore = temp_blockstore();
+    // Genesis island + mid-chain resume island (simulates hole under cheese).
+    for h in (1u64..=20).chain([180_001, 180_002, 180_003, 180_010]) {
+        let block = Block {
+            header: BlockHeader {
+                version: 4,
+                timestamp: 1_600_000_000 + h,
+                ..Default::default()
+            },
+            transactions: vec![Transaction {
+                version: 1,
+                inputs: blvm_protocol::tx_inputs![],
+                outputs: blvm_protocol::tx_outputs![TransactionOutput {
+                    value: 50_0000_0000,
+                    script_pubkey: vec![0x51],
+                }],
+                lock_time: 0,
+            }]
+            .into(),
+        };
+        let hash = blockstore.get_block_hash(&block);
+        blockstore.store_height(h, &hash).unwrap();
+        blockstore.store_block_with_witness(&block, &[], h).unwrap();
+    }
+    assert_eq!(
+        contiguous_body_range_tip(&blockstore).unwrap(),
+        20,
+        "full discovery still stops at the first hole"
+    );
+    assert_eq!(
+        seed_wan_body_tip_at_ibd_start(&blockstore, 180_001).unwrap(),
+        180_003,
+        "resume seed walks the start island only — never the genesis range"
+    );
+    assert_eq!(
+        seed_wan_body_tip_at_ibd_start(&blockstore, 180_010).unwrap(),
+        180_010,
+        "singleton resume height is a valid seed tip"
+    );
+    assert_eq!(
+        seed_wan_body_tip_at_ibd_start(&blockstore, 180_005).unwrap(),
+        0,
+        "missing start height → no LOCAL_AHEAD claim (GetData owns the hole)"
+    );
+    assert_eq!(
+        seed_wan_body_tip_at_ibd_start(&blockstore, 1).unwrap(),
+        0,
+        "genesis start leaves tip to flush-path warehouse"
+    );
+}
+
+#[test]
 fn extend_contiguous_body_tip_stops_at_hole() {
     let blockstore = temp_blockstore();
     for h in [100u64, 101, 102, 104] {

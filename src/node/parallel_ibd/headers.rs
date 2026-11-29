@@ -191,20 +191,22 @@ pub(crate) fn ibd_target_height(
 }
 
 /// Highest stored height whose header links back to `synced_tip`.
+///
+/// Uses [`contiguous_stored_header_tip`] so a resume with headers near tip does
+/// not walk every height with `get_header` (live: synced_tip≈200k → 978k sat in
+/// `folio_wait` here before parallel IBD even started).
 pub(crate) fn highest_extending_height(blockstore: &BlockStore, synced_tip: u64) -> Result<u64> {
-    let mut height = synced_tip;
-    loop {
-        let next = height.saturating_add(1);
-        if next == height {
-            return Ok(height);
-        }
-        let Some(hash) = blockstore.get_hash_by_height(next)? else {
-            return Ok(height);
-        };
-        if !stored_height_extends_active_parent(blockstore, next, &hash)? {
-            return Ok(height);
-        }
-        height = next;
+    let end = blockstore
+        .highest_stored_height()?
+        .unwrap_or(synced_tip)
+        .max(synced_tip);
+    let start = synced_tip.saturating_add(1);
+    if start > end {
+        return Ok(synced_tip);
+    }
+    match contiguous_stored_header_tip(blockstore, start, end)? {
+        Some((tip, _)) => Ok(tip),
+        None => Ok(synced_tip),
     }
 }
 
@@ -225,6 +227,208 @@ pub(crate) fn stored_height_extends_active_parent(
         return Ok(false);
     };
     Ok(header.prev_block_hash == parent)
+}
+
+/// Mainnet block at height 938343. Bitcoin Core's assume-valid block, past
+/// `nMinimumChainWork` (`chainparams.cpp`). Internal byte order of
+/// `00000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5ac`.
+const MAINNET_PRESYNC_RELEASE_HEIGHT: u64 = 938_343;
+const MAINNET_PRESYNC_RELEASE_HASH: [u8; 32] = [
+    0xac, 0xa5, 0x1b, 0xd5, 0xfa, 0x4b, 0x09, 0x8e, 0x47, 0x7c, 0x17, 0x1d, 0xdc, 0xdc, 0xd8, 0x94,
+    0x91, 0x4d, 0xd7, 0xd6, 0xeb, 0xcc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// The skipped prefix may leave pre-sync without a chainwork row only when it
+/// still contains this checkpoint. Headers are stored before the work floor, so
+/// a height-index hit alone is not enough. Testnet and signet are too short
+/// for that checkpoint; [`release_skipped_without_chainwork`] sums their proofs.
+pub(crate) fn stored_prefix_meets_presync_floor(
+    blockstore: &BlockStore,
+    network: &str,
+    tip: u64,
+) -> Result<bool> {
+    if network != "mainnet" && network != "bitcoinv1" {
+        return Ok(false);
+    }
+    if tip < MAINNET_PRESYNC_RELEASE_HEIGHT {
+        return Ok(false);
+    }
+    let Some(hash) = blockstore.get_hash_by_height(MAINNET_PRESYNC_RELEASE_HEIGHT)? else {
+        return Ok(false);
+    };
+    Ok(hash == MAINNET_PRESYNC_RELEASE_HASH)
+}
+
+/// Sum header proofs from `start_height` through `tip`. Non-mainnet resumes
+/// have no assume-valid checkpoint, and a missing chainwork row used to leave
+/// pre-sync closed after the skip (the old walk `note()`d each header).
+pub(crate) fn skipped_prefix_work(
+    blockstore: &BlockStore,
+    start_height: u64,
+    tip: u64,
+) -> Result<blvm_consensus::pow::U256> {
+    let mut work = blvm_consensus::pow::U256::zero();
+    let mut height = start_height;
+    while height <= tip {
+        let Some(hash) = blockstore.get_hash_by_height(height)? else {
+            break;
+        };
+        let Some(header) = blockstore.get_header(&hash)? else {
+            break;
+        };
+        let proof = blvm_consensus::pow::get_block_proof(header.bits)
+            .unwrap_or_else(|_| blvm_consensus::pow::U256::zero());
+        work = work.saturating_add(proof);
+        if height == tip {
+            break;
+        }
+        height = height.saturating_add(1);
+    }
+    Ok(work)
+}
+
+/// No stored chainwork for the skipped tip. Mainnet releases only when the
+/// assume-valid checkpoint is inside the linked prefix. Other networks credit
+/// the prefix proofs and use the same floor check as a stored chainwork row.
+pub(crate) fn release_skipped_without_chainwork(
+    presync: &mut super::headers_presync::HeadersPresync,
+    blockstore: &BlockStore,
+    network: &str,
+    start_height: u64,
+    tip: u64,
+) -> Result<bool> {
+    if stored_prefix_meets_presync_floor(blockstore, network, tip)? {
+        presync.release_for_stored_contiguous_tip();
+        return Ok(presync.releases_assigner());
+    }
+    if network == "mainnet" || network == "bitcoinv1" {
+        return Ok(false);
+    }
+    let work = skipped_prefix_work(blockstore, start_height, tip)?;
+    Ok(presync.release_if_prior_work_meets_floor(work))
+}
+
+/// Dense parent-link walk is safe below this many heights. Longer resumes check
+/// only the start and tip parent links — a linear walk over ~10^5–10^6 heights
+/// is the dirty-resume `folio_wait` hang.
+const HEADER_LINK_DENSE_MAX: u64 = 8192;
+
+/// Contiguous linked tip in `[start_height, end_height]`, if any.
+///
+/// [`BlockStore::highest_stored_height`] doubles over holes.
+/// [`BlockStore::stored_height_gap`] is the first missing height after the
+/// contiguous-from-genesis prefix, so the tip is `gap - 1` (or `hi` when there
+/// is no gap). Point lookups at `start` and `tip` follow.
+pub(crate) fn contiguous_stored_header_tip(
+    blockstore: &BlockStore,
+    start_height: u64,
+    end_height: u64,
+) -> Result<Option<(u64, [u8; 32])>> {
+    if start_height > end_height {
+        return Ok(None);
+    }
+    let Some(hi) = blockstore.highest_stored_height()? else {
+        return Ok(None);
+    };
+    if hi < start_height {
+        return Ok(None);
+    }
+    let contig_end = match blockstore.stored_height_gap()? {
+        Some(0) => return Ok(None),
+        Some(gap) => gap.saturating_sub(1),
+        None => hi,
+    };
+    if contig_end < start_height {
+        return Ok(None);
+    }
+    let tip = contig_end.min(hi).min(end_height);
+    let parent = if start_height == 0 {
+        None
+    } else {
+        blockstore.get_hash_by_height(start_height - 1)?
+    };
+    if start_height > 0 && parent.is_none() {
+        return Ok(None);
+    }
+    let Some(start_hash) = blockstore.get_hash_by_height(start_height)? else {
+        return Ok(None);
+    };
+    if let Some(prev) = parent.as_ref() {
+        let Some(header) = blockstore.get_header(&start_hash)? else {
+            return Ok(None);
+        };
+        if header.prev_block_hash != *prev {
+            return Ok(None);
+        }
+    }
+    let Some(tip_hash) = blockstore.get_hash_by_height(tip)? else {
+        return Ok(None);
+    };
+    linked_tip_after_height_prefix(blockstore, start_height, tip, tip_hash, start_hash)
+}
+
+fn linked_tip_after_height_prefix(
+    blockstore: &BlockStore,
+    start_height: u64,
+    tip: u64,
+    tip_hash: [u8; 32],
+    start_hash: [u8; 32],
+) -> Result<Option<(u64, [u8; 32])>> {
+    if tip < start_height {
+        return Ok(None);
+    }
+    let span = tip.saturating_sub(start_height);
+    if span <= HEADER_LINK_DENSE_MAX {
+        return dense_linked_tip(blockstore, start_height, tip, start_hash);
+    }
+    // Long prefix: start and tip parent links only. Do not require
+    // MAINNET_CHECKPOINTS hashes — that table is stale at 210000 (live skip
+    // truncated there and left pre-sync under the floor).
+    if tip > start_height {
+        let Some(parent_hash) = blockstore.get_hash_by_height(tip - 1)? else {
+            return Ok(Some((start_height, start_hash)));
+        };
+        let Some(header) = blockstore.get_header(&tip_hash)? else {
+            return Ok(Some((start_height, start_hash)));
+        };
+        if header.prev_block_hash != parent_hash {
+            return dense_linked_tip(
+                blockstore,
+                start_height,
+                tip.saturating_sub(1).max(start_height),
+                start_hash,
+            );
+        }
+    }
+    Ok(Some((tip, tip_hash)))
+}
+
+fn dense_linked_tip(
+    blockstore: &BlockStore,
+    start_height: u64,
+    tip: u64,
+    start_hash: [u8; 32],
+) -> Result<Option<(u64, [u8; 32])>> {
+    let mut linked_tip = start_height;
+    let mut linked_hash = start_hash;
+    let mut expect = start_hash;
+    let mut height = start_height.saturating_add(1);
+    while height <= tip {
+        let Some(hash) = blockstore.get_hash_by_height(height)? else {
+            break;
+        };
+        let Some(header) = blockstore.get_header(&hash)? else {
+            break;
+        };
+        if header.prev_block_hash != expect {
+            break;
+        }
+        linked_tip = height;
+        linked_hash = hash;
+        expect = hash;
+        height = height.saturating_add(1);
+    }
+    Ok(Some((linked_tip, linked_hash)))
 }
 
 /// Drop the block indexed just past `chain_tip` when it does not extend that tip.
@@ -537,23 +741,8 @@ pub(crate) async fn download_headers(
         if !super::synthetic_wan::allow_zero_real_peers() {
             return Err(anyhow::anyhow!("No peers available for header download"));
         }
-        let mut h = start_height;
-        while h <= end_height {
-            match blockstore.get_hash_by_height(h) {
-                Ok(Some(stored_hash)) => {
-                    if !stored_height_extends_active_parent(blockstore, h, &stored_hash)? {
-                        warn!(
-                            "[IBD_HEADER_LINK] height {h} does not extend the active parent — not replaying"
-                        );
-                        break;
-                    }
-                    h += 1;
-                }
-                _ => break,
-            }
-        }
-        if h > start_height {
-            let tip = h.saturating_sub(1);
+        if let Some((tip, _)) = contiguous_stored_header_tip(blockstore, start_height, end_height)?
+        {
             info!(
                 "IBD header sync: zero-peer local-replay — using {} already-stored headers (tip={})",
                 tip.saturating_sub(start_height).saturating_add(1),
@@ -672,43 +861,69 @@ pub(crate) async fn download_headers(
     let mut last_progress_event = start_height;
     let start_time = std::time::Instant::now();
 
-    // Fast-forward through headers already on disk.  During local replay after a UTXO repair,
-    // `start_height` may be well below `highest_stored_height`.  For every contiguous run of
-    // already-stored headers we can advance without any network round-trip — reading 2000 hashes
-    // from LMDB is orders of magnitude faster than one getheaders/headers RTT.
+    // Fast-forward through headers already on disk. During local replay after a UTXO
+    // repair, `start_height` may be well below `highest_stored_height`. Jump via the
+    // contiguous-prefix search — do not walk every height (dirty resume from export_h
+    // with a near-tip header index hung 20+ min in folio_wait under swap pressure).
+    if let Some((tip, tip_hash)) =
+        contiguous_stored_header_tip(blockstore, current_height, end_height)?
     {
-        let mut skip_count: u64 = 0;
-        while current_height <= end_height {
-            match blockstore.get_hash_by_height(current_height) {
-                Ok(Some(stored_hash)) => {
-                    if !stored_height_extends_active_parent(
-                        blockstore,
-                        current_height,
-                        &stored_hash,
-                    )? {
-                        warn!(
-                            "[IBD_HEADER_LINK] height {current_height} hash {} does not extend the active parent — not skipping",
-                            hex::encode(stored_hash)
-                        );
-                        break;
-                    }
-                    last_hash = stored_hash;
-                    if let Some(stored_header) = blockstore.get_header(&stored_hash)? {
-                        header_presync.note(&stored_header);
-                    }
-                    skip_count += 1;
-                    current_height += 1;
+        let skip_count = tip.saturating_sub(current_height).saturating_add(1);
+        last_hash = tip_hash;
+        current_height = tip.saturating_add(1);
+        // The prefix is contiguous and parent-linked. Stored chainwork decides
+        // when the row exists. A missing row releases on mainnet only through
+        // the assume-valid checkpoint. Testnet and signet credit the prefix
+        // proofs instead, which is what the old per-header note() did.
+        let prior = network
+            .storage()
+            .as_ref()
+            .and_then(|storage| storage.chain().get_chainwork(&tip_hash).ok().flatten());
+        match prior {
+            Some(work) => {
+                if header_presync.release_if_prior_work_meets_floor(work) {
+                    info!(
+                        "header pre-sync: stored chainwork at linked tip {} meets the floor",
+                        tip
+                    );
+                } else {
+                    warn!(
+                        "header pre-sync: stored chainwork at linked tip {} is still below the floor",
+                        tip
+                    );
                 }
-                _ => break,
+            }
+            None => {
+                let network_name = super::headers_presync::network_key(consensus_network);
+                if release_skipped_without_chainwork(
+                    &mut header_presync,
+                    blockstore,
+                    network_name,
+                    current_height.saturating_sub(skip_count),
+                    tip,
+                )? {
+                    info!(
+                        "header pre-sync: released assigner after skipping linked tip {} ({})",
+                        tip, network_name
+                    );
+                } else {
+                    warn!(
+                        "header pre-sync: linked tip {} has no chainwork row and does not meet the floor ({})",
+                        tip, network_name
+                    );
+                }
             }
         }
-        if skip_count > 0 {
-            info!(
-                "IBD header sync: skipped {} already-stored headers (now at height {}); \
-                 only fetching new headers from peers",
-                skip_count, current_height
-            );
-            last_progress_log = current_height;
+        info!(
+            "IBD header sync: skipped {} already-stored headers (now at height {});              only fetching new headers from peers",
+            skip_count, current_height
+        );
+        last_progress_log = current_height;
+        if current_height > end_height {
+            return Ok(HeaderSyncResult {
+                tip_height: tip,
+                may_assign: header_presync.releases_assigner(),
+            });
         }
     }
 
@@ -1159,6 +1374,150 @@ mod n13_tests {
         assert!(ibd_header_rewind_allowed(977_947, 977_954, 6));
         assert!(!ibd_header_rewind_allowed(961_561, 977_954, 6));
         assert!(!ibd_header_rewind_allowed(977_946, 977_954, 6));
+    }
+
+    fn put_header(store: &BlockStore, height: u64, prev: [u8; 32], nonce: u64) -> [u8; 32] {
+        put_header_bits(store, height, prev, nonce, 0x1d00ffff)
+    }
+
+    fn put_header_bits(
+        store: &BlockStore,
+        height: u64,
+        prev: [u8; 32],
+        nonce: u64,
+        bits: u64,
+    ) -> [u8; 32] {
+        let header = BlockHeader {
+            version: 1,
+            prev_block_hash: prev,
+            merkle_root: [0u8; 32],
+            timestamp: 1_600_000_000,
+            bits,
+            nonce,
+        };
+        let hash = blvm_consensus::block::block_header_hash(&header);
+        store.store_header(&hash, &header).unwrap();
+        store.store_height(height, &hash).unwrap();
+        hash
+    }
+
+    fn temp_store() -> BlockStore {
+        use crate::storage::database::{Database, create_database, default_backend};
+        use std::sync::Arc;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let db: Arc<dyn Database> =
+            Arc::from(create_database(dir.path(), default_backend(), None).unwrap());
+        // Keep the dir alive for the store. BlockStore owns the db, which owns the path.
+        std::mem::forget(dir);
+        BlockStore::new(db).unwrap()
+    }
+
+    #[test]
+    fn contiguous_stored_header_tip_stops_at_a_hole() {
+        let store = temp_store();
+        let mut prev = [0u8; 32];
+        for height in 0u64..=4 {
+            prev = put_header(&store, height, prev, height);
+        }
+        // 8 is the next doubling probe after 4, so highest_stored_height lands on 9
+        // and never inspects the hole at 5..=7.
+        let mut later = [9u8; 32];
+        for height in 8u64..=9 {
+            later = put_header(&store, height, later, height);
+        }
+        assert_eq!(store.highest_stored_height().unwrap(), Some(9));
+        let (tip, _) = contiguous_stored_header_tip(&store, 0, 100)
+            .unwrap()
+            .expect("prefix before the hole");
+        assert_eq!(tip, 4, "doubling search returns 9 and skips the hole");
+    }
+
+    #[test]
+    fn contiguous_stored_header_tip_stops_at_a_side_row() {
+        let store = temp_store();
+        let mut prev = [0u8; 32];
+        for height in 0u64..=2 {
+            prev = put_header(&store, height, prev, height);
+        }
+        put_header(&store, 3, [7u8; 32], 99u64);
+        let (tip, _) = contiguous_stored_header_tip(&store, 0, 100)
+            .unwrap()
+            .expect("prefix before the side row");
+        assert_eq!(tip, 2);
+    }
+
+    #[test]
+    fn presync_floor_needs_the_assume_valid_checkpoint() {
+        let store = temp_store();
+        assert!(!stored_prefix_meets_presync_floor(&store, "mainnet", 977_983).unwrap());
+        store
+            .store_height(
+                MAINNET_PRESYNC_RELEASE_HEIGHT,
+                &MAINNET_PRESYNC_RELEASE_HASH,
+            )
+            .unwrap();
+        assert!(
+            !stored_prefix_meets_presync_floor(
+                &store,
+                "mainnet",
+                MAINNET_PRESYNC_RELEASE_HEIGHT - 1
+            )
+            .unwrap()
+        );
+        assert!(
+            stored_prefix_meets_presync_floor(&store, "mainnet", MAINNET_PRESYNC_RELEASE_HEIGHT)
+                .unwrap()
+        );
+        assert!(
+            !stored_prefix_meets_presync_floor(&store, "signet", MAINNET_PRESYNC_RELEASE_HEIGHT)
+                .unwrap()
+        );
+        store
+            .store_height(MAINNET_PRESYNC_RELEASE_HEIGHT, &[1u8; 32])
+            .unwrap();
+        assert!(!stored_prefix_meets_presync_floor(&store, "mainnet", 977_983).unwrap());
+    }
+
+    #[test]
+    fn signet_resume_without_chainwork_credits_prefix_work() {
+        use super::super::headers_presync::HeadersPresync;
+
+        let store = temp_store();
+        // 0x1b00ffff is 2^16 times difficulty-1, above the signet floor in two blocks.
+        let mut prev = [0u8; 32];
+        for height in 0..2u64 {
+            prev = put_header_bits(&store, height, prev, height, 0x1b00ffff);
+        }
+        let mut sync = HeadersPresync::new("signet");
+        assert!(!sync.releases_assigner());
+        assert!(release_skipped_without_chainwork(&mut sync, &store, "signet", 0, 1).unwrap());
+        assert!(sync.releases_assigner());
+
+        let low = temp_store();
+        put_header_bits(&low, 0, [0u8; 32], 0, 0x207fffff);
+        let mut held = HeadersPresync::new("signet");
+        assert!(!release_skipped_without_chainwork(&mut held, &low, "signet", 0, 0).unwrap());
+        assert!(!held.releases_assigner());
+    }
+
+    #[test]
+    fn contiguous_stored_header_tip_none_on_empty_store() {
+        use crate::storage::blockstore::BlockStore;
+        use crate::storage::database::{Database, create_database, default_backend};
+        use std::sync::Arc;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let db: Arc<dyn Database> =
+            Arc::from(create_database(dir.path(), default_backend(), None).unwrap());
+        let store = BlockStore::new(db).unwrap();
+        assert!(
+            contiguous_stored_header_tip(&store, 1, 100)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

@@ -134,6 +134,13 @@ static AHEAD_FREEZE_SOFT: AtomicBool = AtomicBool::new(false);
 static TIP_FAILOVER_ARMED: AtomicBool = AtomicBool::new(false);
 /// W29: tip-SLA rotate fires at most once per tracked height.
 static TIP_SLA_FIRED: AtomicBool = AtomicBool::new(false);
+/// Wall-ms when the current SLA window was armed (after rotate / rearm).
+///
+/// Live EMPTY_TIP @384999 (2026-11-28): [`rearm_tip_sla`] used to rewrite
+/// [`NEEDED_MS`], which zeroed tip-await / late-body / mute-reopen clocks every
+/// floor SLA (~15s). Distress never escalated past a mute cover while SLA kept
+/// wiping claims. SLA spacing uses this stamp; tip-wait clocks stay on NEEDED.
+static TIP_SLA_WINDOW_MS: AtomicU64 = AtomicU64::new(0);
 /// W178: wall-ms deadline — after soft-resume leaves local body ahead, tip peer scores
 /// are cold (0.001). Unproven SLA=5s then thrash-rotates before getdata→body can land
 /// (live W177: freeze @403622, TIP_SLA every 5s, high_ev≈100k). Grace uses floor SLA.
@@ -1046,8 +1053,11 @@ pub(crate) fn tip_sla_breached_for_owner_score(owner_score: f64) -> bool {
     if !floor && !grace && SOFT_RETRIES.load(Ordering::Relaxed) > 0 {
         return false;
     }
-    // W33: breach on NEEDED age — do not require GetData stamp (assign can race coordinator).
-    let age_ms = wall_ms().saturating_sub(needed);
+    // SLA window starts at last rearm/rotate when set; else first tip-needed.
+    // Do not require GetData stamp (assign can race coordinator) — W33.
+    let window = TIP_SLA_WINDOW_MS.load(Ordering::Relaxed);
+    let start = if window != 0 { window } else { needed };
+    let age_ms = wall_ms().saturating_sub(start);
     let sla_secs = tip_sla_secs_for_owner_score(owner_score);
     if age_ms < sla_secs.saturating_mul(1000) {
         return false;
@@ -1057,10 +1067,13 @@ pub(crate) fn tip_sla_breached_for_owner_score(owner_score: f64) -> bool {
 }
 
 /// W36: after tip-owner rotate, allow another SLA window on the same height.
+///
+/// Must **not** rewrite [`NEEDED_MS`] — that stamp is the tip-await / late-body /
+/// mute-reopen / empty-triple clock. Spacing the next SLA breach uses
+/// [`TIP_SLA_WINDOW_MS`] only (live EMPTY_TIP @384999: 15s rearm treadmill).
 pub(crate) fn rearm_tip_sla() {
     TIP_SLA_FIRED.store(false, Ordering::Relaxed);
-    // Restart the needed clock so the next breach waits a full SLA period.
-    NEEDED_MS.store(wall_ms(), Ordering::Relaxed);
+    TIP_SLA_WINDOW_MS.store(wall_ms(), Ordering::Relaxed);
 }
 
 #[inline]
@@ -1100,6 +1113,7 @@ pub(crate) fn mark_needed(h: u64) {
         FEEDER_MS.store(0, Ordering::Relaxed);
         SOFT_RETRIES.store(0, Ordering::Relaxed);
         TIP_SLA_FIRED.store(false, Ordering::Relaxed);
+        TIP_SLA_WINDOW_MS.store(0, Ordering::Relaxed);
         HANDOFF_SLA_FIRED.store(false, Ordering::Relaxed);
         AHEAD_FREEZE_SOFT.store(false, Ordering::Relaxed);
         // Live 2026-07-16: TIP_FAILOVER_ARMED stuck across height rolls under
@@ -1547,6 +1561,7 @@ pub(crate) fn finish_validated(h: u64) {
         FEEDER_MS.store(0, Ordering::Relaxed);
         SOFT_RETRIES.store(0, Ordering::Relaxed);
         TIP_SLA_FIRED.store(false, Ordering::Relaxed);
+        TIP_SLA_WINDOW_MS.store(0, Ordering::Relaxed);
         HANDOFF_SLA_FIRED.store(false, Ordering::Relaxed);
         AHEAD_FREEZE_SOFT.store(false, Ordering::Relaxed);
         TIP_FAILOVER_ARMED.store(false, Ordering::Relaxed);
@@ -1630,6 +1645,7 @@ pub(crate) fn finish_validated(h: u64) {
     FEEDER_MS.store(0, Ordering::Relaxed);
     SOFT_RETRIES.store(0, Ordering::Relaxed);
     TIP_SLA_FIRED.store(false, Ordering::Relaxed);
+    TIP_SLA_WINDOW_MS.store(0, Ordering::Relaxed);
     HANDOFF_SLA_FIRED.store(false, Ordering::Relaxed);
     AHEAD_FREEZE_SOFT.store(false, Ordering::Relaxed);
     TIP_FAILOVER_ARMED.store(false, Ordering::Relaxed);
@@ -1666,6 +1682,7 @@ pub(crate) fn test_reset_tip_stage() {
     WAN_BODY_TIP.store(0, Ordering::Relaxed);
     LOCAL_STREAM_LAST_MS.store(0, Ordering::Relaxed);
     TIP_SLA_FIRED.store(false, Ordering::Relaxed);
+    TIP_SLA_WINDOW_MS.store(0, Ordering::Relaxed);
     HANDOFF_SLA_FIRED.store(false, Ordering::Relaxed);
     AHEAD_FREEZE_SOFT.store(false, Ordering::Relaxed);
     TIP_FAILOVER_ARMED.store(false, Ordering::Relaxed);
