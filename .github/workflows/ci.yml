@@ -48,12 +48,12 @@ env:
   # at a parent directory shared with unrelated workflows risks deleting other jobs' build trees.
   BLVM_RUNNER_DATA_ROOT: ${{ vars.BLVM_RUNNER_BUILD_ROOT || format('{0}/.build/gh-blvm-node-build', github.workspace) }}
   BLVM_BUILD_TARGET: ${{ format('{0}/{1}/target', vars.BLVM_RUNNER_BUILD_ROOT || format('{0}/.build/gh-blvm-node-build', github.workspace), github.run_id) }}
-  # Keep rustc/link temps on the same volume as target (system /tmp may be small or full).
-  TMPDIR: ${{ format('{0}/{1}/tmp', vars.BLVM_RUNNER_BUILD_ROOT || format('{0}/.build/gh-blvm-node-build', github.workspace), github.run_id) }}
-  TMP: ${{ format('{0}/{1}/tmp', vars.BLVM_RUNNER_BUILD_ROOT || format('{0}/.build/gh-blvm-node-build', github.workspace), github.run_id) }}
-  TEMP: ${{ format('{0}/{1}/tmp', vars.BLVM_RUNNER_BUILD_ROOT || format('{0}/.build/gh-blvm-node-build', github.workspace), github.run_id) }}
-  # sccache's AF_UNIX socket defaults under TMPDIR. That path includes the
-  # workspace and the run id, and on thoth it exceeds SUN_LEN (108).
+  # sccache binds $TMPDIR/sccacheXXXXXX/sock before compile. On thoth the
+  # build-root path makes that longer than SUN_LEN (108). These names stay
+  # short; each job points them at <data root>/<run id>/tmp on the build disk.
+  TMPDIR: /tmp/gh-bn-${{ github.run_id }}
+  TMP: /tmp/gh-bn-${{ github.run_id }}
+  TEMP: /tmp/gh-bn-${{ github.run_id }}
   SCCACHE_SERVER_UDS: /tmp/sccache-${{ github.run_id }}.sock
 
 jobs:
@@ -239,7 +239,10 @@ jobs:
       # checkout@v4 defaults to git clean -ffdx, which removes ignored .build/ (including paths
       # created in the emergency step above). Recreate before rustup mktemp under TMPDIR.
       - name: Ensure per-run target/tmp dirs on this runner
-        run: mkdir -p "${BLVM_BUILD_TARGET}" "${TMPDIR}"
+        run: |
+          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
+          ln -sfn "$real_tmp" "${TMPDIR}"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -381,7 +384,10 @@ jobs:
 
       # setup only mkdirs on its runner; other jobs may run on a different self-hosted host.
       - name: Ensure per-run target/tmp dirs on this runner
-        run: mkdir -p "${BLVM_BUILD_TARGET}" "${TMPDIR}"
+        run: |
+          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
+          ln -sfn "$real_tmp" "${TMPDIR}"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -544,7 +550,10 @@ jobs:
 
       # setup only mkdirs on its runner; other jobs may run on a different self-hosted host.
       - name: Ensure per-run target/tmp dirs on this runner
-        run: mkdir -p "${BLVM_BUILD_TARGET}" "${TMPDIR}"
+        run: |
+          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
+          ln -sfn "$real_tmp" "${TMPDIR}"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -595,7 +604,10 @@ jobs:
         uses: BTCDecoded/rust-ci/setup-blvm-spec@main
 
       - name: Ensure per-run target/tmp dirs on this runner
-        run: mkdir -p "${BLVM_BUILD_TARGET}" "${TMPDIR}"
+        run: |
+          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
+          ln -sfn "$real_tmp" "${TMPDIR}"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -734,7 +746,10 @@ jobs:
         uses: BTCDecoded/rust-ci/strip-patch-crates-io@main
 
       - name: Ensure per-run target/tmp dirs on this runner
-        run: mkdir -p "${BLVM_BUILD_TARGET}" "${TMPDIR}"
+        run: |
+          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
+          ln -sfn "$real_tmp" "${TMPDIR}"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -805,7 +820,10 @@ jobs:
 
       # setup only mkdirs on its runner; other jobs may run on a different self-hosted host.
       - name: Ensure per-run target/tmp dirs on this runner
-        run: mkdir -p "${BLVM_BUILD_TARGET}" "${TMPDIR}"
+        run: |
+          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
+          ln -sfn "$real_tmp" "${TMPDIR}"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -846,7 +864,10 @@ jobs:
           fi
 
       - name: Ensure per-run target/tmp dirs on this runner
-        run: mkdir -p "${BLVM_BUILD_TARGET}" "${TMPDIR}"
+        run: |
+          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
+          ln -sfn "$real_tmp" "${TMPDIR}"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -948,7 +969,10 @@ jobs:
 
       # setup only mkdirs on its runner; other jobs may run on a different self-hosted host.
       - name: Ensure per-run target/tmp dirs on this runner
-        run: mkdir -p "${BLVM_BUILD_TARGET}" "${TMPDIR}"
+        run: |
+          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
+          ln -sfn "$real_tmp" "${TMPDIR}"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -1150,7 +1174,10 @@ jobs:
 
       # setup only mkdirs on its runner; other jobs may run on a different self-hosted host.
       - name: Ensure per-run target/tmp dirs on this runner
-        run: mkdir -p "${BLVM_BUILD_TARGET}" "${TMPDIR}"
+        run: |
+          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
+          ln -sfn "$real_tmp" "${TMPDIR}"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -1217,7 +1244,10 @@ jobs:
           fi
 
       - name: Ensure per-run target/tmp dirs on this runner
-        run: mkdir -p "${BLVM_BUILD_TARGET}" "${TMPDIR}"
+        run: |
+          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
+          ln -sfn "$real_tmp" "${TMPDIR}"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -1804,6 +1834,12 @@ jobs:
       - name: Strip [patch.crates-io] for crates.io-only CI
         uses: BTCDecoded/rust-ci/strip-patch-crates-io@main
 
+      - name: Ensure per-run target/tmp dirs on this runner
+        run: |
+          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
+          ln -sfn "$real_tmp" "${TMPDIR}"
+
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
 
@@ -1875,6 +1911,7 @@ jobs:
           # Only this run's dir: concurrent runs on this runner still need theirs.
           # Clean fuzz temp dir
           rm -rf ${{ github.workspace }}/.build/gh-fuzz-blvm-node 2>/dev/null || true
+          rm -f "/tmp/gh-bn-${{ github.run_id }}" "/tmp/sccache-${{ github.run_id }}.sock"
           echo "=== disk after teardown ==="
           df -h /
 
