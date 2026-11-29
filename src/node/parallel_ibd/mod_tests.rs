@@ -719,6 +719,36 @@ fn c1f_reorder_contig_runway_counts_from_tip() {
     assert_eq!(reorder_contig_runway(&reorder, tip), 0);
     assert_eq!(reorder_ahead_buffered(&reorder, tip), 2);
     assert_eq!(reorder_first_ahead(&reorder, tip), Some(tip + 2));
+    assert_eq!(
+        absent_span_until(tip, Some(tip + 2), None),
+        tip + 2,
+        "reorder's first body still ends the span"
+    );
+    assert_eq!(
+        absent_span_until(97, None, Some(115)),
+        115,
+        "bridge body ends the span when reorder is empty"
+    );
+    assert_eq!(
+        absent_span_until(97, Some(200), Some(115)),
+        115,
+        "the nearer held body ends the span"
+    );
+    assert_eq!(
+        absent_span_until(97, Some(100), Some(115)),
+        100,
+        "a reorder body before the bridge ends the span"
+    );
+    assert_eq!(
+        absent_span_until(97, None, Some(97)),
+        98,
+        "a bridge body at the tip is not a hole"
+    );
+    assert_eq!(
+        absent_span_until(97, None, None),
+        98,
+        "nothing held stays a one-height reissue"
+    );
     // Fill tip..tip+1 → contiguous through tip+3 (already buffered).
     reorder.insert(tip, (dummy_block.clone(), dummy_w.clone()));
     reorder.insert(tip + 1, (dummy_block, dummy_w));

@@ -340,6 +340,30 @@ pub(crate) fn reorder_first_ahead(
         .map(|(h, _)| *h)
 }
 
+/// Exclusive end of the absent tip span.
+///
+/// `reorder_first` and `bridge_min` are bodies already held. The span stops
+/// at the nearer one, so a hole in front of the bridge is reissued and a
+/// buffered body is not. With neither held above the tip, the end is one
+/// height. Issue 22: reorder was empty while the bridge held 115–118, so
+/// the old `next + 1` end left 98–114 marked delivered.
+pub(crate) fn absent_span_until(
+    next_needed: u64,
+    reorder_first: Option<u64>,
+    bridge_min: Option<u64>,
+) -> u64 {
+    let held = match (reorder_first, bridge_min) {
+        (Some(r), Some(b)) => Some(r.min(b)),
+        (Some(r), None) => Some(r),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    match held {
+        Some(h) if h > next_needed => h,
+        _ => next_needed.saturating_add(1),
+    }
+}
+
 /// True when P1-A TIP_NUDGE may fire: tip body is not in reorder/feeder/bridge and
 /// validation has not already taken it. `!reorder.contains(tip)` alone is **not** a gap —
 /// tip_taken / feeder / bridge-pending are the healthy handoff shape.
@@ -7216,12 +7240,16 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     let contig_runway = reorder_contig_runway(&reorder_buffer, next_needed);
                     let ahead_buffered = reorder_ahead_buffered(&reorder_buffer, next_needed);
                     let first_ahead = reorder_first_ahead(&reorder_buffer, next_needed);
-                    assigner_for_coord.set_window_hole_until(first_ahead.unwrap_or(0));
                     let (bridge_next, bridge_len, bridge_min, bridge_max, holes) =
                         ready_bridge_for_coord
                             .as_ref()
                             .map(|b| b.pending_diag())
                             .unwrap_or((None, 0, None, None, 0));
+                    assigner_for_coord.set_window_hole_until(absent_span_until(
+                        next_needed,
+                        first_ahead,
+                        bridge_min,
+                    ));
                     let runway_mode = tip_runway_mode(
                         tip_in_reorder,
                         contig_runway,
@@ -7436,7 +7464,11 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
             // continue skips the gap-poll reissue.
             {
                 let first_ahead = reorder_first_ahead(&reorder_buffer, next_needed_dispatch);
-                assigner_for_coord.set_window_hole_until(first_ahead.unwrap_or(0));
+                let bridge_min = ready_bridge_for_coord
+                    .as_ref()
+                    .and_then(|b| b.pending_diag().2);
+                let until = absent_span_until(next_needed_dispatch, first_ahead, bridge_min);
+                assigner_for_coord.set_window_hole_until(until);
                 let in_reorder = reorder_buffer.contains_key(&next_needed_dispatch);
                 let in_feeder = {
                     let g = feeder_state_for_coord.0.lock();
@@ -7451,7 +7483,6 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 assigner_for_coord
                     .set_window_tip_uncovered(!in_reorder && !in_feeder && !in_bridge);
                 if !in_reorder {
-                    let until = first_ahead.unwrap_or(next_needed_dispatch.saturating_add(1));
                     assigner_for_coord.window_reissue_absent(next_needed_dispatch, until);
                 }
             }
@@ -7810,8 +7841,14 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 .is_some_and(|b| b.pending_contains(next_needed_poll))
             && !tip_stage::tip_taken_by_validation(next_needed_poll)
         {
-            let until = reorder_first_ahead(&reorder_buffer, next_needed_poll)
-                .unwrap_or(next_needed_poll.saturating_add(1));
+            let bridge_min = ready_bridge_for_coord
+                .as_ref()
+                .and_then(|b| b.pending_diag().2);
+            let until = absent_span_until(
+                next_needed_poll,
+                reorder_first_ahead(&reorder_buffer, next_needed_poll),
+                bridge_min,
+            );
             assigner_for_coord.window_reissue_absent(next_needed_poll, until);
         }
         let gap_in_pipeline = gap_poll
@@ -8146,8 +8183,11 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 // hole marked, and idle peers take the far side of it.
                 {
                     let first_ahead = reorder_first_ahead(&reorder_buffer, next_needed);
-                    assigner_for_coord.set_window_hole_until(first_ahead.unwrap_or(0));
-                    let until = first_ahead.unwrap_or(next_needed.saturating_add(1));
+                    let bridge_min = ready_bridge_for_coord
+                        .as_ref()
+                        .and_then(|b| b.pending_diag().2);
+                    let until = absent_span_until(next_needed, first_ahead, bridge_min);
+                    assigner_for_coord.set_window_hole_until(until);
                     assigner_for_coord.window_reissue_absent(next_needed, until);
                 }
                 if assigner_for_coord.wan_stall_micro_allowed(stall_height) {
