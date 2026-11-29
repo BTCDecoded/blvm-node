@@ -6,13 +6,18 @@
 
 use blvm_protocol::Hash;
 use sha2::{Digest, Sha256};
+#[cfg(feature = "erlay")]
 use siphasher::sip::SipHasher24;
-use std::collections::{HashMap, HashSet};
+#[cfg(feature = "erlay")]
+use std::collections::HashMap;
+use std::collections::HashSet;
+#[cfg(feature = "erlay")]
 use std::hash::Hasher;
 
-#[cfg(feature = "erlay")]
+// Minisketch is not a dependency. This sketch code stays uncompiled.
+#[cfg(any())]
 use anyhow::{Context, Result};
-#[cfg(feature = "erlay")]
+#[cfg(any())]
 use minisketch_rs::Minisketch;
 
 const ERLAY_SHORT_ID_MOD: u64 = 0xFFFF_FFFF;
@@ -48,6 +53,7 @@ pub fn erlay_siphash_keys(local_salt: u64, remote_salt: u64) -> (u64, u64) {
 }
 
 /// BIP330 short transaction ID: `1 + (SipHash-2-4((k0,k1), wtxid) mod 0xFFFFFFFF)`.
+#[cfg(feature = "erlay")]
 pub fn compute_erlay_short_id(wtxid: &Hash, k0: u64, k1: u64) -> u32 {
     let mut hasher = SipHasher24::new_with_keys(k0, k1);
     hasher.write(wtxid);
@@ -56,6 +62,7 @@ pub fn compute_erlay_short_id(wtxid: &Hash, k0: u64, k1: u64) -> u32 {
 }
 
 /// Build a short-ID lookup table for a transaction set.
+#[cfg(feature = "erlay")]
 pub fn build_erlay_short_id_map(txs: &HashSet<Hash>, k0: u64, k1: u64) -> HashMap<u32, Hash> {
     let mut map = HashMap::with_capacity(txs.len());
     for wtxid in txs {
@@ -66,6 +73,7 @@ pub fn build_erlay_short_id_map(txs: &HashSet<Hash>, k0: u64, k1: u64) -> HashMa
 }
 
 /// Resolve short IDs against a candidate wtxid set (reconciliation snapshot / mempool).
+#[cfg(feature = "erlay")]
 pub fn resolve_erlay_short_ids(
     candidates: &HashSet<Hash>,
     short_ids: &[u32],
@@ -211,12 +219,12 @@ pub struct ErlayReconcileDiff {
     pub peer_has_we_missing: Vec<u32>,
 }
 
-#[cfg(feature = "erlay")]
+#[cfg(any())]
 pub struct ErlayReconciler {
     config: ErlayConfig,
 }
 
-#[cfg(feature = "erlay")]
+#[cfg(any())]
 impl ErlayReconciler {
     pub fn new(config: ErlayConfig) -> Self {
         Self { config }
@@ -301,13 +309,13 @@ impl ErlayReconciler {
 }
 
 /// Erlay transaction set manager (requires `erlay` feature).
-#[cfg(feature = "erlay")]
+#[cfg(any())]
 pub struct ErlayTxSet {
     txs: HashSet<Hash>,
     reconciler: ErlayReconciler,
 }
 
-#[cfg(feature = "erlay")]
+#[cfg(any())]
 impl ErlayTxSet {
     pub fn new() -> Self {
         Self {
@@ -357,7 +365,7 @@ impl ErlayTxSet {
     }
 }
 
-#[cfg(feature = "erlay")]
+#[cfg(any())]
 impl Default for ErlayTxSet {
     fn default() -> Self {
         Self::new()
@@ -375,6 +383,7 @@ mod tests {
         assert_eq!(a, b);
     }
 
+    #[cfg(feature = "erlay")]
     #[test]
     fn compute_erlay_short_id_is_stable_and_nonzero() {
         let wtxid = [0xab; 32];
@@ -384,6 +393,7 @@ mod tests {
         assert_eq!(sid, compute_erlay_short_id(&wtxid, k0, k1));
     }
 
+    #[cfg(feature = "erlay")]
     #[test]
     fn build_erlay_short_id_map_round_trips() {
         let mut txs = HashSet::new();
@@ -420,7 +430,7 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "erlay")]
+    #[cfg(any())]
     mod minisketch_tests {
         use super::*;
 

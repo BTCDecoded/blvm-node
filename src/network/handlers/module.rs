@@ -53,6 +53,7 @@ impl NetworkManager {
 
         let registry = self.module_registry().lock().await.as_ref().map(Arc::clone);
         let node_api = self.node_api().lock().await.as_ref().map(Arc::clone);
+        #[cfg(feature = "module-encryption")]
         let encryption = self
             .module_encryption()
             .lock()
@@ -66,6 +67,7 @@ impl NetworkManager {
             message,
             registry,
             node_api,
+            #[cfg(feature = "module-encryption")]
             encryption,
             modules_dir,
             node_script,

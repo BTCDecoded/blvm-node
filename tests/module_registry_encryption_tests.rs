@@ -1,3 +1,4 @@
+#![cfg(feature = "module-encryption")]
 //! Tests for module registry handler with encryption
 //!
 //! Tests encrypted/decrypted module serving based on payment state.

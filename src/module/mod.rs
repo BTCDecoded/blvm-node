@@ -25,6 +25,7 @@ pub fn module_name_from_id(module_id: &str) -> &str {
     }
     module_id
 }
+#[cfg(feature = "module-encryption")]
 pub mod encryption;
 pub mod github_release_install;
 pub mod http;
@@ -53,6 +54,7 @@ pub mod watcher;
 pub use security::{Permission, PermissionChecker, PermissionSet, RequestValidator};
 
 pub use api::NodeApiIpc;
+#[cfg(feature = "module-encryption")]
 pub use encryption::ModuleEncryption;
 pub use integration::ModuleIntegration;
 pub use manager::ModuleManager;

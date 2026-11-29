@@ -1969,7 +1969,7 @@ impl ModuleManager {
 
         // Bootstrap: for any enabled_modules not yet installed locally (or wrong version), attempt a direct
         // HTTP download from the registry before giving up.
-        #[cfg(feature = "governance")]
+        #[cfg(feature = "module-bootstrap")]
         if !self.enabled_modules.is_empty() {
             let already_found: std::collections::HashSet<&str> = discovered_modules
                 .iter()
@@ -2205,7 +2205,7 @@ impl ModuleManager {
     ///    `{name}-{platform}` (`.exe` on Windows) from the same release.
     /// 4. Verify SHA-256 from the checksums file, install under `modules_dir/<name>/`,
     ///    write `module.toml`.
-    #[cfg(feature = "governance")]
+    #[cfg(feature = "module-bootstrap")]
     async fn bootstrap_download_module(
         &self,
         name: &str,
@@ -2228,30 +2228,18 @@ impl ModuleManager {
             manifest_ref: Option<String>,
         }
 
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .user_agent(concat!("blvm-node/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| ModuleError::op_err("Failed to build HTTP client", e))?;
+        let client = crate::module::github_release_install::ReleaseClient::new()?;
 
         let fetch = |url: String| {
             let c = client.clone();
             async move {
-                let resp = c
-                    .get(&url)
-                    .send()
-                    .await
-                    .map_err(|e| ModuleError::op_err("HTTP request failed", e))?;
-                if !resp.status().is_success() {
+                let (status, body) = c.get(&url, None).await?;
+                if !(200..300).contains(&status) {
                     return Err(ModuleError::OperationError(format!(
-                        "GET {url} returned HTTP {}",
-                        resp.status()
+                        "GET {url} returned HTTP {status}"
                     )));
                 }
-                resp.bytes()
-                    .await
-                    .map(|b| b.to_vec())
-                    .map_err(|e| ModuleError::op_err("Reading response body", e))
+                Ok(body)
             }
         };
 
