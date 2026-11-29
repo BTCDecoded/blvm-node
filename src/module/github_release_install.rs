@@ -122,8 +122,107 @@ pub fn validate_github_repo(repo: &str) -> Result<(), ModuleError> {
     Ok(())
 }
 
+/// HTTPS GET for module bootstrap. `ring` plus the platform verifier; no aws-lc.
+#[cfg(feature = "module-bootstrap")]
+#[derive(Clone)]
+pub struct ReleaseClient {
+    inner: hyper_util::client::legacy::Client<
+        hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+        http_body_util::Empty<hyper::body::Bytes>,
+    >,
+}
+
+#[cfg(feature = "module-bootstrap")]
+impl ReleaseClient {
+    pub fn new() -> Result<Self, ModuleError> {
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_platform_verifier()
+            .https_only()
+            .enable_http1()
+            .build();
+        let inner =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .build(connector);
+        Ok(Self { inner })
+    }
+
+    /// GET, following up to five `https://` redirects. Returns status and body.
+    pub async fn get(
+        &self,
+        url: &str,
+        accept: Option<&str>,
+    ) -> Result<(u16, Vec<u8>), ModuleError> {
+        let mut current = url.to_string();
+        for _ in 0..5 {
+            let (status, location, body) = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                self.once(&current, accept),
+            )
+            .await
+            .map_err(|_| {
+                ModuleError::OperationError(format!("GET {current} timed out after 60s"))
+            })??;
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let Some(next) = location else {
+                    return Err(ModuleError::OperationError(format!(
+                        "GET {current} returned HTTP {status} without a Location header"
+                    )));
+                };
+                if !next.starts_with("https://") {
+                    return Err(ModuleError::OperationError(format!(
+                        "GET {current} redirected to a non-https URL"
+                    )));
+                }
+                current = next;
+                continue;
+            }
+            return Ok((status, body));
+        }
+        Err(ModuleError::OperationError(format!(
+            "GET {url} followed more than 5 redirects"
+        )))
+    }
+
+    async fn once(
+        &self,
+        url: &str,
+        accept: Option<&str>,
+    ) -> Result<(u16, Option<String>, Vec<u8>), ModuleError> {
+        let mut builder = hyper::Request::builder()
+            .method(hyper::Method::GET)
+            .uri(url)
+            .header(
+                hyper::header::USER_AGENT,
+                concat!("blvm-node/", env!("CARGO_PKG_VERSION")),
+            );
+        if let Some(accept) = accept {
+            builder = builder.header(hyper::header::ACCEPT, accept);
+        }
+        let request = builder
+            .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+            .map_err(|e| ModuleError::op_err("Building HTTPS request", e))?;
+        let response = self
+            .inner
+            .request(request)
+            .await
+            .map_err(|e| ModuleError::op_err("HTTPS request failed", e))?;
+        let status = response.status().as_u16();
+        let location = response
+            .headers()
+            .get(hyper::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .map_err(|e| ModuleError::op_err("Reading HTTPS body", e))?
+            .to_bytes()
+            .to_vec();
+        Ok((status, location, body))
+    }
+}
+
 /// Host platform key for GitHub release artifacts (e.g. `x86_64-linux`).
-#[cfg(feature = "governance")]
+#[cfg(feature = "module-bootstrap")]
 pub fn host_platform_key() -> Result<&'static str, ModuleError> {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     {
@@ -160,9 +259,9 @@ pub fn host_platform_key() -> Result<&'static str, ModuleError> {
 }
 
 /// Look up `owner/name` for a module in the registry index (`modules.json`).
-#[cfg(feature = "governance")]
+#[cfg(feature = "module-bootstrap")]
 pub async fn fetch_registry_github_repo(
-    client: &reqwest::Client,
+    client: &ReleaseClient,
     registry_url: &str,
     module_name: &str,
 ) -> Result<String, ModuleError> {
@@ -174,21 +273,12 @@ pub async fn fetch_registry_github_repo(
         repo: String,
     }
 
-    let resp = client
-        .get(registry_url)
-        .send()
-        .await
-        .map_err(|e| ModuleError::op_err("GET registry index failed", e))?;
-    if !resp.status().is_success() {
+    let (status, bytes) = client.get(registry_url, None).await?;
+    if !(200..300).contains(&status) {
         return Err(ModuleError::OperationError(format!(
-            "GET {registry_url} returned HTTP {}",
-            resp.status()
+            "GET {registry_url} returned HTTP {status}"
         )));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| ModuleError::op_err("Reading registry body", e))?;
     let entries: Vec<RegistryEntry> = serde_json::from_slice(&bytes)
         .map_err(|e| ModuleError::op_err("Registry JSON parse failed", e))?;
     entries
@@ -203,7 +293,7 @@ pub async fn fetch_registry_github_repo(
 }
 
 /// List semver release versions (`tag_name` without leading `v`) from GitHub Releases JSON.
-#[cfg(feature = "governance")]
+#[cfg(feature = "module-bootstrap")]
 pub fn parse_github_release_versions(json: &[u8]) -> Result<Vec<String>, ModuleError> {
     use serde::Deserialize;
 
@@ -231,35 +321,27 @@ pub fn parse_github_release_versions(json: &[u8]) -> Result<Vec<String>, ModuleE
 }
 
 /// List semver release versions (`tag_name` without leading `v`) from GitHub Releases.
-#[cfg(feature = "governance")]
+#[cfg(feature = "module-bootstrap")]
 pub async fn fetch_github_release_versions(
-    client: &reqwest::Client,
+    client: &ReleaseClient,
     github_repo: &str,
 ) -> Result<Vec<String>, ModuleError> {
     let url = format!("https://api.github.com/repos/{github_repo}/releases?per_page=100");
-    let resp = client
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| ModuleError::op_err("GET GitHub releases failed", e))?;
-    if !resp.status().is_success() {
+    let (status, bytes) = client
+        .get(&url, Some("application/vnd.github+json"))
+        .await?;
+    if !(200..300).contains(&status) {
         return Err(ModuleError::OperationError(format!(
-            "GET {url} returned HTTP {}",
-            resp.status()
+            "GET {url} returned HTTP {status}"
         )));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| ModuleError::op_err("Reading GitHub releases body", e))?;
     parse_github_release_versions(&bytes)
 }
 
 /// Resolve the highest GitHub release version matching a constraint (e.g. `0.1.*`).
-#[cfg(feature = "governance")]
+#[cfg(feature = "module-bootstrap")]
 pub async fn resolve_release_version_for_constraint(
-    client: &reqwest::Client,
+    client: &ReleaseClient,
     github_repo: &str,
     constraint: &str,
 ) -> Result<String, ModuleError> {
@@ -274,32 +356,23 @@ pub async fn resolve_release_version_for_constraint(
 }
 
 /// Download the release checksums file (`sha256sums.txt` or `SHA256SUMS`) as UTF-8 text.
-#[cfg(feature = "governance")]
+#[cfg(feature = "module-bootstrap")]
 pub async fn fetch_release_checksums_text(
-    client: &reqwest::Client,
+    client: &ReleaseClient,
     github_repo: &str,
     tag: &str,
 ) -> Result<String, ModuleError> {
     for cf in CHECKSUM_FILENAMES {
         let url = release_download_url(github_repo, tag, cf);
-        let resp = client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| ModuleError::op_err("GET checksums URL failed", e))?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let (status, bytes) = client.get(&url, None).await?;
+        if status == 404 {
             continue;
         }
-        if !resp.status().is_success() {
+        if !(200..300).contains(&status) {
             return Err(ModuleError::OperationError(format!(
-                "GET {url} returned HTTP {}",
-                resp.status()
+                "GET {url} returned HTTP {status}"
             )));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| ModuleError::op_err("Reading checksums body", e))?;
         return std::str::from_utf8(&bytes)
             .map(|s| s.to_string())
             .map_err(|e| ModuleError::op_err("Checksums file is not UTF-8", e));
@@ -310,9 +383,9 @@ pub async fn fetch_release_checksums_text(
 }
 
 /// Expected SHA-256 (hex, lowercase) for this host's release artifact from `sha256sums.txt`.
-#[cfg(feature = "governance")]
+#[cfg(feature = "module-bootstrap")]
 pub async fn try_fetch_expected_sha_for_native_module(
-    client: &reqwest::Client,
+    client: &ReleaseClient,
     registry_url: &str,
     manifest: &crate::module::registry::manifest::ModuleManifest,
 ) -> Result<String, ModuleError> {
@@ -396,7 +469,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "governance")]
+    #[cfg(feature = "module-bootstrap")]
     #[test]
     fn parse_github_release_versions_skips_draft_prerelease_and_non_semver() {
         let json = br#"[
@@ -410,7 +483,7 @@ mod tests {
         assert_eq!(versions, vec!["0.1.0".to_string(), "0.1.5".to_string()]);
     }
 
-    #[cfg(feature = "governance")]
+    #[cfg(feature = "module-bootstrap")]
     #[test]
     fn resolve_release_version_for_constraint_picks_highest_patch() {
         let json = br#"[

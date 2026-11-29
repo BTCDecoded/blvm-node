@@ -393,14 +393,29 @@ impl BlockchainRpc {
         (stripped_size, block_size, block_weight)
     }
 
+    /// The chain this RPC serves, when the protocol or the stored chain names it.
+    fn chain_network(&self) -> Option<blvm_protocol::address::Network> {
+        use blvm_protocol::address::Network;
+        self.known_chain_name().map(|chain| match chain {
+            "testnet" => Network::Testnet,
+            "testnet4" => Network::Testnet4,
+            "regtest" => Network::Regtest,
+            "signet" => Network::Signet,
+            _ => Network::Mainnet,
+        })
+    }
+
     /// Resolve RPC address param: hex scriptPubKey or Bech32/Base58 address string.
-    fn resolve_script_pubkey_param(address: &str) -> Result<Vec<u8>, RpcError> {
+    fn resolve_script_pubkey_param(&self, address: &str) -> Result<Vec<u8>, RpcError> {
         if let Ok(script) = hex::decode(address)
             && !script.is_empty()
         {
             return Ok(script);
         }
-        crate::rpc::rawtx::address_string_to_script_pubkey(address)
+        let network = self
+            .chain_network()
+            .ok_or_else(|| RpcError::invalid_params("node network is not known"))?;
+        crate::rpc::rawtx::address_string_to_script_pubkey(address, network)
     }
 
     /// Count, money total, and MuHash of the chain UTXO set.
@@ -2314,7 +2329,7 @@ impl BlockchainRpc {
             .ok_or_else(|| RpcError::missing_parameter("address", Some("string")))?;
 
         // Decode address to script_pubkey (hex script or Bech32/Base58 address).
-        let script_pubkey = Self::resolve_script_pubkey_param(address)?;
+        let script_pubkey = self.resolve_script_pubkey_param(address)?;
         require_address_index(storage, "getaddresstxids")?;
 
         // Get transactions for this address
@@ -2351,7 +2366,7 @@ impl BlockchainRpc {
             .ok_or_else(|| RpcError::missing_parameter("address", Some("string")))?;
 
         // Decode address to script_pubkey (hex script or Bech32/Base58 address).
-        let script_pubkey = Self::resolve_script_pubkey_param(address)?;
+        let script_pubkey = self.resolve_script_pubkey_param(address)?;
         require_address_index(storage, "getaddressbalance")?;
 
         // Get transactions for this address
@@ -2498,7 +2513,13 @@ impl BlockchainRpc {
                     "address": address,
                 }));
             }
-            let Ok(script_pubkey) = address_string_to_script_pubkey(&address) else {
+            let Some(network) = self.chain_network() else {
+                return Ok(json!({
+                    "isvalid": false,
+                    "address": address,
+                }));
+            };
+            let Ok(script_pubkey) = address_string_to_script_pubkey(&address, network) else {
                 return Ok(json!({
                     "isvalid": false,
                     "address": address,
@@ -2524,7 +2545,13 @@ impl BlockchainRpc {
             }));
         }
 
-        if let Ok(script_pubkey) = address_string_to_script_pubkey(&address) {
+        let Some(network) = self.chain_network() else {
+            return Ok(json!({
+                "isvalid": false,
+                "address": address,
+            }));
+        };
+        if let Ok(script_pubkey) = address_string_to_script_pubkey(&address, network) {
             let version =
                 crate::rpc::rawtx::base58check_decode(&address).and_then(|d| d.first().copied());
             // Fail closed on an unknown chain, as for witness addresses above.
@@ -2569,7 +2596,7 @@ impl BlockchainRpc {
             .ok_or_else(|| RpcError::missing_parameter("address", Some("string")))?;
 
         // Decode address to script_pubkey (hex script or Bech32/Base58 address).
-        let script_pubkey = Self::resolve_script_pubkey_param(address)?;
+        let script_pubkey = self.resolve_script_pubkey_param(address)?;
 
         if let Some(ref storage) = self.storage {
             let index_on = storage

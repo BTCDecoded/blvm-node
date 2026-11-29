@@ -13,7 +13,7 @@ categories = ["cryptography::cryptocurrencies", "network-programming"]
 rust-version = "1.91"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("governance", "erlay", "rayon", "wasm-modules", "ibd-dev", "spec-lock", "timer-cron", "module-encryption"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("governance", "module-bootstrap", "erlay", "rayon", "wasm-modules", "ibd-dev", "spec-lock", "timer-cron", "module-encryption"))'] }
 # Integration tests (`tests/*.rs`) intentionally exercise APIs without always consuming every binding.
 unused_variables = "allow"
 unused_comparisons = "allow"
@@ -29,6 +29,13 @@ field_reassign_with_default = "allow"
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+# Governance stays in the crate and leaves `default`. jemalloc stays on
+# `default` and is not implied by `production`, so `minimal` does not pull it.
+# cargo-semver-checks treats both as a major break while the version stays 0.1.
+[package.metadata.cargo-semver-checks.lints]
+feature_not_enabled_by_default = "allow"
+feature_no_longer_enables_feature = "allow"
 
 [dependencies]
 # Protocol / consensus from crates.io (monorepo: checkout siblings for local iteration).
@@ -72,7 +79,9 @@ futures = "=0.3.31"  # Updated for iroh 0.95 compatibility (requires ^0.3.31)
 # HTTP server - EXACT VERSIONS for security
 http = "=1.1.0"
 http-body-util = "=0.1.5"
-hyper = { version = "=1.8.0", features = ["client", "server", "http1", "http2"] }  # client: the blvm CLI posts JSON-RPC. server: the RPC listener.
+hyper = { version = "=1.8.0", features = ["client", "server", "http1"] }  # client: the blvm CLI posts JSON-RPC. server: the RPC listener.
+# Module bootstrap HTTPS. ring + platform verifier. Default features would pull aws-lc-rs.
+hyper-rustls = { version = "=0.27.10", optional = true, default-features = false, features = ["http1", "tls12", "ring", "rustls-platform-verifier"] }
 hyper-util = { version = "=0.1.18", features = ["server", "http1", "tokio"] }  # Updated for iroh 0.95 compatibility (requires ^0.1.11)
 
 # Serialization - EXACT VERSIONS for security
@@ -89,10 +98,9 @@ sha2 = "=0.10.9"
 # UTC cron schedules. Off unless the timer-cron feature is enabled.
 cron = { version = "=0.17.0", optional = true }
 chrono = { version = "=0.4.45", optional = true, default-features = false }
-argon2 = "=0.5.3"
 ripemd = "=0.1.3"
 hex = "=0.4.3"
-siphasher = "=0.3"
+siphasher = { version = "=0.3", optional = true }
 # bindgen (via librocksdb-sys) requires rustc-hash ^2.1; pin must match lockfile/resolver.
 rustc-hash = "=2.1.1"  # FxHashMap/FxHashSet for disk_utxo hot path (2-3× faster than SipHash)
 zeroize = { version = "=1.9.1", features = ["zeroize_derive"] }  # iroh-base 1.4.1 requires ^1.9
@@ -103,8 +111,8 @@ constant_time_eq = "=0.3"  # Constant-time comparison for token authentication
 time = { version = ">=0.3.47", default-features = false }
 # iroh 1.4 uses stable ed25519-dalek 3.0.0 and pkcs8 0.11.0.
 # The 0.95-era rc.4 / rc.11 pins do not resolve next to that dalek.
-aes-gcm = "=0.10.3"  # Module encryption
-hkdf = "=0.12.4"  # Key derivation for module encryption
+aes-gcm = { version = "=0.10.3", optional = true }  # Module encryption
+hkdf = { version = "=0.12.4", optional = true }  # Key derivation for module encryption
 
 # Random number generation for Dandelion++. 0.8.5 is RUSTSEC-2026-0097.
 rand = "=0.8.6"
@@ -132,7 +140,7 @@ tracing = "=0.1.44"  # iroh-metrics 1.0.2 requires ^0.1.44
 tracing-subscriber = { version = "=0.3.20", features = ["env-filter"] }
 
 # CLI - EXACT VERSIONS for security
-clap = { version = "=4.4.11", features = ["derive"] }
+clap = { version = "=4.4.11", features = ["derive"], optional = true }
 
 # Async traits - for transport abstraction
 async-trait = "=0.1.75"
@@ -149,7 +157,7 @@ dashmap = "=6.0"
 
 # Memory / HTTP helpers: must live in top-level [dependencies] so Windows builds
 # resolve them when default features enable `sysinfo` / `governance` (they are not Unix-only).
-sysinfo = { version = "=0.30", optional = true }
+sysinfo = { version = "=0.30", optional = true, default-features = false }
 # rustls 0.23 is already in Cargo.lock through the QUIC stack (iroh/quinn).
 # Governance uses Client::builder, timeout, user-agent, Authorization, get, and status.
 # It does not use OpenSSL. `socks` is the broker's socks5h proxy.
@@ -161,7 +169,9 @@ notify = { version = "=6.1", optional = true }
 iroh = { version = "=1.0.0", optional = true }
 quinn = { version = "=0.11.12", optional = true }
 rcgen = { version = "=0.12", optional = true }
-rustls = { version = "=0.23", optional = true }
+rustls = { version = ">=0.23.46, <0.24", optional = true, default-features = false }
+quinn-proto = { version = "=0.11.19", optional = true, default-features = false }
+h2 = { version = ">=0.4.16", optional = true, default-features = false }
 h3 = { version = "=0.0.8", optional = true }
 h3-quinn = { version = "=0.0.10", optional = true }
 
@@ -194,22 +204,26 @@ windows-sys = { version = "=0.59", features = ["Win32_System_JobObjects", "Win32
 
 [features]
 # Storage: `database_backend = "auto"` picks heed3 when the `heed3` feature is enabled
-# (see `storage/database/mod.rs::default_backend`). Redb, sled, and rocksdb stay optional.
+# (see `storage/database/mod.rs::default_backend`). RocksDB is on so Bitcoin Core
+# import builds by default. It is not part of `minimal`. Redb and sled stay optional.
 default = [
     "sysinfo",
     "heed3",
     "libc",
     "production",
-    "governance",
+    "jemalloc",
+    "module-encryption",
+    "module-bootstrap",
     "utxo-commitments",
     "protocol-verification",
     "iroh",
     "dandelion",
     "sigop",
     "rest-api",
+    "rocksdb",
 ]
 # Audit-surface subset. Not part of `default`. Excludes the module loader,
-# iroh, governance, utxo-commitments, dandelion, rest-api, and sigop.
+# iroh, governance, utxo-commitments, dandelion, rest-api, sigop, and rocksdb.
 minimal = [
     "sysinfo",
     "heed3",
@@ -217,9 +231,8 @@ minimal = [
     "production",
     "protocol-verification",
 ]
-# Note: rocksdb and erlay are mutually exclusive due to clang-sys version conflicts
-iroh = ["dep:iroh"]
-quinn = ["dep:quinn", "dep:rcgen", "dep:rustls", "dep:h3", "dep:h3-quinn"]
+iroh = ["dep:iroh", "dep:rustls", "dep:h2", "dep:quinn-proto"]
+quinn = ["dep:quinn", "dep:rcgen", "dep:rustls", "dep:quinn-proto", "dep:h3", "dep:h3-quinn"]
 utxo-commitments = ["blvm-protocol/utxo-commitments"]
 stratum-v2 = []
 # Signature operations counting
@@ -229,8 +242,8 @@ sysinfo = ["dep:sysinfo"]
 # Storage backends
 sled = ["blvm-storage-fence/sled"]
 redb = ["blvm-storage-fence/redb"]
-# Note: rocksdb and erlay are mutually exclusive due to clang-sys version conflicts
-rocksdb = ["blvm-storage-fence/rocksdb", "dep:rusty-leveldb"]
+# Bitcoin Core chainstate import and block-file reuse. On `default`, off `minimal`.
+rocksdb = ["blvm-storage-fence/rocksdb", "dep:rusty-leveldb", "dep:clap"]
 heed3 = ["blvm-storage-fence/heed3", "dep:rkyv"]
 # Process sandboxing (Unix)
 nix = ["dep:nix", "dep:libc"]
@@ -239,7 +252,7 @@ libc = ["dep:libc"]
 # `dep:rayon` is the actual crate; `rayon = []` enables parallel paths in blvm-consensus.
 rayon = ["dep:rayon"]
 # Production optimizations (parallel block validation, etc.)
-production = ["blvm-protocol/production", "dep:blvm-consensus", "rayon", "jemalloc"]
+production = ["blvm-protocol/production", "dep:blvm-consensus", "rayon"]
 # Profiling: IBD_PROFILE, PERF, BATCH logs. NOT for production.
 profile = ["blvm-protocol/profile", "dep:blvm-consensus"]
 # Lab / rematch only: synthetic WAN harness + destructive IBD examples.
@@ -253,8 +266,12 @@ protocol-verification = ["blvm-protocol/protocol-verification"]
 ctv = ["blvm-protocol/ctv", "dep:blvm-consensus"]
 # v2 encrypted transport. Off unless this feature is enabled. The offer flag stays false.
 bip324 = ["blvm-protocol/bip324"]
-# Governance (auto-detect Commons server, HTTP client)
+# Commons client and NODE_GOVERNANCE. Off the ship default. Not the module downloader.
 governance = ["dep:reqwest"]
+# First-boot module install. HTTPS via hyper-rustls, not reqwest.
+module-bootstrap = ["dep:hyper-rustls", "hyper-util/client-legacy"]
+# Paid-module encryption. On the ship default. Off minimal.
+module-encryption = ["dep:aes-gcm", "dep:hkdf"]
 # Module outbound HTTP broker (design 19.2). Same reqwest build as governance.
 # Opt-in: not in default.
 module-http = ["dep:reqwest"]
@@ -293,8 +310,8 @@ compression = ["block-compression", "utxo-compression", "witness-compression"]
 # Erlay is entirely optional - if libclang is not available, simply don't enable this feature
 # For CI without libclang: omit the erlay feature entirely
 # DISABLED: erlay conflicts with rocksdb due to clang-sys version conflicts
-# To enable erlay, uncomment minisketch-rs dependency above and this feature
-# erlay = ["dep:minisketch-rs"]
+# Short transaction ids. Minisketch stays out; the old cfg(erlay) sketch code does not build.
+erlay = ["dep:siphasher"]
 
 
 # Local monorepo: sibling paths override the blvm-* version pins above.
@@ -356,14 +373,6 @@ codegen-units = 16
 # See: https://github.com/BTCDecoded/blvm-bench
 
 # Local development: use .cargo/config.toml or [patch.crates-io] in this file to point at sibling repos.
-
-# IMPORTANT: rocksdb and erlay features are mutually exclusive
-# Due to clang-sys version conflicts, you cannot enable both features simultaneously.
-# To use rocksdb, you must exclude erlay from your build:
-#   cargo build --features rocksdb --no-default-features
-# Then manually add back other needed features (e.g., --features rocksdb,production)
-# The build script (build.rs) will catch this conflict at build time.
-
 
 # Examples
 [[example]]

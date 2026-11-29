@@ -1,9 +1,11 @@
 //! BIP330 Erlay short-ID helpers (no minisketch / `erlay` feature required).
 
+use blvm_node::network::erlay::{ErlayPeerNegotiation, erlay_siphash_keys, salt_from_wire_bytes};
+#[cfg(feature = "erlay")]
 use blvm_node::network::erlay::{
-    ErlayPeerNegotiation, build_erlay_short_id_map, compute_erlay_short_id, erlay_siphash_keys,
-    resolve_erlay_short_ids, salt_from_wire_bytes,
+    build_erlay_short_id_map, compute_erlay_short_id, resolve_erlay_short_ids,
 };
+#[cfg(feature = "erlay")]
 use std::collections::HashSet;
 
 #[test]
@@ -20,6 +22,7 @@ fn negotiation_stores_siphash_keys() {
     assert_eq!(state.siphash_keys(), Some(erlay_siphash_keys(11, 7)));
 }
 
+#[cfg(feature = "erlay")]
 #[test]
 fn resolve_short_ids_against_candidate_union() {
     let (k0, k1) = erlay_siphash_keys(1, 2);

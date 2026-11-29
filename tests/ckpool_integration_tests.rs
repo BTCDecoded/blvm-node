@@ -232,7 +232,7 @@ async fn regtest_getblocktemplate_after_generatetoaddress() {
 
     let gen_params = json!([
         3u64,
-        "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+        "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
         2_000_000u64
     ]);
     mining
@@ -279,7 +279,7 @@ async fn ckpool_submitblock_validates_mined_regtest_block() {
     mining
         .generate_to_address(&json!([
             2u64,
-            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
             2_000_000u64
         ]))
         .await
@@ -323,7 +323,7 @@ async fn ckpool_submitblock_validates_mined_regtest_block() {
     builder
         .generate_to_address(&json!([
             1u64,
-            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
             2_000_000u64
         ]))
         .await

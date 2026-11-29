@@ -36,7 +36,6 @@ api_key = "test-key"
     }
 }
 
-#[cfg(feature = "governance")]
 #[test]
 fn ban_list_sharing_defaults_match_config() {
     use blvm_node::config::{BanListSharingConfig, BanShareMode};
@@ -48,7 +47,6 @@ fn ban_list_sharing_defaults_match_config() {
     assert_eq!(c.min_ban_duration_to_share, 3600);
 }
 
-#[cfg(feature = "governance")]
 #[test]
 fn ban_list_sharing_toml_share_mode_lowercase() {
     use blvm_node::config::{BanListSharingConfig, BanShareMode};

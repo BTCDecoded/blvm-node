@@ -7,8 +7,8 @@ fn witness_program_push_includes_its_length() {
     use blvm_protocol::address::{BitcoinAddress, Network};
     use blvm_protocol::opcodes::OP_1;
 
-    let p2wpkh =
-        address_string_to_script_pubkey("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4").unwrap();
+    let mainnet = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+    let p2wpkh = address_string_to_script_pubkey(mainnet, Network::Mainnet).unwrap();
     assert_eq!(
         p2wpkh,
         hex::decode("0014751e76e8199196d454941c45d1b3a323f1433bd6").unwrap()
@@ -19,7 +19,12 @@ fn witness_program_push_includes_its_length() {
         .unwrap()
         .encode()
         .unwrap();
-    assert_eq!(address_string_to_script_pubkey(&regtest).unwrap(), p2wpkh);
+    assert_eq!(
+        address_string_to_script_pubkey(&regtest, Network::Regtest).unwrap(),
+        p2wpkh
+    );
+    assert!(address_string_to_script_pubkey(mainnet, Network::Regtest).is_err());
+    assert!(address_string_to_script_pubkey(&regtest, Network::Mainnet).is_err());
 
     let p2wsh_program = vec![0x11u8; 32];
     let p2wsh = BitcoinAddress::new(Network::Regtest, 0, p2wsh_program.clone())
@@ -28,7 +33,7 @@ fn witness_program_push_includes_its_length() {
         .unwrap();
     let mut expected = vec![0x00, 0x20];
     expected.extend_from_slice(&p2wsh_program);
-    let script = address_string_to_script_pubkey(&p2wsh).unwrap();
+    let script = address_string_to_script_pubkey(&p2wsh, Network::Regtest).unwrap();
     assert_eq!(script, expected);
     assert_eq!(script_pubkey_type(&script), "witness_v0_scripthash");
 
@@ -39,7 +44,7 @@ fn witness_program_push_includes_its_length() {
         .unwrap();
     let mut expected = vec![OP_1, 0x20];
     expected.extend_from_slice(&p2tr_program);
-    let script = address_string_to_script_pubkey(&p2tr).unwrap();
+    let script = address_string_to_script_pubkey(&p2tr, Network::Regtest).unwrap();
     assert_eq!(script, expected);
     assert_eq!(script_pubkey_type(&script), "witness_v1_taproot");
 }
@@ -657,13 +662,28 @@ fn testnet_p2pkh_and_regtest_p2sh_become_scripts() {
     use blvm_protocol::opcodes::{OP_DUP, OP_EQUAL, OP_HASH160};
     let mut p2pkh = vec![0x6f];
     p2pkh.extend_from_slice(&[0x11; 20]);
-    let script = address_string_to_script_pubkey(&base58check(&p2pkh)).unwrap();
+    let script = address_string_to_script_pubkey(
+        &base58check(&p2pkh),
+        blvm_protocol::types::Network::Regtest,
+    )
+    .unwrap();
+    assert!(
+        address_string_to_script_pubkey(
+            &base58check(&p2pkh),
+            blvm_protocol::types::Network::Mainnet
+        )
+        .is_err()
+    );
     assert_eq!(script[0], OP_DUP);
     assert_eq!(&script[3..23], &[0x11; 20]);
 
     let mut p2sh = vec![0xc4];
     p2sh.extend_from_slice(&[0x22; 20]);
-    let script = address_string_to_script_pubkey(&base58check(&p2sh)).unwrap();
+    let script = address_string_to_script_pubkey(
+        &base58check(&p2sh),
+        blvm_protocol::types::Network::Regtest,
+    )
+    .unwrap();
     assert_eq!(script[0], OP_HASH160);
     assert_eq!(*script.last().unwrap(), OP_EQUAL);
     assert_eq!(&script[2..22], &[0x22; 20]);

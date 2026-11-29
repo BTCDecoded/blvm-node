@@ -4,7 +4,7 @@ use blvm_node::rpc::rawtx::address_string_to_script_pubkey;
 
 #[test]
 fn empty_address_is_rejected() {
-    match address_string_to_script_pubkey("") {
+    match address_string_to_script_pubkey("", blvm_protocol::types::Network::Mainnet) {
         Err(err) => {
             let message = err.to_string();
             assert!(

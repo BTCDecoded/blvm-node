@@ -252,7 +252,7 @@ fn regtest_mining() -> (
 fn one_block_params() -> serde_json::Value {
     serde_json::json!([
         1u64,
-        "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+        "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
         2_000_000u64
     ])
 }
@@ -631,7 +631,7 @@ async fn generatetoaddress_loads_the_utxo_table_once() {
     mining
         .generate_to_address(&serde_json::json!([
             2u64,
-            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
             2_000_000u64
         ]))
         .await

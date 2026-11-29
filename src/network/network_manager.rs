@@ -216,6 +216,7 @@ pub struct NetworkManager {
     /// Node payment address script (for module downloads - 10% fee)
     node_payment_script: Arc<tokio::sync::Mutex<Option<Vec<u8>>>>,
     /// Module encryption for encrypted module serving
+    #[cfg(feature = "module-encryption")]
     module_encryption:
         Arc<tokio::sync::Mutex<Option<Arc<crate::module::encryption::ModuleEncryption>>>>,
     /// Modules directory for encrypted/decrypted module storage
@@ -647,6 +648,7 @@ impl NetworkManager {
             module_registry: Arc::new(tokio::sync::Mutex::new(None)),
             node_api: Arc::new(tokio::sync::Mutex::new(None)),
             node_payment_script: Arc::new(tokio::sync::Mutex::new(None)),
+            #[cfg(feature = "module-encryption")]
             module_encryption: Arc::new(tokio::sync::Mutex::new(None)),
             modules_dir: Arc::new(tokio::sync::Mutex::new(None)),
             event_publisher: Arc::new(tokio::sync::Mutex::new(None)),
@@ -768,6 +770,7 @@ impl NetworkManager {
     }
 
     /// Set module encryption for encrypted module serving
+    #[cfg(feature = "module-encryption")]
     pub async fn set_module_encryption(
         &self,
         encryption: Arc<crate::module::encryption::ModuleEncryption>,
@@ -3556,6 +3559,7 @@ impl NetworkManager {
         &self.node_api
     }
 
+    #[cfg(feature = "module-encryption")]
     pub(crate) fn module_encryption(
         &self,
     ) -> &Arc<tokio::sync::Mutex<Option<Arc<crate::module::encryption::ModuleEncryption>>>> {

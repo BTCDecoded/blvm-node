@@ -1,3 +1,4 @@
+#![cfg(feature = "module-encryption")]
 //! Tests for module encryption and decryption
 //!
 //! Tests the encryption/decryption functionality for paid modules,
