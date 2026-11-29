@@ -52,6 +52,9 @@ env:
   TMPDIR: ${{ format('{0}/{1}/tmp', vars.BLVM_RUNNER_BUILD_ROOT || format('{0}/.build/gh-blvm-node-build', github.workspace), github.run_id) }}
   TMP: ${{ format('{0}/{1}/tmp', vars.BLVM_RUNNER_BUILD_ROOT || format('{0}/.build/gh-blvm-node-build', github.workspace), github.run_id) }}
   TEMP: ${{ format('{0}/{1}/tmp', vars.BLVM_RUNNER_BUILD_ROOT || format('{0}/.build/gh-blvm-node-build', github.workspace), github.run_id) }}
+  # sccache's AF_UNIX socket defaults under TMPDIR. That path includes the
+  # workspace and the run id, and on thoth it exceeds SUN_LEN (108).
+  SCCACHE_SERVER_UDS: /tmp/sccache-${{ github.run_id }}.sock
 
 jobs:
   setup:
