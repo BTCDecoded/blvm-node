@@ -194,67 +194,63 @@ impl Storage {
         core_network: bitcoin_detection::CoreDataNetwork,
     ) -> Result<Self> {
         use bitcoin_core_storage::BitcoinCoreStorage;
+        if let Ok(Some(backend)) =
+            BitcoinCoreStorage::detect_and_open(data_dir.as_ref(), core_network)
+            && backend == DatabaseBackend::RocksDB
         {
-            if let Ok(Some(backend)) =
-                BitcoinCoreStorage::detect_and_open(data_dir.as_ref(), core_network)
-            {
-                if backend == DatabaseBackend::RocksDB {
-                    info!("Existing node data detected, opening with RocksDB backend");
-                    let core_dir = if BitcoinCoreDetection::is_core_layout_at(data_dir.as_ref()) {
-                        data_dir.as_ref().to_path_buf()
-                    } else if let Some(d) = BitcoinCoreDetection::detect_data_dir(core_network)? {
-                        d
-                    } else {
-                        data_dir.as_ref().to_path_buf()
-                    };
-                    let db = Arc::from(BitcoinCoreStorage::open_bitcoin_core_database(
-                        &core_dir,
-                        core_network,
-                    )?);
+            info!("Existing node data detected, opening with RocksDB backend");
+            let core_dir = if BitcoinCoreDetection::is_core_layout_at(data_dir.as_ref()) {
+                data_dir.as_ref().to_path_buf()
+            } else if let Some(d) = BitcoinCoreDetection::detect_data_dir(core_network)? {
+                d
+            } else {
+                data_dir.as_ref().to_path_buf()
+            };
+            let db = Arc::from(BitcoinCoreStorage::open_bitcoin_core_database(
+                &core_dir,
+                core_network,
+            )?);
 
-                    let block_reader = {
-                        let blocks_dir = core_dir.join("blocks");
-                        if blocks_dir.exists() {
-                            match bitcoin_core_blocks::BitcoinCoreBlockReader::new_with_cache(
-                                &blocks_dir,
-                                core_network,
-                                Some(data_dir.as_ref()),
-                            ) {
-                                Ok(reader) => {
-                                    info!(
-                                        "Block files detected, enabling block file reader with index cache"
-                                    );
-                                    Some(Arc::new(reader))
-                                }
-                                Err(e) => {
-                                    warn!("Failed to initialize block file reader: {}", e);
-                                    None
-                                }
-                            }
-                        } else {
+            let block_reader = {
+                let blocks_dir = core_dir.join("blocks");
+                if blocks_dir.exists() {
+                    match bitcoin_core_blocks::BitcoinCoreBlockReader::new_with_cache(
+                        &blocks_dir,
+                        core_network,
+                        Some(data_dir.as_ref()),
+                    ) {
+                        Ok(reader) => {
+                            info!(
+                                "Block files detected, enabling block file reader with index cache"
+                            );
+                            Some(Arc::new(reader))
+                        }
+                        Err(e) => {
+                            warn!("Failed to initialize block file reader: {}", e);
                             None
                         }
-                    };
-
-                    // Initialize storage components with the opened database and block reader
-                    let blockstore =
-                        Arc::new(blockstore::BlockStore::new_with_bitcoin_core_reader(
-                            Arc::clone(&db),
-                            block_reader,
-                        )?);
-                    let utxostore = Arc::new(utxostore::UtxoStore::new(Arc::clone(&db))?);
-                    let chainstate = chainstate::ChainState::new(Arc::clone(&db))?;
-                    let txindex = Arc::new(txindex::TxIndex::new(Arc::clone(&db))?);
-                    return Ok(Self {
-                        db,
-                        blockstore,
-                        utxostore,
-                        chainstate,
-                        txindex,
-                        pruning_manager: None,
-                    });
+                    }
+                } else {
+                    None
                 }
-            }
+            };
+
+            // Initialize storage components with the opened database and block reader
+            let blockstore = Arc::new(blockstore::BlockStore::new_with_bitcoin_core_reader(
+                Arc::clone(&db),
+                block_reader,
+            )?);
+            let utxostore = Arc::new(utxostore::UtxoStore::new(Arc::clone(&db))?);
+            let chainstate = chainstate::ChainState::new(Arc::clone(&db))?;
+            let txindex = Arc::new(txindex::TxIndex::new(Arc::clone(&db))?);
+            return Ok(Self {
+                db,
+                blockstore,
+                utxostore,
+                chainstate,
+                txindex,
+                pruning_manager: None,
+            });
         }
 
         let default = default_backend();
@@ -450,19 +446,17 @@ impl Storage {
             );
         }
 
-        if !marker.tip_hash.is_empty() {
-            if let Ok(marker_tip) = crate::storage::hashing::hash_from_rpc_hex(&marker.tip_hash) {
-                if let Ok(Some(core_tip)) = read_core_best_block_hash(core_dir) {
-                    if core_tip != marker_tip {
-                        warn!(
-                            "[CORE_IMPORT] Core tip {} differs from migration marker {}; \
+        if !marker.tip_hash.is_empty()
+            && let Ok(marker_tip) = crate::storage::hashing::hash_from_rpc_hex(&marker.tip_hash)
+            && let Ok(Some(core_tip)) = read_core_best_block_hash(core_dir)
+            && core_tip != marker_tip
+        {
+            warn!(
+                "[CORE_IMPORT] Core tip {} differs from migration marker {}; \
                              Core may have re-synced. Re-run `blvm migrate core --verify` to refresh.",
-                            crate::storage::hashing::hash_to_rpc_hex(&core_tip),
-                            marker.tip_hash
-                        );
-                    }
-                }
-            }
+                crate::storage::hashing::hash_to_rpc_hex(&core_tip),
+                marker.tip_hash
+            );
         }
 
         let Ok(secs) = marker.migrated_at.parse::<u64>() else {

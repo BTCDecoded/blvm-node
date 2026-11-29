@@ -198,10 +198,10 @@ impl Tree for LevelDbTree {
             };
             iter.seek_to_first();
             while iter.valid() {
-                if let Some((k, v)) = iter.current() {
-                    if tx.send(Ok((k.to_vec(), v.to_vec()))).is_err() {
-                        break; // consumer dropped; stop early
-                    }
+                if let Some((k, v)) = iter.current()
+                    && tx.send(Ok((k.to_vec(), v.to_vec()))).is_err()
+                {
+                    break; // consumer dropped; stop early
                 }
                 iter.advance();
             }
