@@ -963,11 +963,11 @@ impl BlockStore {
                     witness_map.insert(h, v);
                 }
             }
-            return Ok(Some(GapRows {
+            Ok(Some(GapRows {
                 hashes,
                 bodies,
                 witnesses: witness_map,
-            }));
+            }))
         }
         #[cfg(not(feature = "heed3"))]
         {

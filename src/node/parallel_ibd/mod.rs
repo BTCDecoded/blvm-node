@@ -64,9 +64,9 @@ pub use chunk_assigner::BlockChunk;
 use download::{download_chunk, is_snapshot_sourced_peer, local_disk_peer_ids};
 use feeder::{new_feeder_state, run_feeder_thread};
 use local_block::{
-    body_warehouse_enabled, coordinator_inject_local_gap, seed_wan_body_tip_at_ibd_start,
-    flush_path_body_tip, ibd_local_gap_fill_enabled, ibd_local_gap_fill_max_height,
-    probe_confirmed_body_height, probe_highest_stored_body_height,
+    body_warehouse_enabled, coordinator_inject_local_gap, flush_path_body_tip,
+    ibd_local_gap_fill_enabled, ibd_local_gap_fill_max_height, probe_confirmed_body_height,
+    probe_highest_stored_body_height, seed_wan_body_tip_at_ibd_start,
 };
 use memory::{IbdTuningContext, MemoryGuard};
 #[cfg(feature = "production")]
@@ -384,11 +384,7 @@ pub(crate) fn wan_live_body_tip(confirmed: u64, contiguous: u64) -> u64 {
 /// old `wan_catchup`-only-50 branch’s else → FEEDER_MISS `timer_park` ~93%,
 /// `lat_avg_ms≈525`, ~50 BPS with `store=1`.
 pub(crate) fn default_gap_poll_ms(_next_needed: u64, confirmed_body_height: u64) -> u64 {
-    if confirmed_body_height > 0 {
-        50
-    } else {
-        250
-    }
+    if confirmed_body_height > 0 { 50 } else { 250 }
 }
 
 /// Drop warehouse tip to just below a proven disk miss so GetData owns the hole.

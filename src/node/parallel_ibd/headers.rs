@@ -379,7 +379,7 @@ fn linked_tip_after_height_prefix(
     }
     let span = tip.saturating_sub(start_height);
     if span <= HEADER_LINK_DENSE_MAX {
-        return Ok(dense_linked_tip(blockstore, start_height, tip, start_hash)?);
+        return dense_linked_tip(blockstore, start_height, tip, start_hash);
     }
     // Long prefix: start and tip parent links only. Do not require
     // MAINNET_CHECKPOINTS hashes — that table is stale at 210000 (live skip
@@ -392,12 +392,12 @@ fn linked_tip_after_height_prefix(
             return Ok(Some((start_height, start_hash)));
         };
         if header.prev_block_hash != parent_hash {
-            return Ok(dense_linked_tip(
+            return dense_linked_tip(
                 blockstore,
                 start_height,
                 tip.saturating_sub(1).max(start_height),
                 start_hash,
-            )?);
+            );
         }
     }
     Ok(Some((tip, tip_hash)))
