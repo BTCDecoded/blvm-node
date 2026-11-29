@@ -35,8 +35,9 @@ env:
   # The runner image has a distro rustc on PATH and no rustup. The installer
   # refuses that unless this is set, which fails the job before compile.
   RUSTUP_INIT_SKIP_PATH_CHECK: 'yes'
-  # Linker flags set per-run in setup (mold / working lld / default bfd). Do not hardcode -fuse-ld=lld:
-  # stale lld packages (e.g. libLLVM.so.19.1) break all builds on upgraded runners.
+  # Linker flags are chosen in each job, on the host that compiles. Setup used to
+  # publish one RUSTFLAGS for the whole run; a mold host then sent -fuse-ld=mold
+  # to thoth, where mold is absent and collect2 reports "cannot find ld".
   # Parent of per-run dirs: .../<run_id>/target and .../<run_id>/tmp.
   # Prefer pointing the runner's workFolder at a large disk (e.g. /mnt/data/github-runner/<name>/_work)
   # so github.workspace and this default path stay off root — then BLVM_RUNNER_BUILD_ROOT is optional.
@@ -48,12 +49,13 @@ env:
   # at a parent directory shared with unrelated workflows risks deleting other jobs' build trees.
   BLVM_RUNNER_DATA_ROOT: ${{ vars.BLVM_RUNNER_BUILD_ROOT || format('{0}/.build/gh-blvm-node-build', github.workspace) }}
   BLVM_BUILD_TARGET: ${{ format('{0}/{1}/target', vars.BLVM_RUNNER_BUILD_ROOT || format('{0}/.build/gh-blvm-node-build', github.workspace), github.run_id) }}
-  # sccache binds $TMPDIR/sccacheXXXXXX/sock before compile. On thoth the
-  # build-root path makes that longer than SUN_LEN (108). These names stay
-  # short; each job points them at <data root>/<run id>/tmp on the build disk.
-  TMPDIR: /tmp/gh-bn-${{ github.run_id }}
-  TMP: /tmp/gh-bn-${{ github.run_id }}
-  TEMP: /tmp/gh-bn-${{ github.run_id }}
+  # Steps before "Ensure per-run target/tmp dirs" still use this long path.
+  # That step switches TMPDIR to <runner>/b/<run id>/tmp, a real directory on
+  # the same disk. sccache's $TMPDIR/sccacheXXXXXX/sock must fit in SUN_LEN,
+  # and a symlink breaks sandbox tests that compare canonicalize(tmpdir).
+  TMPDIR: ${{ format('{0}/{1}/tmp', vars.BLVM_RUNNER_BUILD_ROOT || format('{0}/.build/gh-blvm-node-build', github.workspace), github.run_id) }}
+  TMP: ${{ format('{0}/{1}/tmp', vars.BLVM_RUNNER_BUILD_ROOT || format('{0}/.build/gh-blvm-node-build', github.workspace), github.run_id) }}
+  TEMP: ${{ format('{0}/{1}/tmp', vars.BLVM_RUNNER_BUILD_ROOT || format('{0}/.build/gh-blvm-node-build', github.workspace), github.run_id) }}
   SCCACHE_SERVER_UDS: /tmp/sccache-${{ github.run_id }}.sock
 
 jobs:
@@ -240,9 +242,26 @@ jobs:
       # created in the emergency step above). Recreate before rustup mktemp under TMPDIR.
       - name: Ensure per-run target/tmp dirs on this runner
         run: |
-          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          runner_root="$(dirname "$(dirname "$(dirname "$GITHUB_WORKSPACE")")")"
+          real_tmp="${runner_root}/b/${GITHUB_RUN_ID}/tmp"
           mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
-          ln -sfn "$real_tmp" "${TMPDIR}"
+          echo "TMPDIR=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TMP=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TEMP=${real_tmp}" >> "$GITHUB_ENV"
+          probe="${real_tmp}/ldprobe.c"
+          printf 'int main(void){return 0;}\n' > "$probe"
+          rf=""
+          if cc -x c -fuse-ld=mold "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=mold"
+            echo "Using mold on this host"
+          elif cc -x c -fuse-ld=lld "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=lld"
+            echo "Using lld on this host"
+          else
+            echo "mold/lld cannot link on this host; using the default linker"
+          fi
+          rm -f "$probe" "${real_tmp}/ldprobe"
+          echo "RUSTFLAGS=${rf}" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -271,7 +290,6 @@ jobs:
     needs: setup
     runs-on: [self-hosted, Linux, X64, builds]
     env:
-      RUSTFLAGS: ${{ needs.setup.outputs.rustflags }}
       # Test and Clippy can land on the same host at once; unbounded rustc jobs got SIGKILLed (OOM).
       # Override with repo variable BLVM_CARGO_BUILD_JOBS.
       CARGO_BUILD_JOBS: ${{ vars.BLVM_CARGO_BUILD_JOBS || '4' }}
@@ -385,9 +403,26 @@ jobs:
       # setup only mkdirs on its runner; other jobs may run on a different self-hosted host.
       - name: Ensure per-run target/tmp dirs on this runner
         run: |
-          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          runner_root="$(dirname "$(dirname "$(dirname "$GITHUB_WORKSPACE")")")"
+          real_tmp="${runner_root}/b/${GITHUB_RUN_ID}/tmp"
           mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
-          ln -sfn "$real_tmp" "${TMPDIR}"
+          echo "TMPDIR=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TMP=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TEMP=${real_tmp}" >> "$GITHUB_ENV"
+          probe="${real_tmp}/ldprobe.c"
+          printf 'int main(void){return 0;}\n' > "$probe"
+          rf=""
+          if cc -x c -fuse-ld=mold "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=mold"
+            echo "Using mold on this host"
+          elif cc -x c -fuse-ld=lld "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=lld"
+            echo "Using lld on this host"
+          else
+            echo "mold/lld cannot link on this host; using the default linker"
+          fi
+          rm -f "$probe" "${real_tmp}/ldprobe"
+          echo "RUSTFLAGS=${rf}" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -489,7 +524,6 @@ jobs:
     needs: setup
     runs-on: [self-hosted, Linux, X64, builds]
     env:
-      RUSTFLAGS: ${{ needs.setup.outputs.rustflags }}
       # Test and Clippy can land on the same host at once; unbounded rustc jobs got SIGKILLed (OOM).
       # Override with repo variable BLVM_CARGO_BUILD_JOBS.
       CARGO_BUILD_JOBS: ${{ vars.BLVM_CARGO_BUILD_JOBS || '4' }}
@@ -551,9 +585,26 @@ jobs:
       # setup only mkdirs on its runner; other jobs may run on a different self-hosted host.
       - name: Ensure per-run target/tmp dirs on this runner
         run: |
-          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          runner_root="$(dirname "$(dirname "$(dirname "$GITHUB_WORKSPACE")")")"
+          real_tmp="${runner_root}/b/${GITHUB_RUN_ID}/tmp"
           mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
-          ln -sfn "$real_tmp" "${TMPDIR}"
+          echo "TMPDIR=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TMP=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TEMP=${real_tmp}" >> "$GITHUB_ENV"
+          probe="${real_tmp}/ldprobe.c"
+          printf 'int main(void){return 0;}\n' > "$probe"
+          rf=""
+          if cc -x c -fuse-ld=mold "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=mold"
+            echo "Using mold on this host"
+          elif cc -x c -fuse-ld=lld "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=lld"
+            echo "Using lld on this host"
+          else
+            echo "mold/lld cannot link on this host; using the default linker"
+          fi
+          rm -f "$probe" "${real_tmp}/ldprobe"
+          echo "RUSTFLAGS=${rf}" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -573,8 +624,6 @@ jobs:
     name: Verify
     needs: setup
     runs-on: [self-hosted, Linux, X64]
-    env:
-      RUSTFLAGS: ${{ needs.setup.outputs.rustflags }}
     timeout-minutes: 60
     if: |
       (github.event_name != 'push' || github.event.head_commit == null || 
@@ -605,9 +654,26 @@ jobs:
 
       - name: Ensure per-run target/tmp dirs on this runner
         run: |
-          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          runner_root="$(dirname "$(dirname "$(dirname "$GITHUB_WORKSPACE")")")"
+          real_tmp="${runner_root}/b/${GITHUB_RUN_ID}/tmp"
           mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
-          ln -sfn "$real_tmp" "${TMPDIR}"
+          echo "TMPDIR=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TMP=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TEMP=${real_tmp}" >> "$GITHUB_ENV"
+          probe="${real_tmp}/ldprobe.c"
+          printf 'int main(void){return 0;}\n' > "$probe"
+          rf=""
+          if cc -x c -fuse-ld=mold "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=mold"
+            echo "Using mold on this host"
+          elif cc -x c -fuse-ld=lld "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=lld"
+            echo "Using lld on this host"
+          else
+            echo "mold/lld cannot link on this host; using the default linker"
+          fi
+          rm -f "$probe" "${real_tmp}/ldprobe"
+          echo "RUSTFLAGS=${rf}" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -747,9 +813,26 @@ jobs:
 
       - name: Ensure per-run target/tmp dirs on this runner
         run: |
-          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          runner_root="$(dirname "$(dirname "$(dirname "$GITHUB_WORKSPACE")")")"
+          real_tmp="${runner_root}/b/${GITHUB_RUN_ID}/tmp"
           mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
-          ln -sfn "$real_tmp" "${TMPDIR}"
+          echo "TMPDIR=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TMP=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TEMP=${real_tmp}" >> "$GITHUB_ENV"
+          probe="${real_tmp}/ldprobe.c"
+          printf 'int main(void){return 0;}\n' > "$probe"
+          rf=""
+          if cc -x c -fuse-ld=mold "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=mold"
+            echo "Using mold on this host"
+          elif cc -x c -fuse-ld=lld "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=lld"
+            echo "Using lld on this host"
+          else
+            echo "mold/lld cannot link on this host; using the default linker"
+          fi
+          rm -f "$probe" "${real_tmp}/ldprobe"
+          echo "RUSTFLAGS=${rf}" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -761,8 +844,6 @@ jobs:
     name: Docs
     needs: setup
     runs-on: [self-hosted, Linux, X64, builds]
-    env:
-      RUSTFLAGS: ${{ needs.setup.outputs.rustflags }}
     if: |
       (github.event_name != 'push' || github.event.head_commit == null || 
        (!contains(github.event.head_commit.message, '[skip ci]') &&
@@ -821,9 +902,26 @@ jobs:
       # setup only mkdirs on its runner; other jobs may run on a different self-hosted host.
       - name: Ensure per-run target/tmp dirs on this runner
         run: |
-          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          runner_root="$(dirname "$(dirname "$(dirname "$GITHUB_WORKSPACE")")")"
+          real_tmp="${runner_root}/b/${GITHUB_RUN_ID}/tmp"
           mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
-          ln -sfn "$real_tmp" "${TMPDIR}"
+          echo "TMPDIR=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TMP=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TEMP=${real_tmp}" >> "$GITHUB_ENV"
+          probe="${real_tmp}/ldprobe.c"
+          printf 'int main(void){return 0;}\n' > "$probe"
+          rf=""
+          if cc -x c -fuse-ld=mold "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=mold"
+            echo "Using mold on this host"
+          elif cc -x c -fuse-ld=lld "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=lld"
+            echo "Using lld on this host"
+          else
+            echo "mold/lld cannot link on this host; using the default linker"
+          fi
+          rm -f "$probe" "${real_tmp}/ldprobe"
+          echo "RUSTFLAGS=${rf}" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -835,8 +933,6 @@ jobs:
     name: Security
     needs: setup
     runs-on: [self-hosted, Linux, X64, builds]
-    env:
-      RUSTFLAGS: ${{ needs.setup.outputs.rustflags }}
     if: |
       (github.event_name != 'push' || github.event.head_commit == null || 
        (!contains(github.event.head_commit.message, '[skip ci]') &&
@@ -865,9 +961,26 @@ jobs:
 
       - name: Ensure per-run target/tmp dirs on this runner
         run: |
-          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          runner_root="$(dirname "$(dirname "$(dirname "$GITHUB_WORKSPACE")")")"
+          real_tmp="${runner_root}/b/${GITHUB_RUN_ID}/tmp"
           mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
-          ln -sfn "$real_tmp" "${TMPDIR}"
+          echo "TMPDIR=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TMP=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TEMP=${real_tmp}" >> "$GITHUB_ENV"
+          probe="${real_tmp}/ldprobe.c"
+          printf 'int main(void){return 0;}\n' > "$probe"
+          rf=""
+          if cc -x c -fuse-ld=mold "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=mold"
+            echo "Using mold on this host"
+          elif cc -x c -fuse-ld=lld "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=lld"
+            echo "Using lld on this host"
+          else
+            echo "mold/lld cannot link on this host; using the default linker"
+          fi
+          rm -f "$probe" "${real_tmp}/ldprobe"
+          echo "RUSTFLAGS=${rf}" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -891,7 +1004,6 @@ jobs:
     needs: [setup]
     runs-on: [self-hosted, Linux, X64, builds]
     env:
-      RUSTFLAGS: ${{ needs.setup.outputs.rustflags }}
       # Same OOM cap as Test and Clippy (Fuzz builds the lib on the same hosts).
       CARGO_BUILD_JOBS: ${{ vars.BLVM_CARGO_BUILD_JOBS || '4' }}
     timeout-minutes: 30
@@ -970,9 +1082,26 @@ jobs:
       # setup only mkdirs on its runner; other jobs may run on a different self-hosted host.
       - name: Ensure per-run target/tmp dirs on this runner
         run: |
-          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          runner_root="$(dirname "$(dirname "$(dirname "$GITHUB_WORKSPACE")")")"
+          real_tmp="${runner_root}/b/${GITHUB_RUN_ID}/tmp"
           mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
-          ln -sfn "$real_tmp" "${TMPDIR}"
+          echo "TMPDIR=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TMP=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TEMP=${real_tmp}" >> "$GITHUB_ENV"
+          probe="${real_tmp}/ldprobe.c"
+          printf 'int main(void){return 0;}\n' > "$probe"
+          rf=""
+          if cc -x c -fuse-ld=mold "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=mold"
+            echo "Using mold on this host"
+          elif cc -x c -fuse-ld=lld "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=lld"
+            echo "Using lld on this host"
+          else
+            echo "mold/lld cannot link on this host; using the default linker"
+          fi
+          rm -f "$probe" "${real_tmp}/ldprobe"
+          echo "RUSTFLAGS=${rf}" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -1084,7 +1213,6 @@ jobs:
     env:
       # Use release-fast for PRs, branches — full release only for push to main
       BLVM_FAST_BUILD: ${{ ((github.event_name != 'push' || github.ref != 'refs/heads/main') && (github.event_name != 'release')) && '1' || '' }}
-      RUSTFLAGS: ${{ needs.setup.outputs.rustflags }}
     if: |
       always() &&
       needs.setup.result == 'success' &&
@@ -1175,9 +1303,26 @@ jobs:
       # setup only mkdirs on its runner; other jobs may run on a different self-hosted host.
       - name: Ensure per-run target/tmp dirs on this runner
         run: |
-          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          runner_root="$(dirname "$(dirname "$(dirname "$GITHUB_WORKSPACE")")")"
+          real_tmp="${runner_root}/b/${GITHUB_RUN_ID}/tmp"
           mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
-          ln -sfn "$real_tmp" "${TMPDIR}"
+          echo "TMPDIR=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TMP=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TEMP=${real_tmp}" >> "$GITHUB_ENV"
+          probe="${real_tmp}/ldprobe.c"
+          printf 'int main(void){return 0;}\n' > "$probe"
+          rf=""
+          if cc -x c -fuse-ld=mold "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=mold"
+            echo "Using mold on this host"
+          elif cc -x c -fuse-ld=lld "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=lld"
+            echo "Using lld on this host"
+          else
+            echo "mold/lld cannot link on this host; using the default linker"
+          fi
+          rm -f "$probe" "${real_tmp}/ldprobe"
+          echo "RUSTFLAGS=${rf}" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -1192,8 +1337,6 @@ jobs:
     name: Release
     needs: [setup, build, test, clippy, fmt, docs, security, verify, fuzz]
     runs-on: [self-hosted, Linux, X64, builds]
-    env:
-      RUSTFLAGS: ${{ needs.setup.outputs.rustflags }}
     permissions:
       contents: write
       id-token: write
@@ -1245,9 +1388,26 @@ jobs:
 
       - name: Ensure per-run target/tmp dirs on this runner
         run: |
-          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          runner_root="$(dirname "$(dirname "$(dirname "$GITHUB_WORKSPACE")")")"
+          real_tmp="${runner_root}/b/${GITHUB_RUN_ID}/tmp"
           mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
-          ln -sfn "$real_tmp" "${TMPDIR}"
+          echo "TMPDIR=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TMP=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TEMP=${real_tmp}" >> "$GITHUB_ENV"
+          probe="${real_tmp}/ldprobe.c"
+          printf 'int main(void){return 0;}\n' > "$probe"
+          rf=""
+          if cc -x c -fuse-ld=mold "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=mold"
+            echo "Using mold on this host"
+          elif cc -x c -fuse-ld=lld "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=lld"
+            echo "Using lld on this host"
+          else
+            echo "mold/lld cannot link on this host; using the default linker"
+          fi
+          rm -f "$probe" "${real_tmp}/ldprobe"
+          echo "RUSTFLAGS=${rf}" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -1836,9 +1996,26 @@ jobs:
 
       - name: Ensure per-run target/tmp dirs on this runner
         run: |
-          real_tmp="${BLVM_RUNNER_DATA_ROOT}/${GITHUB_RUN_ID}/tmp"
+          runner_root="$(dirname "$(dirname "$(dirname "$GITHUB_WORKSPACE")")")"
+          real_tmp="${runner_root}/b/${GITHUB_RUN_ID}/tmp"
           mkdir -p "${BLVM_BUILD_TARGET}" "$real_tmp"
-          ln -sfn "$real_tmp" "${TMPDIR}"
+          echo "TMPDIR=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TMP=${real_tmp}" >> "$GITHUB_ENV"
+          echo "TEMP=${real_tmp}" >> "$GITHUB_ENV"
+          probe="${real_tmp}/ldprobe.c"
+          printf 'int main(void){return 0;}\n' > "$probe"
+          rf=""
+          if cc -x c -fuse-ld=mold "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=mold"
+            echo "Using mold on this host"
+          elif cc -x c -fuse-ld=lld "$probe" -o "${real_tmp}/ldprobe" >/dev/null 2>&1; then
+            rf="-C link-arg=-fuse-ld=lld"
+            echo "Using lld on this host"
+          else
+            echo "mold/lld cannot link on this host; using the default linker"
+          fi
+          rm -f "$probe" "${real_tmp}/ldprobe"
+          echo "RUSTFLAGS=${rf}" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
@@ -1911,7 +2088,9 @@ jobs:
           # Only this run's dir: concurrent runs on this runner still need theirs.
           # Clean fuzz temp dir
           rm -rf ${{ github.workspace }}/.build/gh-fuzz-blvm-node 2>/dev/null || true
-          rm -f "/tmp/gh-bn-${{ github.run_id }}" "/tmp/sccache-${{ github.run_id }}.sock"
+          runner_root="$(dirname "$(dirname "$(dirname "$GITHUB_WORKSPACE")")")"
+          rm -rf "${runner_root}/b/${{ github.run_id }}"
+          rm -f "/tmp/sccache-${{ github.run_id }}.sock"
           echo "=== disk after teardown ==="
           df -h /
 
