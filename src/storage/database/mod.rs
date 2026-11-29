@@ -1757,12 +1757,11 @@ pub mod rocksdb_impl {
                 })
                 .clamp(1, 64);
             opts.set_max_subcompactions(max_subcompactions);
-            if let Ok(bps) = std::env::var("BLVM_ROCKSDB_BYTES_PER_SYNC") {
-                if let Ok(n) = bps.parse::<u64>() {
-                    if n > 0 {
-                        opts.set_bytes_per_sync(n);
-                    }
-                }
+            if let Ok(bps) = std::env::var("BLVM_ROCKSDB_BYTES_PER_SYNC")
+                && let Ok(n) = bps.parse::<u64>()
+                && n > 0
+            {
+                opts.set_bytes_per_sync(n);
             }
 
             // Direct I/O for compaction reads/writes: keeps the OS page cache hot for the
@@ -2283,49 +2282,52 @@ pub mod rocksdb_impl {
             let emergency = level_u8 >= 3;
             let throttled = THROTTLED.load(Ordering::Relaxed);
 
-            if emergency && !throttled {
-                if let Ok(()) = self.db.set_options(&[("max_background_jobs", "1")]) {
-                    self.db.cancel_all_background_work(false);
-                    THROTTLED.store(true, Ordering::Relaxed);
-                    tracing::warn!(
-                        "[ROCKSDB] EMERGENCY: max_background_jobs -> 1, cancelled pending bg work"
-                    );
-                }
-            } else if critical_plus && !throttled {
-                if let Ok(()) = self.db.set_options(&[("max_background_jobs", "1")]) {
-                    THROTTLED.store(true, Ordering::Relaxed);
-                    tracing::warn!("[ROCKSDB] IBD: max_background_jobs -> 1 under Critical+");
-                }
-            } else if !critical_plus && throttled {
-                if let Ok(()) = self.db.set_options(&[("max_background_jobs", "2")]) {
-                    THROTTLED.store(false, Ordering::Relaxed);
-                    tracing::info!("[ROCKSDB] IBD: max_background_jobs restored to 2");
-                }
+            if emergency
+                && !throttled
+                && let Ok(()) = self.db.set_options(&[("max_background_jobs", "1")])
+            {
+                self.db.cancel_all_background_work(false);
+                THROTTLED.store(true, Ordering::Relaxed);
+                tracing::warn!(
+                    "[ROCKSDB] EMERGENCY: max_background_jobs -> 1, cancelled pending bg work"
+                );
+            } else if critical_plus
+                && !throttled
+                && let Ok(()) = self.db.set_options(&[("max_background_jobs", "1")])
+            {
+                THROTTLED.store(true, Ordering::Relaxed);
+                tracing::warn!("[ROCKSDB] IBD: max_background_jobs -> 1 under Critical+");
+            } else if !critical_plus
+                && throttled
+                && let Ok(()) = self.db.set_options(&[("max_background_jobs", "2")])
+            {
+                THROTTLED.store(false, Ordering::Relaxed);
+                tracing::info!("[ROCKSDB] IBD: max_background_jobs restored to 2");
             }
 
             let cache_is_shrunk = CACHE_SHRUNK.load(Ordering::Relaxed);
-            if emergency && !cache_is_shrunk {
-                if let Ok(mut guard) = self.cache.lock() {
-                    if let Some(c) = guard.as_mut() {
-                        c.set_capacity(8 * 1024 * 1024);
-                        CACHE_SHRUNK.store(true, Ordering::Relaxed);
-                        tracing::warn!(
-                            "[ROCKSDB] EMERGENCY: block_cache shrunk to 8MB (was {}MB)",
-                            self.cache_nominal_bytes / (1024 * 1024)
-                        );
-                    }
-                }
-            } else if !emergency && cache_is_shrunk {
-                if let Ok(mut guard) = self.cache.lock() {
-                    if let Some(c) = guard.as_mut() {
-                        c.set_capacity(self.cache_nominal_bytes);
-                        CACHE_SHRUNK.store(false, Ordering::Relaxed);
-                        tracing::info!(
-                            "[ROCKSDB] block_cache restored to {}MB",
-                            self.cache_nominal_bytes / (1024 * 1024)
-                        );
-                    }
-                }
+            if emergency
+                && !cache_is_shrunk
+                && let Ok(mut guard) = self.cache.lock()
+                && let Some(c) = guard.as_mut()
+            {
+                c.set_capacity(8 * 1024 * 1024);
+                CACHE_SHRUNK.store(true, Ordering::Relaxed);
+                tracing::warn!(
+                    "[ROCKSDB] EMERGENCY: block_cache shrunk to 8MB (was {}MB)",
+                    self.cache_nominal_bytes / (1024 * 1024)
+                );
+            } else if !emergency
+                && cache_is_shrunk
+                && let Ok(mut guard) = self.cache.lock()
+                && let Some(c) = guard.as_mut()
+            {
+                c.set_capacity(self.cache_nominal_bytes);
+                CACHE_SHRUNK.store(false, Ordering::Relaxed);
+                tracing::info!(
+                    "[ROCKSDB] block_cache restored to {}MB",
+                    self.cache_nominal_bytes / (1024 * 1024)
+                );
             }
         }
 
