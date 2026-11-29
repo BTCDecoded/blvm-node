@@ -587,6 +587,11 @@ impl NodeApiImpl {
             Err(err) => return Err(ModuleError::op_err("Failed to get UTXO set", err)),
         };
 
+        let network = self
+            .storage
+            .chain()
+            .consensus_network()
+            .map_err(|err| ModuleError::op_err("Failed to read chain info", err))?;
         let coinbase_script_bytes = coinbase_script.unwrap_or_default();
         let address_bytes = match coinbase_address {
             None => Vec::new(),
@@ -596,7 +601,7 @@ impl NodeApiImpl {
                         ModuleError::OperationError(format!("invalid coinbase hex: {e}"))
                     })?
                 } else {
-                    crate::rpc::rawtx::address_string_to_script_pubkey(&a)
+                    crate::rpc::rawtx::address_string_to_script_pubkey(&a, network)
                         .map_err(|e| ModuleError::OperationError(e.to_string()))?
                 }
             }
@@ -612,11 +617,6 @@ impl NodeApiImpl {
             None => vec![(0, address_bytes)],
         };
 
-        let network = self
-            .storage
-            .chain()
-            .consensus_network()
-            .map_err(|err| ModuleError::op_err("Failed to read chain info", err))?;
         if let Some(ids) = declared_txids {
             let declared = blvm_protocol::mining::resolve_declared_txs(&mempool_txs, ids)
                 .map_err(|e| ModuleError::op_err("Declared tx resolve failed", e))?;

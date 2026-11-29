@@ -20,6 +20,7 @@ use crate::rpc::params::{
 };
 use crate::storage::Storage;
 use crate::utils::{storage_timeout_from_config, with_custom_timeout};
+use blvm_protocol::types::Network;
 use hex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -102,14 +103,54 @@ pub fn base58check_encode(payload: &[u8]) -> String {
     out
 }
 
+/// A witness address belongs on this node when its human-readable part matches.
+///
+/// `tb` is testnet, testnet4, and signet. Decode records that prefix as
+/// `Network::Testnet`. Regtest is `bcrt` only. Mainnet is `bc` only.
+pub(crate) fn witness_address_matches(address_network: Network, node: Network) -> bool {
+    match address_network {
+        Network::Mainnet => node == Network::Mainnet,
+        Network::Testnet | Network::Testnet4 | Network::Signet => {
+            matches!(node, Network::Testnet | Network::Testnet4 | Network::Signet)
+        }
+        Network::Regtest => node == Network::Regtest,
+    }
+}
+
+/// Base58 version bytes: `0x00` and `0x05` are mainnet. `0x6f` and `0xc4` are
+/// testnet, testnet4, signet, and regtest.
+fn base58_version_matches(version: u8, node: Network) -> bool {
+    match version {
+        0x00 | 0x05 => node == Network::Mainnet,
+        0x6f | 0xc4 => matches!(
+            node,
+            Network::Testnet | Network::Testnet4 | Network::Signet | Network::Regtest
+        ),
+        _ => false,
+    }
+}
+
+fn wrong_network(address: &str) -> RpcError {
+    RpcError::invalid_address_format(
+        address,
+        Some("Address network does not match this node"),
+        None,
+    )
+}
+
 /// Decode a Bitcoin address to `script_pubkey` (Bech32/Bech32m and legacy Base58Check).
-pub fn address_string_to_script_pubkey(address: &str) -> Result<Vec<u8>, RpcError> {
+///
+/// `node` is the chain this process is on. An address for another chain is rejected.
+pub fn address_string_to_script_pubkey(address: &str, node: Network) -> Result<Vec<u8>, RpcError> {
     use blvm_protocol::address::BitcoinAddress;
     use blvm_protocol::opcodes::{
         OP_CHECKSIG, OP_DUP, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, PUSH_20_BYTES,
     };
 
     if let Ok(addr) = BitcoinAddress::decode(address) {
+        if !witness_address_matches(addr.network, node) {
+            return Err(wrong_network(address));
+        }
         match (addr.witness_version, addr.witness_program.len()) {
             (0, 20) | (0, 32) => {
                 let mut script = Vec::with_capacity(2 + addr.witness_program.len());
@@ -150,6 +191,9 @@ pub fn address_string_to_script_pubkey(address: &str) -> Result<Vec<u8>, RpcErro
             ));
         }
         let version = decoded[0];
+        if !base58_version_matches(version, node) {
+            return Err(wrong_network(address));
+        }
         let hash: &[u8; 20] = decoded[1..21]
             .try_into()
             .expect("slice length checked above");
@@ -1893,7 +1937,7 @@ impl RawTxRpc {
                     let satoshis = Self::btc_amount_to_sats(amount)?;
 
                     // Convert address to script_pubkey
-                    let script_pubkey = Self::address_to_script_pubkey(address_str)?;
+                    let script_pubkey = self.address_to_script_pubkey(address_str)?;
 
                     tx_outputs.push(TransactionOutput {
                         value: satoshis as i64,
@@ -1940,7 +1984,7 @@ impl RawTxRpc {
                         })?;
 
                     let satoshis = Self::btc_amount_to_sats(amount)?;
-                    let script_pubkey = Self::address_to_script_pubkey(address_str)?;
+                    let script_pubkey = self.address_to_script_pubkey(address_str)?;
 
                     tx_outputs.push(TransactionOutput {
                         value: satoshis as i64,
@@ -2015,8 +2059,10 @@ impl RawTxRpc {
 
     /// Convert Bitcoin address to script_pubkey
     /// Supports Bech32/Bech32m (SegWit/Taproot) and legacy Base58Check (P2PKH/P2SH)
-    fn address_to_script_pubkey(address: &str) -> Result<Vec<u8>, RpcError> {
-        address_string_to_script_pubkey(address)
+    fn address_to_script_pubkey(&self, address: &str) -> Result<Vec<u8>, RpcError> {
+        let node = crate::storage::resolve_consensus_network(None, self.storage.as_deref())
+            .map_err(|err| RpcError::internal_error(err.to_string()))?;
+        address_string_to_script_pubkey(address, node)
     }
 }
 
