@@ -598,7 +598,7 @@ impl Migrator {
                         self.save_checkpoint(cp)?;
                         since_checkpoint = 0;
                     }
-                    if count % 10_000 == 0 {
+                    if count.is_multiple_of(10_000) {
                         info!("[CORE_IMPORT] Migrated {count} UTXOs...");
                     }
                 }
@@ -669,7 +669,7 @@ impl Migrator {
             }
 
             count += 1;
-            if count % 5000 == 0 {
+            if count.is_multiple_of(5000) {
                 info!("[CORE_IMPORT] Migrated {count} block indexes...");
             }
         }
@@ -843,7 +843,7 @@ impl Migrator {
                 }
             }
 
-            if count > 0 && count % 1000 == 0 {
+            if count > 0 && count.is_multiple_of(1000) {
                 info!("[CORE_IMPORT] {action} {count} / {total} blocks...");
             }
         }
@@ -1042,11 +1042,11 @@ impl Migrator {
 
     fn lookup_height_for_hash(&self, hash: &[u8; 32]) -> Result<Option<u64>> {
         let h2h = self.dest_db.open_tree("hash_to_height")?;
-        if let Some(hbytes) = h2h.get(hash.as_slice())? {
-            if hbytes.len() == 8 {
-                let arr: [u8; 8] = hbytes.as_slice().try_into().unwrap();
-                return Ok(Some(u64::from_be_bytes(arr)));
-            }
+        if let Some(hbytes) = h2h.get(hash.as_slice())?
+            && hbytes.len() == 8
+        {
+            let arr: [u8; 8] = hbytes.as_slice().try_into().unwrap();
+            return Ok(Some(u64::from_be_bytes(arr)));
         }
         Ok(None)
     }
@@ -1143,12 +1143,12 @@ impl Migrator {
                     height
                 );
             }
-            if let Some(index_height) = self.lookup_height_for_hash(&best)? {
-                if index_height != height {
-                    anyhow::bail!(
-                        "Verification failed: height_index has {index_height} for tip, chain_info has {height}"
-                    );
-                }
+            if let Some(index_height) = self.lookup_height_for_hash(&best)?
+                && index_height != height
+            {
+                anyhow::bail!(
+                    "Verification failed: height_index has {index_height} for tip, chain_info has {height}"
+                );
             }
         } else if indexes > 0 {
             warn!("[CORE_IMPORT] Verify: no Core 'B' best-block entry; tip checked via index only");
@@ -1427,12 +1427,12 @@ fn blocks_dir_has_block_files(blocks_dir: &Path) -> bool {
     for entry in rd.flatten() {
         let name = entry.file_name();
         let n = name.to_string_lossy();
-        if n.starts_with("blk") && n.ends_with(".dat") {
-            if let Ok(meta) = entry.metadata() {
-                if meta.len() > 1_000_000 {
-                    return true;
-                }
-            }
+        if n.starts_with("blk")
+            && n.ends_with(".dat")
+            && let Ok(meta) = entry.metadata()
+            && meta.len() > 1_000_000
+        {
+            return true;
         }
     }
     false
