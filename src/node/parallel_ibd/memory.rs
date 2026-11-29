@@ -1549,7 +1549,8 @@ impl MemoryGuard {
         let from_envelope =
             pipeline_mb as usize * 1024 * 1024 * PIPELINE_FRAC_PCT / 100 / BYTES_PER_OP;
         let floor = 400_000_usize.max(utxo_flush_threshold.saturating_mul(4));
-        from_envelope.clamp(floor, tier_ceiling)
+        // Ceiling last: on some tiers 4x the capped flush threshold is above the tier ceiling.
+        from_envelope.max(floor).min(tier_ceiling)
     }
 
     /// Nominal cap from this guard's boot-time sizing.
@@ -3335,6 +3336,23 @@ mod memory_tier_tests {
             pending >= 4_000_000 && pending <= 8_000_000,
             "pending={pending}"
         );
+    }
+
+    /// Any RAM size with any flush threshold, including ones whose 4x floor is above the ceiling.
+    #[test]
+    fn pending_cap_is_positive_for_any_ram_size_and_flush_threshold() {
+        for total_mb in 1024..=128 * 1024_u64 {
+            for utxo_flush_threshold in [0, usize::MAX] {
+                let pending = MemoryGuard::nominal_max_pending_ops(
+                    total_mb,
+                    total_mb / 2,
+                    4096,
+                    utxo_flush_threshold,
+                    DatabaseBackend::Heed3,
+                );
+                assert!(pending > 0, "total_mb={total_mb}");
+            }
+        }
     }
 
     #[test]
