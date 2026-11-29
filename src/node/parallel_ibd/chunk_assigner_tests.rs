@@ -15756,6 +15756,70 @@ fn r376_reissue_clears_the_absent_span_up_to_the_buffered_body() {
     ChunkAssigner::window_test_force(false);
 }
 
+/// Issue 22: the tile 97–114 was marked delivered, reorder was empty, and the
+/// bridge already held 115–118. Reissue ended at `next + 1`, so 98–114 stayed
+/// hidden and the next `get_work` never asked for that chunk again.
+#[serial_test::serial(ibd)]
+#[test]
+fn issue22_reissue_clears_the_hole_in_front_of_the_bridge() {
+    ChunkAssigner::window_test_force(true);
+    let assigner = wan_tip_assigner(96, 0, 552, &["p0"]);
+    mark_peers_ibd_ready(&assigner, &["p0"]);
+    let tip = 97u64;
+    let bridge_min = 115u64;
+    let until = super::super::absent_span_until(tip, None, Some(bridge_min));
+    assert_eq!(until, bridge_min);
+    {
+        let mut done = assigner.window_done.lock().unwrap();
+        for h in tip..=bridge_min + 3 {
+            done.insert(h, Instant::now());
+        }
+    }
+    {
+        let mut g = assigner.in_flight_per_peer.lock().unwrap();
+        ChunkAssigner::insert_in_flight(&mut g, "other", tip + 2, tip + 2);
+    }
+    assigner.set_window_hole_until(until);
+    assigner.window_reissue_absent(tip, until);
+    {
+        let done = assigner.window_done.lock().unwrap();
+        assert!(
+            !done.contains_key(&tip) && !done.contains_key(&(bridge_min - 1)),
+            "the hole in front of the bridge is reissued"
+        );
+        assert!(
+            done.contains_key(&(tip + 2)),
+            "an in-flight height stays marked"
+        );
+        assert!(
+            done.contains_key(&bridge_min) && done.contains_key(&(bridge_min + 3)),
+            "the bridge body and the heights past it stay marked"
+        );
+    }
+    let partial = assigner.get_work("p0", 96);
+    assert_eq!(
+        partial,
+        Some((tip, tip + 1)),
+        "an in-flight height inside the hole splits the tile"
+    );
+
+    let clear = wan_tip_assigner(96, 0, 552, &["p0"]);
+    mark_peers_ibd_ready(&clear, &["p0"]);
+    {
+        let mut done = clear.window_done.lock().unwrap();
+        for h in tip..=bridge_min + 3 {
+            done.insert(h, Instant::now());
+        }
+    }
+    clear.window_reissue_absent(tip, until);
+    assert_eq!(
+        clear.get_work("p0", 96),
+        Some((tip, bridge_min - 1)),
+        "with nothing in flight, get_work asks for 97-114 again"
+    );
+    ChunkAssigner::window_test_force(false);
+}
+
 /// Resume21: the hole was marked delivered again, covers was 0, and peers
 /// stayed on tiles 400 above the tip for half a minute.
 #[serial_test::serial(ibd)]
