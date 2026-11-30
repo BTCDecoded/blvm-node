@@ -85,15 +85,15 @@ fn test_module_subprocess_database_backend_preference() {
     };
     assert_eq!(
         module_subprocess_database_backend_preference(DatabaseBackend::RocksDB, None),
-        "sled"
+        "heed3"
     );
     assert_eq!(
         module_subprocess_database_backend_preference(DatabaseBackend::Redb, None),
-        "sled"
+        "heed3"
     );
     assert_eq!(
         module_subprocess_database_backend_preference(DatabaseBackend::Sled, None),
-        "sled"
+        "heed3"
     );
     assert_eq!(
         module_subprocess_database_backend_preference(DatabaseBackend::Heed3, None),
@@ -107,7 +107,7 @@ fn test_module_subprocess_database_backend_preference() {
     #[cfg(not(feature = "heed3"))]
     assert_eq!(
         module_subprocess_database_backend_preference(DatabaseBackend::Heed3, None),
-        "sled"
+        "heed3"
     );
     assert_eq!(
         module_subprocess_database_backend_preference(DatabaseBackend::RocksDB, Some("sled")),
@@ -115,7 +115,7 @@ fn test_module_subprocess_database_backend_preference() {
     );
     assert_eq!(
         module_subprocess_database_backend_preference(DatabaseBackend::RocksDB, Some("auto")),
-        "sled"
+        "heed3"
     );
     assert_eq!(
         module_subprocess_database_backend_preference(DatabaseBackend::Heed3, Some("auto")),
