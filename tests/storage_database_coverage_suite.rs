@@ -36,7 +36,7 @@ fn database_module_subprocess_preference_respects_override() {
     );
     assert_eq!(
         module_subprocess_database_backend_preference(DatabaseBackend::RocksDB, Some("auto")),
-        "sled"
+        "heed3"
     );
     #[cfg(feature = "heed3")]
     assert_eq!(
@@ -46,7 +46,7 @@ fn database_module_subprocess_preference_respects_override() {
     #[cfg(not(feature = "heed3"))]
     assert_eq!(
         module_subprocess_database_backend_preference(DatabaseBackend::Heed3, None),
-        "sled"
+        "heed3"
     );
 }
 

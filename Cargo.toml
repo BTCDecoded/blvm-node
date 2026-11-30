@@ -45,7 +45,7 @@ blvm-consensus = { version = ">=0.1, <1", optional = true }
 # Node requires current MuHash APIs (running-state serde, insert_mut/remove_mut hot path).
 blvm-muhash = { version = ">=0.1, <1" }
 
-# Storage engines (heed3, redb, sled, rocksdb) are dependencies of blvm-storage-fence.
+# Storage engines (heed3, redb, rocksdb) are dependencies of blvm-storage-fence.
 blvm-storage-fence = { version = "0.1.0", path = "crates/blvm-storage-fence", default-features = false }
 # Pure-Rust LevelDB reader: used when Bitcoin Core chainstate has .ldb (true LevelDB) files
 # that RocksDB cannot open. Gated behind the rocksdb feature (migration requires rocksdb dest).
@@ -205,7 +205,7 @@ windows-sys = { version = "=0.59", features = ["Win32_System_JobObjects", "Win32
 [features]
 # Storage: `database_backend = "auto"` picks heed3 when the `heed3` feature is enabled
 # (see `storage/database/mod.rs::default_backend`). RocksDB is on so Bitcoin Core
-# import builds by default. It is not part of `minimal`. Redb and sled stay optional.
+# import builds by default. It is not part of `minimal`. Redb stays optional.
 default = [
     "sysinfo",
     "heed3",
@@ -239,8 +239,10 @@ stratum-v2 = []
 sigop = []
 # System information for memory stats (sysinfo is always included)
 sysinfo = ["dep:sysinfo"]
-# Storage backends
-sled = ["blvm-storage-fence/sled"]
+# Storage backends.
+# `sled` is a retired name. Existing manifests still pass `features = ["sled"]`.
+# The crate is not linked. Module KV uses heed3.
+sled = []
 redb = ["blvm-storage-fence/redb"]
 # Bitcoin Core chainstate import and block-file reuse. On `default`, off `minimal`.
 rocksdb = ["blvm-storage-fence/rocksdb", "dep:rusty-leveldb", "dep:clap"]

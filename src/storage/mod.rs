@@ -1,7 +1,7 @@
 //! Storage layer for blvm-node
 //!
 //! This module provides persistent storage for blocks, UTXO set, and chain state.
-//! Supports multiple database backends via feature flags (redb, sled, rocksdb, heed3).
+//! Supports multiple database backends via feature flags (redb, rocksdb, heed3).
 
 pub mod assumeutxo;
 pub mod bitcoin_core_blocks;

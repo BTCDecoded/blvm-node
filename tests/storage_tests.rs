@@ -917,7 +917,7 @@ fn test_block_compression_roundtrip() {
     let db = Arc::from(
         blvm_node::storage::database::create_database(
             temp_dir.path(),
-            blvm_node::storage::database::DatabaseBackend::Sled,
+            blvm_node::storage::database::default_backend(),
             None,
         )
         .unwrap(),
@@ -1078,31 +1078,6 @@ fn test_module_tree_multiple_trees_same_module_redb() {
     assert_eq!(cache_tree.len().unwrap(), 1);
 }
 
-#[cfg(feature = "sled")]
-#[test]
-fn test_module_tree_isolation_sled() {
-    let temp_dir = TempDir::new().unwrap();
-    use blvm_node::storage::database::{Database, DatabaseBackend, create_database};
-    let db: Arc<dyn Database> =
-        Arc::from(create_database(temp_dir.path(), DatabaseBackend::Sled, None).unwrap());
-
-    // Isolated trees (names must not start with `module_` — Sled open_tree reserves that prefix).
-    let tree1 = db.open_tree("app_abc123_state").unwrap();
-    let tree2 = db.open_tree("app_xyz789_state").unwrap();
-
-    // Insert different keys in each tree
-    tree1.insert(b"key1", b"value1").unwrap();
-    tree2.insert(b"key1", b"value2").unwrap();
-
-    // Verify isolation - each tree should only see its own keys
-    assert_eq!(tree1.get(b"key1").unwrap(), Some(b"value1".to_vec()));
-    assert_eq!(tree2.get(b"key1").unwrap(), Some(b"value2".to_vec()));
-
-    // Verify tree1 doesn't see tree2's value
-    assert_eq!(tree1.len().unwrap(), 1);
-    assert_eq!(tree2.len().unwrap(), 1);
-}
-
 #[cfg(feature = "redb")]
 #[test]
 fn test_module_tree_backend_compatibility() {
@@ -1119,18 +1094,7 @@ fn test_module_tree_backend_compatibility() {
     tree_redb.insert(b"key", b"value").unwrap();
     assert_eq!(tree_redb.get(b"key").unwrap(), Some(b"value".to_vec()));
 
-    // Sled backend is only available when the `sled` feature is enabled.
-    // When building with only `redb`, skip the sled half.
-    #[cfg(feature = "sled")]
-    {
-        let db_sled: Arc<dyn Database> =
-            Arc::from(create_database(temp_dir2.path(), DatabaseBackend::Sled, None).unwrap());
-        let tree_sled = db_sled.open_tree("test_state_b").unwrap();
-        tree_sled.insert(b"key", b"value").unwrap();
-        assert_eq!(tree_sled.get(b"key").unwrap(), Some(b"value".to_vec()));
-    }
-    #[cfg(not(feature = "sled"))]
-    let _ = temp_dir2; // suppress unused warning
+    let _ = temp_dir2;
 }
 
 #[cfg(feature = "block-compression")]
@@ -1140,7 +1104,7 @@ fn test_block_compression_ratio() {
     let db: Arc<dyn blvm_node::storage::database::Database> = Arc::from(
         blvm_node::storage::database::create_database(
             temp_dir.path(),
-            blvm_node::storage::database::DatabaseBackend::Sled,
+            blvm_node::storage::database::default_backend(),
             None,
         )
         .unwrap(),
@@ -1191,7 +1155,7 @@ fn test_witness_compression_roundtrip() {
     let db = Arc::from(
         blvm_node::storage::database::create_database(
             temp_dir.path(),
-            blvm_node::storage::database::DatabaseBackend::Sled,
+            blvm_node::storage::database::default_backend(),
             None,
         )
         .unwrap(),
@@ -1232,7 +1196,7 @@ fn test_utxo_compression_roundtrip() {
     let db = Arc::from(
         blvm_node::storage::database::create_database(
             temp_dir.path(),
-            blvm_node::storage::database::DatabaseBackend::Sled,
+            blvm_node::storage::database::default_backend(),
             None,
         )
         .unwrap(),
@@ -1278,7 +1242,7 @@ fn test_utxo_compression_auto_detection() {
     let db = Arc::from(
         blvm_node::storage::database::create_database(
             temp_dir.path(),
-            blvm_node::storage::database::DatabaseBackend::Sled,
+            blvm_node::storage::database::default_backend(),
             None,
         )
         .unwrap(),

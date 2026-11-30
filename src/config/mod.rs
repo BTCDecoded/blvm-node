@@ -315,11 +315,10 @@ pub struct ModuleConfig {
 
     /// Default storage engine hint for **module subprocess** KV (`{module_data}/db/`), passed as
     /// `database_backend` / `MODULE_CONFIG_DATABASE_BACKEND`. Must be a backend that supports
-    /// dynamic `open_tree()` (**sled**); **rocksdb** / **redb** from the chain store are
+    /// dynamic `open_tree()` (**heed3**); **rocksdb** / **redb** from the chain store are
     /// not forwarded unchanged (see `module_subprocess_database_backend_preference`).
     ///
-    /// When unset, the node picks **sled** for RocksDB/Redb chains and **heed3** when the chain
-    /// uses heed3. Set **`auto`** for the same mapping.
+    /// When unset, the node picks **heed3**. Set **`auto`** for the same mapping.
     #[serde(default)]
     pub module_database_backend: Option<String>,
 

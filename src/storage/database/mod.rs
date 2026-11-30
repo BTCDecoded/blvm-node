@@ -1,6 +1,6 @@
 //! Database abstraction layer
 //!
-//! Provides a unified interface for different database backends (redb, sled, rocksdb, heed3).
+//! Provides a unified interface for different database backends (redb, rocksdb, heed3).
 //! Allows switching between storage engines via feature flags.
 //!
 //! All backends must support the same set of tree names.
@@ -24,7 +24,7 @@ pub use heed3_impl::{Heed3Database, Heed3ModuleDatabase, Heed3Tree};
 /// Database abstraction trait
 ///
 /// Provides a unified interface for key-value storage operations
-/// that can be implemented by different backends (sled, redb).
+/// that can be implemented by different backends (redb, heed3).
 pub trait Database: Send + Sync {
     /// Open a named tree/table
     fn open_tree(&self, name: &str) -> Result<Box<dyn Tree>>;
@@ -301,11 +301,10 @@ pub enum DatabaseBackend {
 /// String passed to module subprocesses as `MODULE_CONFIG_DATABASE_BACKEND` / `database_backend` merge key.
 ///
 /// Generic module `ModuleDb` / [`open_module_db`](blvm_sdk::module::database::open_module_db) needs
-/// dynamic `open_tree()` — **Sled** and **heed3 module env** qualify. The node's
+/// dynamic `open_tree()`. heed3 is that backend. The node's
 /// **RocksDB / Redb / heed3 chain** backend must **not** be forwarded as-is for RocksDB/Redb
-/// (older `blvm-sdk` builds could mis-handle it). Defaults: **sled** when the chain uses RocksDB
-/// or Redb, **heed3** when the chain uses heed3 (requires
-/// `heed3` feature), **sled** when the chain uses Sled. Override with
+/// (older `blvm-sdk` builds could mis-handle it). The default is **heed3** for every chain
+/// backend. Override with
 /// [`ModuleConfig::module_database_backend`](crate::config::ModuleConfig::module_database_backend).
 pub fn module_subprocess_database_backend_preference(
     chain_backend: DatabaseBackend,
@@ -324,15 +323,8 @@ pub fn module_subprocess_database_backend_preference(
 }
 
 /// Default backend for module-process KV (`open_module_db`): dynamic `open_tree` only.
-fn module_subprocess_kv_backend_default(chain_backend: DatabaseBackend) -> String {
-    match chain_backend {
-        DatabaseBackend::Sled => "sled".to_string(),
-        #[cfg(feature = "heed3")]
-        DatabaseBackend::Heed3 => "heed3".to_string(),
-        #[cfg(not(feature = "heed3"))]
-        DatabaseBackend::Heed3 => "sled".to_string(),
-        DatabaseBackend::RocksDB | DatabaseBackend::Redb => "sled".to_string(),
-    }
+fn module_subprocess_kv_backend_default(_chain_backend: DatabaseBackend) -> String {
+    "heed3".to_string()
 }
 
 /// Resolve config backend to concrete DatabaseBackend.
@@ -343,12 +335,7 @@ pub fn backend_from_config(
     use crate::config::DatabaseBackendConfig;
     match config {
         DatabaseBackendConfig::Sled => {
-            #[cfg(feature = "sled")]
-            return Ok(DatabaseBackend::Sled);
-            #[cfg(not(feature = "sled"))]
-            return Err(anyhow::anyhow!(
-                "Sled backend not available (feature not enabled)"
-            ));
+            return Err(anyhow::anyhow!("Sled backend has been removed; use heed3"));
         }
         DatabaseBackendConfig::Redb => {
             #[cfg(feature = "redb")]
@@ -385,12 +372,7 @@ pub fn create_database<P: AsRef<Path>>(
     storage_config: Option<&crate::config::StorageConfig>,
 ) -> Result<Box<dyn Database>> {
     match backend {
-        #[cfg(feature = "sled")]
-        DatabaseBackend::Sled => Ok(Box::new(sled_impl::SledDatabase::new(data_dir)?)),
-        #[cfg(not(feature = "sled"))]
-        DatabaseBackend::Sled => Err(anyhow::anyhow!(
-            "Sled backend not available (feature not enabled)"
-        )),
+        DatabaseBackend::Sled => Err(anyhow::anyhow!("Sled backend has been removed; use heed3")),
         #[cfg(feature = "redb")]
         DatabaseBackend::Redb => Ok(Box::new(redb_impl::RedbDatabase::new(
             data_dir,
@@ -502,9 +484,7 @@ pub fn create_ibd_utxo_standalone_db<P: AsRef<Path>>(utxo_dir: P) -> Result<Box<
 
 /// Try to open a **module-process** KV store (dynamic `open_tree()` names).
 ///
-/// Attempts backends in order among those **compiled into** this `blvm-node` build:
-/// **Sled** (if `feature = "sled"`), then
-/// **heed3** (if `feature = "heed3"`, module LMDB env with on-demand named DBs).
+/// Opens the heed3 module LMDB env (dynamic named DBs).
 pub fn try_create_module_kv_database<P: AsRef<Path>>(db_path: P) -> Result<Box<dyn Database>> {
     try_create_module_kv_database_with_preference(db_path, None)
 }
@@ -512,64 +492,21 @@ pub fn try_create_module_kv_database<P: AsRef<Path>>(db_path: P) -> Result<Box<d
 /// Open module KV with an optional preferred backend (must support dynamic `open_tree`).
 pub fn try_create_module_kv_database_with_preference<P: AsRef<Path>>(
     db_path: P,
-    preferred: Option<DatabaseBackend>,
+    _preferred: Option<DatabaseBackend>,
 ) -> Result<Box<dyn Database>> {
     let db_path = db_path.as_ref();
 
-    #[cfg(all(not(feature = "sled"), not(feature = "heed3")))]
-    #[allow(clippy::needless_return)]
+    #[cfg(not(feature = "heed3"))]
     {
+        let _ = db_path;
         return Err(anyhow::anyhow!(
-            "No dynamic module KV backend compiled into blvm-node (enable `sled` and/or `heed3`)"
+            "No dynamic module KV backend compiled into blvm-node (enable `heed3`)"
         ));
     }
-
-    #[cfg(any(feature = "sled", feature = "heed3"))]
+    #[cfg(feature = "heed3")]
     {
-        let mut attempts: Vec<DatabaseBackend> = Vec::new();
-        if let Some(pref) = preferred {
-            attempts.push(pref);
-        }
-        for backend in [DatabaseBackend::Sled, DatabaseBackend::Heed3] {
-            if !attempts.contains(&backend) {
-                attempts.push(backend);
-            }
-        }
-
-        let mut last_err: Option<anyhow::Error> = None;
-        for backend in attempts {
-            let result: Result<Box<dyn Database>> = match backend {
-                DatabaseBackend::Sled => {
-                    #[cfg(feature = "sled")]
-                    {
-                        create_database(db_path, DatabaseBackend::Sled, None)
-                    }
-                    #[cfg(not(feature = "sled"))]
-                    {
-                        Err(anyhow::anyhow!("sled feature not enabled"))
-                    }
-                }
-                DatabaseBackend::Heed3 => {
-                    #[cfg(feature = "heed3")]
-                    {
-                        heed3_impl::Heed3ModuleDatabase::new(db_path, None)
-                            .map(|db| Box::new(db) as Box<dyn Database>)
-                    }
-                    #[cfg(not(feature = "heed3"))]
-                    {
-                        Err(anyhow::anyhow!("heed3 feature not enabled"))
-                    }
-                }
-                _ => continue,
-            };
-            match result {
-                Ok(db) => return Ok(db),
-                Err(e) => last_err = Some(e),
-            }
-        }
-
-        Err(last_err
-            .unwrap_or_else(|| anyhow::anyhow!("Failed to open module KV store at {db_path:?}")))
+        heed3_impl::Heed3ModuleDatabase::new(db_path, None)
+            .map(|db| Box::new(db) as Box<dyn Database>)
     }
 }
 
@@ -601,23 +538,13 @@ pub fn detect_backend_from_db(db: &dyn Database) -> DatabaseBackend {
             return DatabaseBackend::Redb;
         }
     }
-    #[cfg(feature = "sled")]
-    {
-        if db
-            .as_any()
-            .downcast_ref::<sled_impl::SledDatabase>()
-            .is_some()
-        {
-            return DatabaseBackend::Sled;
-        }
-    }
     default_backend()
 }
 
 /// Get default database backend
 ///
 /// When `heed3` is enabled, returns heed3 (LMDB + rkyv zero-copy UTXO reads). Otherwise RocksDB
-/// when compiled in, then Redb, Sled.
+/// when compiled in, then Redb.
 pub fn default_backend() -> DatabaseBackend {
     #[cfg(feature = "heed3")]
     return DatabaseBackend::Heed3;
@@ -628,17 +555,9 @@ pub fn default_backend() -> DatabaseBackend {
     #[cfg(all(
         not(feature = "heed3"),
         not(feature = "rocksdb"),
-        not(feature = "redb"),
-        feature = "sled"
+        not(feature = "redb")
     ))]
-    return DatabaseBackend::Sled;
-    #[cfg(all(
-        not(feature = "heed3"),
-        not(feature = "rocksdb"),
-        not(feature = "redb"),
-        not(feature = "sled")
-    ))]
-    compile_error!("At least one storage backend must be enabled (rocksdb, redb, sled, or heed3)");
+    compile_error!("At least one storage backend must be enabled (rocksdb, redb, or heed3)");
     #[allow(unreachable_code)]
     DatabaseBackend::Redb // Only for cfg exhaustiveness; one of the above returns always runs
 }
@@ -650,15 +569,11 @@ pub fn default_backend() -> DatabaseBackend {
 pub fn fallback_backend(primary: DatabaseBackend) -> Option<DatabaseBackend> {
     match primary {
         DatabaseBackend::Redb => {
-            #[cfg(feature = "sled")]
-            {
-                Some(DatabaseBackend::Sled)
-            }
-            #[cfg(all(not(feature = "sled"), feature = "rocksdb"))]
+            #[cfg(feature = "rocksdb")]
             {
                 Some(DatabaseBackend::RocksDB)
             }
-            #[cfg(all(not(feature = "sled"), not(feature = "rocksdb")))]
+            #[cfg(not(feature = "rocksdb"))]
             {
                 None
             }
@@ -686,11 +601,7 @@ pub fn fallback_backend(primary: DatabaseBackend) -> Option<DatabaseBackend> {
             {
                 Some(DatabaseBackend::Heed3)
             }
-            #[cfg(all(not(feature = "redb"), not(feature = "heed3"), feature = "sled"))]
-            {
-                Some(DatabaseBackend::Sled)
-            }
-            #[cfg(all(not(feature = "redb"), not(feature = "heed3"), not(feature = "sled")))]
+            #[cfg(all(not(feature = "redb"), not(feature = "heed3")))]
             {
                 None
             }
@@ -704,135 +615,10 @@ pub fn fallback_backend(primary: DatabaseBackend) -> Option<DatabaseBackend> {
             {
                 Some(DatabaseBackend::Redb)
             }
-            #[cfg(all(not(feature = "rocksdb"), not(feature = "redb"), feature = "sled"))]
-            {
-                Some(DatabaseBackend::Sled)
-            }
-            #[cfg(all(not(feature = "rocksdb"), not(feature = "redb"), not(feature = "sled")))]
+            #[cfg(all(not(feature = "rocksdb"), not(feature = "redb")))]
             {
                 None
             }
-        }
-    }
-}
-
-// Sled implementation
-#[cfg(feature = "sled")]
-mod sled_impl {
-    use super::{BatchWriter, Database, Tree};
-    use anyhow::Result;
-    use blvm_storage_fence::sled::{self, Db};
-    use std::path::Path;
-    use std::sync::Arc;
-
-    pub struct SledDatabase {
-        db: Arc<Db>,
-    }
-
-    impl SledDatabase {
-        pub fn new<P: AsRef<Path>>(data_dir: P) -> Result<Self> {
-            let db = sled::open(data_dir)?;
-            Ok(Self { db: Arc::new(db) })
-        }
-    }
-
-    impl Database for SledDatabase {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-
-        fn open_tree(&self, name: &str) -> Result<Box<dyn Tree>> {
-            if super::is_removed_module_tree(name) {
-                return Err(anyhow::anyhow!(
-                    "Module storage has been removed. Use blvm_sdk::module::open_module_db."
-                ));
-            }
-
-            let tree = self.db.open_tree(name)?;
-            Ok(Box::new(SledTree {
-                tree: Arc::new(tree),
-            }))
-        }
-
-        fn flush(&self) -> Result<()> {
-            self.db.flush()?;
-            Ok(())
-        }
-    }
-
-    struct SledTree {
-        tree: Arc<sled::Tree>,
-    }
-
-    impl Tree for SledTree {
-        fn insert(&self, key: &[u8], value: &[u8]) -> Result<()> {
-            self.tree.insert(key, value)?;
-            Ok(())
-        }
-
-        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-            Ok(self.tree.get(key)?.map(|v| v.to_vec()))
-        }
-
-        fn remove(&self, key: &[u8]) -> Result<()> {
-            self.tree.remove(key)?;
-            Ok(())
-        }
-
-        fn contains_key(&self, key: &[u8]) -> Result<bool> {
-            Ok(self.tree.contains_key(key)?)
-        }
-
-        fn clear(&self) -> Result<()> {
-            self.tree.clear()?;
-            Ok(())
-        }
-
-        fn len(&self) -> Result<usize> {
-            Ok(self.tree.len())
-        }
-
-        fn iter(&self) -> Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + '_> {
-            Box::new(self.tree.iter().map(|item| {
-                item.map(|(k, v)| (k.to_vec(), v.to_vec()))
-                    .map_err(|e| anyhow::anyhow!("Sled iteration error: {}", e))
-            }))
-        }
-
-        fn batch(&self) -> Result<Box<dyn BatchWriter + '_>> {
-            Ok(Box::new(SledBatchWriter {
-                tree: Arc::clone(&self.tree),
-                batch: sled::Batch::default(),
-                op_count: 0,
-            }))
-        }
-    }
-
-    /// Sled batch writer using native sled::Batch
-    struct SledBatchWriter {
-        tree: Arc<sled::Tree>,
-        batch: sled::Batch,
-        op_count: usize,
-    }
-
-    impl BatchWriter for SledBatchWriter {
-        fn put(&mut self, key: &[u8], value: &[u8]) {
-            self.batch.insert(key, value);
-            self.op_count += 1;
-        }
-
-        fn delete(&mut self, key: &[u8]) {
-            self.batch.remove(key);
-            self.op_count += 1;
-        }
-
-        fn commit(self: Box<Self>) -> Result<()> {
-            self.tree.apply_batch(self.batch)?;
-            Ok(())
-        }
-
-        fn len(&self) -> usize {
-            self.op_count
         }
     }
 }
