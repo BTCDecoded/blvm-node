@@ -1686,13 +1686,15 @@ impl BlockStore {
         crate::storage::hashing::header_double_sha256(&block.header)
     }
 
-    /// Remove block body (keep header for PoW verification)
-    pub fn remove_block_body(&self, hash: &Hash) -> Result<()> {
+    /// Remove the block body and its undo; the header stays.
+    /// A disconnect reads both, so undo without its body is never used.
+    pub fn remove_block(&self, hash: &Hash) -> Result<()> {
         if let Some(h) = self.get_height_by_hash(hash)? {
             let k = block_height_row_key(h, hash);
             self.blocks.remove(&k)?;
         }
         self.blocks.remove(hash.as_slice())?;
+        self.block_undo.remove(hash.as_slice())?;
         Ok(())
     }
 
@@ -1712,15 +1714,15 @@ impl BlockStore {
         Ok(())
     }
 
-    /// Remove block by height (removes body, keeps header)
+    /// Remove block by height (removes body and undo, keeps header)
     pub fn remove_block_by_height(&self, height: u64) -> Result<()> {
         if let Some(hash) = self.get_hash_by_height(height)? {
-            self.remove_block_body(&hash)?;
+            self.remove_block(&hash)?;
         }
         Ok(())
     }
 
-    /// Remove blocks in a height range (removes bodies, keeps headers)
+    /// Remove blocks in a height range (removes bodies and undo, keeps headers)
     pub fn remove_blocks_by_height_range(&self, start: u64, end: u64) -> Result<u64> {
         let mut removed = 0;
         for height in start..=end {

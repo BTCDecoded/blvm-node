@@ -201,6 +201,53 @@ fn normal_prune_stops_at_the_keep_window() {
 }
 
 #[test]
+fn normal_prune_keeps_nothing_below_the_keep_window() {
+    let (_dir, db) = temp_db();
+    let blockstore = Arc::new(BlockStore::new(db).unwrap());
+    let put = |block: &Block, height: u64, body: bool, undo: bool| {
+        let hash = header_hash(&block.header);
+        blockstore.store_height(height, &hash).unwrap();
+        if body {
+            blockstore.store_block(block).unwrap();
+        }
+        if undo {
+            blockstore
+                .store_undo_log(&hash, &BlockUndoLog::new())
+                .unwrap();
+        }
+    };
+    let pruned = sample_block(1);
+    let undo_only = sample_block(2);
+    let body_only = sample_block(3);
+    let kept = sample_block(8);
+    put(&pruned, 0, true, true);
+    put(&undo_only, 1, false, true); // what IBD left below the prune horizon
+    put(&body_only, 2, true, false); // e.g. stored before a switch to pruning
+    put(&kept, 8, true, true);
+    let config = PruningConfig {
+        mode: PruningMode::Normal,
+        keep_blocks: 292,
+        ..PruningConfig::default()
+    };
+    let manager = PruningManager::new(config, Arc::clone(&blockstore));
+    manager.prune_to_height(8, 300, false).unwrap();
+    let has_body = |block: &Block| {
+        blockstore
+            .has_block_body(&header_hash(&block.header))
+            .unwrap()
+    };
+    let has_undo = |block: &Block| {
+        blockstore
+            .has_undo_log(&header_hash(&block.header))
+            .unwrap()
+    };
+    for block in [&pruned, &undo_only, &body_only] {
+        assert!(!has_body(block) && !has_undo(block));
+    }
+    assert!(has_body(&kept) && has_undo(&kept));
+}
+
+#[test]
 fn aggressive_prune_runs() {
     let (_dir, db) = temp_db();
     let blockstore = Arc::new(BlockStore::new(db).unwrap());
