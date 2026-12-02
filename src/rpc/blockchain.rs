@@ -1925,6 +1925,15 @@ impl BlockchainRpc {
                 "invalidateblock target is not in the active chain"
             ));
         }
+        // Check every block before disconnecting any, so a pruned block cannot stop the walk halfway.
+        for hash in &chain {
+            if !storage.blocks().has_undo_log(hash)? {
+                return Err(anyhow::anyhow!(
+                    "missing undo log for block {}; it may be pruned. Nothing was changed",
+                    crate::storage::hashing::hash_to_rpc_hex(hash)
+                ));
+            }
+        }
         // A snapshot with rows is the chain. The table is the chain only when
         // that snapshot is absent. Undoing the table while the snapshot still
         // has the block's outputs leaves those coins spendable.

@@ -3325,8 +3325,15 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     // The body was stored before this connect, so the flush that writes
                     // undo never runs. Keep the undo this connect just built or a reorg
                     // cannot disconnect the block (live: missing undo for 157910).
+                    // Below the prune horizon there is no body, so nothing can use the undo.
                     #[cfg(feature = "production")]
-                    if already_persisted && next_height > verified_skip_undo_floor {
+                    if already_persisted
+                        && next_height > verified_skip_undo_floor
+                        && !super::local_block::height_below_prune_horizon(
+                            next_height,
+                            prune_horizon,
+                        )
+                    {
                         let Some(undo) = undo_log_opt.take() else {
                             return Err(anyhow::anyhow!(
                                 "connected height {next_height} has no undo log; not advancing the tip"

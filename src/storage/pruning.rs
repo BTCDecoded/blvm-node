@@ -52,12 +52,6 @@ pub struct PruningManager {
     stats: std::sync::Mutex<PruningStats>,
 }
 
-/// Undo is what a reorg disconnects. Without it, the body is the only source
-/// for a rebuild, so pruning that body makes the block impossible to disconnect.
-pub(crate) fn body_is_prunable(has_body: bool, has_undo: bool) -> bool {
-    has_body && has_undo
-}
-
 impl PruningManager {
     /// Create a new pruning manager
     pub fn new(config: PruningConfig, blockstore: Arc<BlockStore>) -> Self {
@@ -319,19 +313,13 @@ impl PruningManager {
         Ok(stats)
     }
 
-    /// Normal pruning: Keep recent blocks, remove older blocks
-    /// A body with no undo is the only way to rebuild that undo. Keep it.
-    fn remove_body_if_undo_is_durable(
-        &self,
-        hash: &blvm_protocol::Hash,
-        stats: &mut PruningStats,
-    ) -> Result<()> {
-        let has_body = self.blockstore.get_block(hash)?.is_some();
-        let has_undo = self.blockstore.get_undo_log(hash)?.is_some();
-        if !body_is_prunable(has_body, has_undo) {
+    /// Below the keep line nothing is kept: a pruned node cannot reorg deeper than it keeps.
+    /// Each pass walks from height 0, so an already-pruned height is only read, not written.
+    fn prune_block(&self, hash: &blvm_protocol::Hash, stats: &mut PruningStats) -> Result<()> {
+        if !self.blockstore.has_block_body(hash)? && !self.blockstore.has_undo_log(hash)? {
             return Ok(());
         }
-        self.blockstore.remove_block_body(hash)?;
+        self.blockstore.remove_block(hash)?;
         stats.blocks_pruned += 1;
         stats.storage_freed += 1024;
         Ok(())
@@ -356,7 +344,7 @@ impl PruningManager {
         // Prune blocks up to actual_prune_height
         for height in 0..actual_prune_height {
             if let Some(hash) = self.blockstore.get_hash_by_height(height)? {
-                self.remove_body_if_undo_is_durable(&hash, &mut stats)?;
+                self.prune_block(&hash, &mut stats)?;
             }
         }
 
@@ -403,7 +391,7 @@ impl PruningManager {
         for height in 0..actual_prune_height {
             if let Some(hash) = self.blockstore.get_hash_by_height(height)? {
                 // Remove block body (keep header)
-                self.remove_body_if_undo_is_durable(&hash, &mut stats)?;
+                self.prune_block(&hash, &mut stats)?;
 
                 self.blockstore.remove_witness(&hash)?;
 
@@ -658,7 +646,7 @@ mod reconstruct_tests {
 
 #[cfg(test)]
 mod prune_undo_tests {
-    use super::{PruningManager, body_is_prunable, incremental_prune_target};
+    use super::{PruningManager, incremental_prune_target};
     use crate::config::{PruningConfig, PruningMode};
     use crate::storage::blockstore::BlockStore;
     use crate::storage::database::{create_database, default_backend};
@@ -682,12 +670,5 @@ mod prune_undo_tests {
             .unwrap_err();
         assert!(short.to_string().contains("would leave 144"), "{short}");
         manager.prune_to_height(712, 1000, false).unwrap();
-    }
-
-    #[test]
-    fn a_body_without_undo_is_kept() {
-        assert!(!body_is_prunable(true, false));
-        assert!(body_is_prunable(true, true));
-        assert!(!body_is_prunable(false, true));
     }
 }

@@ -474,7 +474,7 @@ pub fn gc_pruned_window_gap_persist(blockstore: &BlockStore, gc_height: u64) -> 
     if !blockstore.has_block_body(&hash)? {
         return Ok(false);
     }
-    blockstore.remove_block_body(&hash)?;
+    blockstore.remove_block(&hash)?;
     let _ = blockstore.remove_witness(&hash);
     Ok(true)
 }

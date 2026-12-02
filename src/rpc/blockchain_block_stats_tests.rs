@@ -616,6 +616,36 @@ async fn missing_undo_log_does_not_move_the_tip() {
         .chain()
         .update_tip(&child_hash, &child.header, 1)
         .unwrap();
+    // A tip above the block with no undo: the walk must not disconnect it first.
+    let tip = Block {
+        header: BlockHeader {
+            version: 1,
+            prev_block_hash: child_hash,
+            merkle_root: [0u8; 32],
+            timestamp: 1_600_000_002,
+            bits: 0,
+            nonce: 3,
+        },
+        transactions: vec![tx_with_output(50_000)].into_boxed_slice(),
+    };
+    let tip_hash = storage.blocks().get_block_hash(&tip);
+    storage.blocks().store_block(&tip).unwrap();
+    storage
+        .blocks()
+        .store_header(&tip_hash, &tip.header)
+        .unwrap();
+    storage.blocks().store_height(2, &tip_hash).unwrap();
+    storage
+        .blocks()
+        .store_undo_log(
+            &tip_hash,
+            &blvm_consensus::reorganization::BlockUndoLog::new(),
+        )
+        .unwrap();
+    storage
+        .chain()
+        .update_tip(&tip_hash, &tip.header, 2)
+        .unwrap();
 
     let err = BlockchainRpc::with_dependencies(Arc::clone(&storage))
         .invalidate_block(&json!([crate::storage::hashing::hash_to_rpc_hex(
@@ -625,7 +655,8 @@ async fn missing_undo_log_does_not_move_the_tip() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("missing undo log"), "{err}");
-    assert_eq!(storage.chain().get_tip_hash().unwrap().unwrap(), child_hash);
+    assert_eq!(storage.chain().get_tip_hash().unwrap().unwrap(), tip_hash);
+    assert!(!storage.chain().is_invalid(&tip_hash).unwrap());
 }
 
 #[tokio::test]
