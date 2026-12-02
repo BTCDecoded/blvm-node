@@ -259,12 +259,12 @@ impl PartialMerkleTree {
             .map_err(|e| MerkleBlockError::InvalidEncoding(format!("hash count varint: {e}")))?;
         offset += consumed;
 
-        let hash_count = hash_count as usize;
-        if data.len() < offset + hash_count * 32 {
+        if hash_count > ((data.len() - offset) / 32) as u64 {
             return Err(MerkleBlockError::InvalidEncoding(
                 "truncated hash list".into(),
             ));
         }
+        let hash_count = hash_count as usize;
         let mut v_hash = Vec::with_capacity(hash_count);
         for i in 0..hash_count {
             let start = offset + i * 32;
@@ -278,7 +278,7 @@ impl PartialMerkleTree {
             .map_err(|e| MerkleBlockError::InvalidEncoding(format!("flag length varint: {e}")))?;
         offset += consumed;
 
-        if data.len() < offset + flag_len as usize {
+        if flag_len > (data.len() - offset) as u64 {
             return Err(MerkleBlockError::InvalidEncoding(
                 "truncated flag bytes".into(),
             ));
@@ -459,5 +459,25 @@ mod tests {
         let (extracted_root, matched) = pmt.extract_matches();
         assert_eq!(extracted_root, root);
         assert_eq!(matched, vec![txid2]);
+    }
+
+    #[test]
+    fn oversized_hash_count_is_an_error_not_a_panic() {
+        // 2^59 hashes * 32 bytes wraps to 0 in a release build.
+        let mut proof = vec![0u8; 80];
+        proof.extend_from_slice(&1u32.to_le_bytes());
+        proof.push(0xff);
+        proof.extend_from_slice(&(1u64 << 59).to_le_bytes());
+        assert_eq!(proof.len(), 93);
+        assert!(MerkleBlock::deserialize(&proof).is_err());
+    }
+
+    #[test]
+    fn oversized_flag_length_is_an_error_not_a_panic() {
+        let mut tree = 1u32.to_le_bytes().to_vec();
+        tree.push(0x00);
+        tree.push(0xff);
+        tree.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(PartialMerkleTree::deserialize(&tree).is_err());
     }
 }
