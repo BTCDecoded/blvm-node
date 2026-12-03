@@ -641,7 +641,11 @@ impl NetworkManager {
 
         if matches!(
             parsed,
-            ProtocolMessage::Tx(_) | ProtocolMessage::Block(_) | ProtocolMessage::GetData(_)
+            ProtocolMessage::Tx(_)
+                | ProtocolMessage::Block(_)
+                | ProtocolMessage::GetData(_)
+                | ProtocolMessage::PkgTxn(_)
+                | ProtocolMessage::SendPkgTxn(_)
         ) && !handshake_complete
         {
             debug!(

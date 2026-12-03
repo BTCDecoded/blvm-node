@@ -60,6 +60,13 @@ pub fn handle_pkgtxn(
     msg: &PkgTxnMessage,
     utxo: Option<&blvm_protocol::UtxoSet>,
 ) -> Result<Option<PkgTxnRejectMessage>> {
+    if msg.transactions.len() > relay.max_package_transactions() {
+        return Ok(Some(PkgTxnRejectMessage {
+            package_id: msg.package_id.clone(),
+            reason: PackageRejectReason::TooManyTransactions as u8,
+            reason_text: Some("package exceeds max transaction count".to_string()),
+        }));
+    }
     let mut txs: Vec<Transaction> = Vec::with_capacity(msg.transactions.len());
     let mut package_witnesses = Vec::with_capacity(msg.transactions.len());
     for raw in &msg.transactions {

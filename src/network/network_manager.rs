@@ -935,7 +935,12 @@ impl NetworkManager {
     }
 
     /// Check Tx message rate limits and spam. Returns true if the tx should be dropped.
-    async fn should_drop_tx(&self, peer_addr: SocketAddr, data: &[u8]) -> bool {
+    async fn should_drop_tx(
+        &self,
+        peer_addr: SocketAddr,
+        data: &[u8],
+        tx_msg: &crate::network::protocol::TxMessage,
+    ) -> bool {
         use super::bandwidth_protection::ServiceType;
         let tx_bytes = data.len() as u64;
 
@@ -1007,10 +1012,6 @@ impl NetworkManager {
             .await;
 
         use blvm_protocol::spam_filter::SpamFilter;
-        if data.len() <= 4 {
-            return false;
-        }
-        if let Ok(tx_msg) = bincode::deserialize::<crate::network::protocol::TxMessage>(&data[4..])
         {
             let tx = &tx_msg.transaction;
             let spam_filter = SpamFilter::new();
@@ -2824,8 +2825,8 @@ impl NetworkManager {
             });
         }
 
-        if let ProtocolMessage::Tx(_) = &parsed
-            && self.should_drop_tx(peer_addr, &data).await
+        if let ProtocolMessage::Tx(tx_msg) = &parsed
+            && self.should_drop_tx(peer_addr, &data, tx_msg).await
         {
             return Ok(());
         }

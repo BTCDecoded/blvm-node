@@ -265,6 +265,10 @@ impl PackageRelay {
         TransactionPackage::new(transactions)
     }
 
+    pub(crate) fn max_package_transactions(&self) -> usize {
+        self.validator.max_package_size
+    }
+
     /// Validate package against limits
     pub fn validate_package(
         &self,

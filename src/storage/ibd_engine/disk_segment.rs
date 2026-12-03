@@ -629,7 +629,7 @@ impl DiskSegment {
             f.write_all(&height_range.0.to_le_bytes())?;
             f.write_all(&height_range.1.to_le_bytes())?;
             f.write_all(&0u32.to_le_bytes())?; // padding
-            // Safety: OutputKV is repr(C) with no padding bits. Writing raw bytes is correct.
+            // Safety: OutputKV is repr(C) and `_pad` covers the align gap, so the byte copy is initialized.
             let entry_bytes = unsafe {
                 std::slice::from_raw_parts(
                     entries.as_ptr() as *const u8,
