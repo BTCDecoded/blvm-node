@@ -832,7 +832,7 @@ impl NetworkManager {
                         }
                         Ok(false) => {
                             warn!(
-                                "IBD protection: Rejecting block request from {} (bandwidth limit exceeded or cooldown active)",
+                                "IBD protection: Rejecting block request from {} (bandwidth limit exceeded or reputation ban)",
                                 peer_addr
                             );
                             use crate::network::protocol::{

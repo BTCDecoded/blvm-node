@@ -56,7 +56,7 @@ pub struct IbdProtectionConfig {
     #[serde(default = "default_ibd_reputation_ban_threshold")]
     pub reputation_ban_threshold: i32,
 
-    /// Reputation subtracted for each historical block-range download.
+    /// Reputation subtracted once per socket, on its first historical `getdata`.
     #[serde(default = "default_ibd_reputation_penalty")]
     pub reputation_penalty_per_request: i32,
 

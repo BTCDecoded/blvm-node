@@ -715,8 +715,7 @@ type PendingBlockFuture =
 
 /// Maximum block hashes per `getdata` message for batched IBD download.
 ///
-/// Default **64** matches a31 peak (`GETDATA_BATCH_SIZE`). Override
-/// `BLVM_IBD_GETDATA_BATCH` (1..=64).
+/// The production batch is 64. `BLVM_IBD_GETDATA_BATCH` is read only under `cfg(test)`.
 fn getdata_batch_size() -> usize {
     super::policy::getdata_batch()
 }
