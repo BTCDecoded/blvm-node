@@ -600,7 +600,7 @@ async fn test_full_node_coordination() {
 
 #[tokio::test]
 async fn test_mempool_process_once() {
-    let mut mempool = mempool::MempoolManager::new();
+    let mempool = mempool::MempoolManager::new();
 
     // Test process_once method
     let result = mempool.process_once().await;
@@ -612,7 +612,7 @@ async fn test_mempool_process_once() {
 
 #[tokio::test]
 async fn test_mempool_processing_workflow() {
-    let mut mempool = mempool::MempoolManager::new();
+    let mempool = mempool::MempoolManager::new();
 
     // Add a transaction
     let tx = valid_transaction();
@@ -630,7 +630,7 @@ async fn test_mempool_processing_workflow() {
 
 #[tokio::test]
 async fn test_mempool_cleanup_workflow() {
-    let mut mempool = mempool::MempoolManager::new();
+    let mempool = mempool::MempoolManager::new();
 
     // Add multiple transactions
     let tx1 = unique_transaction();
