@@ -7,8 +7,8 @@ use anyhow::Result;
 use blvm_protocol::segwit::Witness;
 use blvm_protocol::{Block, BlockHeader, Hash};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "block-compression")]
 use zstd;
@@ -330,6 +330,205 @@ pub(crate) struct GapRows {
     pub witnesses: std::collections::BTreeMap<u64, Vec<u8>>,
 }
 
+/// Parent headers reused by IBD connect. One block reads the parent for the
+/// previous-hash check and again for difficulty; each of those used to open
+/// several LMDB read transactions. The entry lives until that height is written.
+const HEIGHT_HEADER_CACHE_CAP: usize = 8192;
+
+struct HeightHeaderCache {
+    /// Bumped on every invalidation so a read that overlapped a write is not stored.
+    generation: u64,
+    order: VecDeque<u64>,
+    map: HashMap<u64, (Hash, Option<BlockHeader>)>,
+}
+
+impl HeightHeaderCache {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            order: VecDeque::new(),
+            map: HashMap::new(),
+        }
+    }
+
+    fn invalidate_height(&mut self, height: u64) {
+        self.generation = self.generation.wrapping_add(1);
+        self.map.remove(&height);
+    }
+
+    fn invalidate_hash(&mut self, hash: &Hash) {
+        self.generation = self.generation.wrapping_add(1);
+        self.map.retain(|_, (cached, _)| cached != hash);
+    }
+
+    fn insert(&mut self, height: u64, hash: Hash, header: Option<BlockHeader>) {
+        if let Some(entry) = self.map.get_mut(&height) {
+            entry.0 = hash;
+            if header.is_some() {
+                entry.1 = header;
+            }
+            return;
+        }
+        while self.map.len() >= HEIGHT_HEADER_CACHE_CAP {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&old);
+        }
+        self.order.push_back(height);
+        self.map.insert(height, (hash, header));
+    }
+}
+
+/// Lazy single-slot background worker for coalesced elevator-sorted
+/// `MADV_WILLNEED` waves ahead of `read_gap_rows`.
+///
+/// Running `madvise(MADV_WILLNEED)` off the coordinator thread guarantees that
+/// filling `/dev/sda`'s request queue (`nr_requests = 64`) never stalls
+/// 16-block dispatch while allowing `512`-block sorted waves to keep the disk
+/// elevator saturated.
+#[cfg(feature = "heed3")]
+struct GapWillneedInner {
+    state: Mutex<(Option<(u64, u64, usize)>, bool)>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(feature = "heed3")]
+struct GapWillneedWorker {
+    inner: Arc<GapWillneedInner>,
+    blocks: Arc<dyn Tree>,
+    witnesses: Arc<dyn Tree>,
+    gap_willneed_through: Arc<std::sync::atomic::AtomicU64>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+#[cfg(feature = "heed3")]
+impl GapWillneedWorker {
+    fn new(
+        blocks: Arc<dyn Tree>,
+        witnesses: Arc<dyn Tree>,
+        gap_willneed_through: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(GapWillneedInner {
+                state: Mutex::new((None, false)),
+                cv: std::sync::Condvar::new(),
+            }),
+            blocks,
+            witnesses,
+            gap_willneed_through,
+            handle: Mutex::new(None),
+        }
+    }
+
+    fn schedule(&self, wave_start: u64, wave_end: u64, max_bytes: usize) {
+        if wave_start >= wave_end {
+            return;
+        }
+        {
+            let mut handle_guard = self
+                .handle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if handle_guard.is_none() {
+                let inner = Arc::clone(&self.inner);
+                let blocks = Arc::clone(&self.blocks);
+                let witnesses = Arc::clone(&self.witnesses);
+                let through = Arc::clone(&self.gap_willneed_through);
+                if let Ok(jh) = std::thread::Builder::new()
+                    .name("blvm-gap-ra".to_string())
+                    .spawn(move || {
+                        loop {
+                            let range = {
+                                let mut guard = inner
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                loop {
+                                    if let Some(r) = guard.0.take() {
+                                        break Some(r);
+                                    }
+                                    if guard.1 {
+                                        break None;
+                                    }
+                                    guard = inner
+                                        .cv
+                                        .wait(guard)
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                }
+                            };
+                            let Some((ws, we, max_b)) = range else {
+                                break;
+                            };
+                            if let Some(blocks_h) = blocks.as_heed3_tree() {
+                                let ws_b = ws.to_be_bytes();
+                                let we_b = we.to_be_bytes();
+                                if let Ok((_, Some(last_h))) = blocks_h
+                                    .willneed_key_ranges_sorted_bounded(
+                                        witnesses.as_heed3_tree(),
+                                        &ws_b,
+                                        &we_b,
+                                        max_b,
+                                    )
+                                {
+                                    let actual_end = last_h.saturating_add(1);
+                                    if actual_end < we {
+                                        // Wave stopped early on `max_bytes`: rewind optimistic
+                                        // watermark so the next call re-arms from `actual_end`.
+                                        let _ = through.compare_exchange(
+                                            we,
+                                            actual_end,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    })
+                {
+                    *handle_guard = Some(jh);
+                }
+            }
+        }
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.0 = match guard.0 {
+            Some((ps, pe, pb)) if wave_start <= pe => {
+                Some((ps.min(wave_start), pe.max(wave_end), pb.max(max_bytes)))
+            }
+            _ => Some((wave_start, wave_end, max_bytes)),
+        };
+        self.inner.cv.notify_one();
+    }
+}
+
+#[cfg(feature = "heed3")]
+impl Drop for GapWillneedWorker {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.1 = true;
+            self.inner.cv.notify_all();
+        }
+        let handle = self
+            .handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(jh) = handle {
+            let _ = jh.join();
+        }
+    }
+}
+
 /// Block storage manager
 pub struct BlockStore {
     #[allow(dead_code)]
@@ -342,6 +541,14 @@ pub struct BlockStore {
     recent_headers: Arc<dyn Tree>, // For median time-past: stores last 11+ headers by height
     block_metadata: Arc<dyn Tree>, // hash → BlockMetadata (for fast TX count lookup)
     block_undo: Arc<dyn Tree>,
+    height_headers: Arc<Mutex<HeightHeaderCache>>,
+    /// High-water height (exclusive) already submitted for async elevator-sorted
+    /// `MADV_WILLNEED` prefetching in `read_gap_rows`.
+    gap_willneed_through: Arc<std::sync::atomic::AtomicU64>,
+    /// Lazy single-slot background worker that submits coalesced elevator-sorted
+    /// `MADV_WILLNEED` waves without ever stalling the coordinator on `madvise`.
+    #[cfg(feature = "heed3")]
+    gap_willneed_worker: Arc<GapWillneedWorker>,
     #[cfg(feature = "block-compression")]
     block_compression_enabled: bool,
     #[cfg(feature = "block-compression")]
@@ -367,6 +574,10 @@ impl Clone for BlockStore {
             recent_headers: Arc::clone(&self.recent_headers),
             block_metadata: Arc::clone(&self.block_metadata),
             block_undo: Arc::clone(&self.block_undo),
+            height_headers: Arc::clone(&self.height_headers),
+            gap_willneed_through: Arc::clone(&self.gap_willneed_through),
+            #[cfg(feature = "heed3")]
+            gap_willneed_worker: Arc::clone(&self.gap_willneed_worker),
             #[cfg(feature = "block-compression")]
             block_compression_enabled: self.block_compression_enabled,
             #[cfg(feature = "block-compression")]
@@ -492,6 +703,14 @@ impl BlockStore {
         let block_metadata = Arc::from(db.open_tree("block_metadata")?);
         let block_undo = Arc::from(db.open_tree("block_undo")?);
 
+        let gap_willneed_through = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        #[cfg(feature = "heed3")]
+        let gap_willneed_worker = Arc::new(GapWillneedWorker::new(
+            Arc::clone(&blocks),
+            Arc::clone(&witnesses),
+            Arc::clone(&gap_willneed_through),
+        ));
+
         Ok(Self {
             db,
             blocks,
@@ -502,6 +721,10 @@ impl BlockStore {
             recent_headers,
             block_metadata,
             block_undo,
+            height_headers: Arc::new(Mutex::new(HeightHeaderCache::new())),
+            gap_willneed_through,
+            #[cfg(feature = "heed3")]
+            gap_willneed_worker,
             #[cfg(feature = "block-compression")]
             block_compression_enabled,
             #[cfg(feature = "block-compression")]
@@ -918,9 +1141,57 @@ impl BlockStore {
             };
             let start_b = start.to_be_bytes();
             let end_b = end.to_be_bytes();
+            // Double-buffered, elevator-sorted async `MADV_WILLNEED` ahead of the
+            // 16-block copy window: submits up to 256-block waves capped at 96 MiB
+            // (re-armed every 128 blocks) on a dedicated background thread (`blvm-gap-ra`)
+            // so Linux `mq-deadline` sweeps rotational storage in ascending passes
+            // without starving `start..end` behind far-ahead reads.
+            const DEFAULT_GAP_WILLNEED_WINDOW: u64 = 256;
+            const DEFAULT_GAP_WILLNEED_MAX_MB: usize = 96;
+            let willneed_window: u64 = std::env::var("BLVM_IBD_GAP_WILLNEED_WINDOW")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(DEFAULT_GAP_WILLNEED_WINDOW);
+            let willneed_max_bytes: usize = std::env::var("BLVM_IBD_GAP_WILLNEED_MAX_MB")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(DEFAULT_GAP_WILLNEED_MAX_MB)
+                .clamp(16, 2048)
+                .saturating_mul(1024 * 1024);
+            if willneed_window > 0 {
+                let rearm = (willneed_window / 2).max(16);
+                let prev_through = self
+                    .gap_willneed_through
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if start > prev_through || end.saturating_add(rearm) > prev_through {
+                    let wave_start = if start > prev_through {
+                        start
+                    } else {
+                        prev_through.max(start)
+                    };
+                    let wave_end = end.saturating_add(willneed_window);
+                    if wave_start < wave_end {
+                        self.gap_willneed_through
+                            .store(wave_end, std::sync::atomic::Ordering::Relaxed);
+                        self.gap_willneed_worker
+                            .schedule(wave_start, wave_end, willneed_max_bytes);
+                    }
+                }
+            }
+            let generation = self.header_cache_gen();
             let height_rows = heights.copy_key_range(&start_b, &end_b)?;
             let body_rows = blocks.copy_key_range(&start_b, &end_b)?;
-            let witness_rows = witnesses.copy_key_range(&start_b, &end_b)?;
+            // Wire bodies (`BLVW`) embed witnesses directly; skip the `witnesses` B-tree
+            // range transaction when every fetched body in the batch is a wire blob.
+            let all_wire_bodies = !body_rows.is_empty()
+                && body_rows
+                    .iter()
+                    .all(|(_, v)| decode_wire_body_blob(v).is_some());
+            let witness_rows = if all_wire_bodies {
+                Vec::new()
+            } else {
+                witnesses.copy_key_range(&start_b, &end_b)?
+            };
 
             let mut hashes = std::collections::BTreeMap::new();
             for (k, v) in height_rows {
@@ -932,6 +1203,17 @@ impl BlockStore {
                 let mut hash = [0u8; 32];
                 hash.copy_from_slice(&v);
                 hashes.insert(u64::from_be_bytes(height_b), hash);
+            }
+            if !hashes.is_empty() {
+                let mut cache = self
+                    .height_headers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if cache.generation == generation {
+                    for (&h, &hash) in &hashes {
+                        cache.insert(h, hash, None);
+                    }
+                }
             }
             let mut bodies = std::collections::BTreeMap::new();
             for (k, v) in body_rows {
@@ -1141,10 +1423,135 @@ impl BlockStore {
     /// parents and fall back to tip timestamps → H05 "Invalid block header"
     /// (live 2026-07-13: Seeded 4 recent headers before 880001, then fail).
     pub fn get_header_at_height(&self, height: u64) -> Result<Option<BlockHeader>> {
-        let Some(hash) = self.get_hash_by_height(height)? else {
+        if let Some(header) = self.cached_header(height) {
+            return Ok(Some(header));
+        }
+        let generation = self.header_cache_gen();
+        let Some((hash, header)) = self.load_header_at_height(height)? else {
             return Ok(None);
         };
-        self.get_header(&hash)
+        self.remember_height(generation, height, hash, Some(header.clone()));
+        Ok(Some(header))
+    }
+
+    /// Populate the height→header cache when `header` has already been verified to
+    /// hash to `expected_hash` and `height_index[height] == expected_hash`.
+    ///
+    /// Eliminates cold `headers` tree lookups on `get_header_at_height(height - 1)`
+    /// during sequential IBD validation without weakening H08: any mismatch against
+    /// `height_index` or concurrent write invalidation (`generation`) is ignored.
+    pub(crate) fn cache_canonical_header_at_height(
+        &self,
+        height: u64,
+        expected_hash: Hash,
+        header: &BlockHeader,
+    ) {
+        if self.cached_header(height).is_some() {
+            return;
+        }
+        let generation = self.header_cache_gen();
+        let hash_matches = match self.cached_hash(height) {
+            Some(cached) => cached == expected_hash,
+            None => self.hash_at_height_uncached(height).ok().flatten() == Some(expected_hash),
+        };
+        if hash_matches {
+            self.remember_height(generation, height, expected_hash, Some(header.clone()));
+        }
+    }
+
+    fn cached_header(&self, height: u64) -> Option<BlockHeader> {
+        let cache = self
+            .height_headers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .map
+            .get(&height)
+            .and_then(|(_, header)| header.clone())
+    }
+
+    fn cached_hash(&self, height: u64) -> Option<Hash> {
+        let cache = self
+            .height_headers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.map.get(&height).map(|(hash, _)| *hash)
+    }
+
+    fn header_cache_gen(&self) -> u64 {
+        self.height_headers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .generation
+    }
+
+    fn remember_height(
+        &self,
+        generation: u64,
+        height: u64,
+        hash: Hash,
+        header: Option<BlockHeader>,
+    ) {
+        let mut cache = self
+            .height_headers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.generation != generation {
+            return;
+        }
+        cache.insert(height, hash, header);
+    }
+
+    fn invalidate_cached_height(&self, height: u64) {
+        self.height_headers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .invalidate_height(height);
+    }
+
+    fn invalidate_cached_hash(&self, hash: &Hash) {
+        self.height_headers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .invalidate_hash(hash);
+    }
+
+    /// One LMDB transaction when the trees are heed3. A miss falls through to the
+    /// separate height and header reads so a key-layout miss cannot hide a stored header.
+    fn load_header_at_height(&self, height: u64) -> Result<Option<(Hash, BlockHeader)>> {
+        #[cfg(feature = "heed3")]
+        if let (Some(heights), Some(headers)) = (
+            self.height_index.as_heed3_tree(),
+            self.headers.as_heed3_tree(),
+        ) && heights.same_env(headers)
+            && let Some((hash, bytes)) = heights.read_header_at_height(headers, height)?
+        {
+            let header = bincode::deserialize(&bytes)?;
+            return Ok(Some((hash, header)));
+        }
+        let Some(hash) = self.hash_at_height_uncached(height)? else {
+            return Ok(None);
+        };
+        let Some(header) = self.get_header(&hash)? else {
+            return Ok(None);
+        };
+        Ok(Some((hash, header)))
+    }
+
+    fn hash_at_height_uncached(&self, height: u64) -> Result<Option<Hash>> {
+        let height_bytes = height.to_be_bytes();
+        if let Some(data) = self.height_index.get(&height_bytes)? {
+            if data.len() != 32 {
+                return Err(anyhow::anyhow!(
+                    "height index row for {height} is {} bytes",
+                    data.len()
+                ));
+            }
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&data);
+            return Ok(Some(hash));
+        }
+        Ok(None)
     }
 
     /// Median time of the block at `height` (up to 11 headers ending at that block).
@@ -1334,6 +1741,7 @@ impl BlockStore {
     pub fn store_header(&self, hash: &Hash, header: &BlockHeader) -> Result<()> {
         let header_data = bincode::serialize(header)?;
         self.headers.insert(hash.as_slice(), &header_data)?;
+        self.invalidate_cached_hash(hash);
         Ok(())
     }
 
@@ -1369,7 +1777,9 @@ impl BlockStore {
                 hash.as_slice(),
                 Some(height_bytes.as_slice()),
             ),
-        ])
+        ])?;
+        self.invalidate_cached_height(height);
+        Ok(())
     }
 
     /// Record which height a block occupies without replacing the active chain's height entry.
@@ -1417,7 +1827,11 @@ impl BlockStore {
             self.height_index.as_heed3_tree(),
             self.hash_to_height.as_heed3_tree(),
         ) {
-            return headers.commit_three_puts(&header_ops, heights, &height_ops, hashes, &hash_ops);
+            headers.commit_three_puts(&header_ops, heights, &height_ops, hashes, &hash_ops)?;
+            for (_, _, height) in entries {
+                self.invalidate_cached_height(*height);
+            }
+            return Ok(());
         }
 
         let mut headers_batch = self.headers.batch()?;
@@ -1436,25 +1850,24 @@ impl BlockStore {
         heights_batch.commit()?;
         hash_to_height_batch.commit()?;
 
+        for (_, _, height) in entries {
+            self.invalidate_cached_height(*height);
+        }
         Ok(())
     }
 
     /// Get block hash by height
     pub fn get_hash_by_height(&self, height: u64) -> Result<Option<Hash>> {
-        let height_bytes = height.to_be_bytes();
-        if let Some(data) = self.height_index.get(&height_bytes)? {
-            if data.len() != 32 {
-                return Err(anyhow::anyhow!(
-                    "height index row for {height} is {} bytes",
-                    data.len()
-                ));
-            }
-            let mut hash = [0u8; 32];
-            hash.copy_from_slice(&data);
-            Ok(Some(hash))
-        } else {
-            Ok(None)
+        if let Some(hash) = self.cached_hash(height) {
+            return Ok(Some(hash));
         }
+        let generation = self.header_cache_gen();
+        let hash = self.hash_at_height_uncached(height)?;
+        if let Some(hash) = hash {
+            self.remember_height(generation, height, hash, None);
+            return Ok(Some(hash));
+        }
+        Ok(None)
     }
 
     #[cfg(test)]
@@ -1722,6 +2135,7 @@ impl BlockStore {
     /// Drop the active hash at `height`. The header body stays. The height is no longer the header tip.
     pub fn clear_height_index(&self, height: u64) -> Result<()> {
         self.height_index.remove(&height.to_be_bytes())?;
+        self.invalidate_cached_height(height);
         Ok(())
     }
 
@@ -1815,8 +2229,10 @@ impl BlockStore {
 
     /// Persist undo rows that are not already stored.
     ///
-    /// One LMDB commit for the missing rows. An existing row is left as it was,
-    /// matching [`Self::store_undo_log_if_absent`].
+    /// Heed3 checks and writes in one transaction. A per-key `contains_key`
+    /// opened a read transaction for every row and the orchestrator waited on
+    /// that whole loop. An existing row is left as it was, matching
+    /// [`Self::store_undo_log_if_absent`].
     #[cfg(feature = "production")]
     pub fn store_undo_logs_batch_if_absent(
         &self,
@@ -1824,6 +2240,18 @@ impl BlockStore {
     ) -> Result<usize> {
         if entries.is_empty() {
             return Ok(0);
+        }
+        #[cfg(feature = "heed3")]
+        if let Some(tree) = self.block_undo.as_heed3_tree() {
+            let mut encoded = Vec::with_capacity(entries.len());
+            for (hash, undo) in entries {
+                encoded.push((hash.as_slice().to_vec(), bincode::serialize(undo)?));
+            }
+            return tree.put_if_absent(
+                encoded
+                    .iter()
+                    .map(|(key, value)| (key.as_slice(), value.as_slice())),
+            );
         }
         let mut missing = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -2258,5 +2686,154 @@ mod header_height_tests {
             err.to_string().contains("hash-to-height"),
             "short row must not panic, got {err}"
         );
+    }
+
+    #[cfg(feature = "heed3")]
+    #[test]
+    fn parent_header_is_one_read_and_drops_when_the_height_is_rewritten() {
+        use crate::storage::database::TEST_READ_TXNS;
+
+        let dir = TempDir::new().unwrap();
+        let db: Arc<dyn Database> =
+            Arc::from(create_database(dir.path(), default_backend(), None).unwrap());
+        let store = BlockStore::new(db).unwrap();
+        let hash = [7u8; 32];
+        let mut header = BlockHeader::default();
+        header.bits = 0x1d00ffff;
+        header.timestamp = 100;
+        store
+            .store_headers_batch(&[(hash, header.clone(), 40)])
+            .unwrap();
+
+        let direct = store
+            .height_index
+            .as_heed3_tree()
+            .unwrap()
+            .read_header_at_height(store.headers.as_heed3_tree().unwrap(), 40)
+            .unwrap();
+        assert!(
+            direct.is_some(),
+            "one transaction must see the height index and the header"
+        );
+        TEST_READ_TXNS.with(|count| count.set(0));
+        let first = store.get_header_at_height(40).unwrap().unwrap();
+        let after_first = TEST_READ_TXNS.with(|count| count.get());
+        let second = store.get_header_at_height(40).unwrap().unwrap();
+        let shared = store.clone().get_header_at_height(40).unwrap().unwrap();
+        assert_eq!(store.get_hash_by_height(40).unwrap(), Some(hash));
+        let after_reuse = TEST_READ_TXNS.with(|count| count.get());
+        assert_eq!(first.bits, 0x1d00ffff);
+        assert_eq!(second.timestamp, 100);
+        assert_eq!(shared.timestamp, 100);
+        assert_eq!(
+            after_first, 1,
+            "the parent header is one read transaction, got {after_first}"
+        );
+        assert_eq!(
+            after_reuse, after_first,
+            "the difficulty re-read and the pin hash must not open another transaction"
+        );
+
+        let replacement = [8u8; 32];
+        let mut rewritten = header;
+        rewritten.bits = 0x1a00eeee;
+        rewritten.timestamp = 250;
+        store.store_height(40, &replacement).unwrap();
+        store.store_header(&replacement, &rewritten).unwrap();
+        let after = store.get_header_at_height(40).unwrap().unwrap();
+        assert_eq!(after.bits, 0x1a00eeee);
+        assert_eq!(after.timestamp, 250);
+        assert_eq!(
+            store.get_hash_by_height(40).unwrap(),
+            Some(replacement),
+            "a rewritten height must not keep the cached hash"
+        );
+    }
+
+    #[cfg(feature = "heed3")]
+    #[test]
+    fn cache_canonical_header_avoids_headers_read_and_rejects_side_hash() {
+        use crate::storage::database::TEST_READ_TXNS;
+        use crate::storage::database::{DatabaseBackend, create_database};
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let db = create_database(temp_dir.path(), DatabaseBackend::Heed3, None).unwrap();
+        let store = BlockStore::new(Arc::from(db)).unwrap();
+
+        let canonical_header = BlockHeader {
+            version: 1,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [3u8; 32],
+            timestamp: 1234,
+            bits: 0x1d00ffff,
+            nonce: 42,
+        };
+        let canonical_hash = [9u8; 32];
+        let side_hash = [10u8; 32];
+        let side_header = BlockHeader {
+            timestamp: 9999,
+            ..canonical_header.clone()
+        };
+
+        store.store_height(50, &canonical_hash).unwrap();
+        store
+            .store_header(&canonical_hash, &canonical_header)
+            .unwrap();
+
+        // Prime cached hash via get_hash_by_height, then verify a mismatched side hash is NOT cached.
+        assert_eq!(store.get_hash_by_height(50).unwrap(), Some(canonical_hash));
+        store.cache_canonical_header_at_height(50, side_hash, &side_header);
+        assert!(store.cached_header(50).is_none());
+
+        // Matching canonical hash caches the header with zero LMDB read transactions.
+        TEST_READ_TXNS.with(|count| count.set(0));
+        store.cache_canonical_header_at_height(50, canonical_hash, &canonical_header);
+        let got = store.get_header_at_height(50).unwrap().unwrap();
+        let txns = TEST_READ_TXNS.with(|count| count.get());
+        assert_eq!(got.timestamp, 1234);
+        assert_eq!(
+            txns, 0,
+            "canonical header cached from verified block must avoid LMDB reads, got {txns}"
+        );
+    }
+
+    #[cfg(feature = "heed3")]
+    #[test]
+    fn read_gap_rows_schedules_async_willneed_and_returns_exact_rows() {
+        use crate::storage::database::{DatabaseBackend, create_database};
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let db = create_database(temp_dir.path(), DatabaseBackend::Heed3, None).unwrap();
+        let store = BlockStore::new(Arc::from(db)).unwrap();
+
+        for h in 10u64..26 {
+            let mut hash = [0u8; 32];
+            hash[0] = h as u8;
+            store.store_height(h, &hash).unwrap();
+            let row_key = block_height_row_key(h, &hash);
+            store.blocks.insert(&row_key, &vec![h as u8; 8192]).unwrap();
+            store
+                .witnesses
+                .insert(&row_key, &vec![(h + 1) as u8; 64])
+                .unwrap();
+        }
+
+        let gap = store.read_gap_rows(10, 26).unwrap().unwrap();
+        assert_eq!(gap.hashes.len(), 16);
+        assert_eq!(gap.bodies.len(), 16);
+        assert_eq!(gap.witnesses.len(), 16);
+        assert_eq!(gap.bodies[&15].len(), 8192);
+        assert!(gap.bodies[&15].iter().all(|&b| b == 15));
+        assert!(
+            store
+                .gap_willneed_through
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 26,
+            "read_gap_rows should advance async willneed horizon"
+        );
+        // Dropping `store` must join the background `blvm-gap-ra` thread cleanly without hanging.
+        drop(store);
     }
 }

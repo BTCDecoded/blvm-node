@@ -308,6 +308,61 @@ fn c1u_handoff_prime_assigns_past_body_tip_while_local() {
 
 #[serial_test::serial(ibd)]
 #[test]
+fn c1u_handoff_prime_fallback_peer_does_not_deadlock_peer_scores() {
+    let _env = c1u_tests_env_lock();
+    unsafe {
+        std::env::set_var("BLVM_IBD_HANDOFF_PRIME", "64");
+        std::env::set_var("BLVM_IBD_TIP_RUNWAY_STRIPE", "32");
+        std::env::set_var("BLVM_IBD_TIP_HOLE_GROW_CAP", "32");
+        std::env::set_var("BLVM_IBD_TIP_HOLE_GROW_START", "8");
+        std::env::set_var("BLVM_IBD_TIP_HOLE_STICKY", "1");
+        std::env::remove_var("BLVM_IBD_GAP_PREEMPT_BATCH");
+        std::env::remove_var("BLVM_IBD_SYNTH_WAN");
+        std::env::remove_var("BLVM_IBD_SYNTH_GETDATA_DELAY_MS");
+    }
+    let body_tip = 200_513u64;
+    let vh = Arc::new(AtomicU64::new(body_tip - 1));
+    let assigner = ChunkAssigner::new(
+        vec![(200_000, 200_513)],
+        vec!["pA".into(), "pB".into()],
+        Arc::clone(&vh),
+        200_000,
+        true,
+    );
+    assigner.mark_bootstrap_complete();
+    assigner.set_confirmed_body_height_at_start(body_tip);
+    assigner.set_wan_body_tip(body_tip);
+    assigner.set_header_tip(400_000);
+    assigner.set_peer_scores(&[("pA".into(), 1.0), ("pB".into(), 0.9)]);
+    assigner.set_ibd_ready_peers(HashSet::from(["pA".into(), "pB".into()]));
+    assigner.set_tip_gap_missing(false);
+    // pA covers local tip at full flight capacity; pB must hit handoff_prime_fallback_ok
+    // without self-deadlocking on peer_scores while holding in_flight_per_peer.
+    assigner.note_tip_owner_assigned("pA");
+    {
+        let mut g = assigner.in_flight_per_peer.lock().unwrap();
+        g.insert(
+            "pA".into(),
+            vec![(body_tip - 1, body_tip), (body_tip + 65, body_tip + 96)],
+        );
+    }
+    let prime = assigner.get_work("pB", 1000);
+    assert_eq!(
+        prime,
+        Some((body_tip + 1, body_tip + 32)),
+        "fallback peer must prime past body_tip without deadlocking peer_scores"
+    );
+    unsafe {
+        std::env::remove_var("BLVM_IBD_HANDOFF_PRIME");
+        std::env::remove_var("BLVM_IBD_TIP_RUNWAY_STRIPE");
+        std::env::remove_var("BLVM_IBD_TIP_HOLE_GROW_CAP");
+        std::env::remove_var("BLVM_IBD_TIP_HOLE_GROW_START");
+        std::env::remove_var("BLVM_IBD_TIP_HOLE_STICKY");
+    }
+}
+
+#[serial_test::serial(ibd)]
+#[test]
 fn c1u_near_tip_prime_blocked_while_local_gap_remains() {
     // Live C0 freeze: next=304649 body_tip=304663 covering>0 → prime stole sticky.
     let _env = c1u_tests_env_lock();
@@ -15861,6 +15916,26 @@ fn r376_uncovered_tip_is_taken_ahead_of_the_done_wall() {
         "a covered tip does not pull peers off the runway"
     );
     ChunkAssigner::window_test_force(false);
+}
+
+/// A handshake still open on body_tip must leave once validation has passed
+/// that chunk. An ahead tile stays; aborting it drops the runway.
+#[test]
+fn chunk_end_behind_validation_is_only_a_finished_chunk() {
+    let assigner = wan_tip_assigner(200_538, 200_513, 978_082, &["p0"]);
+    assert!(
+        assigner.chunk_end_is_behind_validation(200_513),
+        "200513-200513 is finished once validation is at 200538"
+    );
+    assert!(
+        !assigner.chunk_end_is_behind_validation(200_539),
+        "the chunk that still contains the next block stays"
+    );
+    assert!(!assigner.chunk_end_is_behind_validation(200_600));
+    assert!(
+        !assigner.past_hole_should_release(200_513),
+        "ahead-tile release stays closed"
+    );
 }
 
 /// Resume23: height 2861258 had two covers and no block for 109s, because a

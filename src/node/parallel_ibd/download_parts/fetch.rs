@@ -265,7 +265,7 @@ pub(crate) async fn download_chunk(
         } else {
             Duration::from_secs(15)
         };
-        wait_for_peer_ibd_ready(
+        if let Err(e) = wait_for_peer_ibd_ready(
             &network,
             peer_addr,
             peer_id,
@@ -274,7 +274,21 @@ pub(crate) async fn download_chunk(
             start_height,
             end_height,
         )
-        .await?;
+        .await
+        {
+            if e.to_string().contains("chunk behind validation") {
+                info!(
+                    "[IBD_CHUNK_OBSOLETE] chunk {}-{} behind validation — releasing peer {}",
+                    start_height, end_height, peer_id
+                );
+                return Ok(DownloadChunkResult {
+                    blocks,
+                    streamed_block_count: 0,
+                    net_block_count: 0,
+                });
+            }
+            return Err(e);
+        }
         if leftover_trace {
             tracing::warn!(
                 "[IBD_LEFTOVER_TRACE] step=handshake_ok start={start_height} peer={peer_id}"
@@ -710,11 +724,12 @@ pub(crate) async fn download_chunk(
         // W2/N11: adapt fill depth to byte budget × recent block size (opt-in).
         let byte_budget = download_byte_budget();
         if let Some(budget) = byte_budget
-            && !tip_glue {
-                let est = download_est_block_bytes();
-                let by_bytes = (budget / est).max(2) as usize;
-                fill_depth = by_bytes.clamp(2, pipeline_depth);
-            }
+            && !tip_glue
+        {
+            let est = download_est_block_bytes();
+            let by_bytes = (budget / est).max(2) as usize;
+            fill_depth = by_bytes.clamp(2, pipeline_depth);
+        }
         let sole_scan_end = if tip_glue {
             tip_needed
                 .saturating_add((fill_depth as u64).saturating_sub(1))
@@ -1067,8 +1082,7 @@ pub(crate) async fn download_chunk(
         // mute CAP fired @186537 then Face 2 fat 136. R-187: under the flag, floor
         // 45s = R-185 first IBD_STALL after last apply. Sit still dies; 5s does
         // not abort a live fat GetData. Not u64::MAX.
-        let tip_cap_secs =
-            tip_gap_timeout_secs_for_chunk(ahead_buffered, start_height, end_height);
+        let tip_cap_secs = tip_gap_timeout_secs_for_chunk(ahead_buffered, start_height, end_height);
         if next_to_send == tip_needed
             && in_flight_heights.contains(&next_to_send)
             && inflight_started
@@ -2230,12 +2244,13 @@ pub(crate) async fn download_chunk(
                             block: Arc::clone(&block_arc),
                             witnesses: Arc::clone(&wit_arc),
                             // Payload copy only when the wire-blob store will use it.
-                            wire: if crate::node::parallel_ibd::local_block::wire_bytes_store_enabled()
-                            {
-                                wire_payload.as_ref().map(|w| Arc::new(w.clone()))
-                            } else {
-                                None
-                            },
+                            wire:
+                                if crate::node::parallel_ibd::local_block::wire_bytes_store_enabled(
+                                ) {
+                                    wire_payload.as_ref().map(|w| Arc::new(w.clone()))
+                                } else {
+                                    None
+                                },
                             bytes: block_size,
                         },
                     );
@@ -2276,9 +2291,10 @@ pub(crate) async fn download_chunk(
                 );
                 if !from_local
                     && let Some(ref a) = tip_enter
-                        && a.peer_lookahead_covers(peer_id, height) {
-                            a.note_lookahead_stream(peer_id);
-                        }
+                    && a.peer_lookahead_covers(peer_id, height)
+                {
+                    a.note_lookahead_stream(peer_id);
+                }
                 trim_download_received(
                     &mut received,
                     blockstore,
@@ -2307,9 +2323,10 @@ pub(crate) async fn download_chunk(
                         super::tip_stage::note_tip_local_stream();
                     }
                 } else if let Some(ref a) = tip_enter
-                    && tip_adjacent_for_credit {
-                        a.note_wan_tip_stream(peer_id);
-                    }
+                    && tip_adjacent_for_credit
+                {
+                    a.note_wan_tip_stream(peer_id);
+                }
                 // KEEP: persist on the download path, then STREAM immediately.
                 if try_stream_validation_gap(
                     validation_height.as_ref(),
@@ -2588,30 +2605,27 @@ pub(crate) async fn download_chunk(
                 // must too, or the stripe sticks on a height that is already satisfied
                 // (R-330: busy 8 / ready 44, RESEND up, bands 57.7 / 55.0 vs 98.9 / 65.4).
                 if *rearms < ahead_rearm_max()
-                    && let Some((block, block_witnesses)) = try_load_local_ibd_block(
-                        blockstore,
+                    && let Some((block, block_witnesses)) =
+                        try_load_local_ibd_block(blockstore, height, block_hash, protocol_version)?
+                {
+                    drop(timed_out_rx);
+                    network.cancel_block_request(peer_addr, block_hash);
+                    warn!(
+                        "[IBD_AHEAD_REARM_LOCAL] height {} ahead of gap {} waited {}s — satisfied from store, no re-arm (tip={})",
                         height,
-                        block_hash,
-                        protocol_version,
-                    )? {
-                        drop(timed_out_rx);
-                        network.cancel_block_request(peer_addr, block_hash);
-                        warn!(
-                            "[IBD_AHEAD_REARM_LOCAL] height {} ahead of gap {} waited {}s — satisfied from store, no re-arm (tip={})",
-                            height,
-                            next_to_send,
-                            request_start.elapsed().as_secs(),
-                            tip_now
-                        );
-                        let permit = try_take_blocks_permit(&blocks_sem)?.flatten();
-                        in_flight_heights.insert(height);
-                        local_sourced_heights.insert(height);
-                        in_flight.push(Box::pin(async move {
-                            let r = Ok(Ok((block, block_witnesses, None)));
-                            (height, block_hash, request_start, r, permit)
-                        }));
-                        continue;
-                    }
+                        next_to_send,
+                        request_start.elapsed().as_secs(),
+                        tip_now
+                    );
+                    let permit = try_take_blocks_permit(&blocks_sem)?.flatten();
+                    in_flight_heights.insert(height);
+                    local_sourced_heights.insert(height);
+                    in_flight.push(Box::pin(async move {
+                        let r = Ok(Ok((block, block_witnesses, None)));
+                        (height, block_hash, request_start, r, permit)
+                    }));
+                    continue;
+                }
                 if *rearms < ahead_rearm_max() && network.is_peer_connected(peer_addr).await {
                     *rearms += 1;
                     let n = *rearms;
@@ -2714,11 +2728,12 @@ pub(crate) async fn download_chunk(
             }
             let tip_need = tip_need_from(validation_height.as_ref());
             if let Some(need) = tip_need
-                && next_to_send > need.saturating_add(super::local_body_ahead_cap()) {
-                    // Keep leftover cheese in `received` for GAP_STREAM when tip arrives
-                    // (live: sequential dump of 70657–70701 while next was ~70k).
-                    break;
-                }
+                && next_to_send > need.saturating_add(super::local_body_ahead_cap())
+            {
+                // Keep leftover cheese in `received` for GAP_STREAM when tip arrives
+                // (live: sequential dump of 70657–70701 while next was ~70k).
+                break;
+            }
             let Some((block, block_witnesses)) = received_take(&mut received, next_to_send) else {
                 break;
             };

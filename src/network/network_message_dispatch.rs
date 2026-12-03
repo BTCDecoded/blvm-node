@@ -74,6 +74,9 @@ pub(crate) async fn handle_network_message(
             nm.queue_block(data);
         }
         NetworkMessage::TransactionReceived(data) => {
+            if nm.is_ibd_tx_relay_suppressed() {
+                return Ok(());
+            }
             if let Ok(ProtocolMessage::Tx(tx_msg)) = ProtocolParser::parse_message(&data) {
                 ignore_error(
                     || {
@@ -557,6 +560,19 @@ mod tests {
         handle_network_message(&nm, NetworkMessage::TransactionReceived(vec![0xff]))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ibd_tx_relay_suppression_toggles_and_drops_p2p_tx() {
+        let nm = manager();
+        assert!(!nm.is_ibd_tx_relay_suppressed());
+        nm.set_ibd_tx_relay_suppressed(true);
+        assert!(nm.is_ibd_tx_relay_suppressed());
+        handle_network_message(&nm, NetworkMessage::TransactionReceived(vec![0xff]))
+            .await
+            .unwrap();
+        nm.set_ibd_tx_relay_suppressed(false);
+        assert!(!nm.is_ibd_tx_relay_suppressed());
     }
 
     #[tokio::test]

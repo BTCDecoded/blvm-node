@@ -540,7 +540,7 @@ pub struct UtxoIndex {
     ages: Arc<[MemoryAge; K_AGES]>,
     compacter: Compacter,
     /// Cold storage for entries evicted from the deepest memory age.
-    disk_index: Arc<DiskIndex>,
+    pub(super) disk_index: Arc<DiskIndex>,
     /// Highest height for which all blocks up to and including it have been appended.
     contiguous_length: AtomicI32,
     /// Eviction age chosen at open (from `choose_eviction_age`).
@@ -858,6 +858,34 @@ impl UtxoIndex {
         // mi_collect removed from pressure tick — see index.rs compacter comment.
     }
 
+    /// Hard host-OOM / `[RSS_HARD_GATE]` cache shed: drops **all** `hot_body` pins
+    /// (including seed segment 0) and floors live eviction age to `K_MUTABLE_AGES`
+    /// regardless of tip-crawl holds so the process immediately gives RAM back to the OS.
+    pub fn shed_all_optional_caches(&self) {
+        self.disk_index.clear_all_hot_pins();
+        let prev = self
+            .compacter
+            .eviction_age_live
+            .swap(K_MUTABLE_AGES, Ordering::AcqRel);
+        if prev != K_MUTABLE_AGES {
+            let take = spill_merge_take_from_env();
+            for i in 0..K_AGES {
+                let is_spill = i + 1 >= K_MUTABLE_AGES;
+                self.ages[i].set_spill_early_take(if is_spill { take } else { 0 });
+            }
+            tracing::warn!(
+                "UTXO engine: hard cache shed — eviction age {} → {} and all hot pins cleared",
+                prev,
+                K_MUTABLE_AGES
+            );
+        }
+        for i in 0..K_AGES {
+            if self.ages[i].merge_ready() {
+                self.compacter.enqueue(i);
+            }
+        }
+    }
+
     /// In-memory-only index for tests (uses a temp directory, cleaned up on drop).
     #[cfg(test)]
     pub fn new_for_test() -> Self {
@@ -894,6 +922,11 @@ impl UtxoIndex {
             }
         }
         pin
+    }
+
+    /// Load on-disk segment bodies into anonymous RAM up to `budget_bytes`.
+    pub fn cache_disk_segments_in_ram(&self, budget_bytes: usize) -> (u32, u64) {
+        self.disk_index.cache_segments_in_ram(budget_bytes)
     }
 
     /// Live disk-eviction age (ages at or above this spill to disk).

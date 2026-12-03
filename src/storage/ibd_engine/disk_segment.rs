@@ -583,7 +583,7 @@ pub struct DiskSegment {
     mmap: Option<Arc<SegMmap>>,
     /// F10: optional pinned body for RAM `batch_lookup` (newest mega seg only).
     /// Interior mutability so `DiskIndex` can clear under memory pressure.
-    hot_body: parking_lot::RwLock<Option<Arc<[OutputKV]>>>,
+    hot_body: parking_lot::RwLock<Option<Arc<Vec<OutputKV>>>>,
 }
 
 impl DiskSegment {
@@ -651,7 +651,7 @@ impl DiskSegment {
                 entry_count,
                 (entry_count * OutputKV::SIZE) / (1024 * 1024)
             );
-            Some(Arc::<[OutputKV]>::from(entries))
+            Some(Arc::new(entries))
         } else {
             drop(entries);
             None
@@ -679,6 +679,10 @@ impl DiskSegment {
         self.hot_body.read().is_some()
     }
 
+    pub(super) fn body_bytes(&self) -> usize {
+        self.entry_count.saturating_mul(OutputKV::SIZE)
+    }
+
     /// Attach a HotPin body after an async spill wrote the file without pinning
     /// (entries stayed queryable in a pending `MemoryRun` during the write).
     pub(super) fn attach_hot_pin(&self, entries: Vec<OutputKV>) {
@@ -688,13 +692,41 @@ impl DiskSegment {
             entry_count,
             (entry_count * OutputKV::SIZE) / (1024 * 1024)
         );
-        *self.hot_body.write() = Some(Arc::<[OutputKV]>::from(entries));
+        *self.hot_body.write() = Some(Arc::new(entries));
     }
 
     /// Bulk-load all segment entries (used to HotPin a streaming seed segment that
     /// was written without an in-RAM `Vec` — see `DiskIndex::maybe_hot_pin_segment`).
+    ///
+    /// Streams in 4 MiB chunks directly into the returned `Vec<OutputKV>` without
+    /// touching `TLS_RAW`. Previously `read_bucket(0, entry_count)` permanently grew
+    /// the compacter thread's `TLS_RAW` buffer to the full segment size (~1 GiB) and
+    /// held it forever, causing a 3× peak RAM spike when combined with `Arc::from`.
     pub(super) fn load_all_entries(&self) -> anyhow::Result<Vec<OutputKV>> {
-        self.read_bucket(0, self.entry_count)
+        let count = self.entry_count;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if self.mmap.is_some() {
+            return self.read_bucket(0, count);
+        }
+        const CHUNK_ENTRIES: usize = (4 * 1024 * 1024) / OutputKV::SIZE;
+        let mut out = Vec::with_capacity(count);
+        let mut raw = vec![0u8; CHUNK_ENTRIES.min(count) * OutputKV::SIZE];
+        let mut done = 0usize;
+        while done < count {
+            let take = (count - done).min(CHUNK_ENTRIES);
+            let byte_len = take * OutputKV::SIZE;
+            let byte_offset = HEADER_SIZE + (done * OutputKV::SIZE) as u64;
+            file_io::read_at(&self.file, &mut raw[..byte_len], byte_offset)?;
+            for chunk in raw[..byte_len].chunks_exact(OutputKV::SIZE) {
+                // Safety: OutputKV is #[repr(C)]; bytes were written as valid OutputKV values.
+                let kv = unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const OutputKV) };
+                out.push(kv);
+            }
+            done += take;
+        }
+        Ok(out)
     }
 
     /// Write a segment from a borrowed entry slice (no HotPin). Used by async spill
@@ -884,13 +916,22 @@ impl DiskSegment {
         TLS_RAW.with(|cell| {
             let mut raw = cell.borrow_mut();
             raw.resize(byte_count, 0);
-            file_io::read_at(&self.file, &mut raw[..byte_count], byte_offset as u64)?;
-            out.reserve(count);
-            for chunk in raw[..byte_count].chunks_exact(OutputKV::SIZE) {
-                let kv = unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const OutputKV) };
-                out.push(kv);
+            let res = file_io::read_at(&self.file, &mut raw[..byte_count], byte_offset as u64);
+            if res.is_ok() {
+                out.reserve(count);
+                for chunk in raw[..byte_count].chunks_exact(OutputKV::SIZE) {
+                    let kv = unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const OutputKV) };
+                    out.push(kv);
+                }
             }
-            Ok(())
+            // Prevent any unusually large bucket read from permanently pinning hundreds of MiB
+            // in thread-local storage across the lifetime of a worker/compacter thread.
+            const MAX_RETAINED_TLS_RAW_BYTES: usize = 16 * 1024 * 1024;
+            if raw.capacity() > MAX_RETAINED_TLS_RAW_BYTES {
+                raw.clear();
+                raw.shrink_to(1024 * 1024);
+            }
+            res.map(|_| ()).map_err(Into::into)
         })
     }
 
@@ -928,8 +969,16 @@ impl DiskSegment {
         }
 
         let hi = hi.min(self.entry_count);
-        note_pread((hi - lo) * OutputKV::SIZE);
-        let bucket = self.read_bucket(lo, hi)?;
+        let hot_guard = self.hot_body.read();
+        let disk_bucket;
+        let bucket: &[OutputKV] = if let Some(body) = hot_guard.as_ref() {
+            &body[lo..hi]
+        } else {
+            drop(hot_guard);
+            note_pread((hi - lo) * OutputKV::SIZE);
+            disk_bucket = self.read_bucket(lo, hi)?;
+            disk_bucket.as_slice()
+        };
 
         let pos = bucket.partition_point(|e| e.key < *key);
         let mut i = pos;
@@ -1281,7 +1330,33 @@ impl DiskSegment {
                 let _ = parallel;
                 TLS_BUCKET.with(|bucket_cell| {
                     let mut bucket = bucket_cell.borrow_mut();
-                    for r in ranges.iter() {
+                    // Overlap this block's bucket seeks. Probe ranges stay serial;
+                    // their reads depend on the previous page.
+                    let mut batch_idx = Vec::new();
+                    for (i, r) in ranges.iter().enumerate() {
+                        if !probe_ok(r) && r.hi > r.lo {
+                            batch_idx.push(i);
+                        }
+                    }
+                    let mut prefetched: Vec<Option<Vec<OutputKV>>> = vec![None; ranges.len()];
+                    if batch_idx.len() >= 2 {
+                        let filled = {
+                            let spans: Vec<(usize, usize)> = batch_idx
+                                .iter()
+                                .map(|&i| {
+                                    let r = &ranges[i];
+                                    (r.lo, r.hi.min(self.entry_count))
+                                })
+                                .collect();
+                            uring_read_buckets(&self.file, &spans)
+                        };
+                        if let Ok(filled) = filled {
+                            for (ri, entries) in batch_idx.into_iter().zip(filled) {
+                                prefetched[ri] = Some(entries);
+                            }
+                        }
+                    }
+                    for (ri, r) in ranges.iter().enumerate() {
                         if probe_ok(r) {
                             // R-342/R-345: fat bucket(s) — page-wise probe per candidate.
                             for c in &candidates[r.ci..r.cj] {
@@ -1305,6 +1380,18 @@ impl DiskSegment {
                                 self.read_bucket_into(nlo, nhi, &mut bucket)?;
                                 note_pread((nhi - nlo) * OutputKV::SIZE);
                                 resolve_key_in_slice(&bucket, &c.key, c.idx, ids, since, before);
+                            }
+                            continue;
+                        }
+                        if let Some(entries) = prefetched[ri].take() {
+                            for c in &candidates[r.ci..r.cj] {
+                                let sub_lo = c.lo.saturating_sub(r.lo);
+                                let sub_hi = (c.hi.min(self.entry_count)).saturating_sub(r.lo);
+                                if sub_lo >= sub_hi || sub_lo >= entries.len() {
+                                    continue;
+                                }
+                                let slice = &entries[sub_lo..sub_hi.min(entries.len())];
+                                resolve_key_in_slice(slice, &c.key, c.idx, ids, since, before);
                             }
                             continue;
                         }
@@ -1359,6 +1446,96 @@ impl DiskSegment {
         }
         Ok(())
     }
+}
+
+/// Submit every non-probe bucket in one io_uring batch.
+///
+/// Serial `pread` pays one round trip per bucket. The ranges are independent,
+/// so one submission overlaps them. A short or failed read returns `Err` and
+/// the caller uses the existing `pread` path.
+#[cfg(target_os = "linux")]
+fn uring_read_buckets(file: &File, spans: &[(usize, usize)]) -> anyhow::Result<Vec<Vec<OutputKV>>> {
+    use io_uring::{IoUring, opcode, types};
+    use std::os::unix::io::AsRawFd;
+
+    thread_local! {
+        static RING: RefCell<Option<IoUring>> = const { RefCell::new(None) };
+    }
+
+    if spans.len() < 2 {
+        anyhow::bail!("uring batch needs two buckets");
+    }
+    let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(spans.len());
+    for &(lo, hi) in spans {
+        if hi <= lo {
+            anyhow::bail!("empty bucket");
+        }
+        let n = hi.saturating_sub(lo).saturating_mul(OutputKV::SIZE);
+        if n == 0 || n > u32::MAX as usize {
+            anyhow::bail!("bucket length {n}");
+        }
+        bufs.push(vec![0u8; n]);
+    }
+
+    RING.with(|cell| -> anyhow::Result<()> {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(IoUring::new(256)?);
+        }
+        let ring = slot.as_mut().unwrap();
+        let fd = file.as_raw_fd();
+        let mut i = 0usize;
+        while i < spans.len() {
+            let end = (i + 256).min(spans.len());
+            {
+                let mut sq = ring.submission();
+                for j in i..end {
+                    let (lo, _) = spans[j];
+                    let ptr = bufs[j].as_mut_ptr();
+                    let sqe = opcode::Read::new(types::Fd(fd), ptr, bufs[j].len() as u32)
+                        .offset(HEADER_SIZE + (lo as u64) * (OutputKV::SIZE as u64))
+                        .build()
+                        .user_data(j as u64);
+                    unsafe {
+                        sq.push(&sqe)
+                            .map_err(|_| anyhow::anyhow!("io_uring sq full"))?;
+                    }
+                }
+            }
+            ring.submit_and_wait(end - i)?;
+            let mut bad = false;
+            for cqe in ring.completion() {
+                let j = cqe.user_data() as usize;
+                if j >= bufs.len() || cqe.result() != bufs[j].len() as i32 {
+                    bad = true;
+                }
+            }
+            if bad {
+                anyhow::bail!("io_uring bucket short read");
+            }
+            i = end;
+        }
+        Ok(())
+    })?;
+
+    let mut out = Vec::with_capacity(bufs.len());
+    for raw in bufs {
+        let mut entries = Vec::with_capacity(raw.len() / OutputKV::SIZE);
+        for chunk in raw.chunks_exact(OutputKV::SIZE) {
+            let kv = unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const OutputKV) };
+            entries.push(kv);
+        }
+        out.push(entries);
+    }
+    Ok(out)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn uring_read_buckets(
+    _file: &File,
+    _spans: &[(usize, usize)],
+) -> anyhow::Result<Vec<Vec<OutputKV>>> {
+    anyhow::bail!("io_uring buckets are linux-only")
 }
 
 fn resolve_key_in_slice(
