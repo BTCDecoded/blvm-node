@@ -69,14 +69,18 @@ pub struct OutputKV {
     pub height: i32,
     /// Operation: `Add = 0`, `Delete = -1`.
     pub op: i8,
-    pub _pad: [u8; 3],
+    /// Fills the alignment gap before `id` so a raw byte copy has no uninitialized padding.
+    pub _pad: [u8; 7],
     /// Table location for `Add` entries (`IdCodec::encode`). Zero for `Delete`.
     pub id: OutputId,
 }
 
-// OutputKV is 56 bytes in repr(C): key(36) + height(4) + op(1) + _pad(3) + id(8, needs align 8 → 4B gap after _pad).
-// Struct alignment = 8 (from u64 id), total size rounded up to 56. Fits ~73 per 4 KB cache block.
-const _: () = assert!(std::mem::size_of::<OutputKV>() == 56);
+// key(36) + height(4) + op(1) + _pad(7) + id(8) = 56. `id` stays at offset 48.
+const _: () = assert!(std::mem::size_of::<OutputKey>() == 36);
+const _: () = assert!(
+    std::mem::size_of::<OutputKV>()
+        == std::mem::size_of::<OutputKey>() + 4 + 1 + 7 + 8
+);
 
 impl OutputKV {
     pub const SIZE: usize = std::mem::size_of::<Self>();
@@ -86,7 +90,7 @@ impl OutputKV {
             key,
             height,
             op: 0,
-            _pad: [0; 3],
+            _pad: [0; 7],
             id,
         }
     }
@@ -96,7 +100,7 @@ impl OutputKV {
             key,
             height,
             op: -1,
-            _pad: [0; 3],
+            _pad: [0; 7],
             id: 0,
         }
     }

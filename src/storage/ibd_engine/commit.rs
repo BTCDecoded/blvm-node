@@ -263,7 +263,7 @@ pub fn decode_kv(buf: &[u8; RECORD_SIZE]) -> OutputKV {
         key,
         height,
         op,
-        _pad: [0; 3],
+        _pad: [0; 7],
         id,
     }
 }

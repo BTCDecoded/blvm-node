@@ -43,6 +43,24 @@ impl NetworkManager {
             _ => return Err(anyhow::anyhow!("Expected PkgTxn message")),
         };
 
+        let max_txs = self
+            .package_relay()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_package_transactions();
+        if request.transactions.len() > max_txs {
+            let reject = crate::network::protocol::PkgTxnRejectMessage {
+                package_id: request.package_id.clone(),
+                reason: crate::network::package_relay::PackageRejectReason::TooManyTransactions
+                    as u8,
+                reason_text: Some("package exceeds max transaction count".to_string()),
+            };
+            let response_wire =
+                ProtocolParser::serialize_message(&ProtocolMessage::PkgTxnReject(reject))?;
+            self.send_to_peer(peer_addr, response_wire).await?;
+            return Ok(());
+        }
+
         let utxo = self.utxo_set_arc();
         let utxo_guard = utxo.lock().await;
         let (reject, registered) = {
