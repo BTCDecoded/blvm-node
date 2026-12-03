@@ -213,9 +213,14 @@ fn gc_pruned_window_gap_persist_drops_body_keeps_header() {
     blockstore
         .store_block_with_witness(&block, &[vec![]], height)
         .unwrap();
+    blockstore
+        .store_undo_log(&hash, &blvm_consensus::reorganization::BlockUndoLog::new())
+        .unwrap();
     assert!(blockstore.has_block_body(&hash).unwrap());
+    assert!(blockstore.has_undo_log(&hash).unwrap());
     assert!(gc_pruned_window_gap_persist(&blockstore, height).unwrap());
     assert!(!blockstore.has_block_body(&hash).unwrap());
+    assert!(!blockstore.has_undo_log(&hash).unwrap());
     assert_eq!(blockstore.get_hash_by_height(height).unwrap(), Some(hash));
     assert!(!gc_pruned_window_gap_persist(&blockstore, height).unwrap());
     assert!(!gc_pruned_window_gap_persist(&blockstore, 0).unwrap());
