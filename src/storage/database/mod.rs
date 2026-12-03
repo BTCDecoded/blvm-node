@@ -335,7 +335,7 @@ pub fn backend_from_config(
     use crate::config::DatabaseBackendConfig;
     match config {
         DatabaseBackendConfig::Sled => {
-            return Err(anyhow::anyhow!("Sled backend has been removed; use heed3"));
+            Err(anyhow::anyhow!("Sled backend has been removed; use heed3"))
         }
         DatabaseBackendConfig::Redb => {
             #[cfg(feature = "redb")]
