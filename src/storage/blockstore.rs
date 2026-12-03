@@ -1686,14 +1686,25 @@ impl BlockStore {
         crate::storage::hashing::header_double_sha256(&block.header)
     }
 
-    /// Remove the block body and its undo; the header stays.
-    /// A disconnect reads both, so undo without its body is never used.
-    pub fn remove_block(&self, hash: &Hash) -> Result<()> {
+    /// Remove the block body. The header and the undo row stay.
+    ///
+    /// Height-range strips use this. A connected chain can lose its body and
+    /// still need the undo for `invalidateblock`.
+    pub fn remove_block_body(&self, hash: &Hash) -> Result<()> {
         if let Some(h) = self.get_height_by_hash(hash)? {
             let k = block_height_row_key(h, hash);
             self.blocks.remove(&k)?;
         }
         self.blocks.remove(hash.as_slice())?;
+        Ok(())
+    }
+
+    /// Remove the block body and its undo. The header stays.
+    ///
+    /// Prune and the IBD gap gc use this. Below the keep line a reorg cannot
+    /// load the body, so the undo row goes with it.
+    pub fn remove_block(&self, hash: &Hash) -> Result<()> {
+        self.remove_block_body(hash)?;
         self.block_undo.remove(hash.as_slice())?;
         Ok(())
     }
@@ -1714,15 +1725,15 @@ impl BlockStore {
         Ok(())
     }
 
-    /// Remove block by height (removes body and undo, keeps header)
+    /// Remove the body at `height`. The header and the undo row stay.
     pub fn remove_block_by_height(&self, height: u64) -> Result<()> {
         if let Some(hash) = self.get_hash_by_height(height)? {
-            self.remove_block(&hash)?;
+            self.remove_block_body(&hash)?;
         }
         Ok(())
     }
 
-    /// Remove blocks in a height range (removes bodies and undo, keeps headers)
+    /// Remove bodies in a height range. Headers and undo rows stay.
     pub fn remove_blocks_by_height_range(&self, start: u64, end: u64) -> Result<u64> {
         let mut removed = 0;
         for height in start..=end {

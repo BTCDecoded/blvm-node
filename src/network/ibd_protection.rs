@@ -92,21 +92,11 @@ impl PeerBandwidth {
         self.hourly.add_bytes(bytes);
     }
 
-    /// Record an IBD request
+    /// Record the first historical sync on this socket.
     fn record_ibd_request(&mut self, penalty: i32) {
         self.ibd_requests += 1;
         self.last_ibd_request = Some(current_timestamp());
         self.reputation -= penalty;
-    }
-
-    /// Check if peer can request IBD (cooldown period)
-    fn can_request_ibd(&self, cooldown_seconds: u64) -> bool {
-        if let Some(last_request) = self.last_ibd_request {
-            let now = current_timestamp();
-            now.saturating_sub(last_request) >= cooldown_seconds
-        } else {
-            true // First request is always allowed
-        }
     }
 
     /// Decay reputation over time (improves reputation)
@@ -220,13 +210,14 @@ pub struct IbdProtectionConfig {
     pub max_bandwidth_per_subnet_per_hour: u64,
     /// Max concurrent IBD serving connections
     pub max_concurrent_ibd_serving: usize,
-    /// IBD request cooldown period (seconds)
+    /// Loaded from config. A later historical `getdata` on the same socket is
+    /// the same sync, so this value does not refuse one.
     pub ibd_request_cooldown_seconds: u64,
     /// Suspicious reconnection threshold (reconnections per hour)
     pub suspicious_reconnection_threshold: u32,
     /// Peer reputation ban threshold (negative reputation to ban)
     pub reputation_ban_threshold: i32,
-    /// Reputation subtracted for each historical block-range download.
+    /// Reputation subtracted once per socket, on its first historical `getdata`.
     pub reputation_penalty_per_request: i32,
     /// Enable emergency throttle mode
     pub enable_emergency_throttle: bool,
@@ -248,7 +239,6 @@ impl Default for IbdProtectionConfig {
             max_bandwidth_per_subnet_per_hour: 100 * 1024 * 1024 * 1024,
             // Default: Max 3 concurrent IBD serving
             max_concurrent_ibd_serving: 3,
-            // Default: 1 hour cooldown after IBD request
             ibd_request_cooldown_seconds: 3600,
             // Default: 3 reconnections in 1 hour = suspicious
             suspicious_reconnection_threshold: 3,
@@ -325,15 +315,6 @@ impl IbdProtectionManager {
         {
             let mut peer_bw = self.peer_bandwidth.lock().await;
             let peer = peer_bw.entry(peer_addr).or_insert_with(PeerBandwidth::new);
-
-            // Check cooldown period
-            if !peer.can_request_ibd(self.config.ibd_request_cooldown_seconds) {
-                warn!(
-                    "Peer {} is in IBD cooldown period, rejecting request",
-                    peer_addr
-                );
-                return Ok(false);
-            }
 
             // Check reputation
             if peer.reputation < self.config.reputation_ban_threshold {
@@ -457,11 +438,19 @@ impl IbdProtectionManager {
             *concurrent += 1;
         }
 
-        // Record IBD request
-        {
+        // One penalty per socket. Later batches on this connection are the same sync.
+        let first_sync = {
             let mut peer_bw = self.peer_bandwidth.lock().await;
             let peer = peer_bw.entry(peer_addr).or_insert_with(PeerBandwidth::new);
-            peer.record_ibd_request(self.config.reputation_penalty_per_request);
+            if peer.last_ibd_request.is_some() {
+                false
+            } else {
+                peer.record_ibd_request(self.config.reputation_penalty_per_request);
+                true
+            }
+        };
+        if !first_sync {
+            return;
         }
 
         {
@@ -591,29 +580,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_ibd_cooldown_period() {
+    async fn one_sync_allows_later_batches_on_the_same_socket() {
         let mut config = IbdProtectionConfig::default();
-        config.ibd_request_cooldown_seconds = 1; // 1 second for testing
+        config.reputation_penalty_per_request = 10;
+        // One penalty is -10 and still served. A second penalty would be -20.
+        config.reputation_ban_threshold = -15;
         let manager = IbdProtectionManager::with_config(config);
         let peer_addr: SocketAddr = "127.0.0.1:8333".parse().unwrap();
 
-        // First request should succeed
-        let can_serve1 = manager.can_serve_ibd(peer_addr).await.unwrap();
-        assert!(can_serve1);
-
-        // Start IBD serving
+        assert!(manager.can_serve_ibd(peer_addr).await.unwrap());
         manager.start_ibd_serving(peer_addr).await;
+        manager.stop_ibd_serving(peer_addr).await;
 
-        // Second request immediately should fail (cooldown)
-        let can_serve2 = manager.can_serve_ibd(peer_addr).await.unwrap();
-        assert!(!can_serve2);
-
-        // Wait for cooldown
-        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-
-        // Third request after cooldown should succeed
-        let can_serve3 = manager.can_serve_ibd(peer_addr).await.unwrap();
-        assert!(can_serve3);
+        assert!(manager.can_serve_ibd(peer_addr).await.unwrap());
+        manager.start_ibd_serving(peer_addr).await;
+        manager.stop_ibd_serving(peer_addr).await;
+        assert!(manager.can_serve_ibd(peer_addr).await.unwrap());
     }
 
     #[tokio::test]

@@ -330,7 +330,7 @@ async fn pruned_body_keeps_the_template_at_the_next_height() {
         .unwrap();
     let tip = storage.chain().get_tip_hash().unwrap().unwrap();
     let height = storage.chain().get_height().unwrap().unwrap();
-    storage.blocks().remove_block(&tip).unwrap();
+    storage.blocks().remove_block_body(&tip).unwrap();
     let template = mining
         .get_block_template(&serde_json::json!([]))
         .await

@@ -248,6 +248,23 @@ fn normal_prune_keeps_nothing_below_the_keep_window() {
 }
 
 #[test]
+fn strip_range_drops_the_body_and_keeps_undo() {
+    let (_dir, db) = temp_db();
+    let blockstore = BlockStore::new(db).unwrap();
+    let block = sample_block(4);
+    let hash = header_hash(&block.header);
+    blockstore.store_height(1, &hash).unwrap();
+    blockstore.store_block(&block).unwrap();
+    blockstore
+        .store_undo_log(&hash, &BlockUndoLog::new())
+        .unwrap();
+    assert_eq!(blockstore.remove_blocks_by_height_range(1, 1).unwrap(), 1);
+    assert!(!blockstore.has_block_body(&hash).unwrap());
+    assert!(blockstore.has_undo_log(&hash).unwrap());
+    assert_eq!(blockstore.get_hash_by_height(1).unwrap(), Some(hash));
+}
+
+#[test]
 fn aggressive_prune_runs() {
     let (_dir, db) = temp_db();
     let blockstore = Arc::new(BlockStore::new(db).unwrap());
