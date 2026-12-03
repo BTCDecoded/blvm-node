@@ -1,5 +1,13 @@
 //! Storage layer tests
 
+#[cfg(any(
+    feature = "redb",
+    feature = "block-compression",
+    feature = "witness-compression",
+    feature = "utxo-compression"
+))]
+use std::sync::Arc;
+
 use blvm_node::storage::*;
 use blvm_protocol::*;
 use tempfile::TempDir;
