@@ -77,10 +77,8 @@ pub struct OutputKV {
 
 // key(36) + height(4) + op(1) + _pad(7) + id(8) = 56. `id` stays at offset 48.
 const _: () = assert!(std::mem::size_of::<OutputKey>() == 36);
-const _: () = assert!(
-    std::mem::size_of::<OutputKV>()
-        == std::mem::size_of::<OutputKey>() + 4 + 1 + 7 + 8
-);
+const _: () =
+    assert!(std::mem::size_of::<OutputKV>() == std::mem::size_of::<OutputKey>() + 4 + 1 + 7 + 8);
 
 impl OutputKV {
     pub const SIZE: usize = std::mem::size_of::<Self>();
