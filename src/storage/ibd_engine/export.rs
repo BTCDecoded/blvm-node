@@ -61,11 +61,37 @@ use tracing::{info, warn};
 
 const EXPORT_CHUNK_SIZE: usize = 500_000;
 
-/// Max `OutputKV`s held while sorting an E3c spill by flat-table offset.
+/// Upper bound on `OutputKV`s held while sorting an E3c spill by flat-table offset.
 ///
-/// 8_000_000 × 56 B = 448 MiB. R-376 loaded 291_220_850 entries (~16 GiB) into
-/// one `Vec` during shutdown export and anon hit 26 GiB.
-const E3C_SORT_RAM_ENTRIES: usize = 8_000_000;
+/// 8_000_000 × 56 B = 448 MiB on large hosts; scales down automatically on smaller
+/// or shared budgets via [`e3c_sort_ram_entries`].
+const E3C_SORT_RAM_ENTRIES_MAX: usize = 8_000_000;
+
+/// Adaptive sort batch size (entries) scaled from live anonymous-RSS ceiling so
+/// low-RAM / container / shared hosts do not spike +448 MiB during checkpoint export.
+fn e3c_sort_ram_entries_for_limit_mb(limit_mb: u64) -> usize {
+    if limit_mb == 0 || limit_mb >= 16_384 {
+        E3C_SORT_RAM_ENTRIES_MAX
+    } else if limit_mb >= 8_192 {
+        4_000_000 // ~224 MiB
+    } else if limit_mb >= 4_096 {
+        2_000_000 // ~112 MiB
+    } else {
+        1_000_000 // ~56 MiB
+    }
+}
+
+fn e3c_sort_ram_entries() -> usize {
+    if let Some(v) = std::env::var("BLVM_IBD_EXPORT_SORT_RAM_ENTRIES")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= EXPORT_CHUNK_SIZE)
+    {
+        return v;
+    }
+    let limit_mb = crate::node::parallel_ibd::memory::live_rss_limit_mb_snapshot();
+    e3c_sort_ram_entries_for_limit_mb(limit_mb)
+}
 
 /// E3c: spill live Adds during compact, globally sort by flat-table offset, then fetch.
 ///
@@ -482,13 +508,12 @@ impl<'a> CheckpointChunkWriter<'a> {
             let _ = std::fs::remove_file(&path);
             return Ok(());
         }
-        let result = if count <= E3C_SORT_RAM_ENTRIES {
+        let ram_entries = e3c_sort_ram_entries();
+        let result = if count <= ram_entries {
             self.finish_global_offset_sort_in_memory(&path, count)
         } else {
-            info!(
-                "[IBD_EXPORT_E3C] external sort count={count} ram_entries={E3C_SORT_RAM_ENTRIES}"
-            );
-            self.finish_global_offset_sort_external(&path, count)
+            info!("[IBD_EXPORT_E3C] external sort count={count} ram_entries={ram_entries}");
+            self.finish_global_offset_sort_external(&path, count, ram_entries)
         };
         let _ = std::fs::remove_file(&path);
         result
@@ -527,6 +552,7 @@ impl<'a> CheckpointChunkWriter<'a> {
         &mut self,
         path: &std::path::Path,
         count: usize,
+        ram_entries: usize,
     ) -> Result<()> {
         let t_load = std::time::Instant::now();
         let dir = path.parent().context("E3c spill has no parent")?;
@@ -536,7 +562,7 @@ impl<'a> CheckpointChunkWriter<'a> {
         let mut left = count;
         let mut run_idx = 0usize;
         while left > 0 {
-            let n = left.min(E3C_SORT_RAM_ENTRIES);
+            let n = left.min(ram_entries);
             let mut batch = Vec::with_capacity(n);
             let mut buf = [0u8; OutputKV::SIZE];
             for _ in 0..n {
@@ -565,7 +591,7 @@ impl<'a> CheckpointChunkWriter<'a> {
             runs.len(),
             count,
             self.sort_ms,
-            E3C_SORT_RAM_ENTRIES
+            ram_entries
         );
 
         let mut readers: Vec<E3cOffReader> = runs
@@ -1801,8 +1827,13 @@ mod tests {
     fn e3c_sort_ram_cap_rejects_the_r376_full_buffer() {
         // Shutdown export buffered 291_220_850 OutputKVs (56 B, ~16 GiB) and
         // anon reached 26 GiB. That count must take the disk-run path.
-        assert!(291_220_850 > E3C_SORT_RAM_ENTRIES);
-        assert!(E3C_SORT_RAM_ENTRIES * OutputKV::SIZE <= 512 * 1024 * 1024);
+        assert!(291_220_850 > E3C_SORT_RAM_ENTRIES_MAX);
+        assert!(E3C_SORT_RAM_ENTRIES_MAX * OutputKV::SIZE <= 512 * 1024 * 1024);
+        assert_eq!(e3c_sort_ram_entries_for_limit_mb(0), 8_000_000);
+        assert_eq!(e3c_sort_ram_entries_for_limit_mb(32_768), 8_000_000);
+        assert_eq!(e3c_sort_ram_entries_for_limit_mb(9_534), 4_000_000);
+        assert_eq!(e3c_sort_ram_entries_for_limit_mb(5_000), 2_000_000);
+        assert_eq!(e3c_sort_ram_entries_for_limit_mb(2_048), 1_000_000);
         let mut kvs = vec![
             OutputKV::new_add([1; 36], 1, IdCodec::encode(30, 1)),
             OutputKV::new_add([2; 36], 1, IdCodec::encode(10, 1)),

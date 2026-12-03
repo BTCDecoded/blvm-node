@@ -49,6 +49,7 @@ pub struct UtxoDatabase {
     pub(super) table: Arc<UtxoTable>,
     pub(super) index: UtxoIndex,
     table_path: PathBuf,
+    avail_mb: u64,
     /// True when this directory's coin tip is a commit file.
     commit_mode: AtomicBool,
     pending: Mutex<Vec<CommitPending>>,
@@ -65,7 +66,106 @@ impl UtxoDatabase {
     /// Disk-evicted segment files are stored in `{table_path}.segs/`.
     /// Forward memory-guard pressure to the age-tiered index (`level_u8`: 0–3).
     pub fn memory_pressure_tick(&self, level_u8: u8) {
+        if level_u8 >= 3 {
+            self.table.handle_emergency_pressure();
+        } else if level_u8 == 0 {
+            self.table.restore_ram_tail_budget();
+        }
         self.index.memory_pressure_tick(level_u8);
+    }
+
+    /// Hard OOM-backstop / `[RSS_HARD_GATE]` cache shed: drops `ram_prefix`, `ram_tail`,
+    /// **all** `DiskSegment` `hot_body` pins (including seed seg 0), and floors live
+    /// index eviction age to `K_MUTABLE_AGES`.
+    pub fn shed_all_optional_caches(&self) {
+        self.table.clear_ram_prefix();
+        self.index.shed_all_optional_caches();
+    }
+
+    /// Read the on-disk view files once before validation starts.
+    ///
+    /// When the committed `utxo_table.bin` and on-disk `seg_*.bin` files fit inside
+    /// `BLVM_IBD_VIEW_RAM_MB` (default 1024 MiB, `0` disables), cache them in
+    /// anonymous RAM so clean file page-cache reclaim (`kswapd0`) cannot evict the
+    /// hot UTXO view back to slow disk seeks. Any files beyond the budget fall back
+    /// to sequential page-cache warming.
+    pub fn warm_view_files(&self) {
+        self.warm_view_files_with_rss_budget(0);
+    }
+
+    pub fn warm_view_files_with_rss_budget(&self, rss_budget_mb: u64) {
+        let started = std::time::Instant::now();
+        let ram_budget = view_ram_budget_bytes(self.avail_mb, rss_budget_mb);
+        let mut ram_files = 0u32;
+        let mut ram_bytes = 0u64;
+        let mut table_cached = false;
+        let mut seg_budget = 0usize;
+        let mut tail_budget = 0usize;
+
+        if ram_budget > 0 {
+            match self.table.cache_prefix_in_ram(ram_budget) {
+                Ok(n) if n > 0 => {
+                    ram_files += 1;
+                    ram_bytes += n;
+                    table_cached = true;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!("[IBD_VIEW_WARM] table RAM cache failed: {e:#}");
+                }
+            }
+            let remaining = ram_budget.saturating_sub(ram_bytes as usize);
+            // Allocate 75% of remaining view-RAM headroom to `DiskIndex` (existing +
+            // newly evicted `seg_*.bin` files) and 25% to `UtxoTable::ram_tail`.
+            // A cold DiskIndex segment is probed on every input that misses RAM (100–400
+            // random preads/block at 300k+), whereas `ram_tail` misses only on true older
+            // UTXO hits fetched via io_uring — so DiskIndex RAM has ~10x higher leverage.
+            tail_budget = remaining / 4;
+            seg_budget = remaining.saturating_sub(tail_budget);
+            let (seg_files, seg_bytes) = self.index.cache_disk_segments_in_ram(seg_budget);
+            ram_files += seg_files;
+            ram_bytes += seg_bytes;
+            if tail_budget > 0 {
+                self.table.set_ram_tail_budget(tail_budget);
+            }
+        }
+
+        let mut files = ram_files;
+        let mut bytes = ram_bytes;
+        if !table_cached {
+            let table_bytes = warm_file(&self.table_path);
+            if table_bytes > 0 {
+                files += 1;
+                bytes += table_bytes;
+            }
+        }
+        if ram_files <= u32::from(table_cached) {
+            let mut seg_dir = self.table_path.as_os_str().to_owned();
+            seg_dir.push(".segs");
+            let seg_dir = PathBuf::from(seg_dir);
+            if let Ok(entries) = std::fs::read_dir(&seg_dir) {
+                let mut paths: Vec<PathBuf> = entries
+                    .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                    .filter(|path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.starts_with("seg_") && name.ends_with(".bin"))
+                    })
+                    .collect();
+                paths.sort();
+                for path in paths {
+                    let n = warm_file(&path);
+                    if n > 0 {
+                        files += 1;
+                        bytes += n;
+                    }
+                }
+            }
+        }
+        tracing::info!(
+            "[IBD_VIEW_WARM] files={files} bytes={bytes} ram_files={ram_files} ram_bytes={ram_bytes} ram_budget={ram_budget} seg_budget={seg_budget} tail_budget={tail_budget} ms={}",
+            started.elapsed().as_millis()
+        );
     }
 
     /// Approximate resident engine memory in bytes:
@@ -193,6 +293,7 @@ impl UtxoDatabase {
             table,
             index,
             table_path,
+            avail_mb,
             commit_mode: AtomicBool::new(commit_mode),
             pending: Mutex::new(Vec::new()),
         })
@@ -840,4 +941,345 @@ mod tests {
         assert!(!live.is_empty());
         assert!(live.iter().any(|e| e.key[..32] == txid));
     }
+
+    #[test]
+    fn test_emergency_pressure_trims_tail_before_prefix_and_restores() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = UtxoDatabase::open(tmp.path(), 2048).unwrap();
+
+        let txid1 = make_txid(41);
+        let block1 = make_block(vec![dummy_coinbase_tx(5_000_000_000)]);
+        let _pin1 = db.append(&block1, &[txid1], 10).unwrap();
+        db.table.flush_all().unwrap();
+        assert!(db.table.cache_prefix_in_ram(1024 * 1024).unwrap() > 0);
+        db.table.set_ram_tail_budget(1024 * 1024);
+
+        let txid2 = make_txid(42);
+        let block2 = make_block(vec![dummy_coinbase_tx(5_000_000_000)]);
+        let _pin2 = db.append(&block2, &[txid2], 11).unwrap();
+        db.table.flush_all().unwrap();
+        assert!(db.table.ram_tail_bytes() > 0);
+        assert!(db.table.ram_prefix_bytes() > 0);
+
+        // First Emergency tick trims ram_tail only; ram_prefix stays intact.
+        db.memory_pressure_tick(3);
+        assert_eq!(db.table.ram_tail_bytes(), 0);
+        assert!(db.table.ram_prefix_bytes() > 0);
+
+        // Pressure returns to None -> ram_tail budget restores and caches new flushes.
+        db.memory_pressure_tick(0);
+        let txid3 = make_txid(43);
+        let block3 = make_block(vec![dummy_coinbase_tx(5_000_000_000)]);
+        let _pin3 = db.append(&block3, &[txid3], 12).unwrap();
+        db.table.flush_all().unwrap();
+        assert!(db.table.ram_tail_bytes() > 0);
+
+        // Two consecutive Emergency ticks drop tail, then prefix.
+        db.memory_pressure_tick(3);
+        assert_eq!(db.table.ram_tail_bytes(), 0);
+        assert!(db.table.ram_prefix_bytes() > 0);
+        db.memory_pressure_tick(3);
+        assert_eq!(db.table.ram_prefix_bytes(), 0);
+    }
+
+    #[test]
+    fn test_disk_index_view_ram_retains_new_spill_and_evicts_oldest_fifo() {
+        use super::super::memory_run::MemoryRun;
+        let dir = tempfile::tempdir().unwrap();
+        let (disk, _) = DiskIndex::new(dir.path()).unwrap();
+        let disk = Arc::new(disk);
+
+        // Budget fits exactly one 10-entry segment, not two.
+        let one_seg_bytes = 10 * OutputKV::SIZE;
+        disk.cache_segments_in_ram(one_seg_bytes);
+
+        let mk_run = |base: u8, h: i32| {
+            let mut entries = Vec::new();
+            for i in 0..10u8 {
+                let mut key = [0u8; 36];
+                key[0] = base;
+                key[1] = i;
+                entries.push(OutputKV::new_add(key, h, i as u64));
+            }
+            MemoryRun::build(entries)
+        };
+
+        disk.push_run_no_compact(mk_run(1, 100)).unwrap();
+        {
+            let segs = disk.segments.read();
+            assert_eq!(segs.len(), 1);
+            assert!(
+                segs[0].has_hot_body(),
+                "first spill should stay in view RAM"
+            );
+        }
+
+        // Second spill evicts oldest segment's hot_body FIFO and keeps the newer spill in RAM.
+        disk.push_run_no_compact(mk_run(2, 200)).unwrap();
+        {
+            let segs = disk.segments.read();
+            assert_eq!(segs.len(), 2);
+            assert!(
+                !segs[0].has_hot_body(),
+                "older spill should be evicted FIFO"
+            );
+            assert!(
+                segs[1].has_hot_body(),
+                "newest spill should stay in view RAM"
+            );
+        }
+    }
+
+    #[test]
+    fn test_disk_index_view_ram_preserves_base_and_pins_compacted_segment() {
+        use super::super::memory_run::MemoryRun;
+        let dir = tempfile::tempdir().unwrap();
+        let (disk, _) = DiskIndex::new(dir.path()).unwrap();
+        let disk = Arc::new(disk);
+
+        // Budget fits two 10-entry segments (base + newest), not three.
+        let two_seg_bytes = 20 * OutputKV::SIZE;
+        disk.cache_segments_in_ram(two_seg_bytes);
+
+        let mk_run = |base: u8, h: i32| {
+            let mut entries = Vec::new();
+            for i in 0..10u8 {
+                let mut key = [0u8; 36];
+                key[0] = base;
+                key[1] = i;
+                entries.push(OutputKV::new_add(key, h, i as u64));
+            }
+            MemoryRun::build(entries)
+        };
+
+        disk.push_run_no_compact(mk_run(1, 100)).unwrap();
+        disk.push_run_no_compact(mk_run(2, 200)).unwrap();
+        disk.push_run_no_compact(mk_run(3, 300)).unwrap();
+        {
+            let segs = disk.segments.read();
+            assert_eq!(segs.len(), 3);
+            assert!(segs[0].has_hot_body(), "base seg[0] should stay hot");
+            assert!(
+                !segs[1].has_hot_body(),
+                "middle spill seg[1] should evict FIFO"
+            );
+            assert!(
+                segs[2].has_hot_body(),
+                "newest spill seg[2] should stay hot"
+            );
+        }
+
+        // Push 1 more spill so exactly 2 contiguous cold segments [1..=2] exist.
+        // With view_ram_budget_bytes > 0, early mid-band compaction folds at >=2 cold segs.
+        disk.push_run_no_compact(mk_run(4, 400)).unwrap();
+        {
+            let segs = disk.segments.read();
+            assert_eq!(segs.len(), 4);
+            assert!(segs[0].has_hot_body(), "base seg[0] remains hot");
+            assert!(!segs[1].has_hot_body(), "seg[1] evicted cold");
+            assert!(!segs[2].has_hot_body(), "seg[2] evicted cold");
+            assert!(segs[3].has_hot_body(), "newest seg[3] hot");
+        }
+        // Budget fits base (10) + compacted (20) + newest (10) = 40 entries.
+        disk.cache_segments_in_ram(40 * OutputKV::SIZE);
+        // Ensure only the 2 middle segments [1..=2] are cold before compacting.
+        {
+            let segs = disk.segments.read();
+            segs[1].clear_hot_body();
+            segs[2].clear_hot_body();
+        }
+        disk.compact_oldest_if_needed().unwrap();
+        {
+            let segs = disk.segments.read();
+            assert_eq!(segs.len(), 3, "base + 1 compacted (from 2 cold) + newest");
+            assert!(segs[0].has_hot_body(), "base seg[0] remains hot");
+            assert!(
+                segs[1].has_hot_body(),
+                "newly compacted segment must be cached in view RAM"
+            );
+            assert!(segs[2].has_hot_body(), "newest seg remains hot");
+        }
+    }
+
+    #[test]
+    fn test_clear_hot_pins_keep_seed_does_not_strand_middle_pin() {
+        use super::super::memory_run::MemoryRun;
+        let dir = tempfile::tempdir().unwrap();
+        let (disk, _) = DiskIndex::new(dir.path()).unwrap();
+        let disk = Arc::new(disk);
+
+        disk.cache_segments_in_ram(100 * OutputKV::SIZE);
+        let mk_run = |base: u8, h: i32| {
+            let mut key = [0u8; 36];
+            key[0] = base;
+            MemoryRun::build(vec![OutputKV::new_add(key, h, base as u64)])
+        };
+        disk.push_run_no_compact(mk_run(1, 100)).unwrap();
+        disk.push_run_no_compact(mk_run(2, 200)).unwrap();
+        disk.push_run_no_compact(mk_run(3, 300)).unwrap();
+
+        // Simulate seg[0] already evicted cold while seg[1..=2] are hot.
+        disk.segments.read()[0].clear_hot_body();
+        disk.clear_hot_pins_keep_seed();
+        let segs = disk.segments.read();
+        assert!(!segs[0].has_hot_body());
+        assert!(
+            !segs[1].has_hot_body(),
+            "middle segment must not be kept as fake seed when seg[0] is cold"
+        );
+        assert!(!segs[2].has_hot_body());
+    }
+
+    #[test]
+    fn test_disk_index_skips_lone_cold_segment_split_by_hot_pin() {
+        use super::super::memory_run::MemoryRun;
+        let dir = tempfile::tempdir().unwrap();
+        let (disk, _) = DiskIndex::new(dir.path()).unwrap();
+        let disk = Arc::new(disk);
+
+        // Enable view-RAM mode (midband_min_compactable == 2).
+        disk.cache_segments_in_ram(100 * OutputKV::SIZE);
+        let mk_run = |base: u8, h: i32| {
+            let mut key = [0u8; 36];
+            key[0] = base;
+            MemoryRun::build(vec![OutputKV::new_add(key, h, base as u64)])
+        };
+        disk.push_run_no_compact(mk_run(1, 100)).unwrap();
+        disk.push_run_no_compact(mk_run(2, 200)).unwrap();
+        disk.push_run_no_compact(mk_run(3, 300)).unwrap();
+
+        // Arrange [cold, hot, cold]: total cold == 2, but contiguous cold run == 1.
+        // Compaction must NOT photocopy seg[0] into itself (`1 seg -> 1 seg, GC'd 0`).
+        let orig_seg0_path = {
+            let segs = disk.segments.read();
+            segs[0].clear_hot_body();
+            segs[2].clear_hot_body();
+            assert!(segs[1].has_hot_body());
+            segs[0].path.clone()
+        };
+        disk.compact_oldest_if_needed().unwrap();
+        let segs = disk.segments.read();
+        assert_eq!(segs.len(), 3);
+        assert_eq!(
+            segs[0].path, orig_seg0_path,
+            "lone leading cold segment must not be photocopied"
+        );
+    }
+
+    #[test]
+    fn test_view_ram_budget_uses_60pct_of_rss_budget() {
+        // Only run default check when env override is unset.
+        if std::env::var_os("BLVM_IBD_VIEW_RAM_MB").is_none() {
+            assert_eq!(view_ram_budget_bytes(17_800, 9_800), 4_410 * 1024 * 1024);
+            assert_eq!(view_ram_budget_bytes(4_096, 2_048), 0);
+            assert_eq!(view_ram_budget_bytes(4_096, 2_560), 640 * 1024 * 1024);
+            assert_eq!(view_ram_budget_bytes(64_000, 47_081), 8_192 * 1024 * 1024);
+        }
+    }
+
+    #[test]
+    fn test_view_ram_refuses_under_elevated_pressure_and_shed_clears_seed() {
+        use crate::node::parallel_ibd::memory::{
+            PressureLevel, publish_ibd_pressure, reset_ibd_pressure_on_session_end,
+        };
+        use crate::storage::ibd_engine::{IdCodec, OutputKV};
+        reset_ibd_pressure_on_session_end();
+
+        let tmp = NamedTempFile::new().unwrap();
+        let db = UtxoDatabase::open(tmp.path(), 8 * 1024).unwrap();
+        // Write 200 sorted entries directly to disk segment 0 and warm view RAM
+        // (exercises chunked load_all_entries + zero-copy Arc<Vec<OutputKV>> hot_body).
+        let entries: Vec<OutputKV> = (0u32..200)
+            .map(|i| {
+                let mut key = [0u8; 36];
+                key[0..4].copy_from_slice(&i.to_be_bytes());
+                OutputKV::new_add(key, 1, IdCodec::encode((i as u64) * 64, 32))
+            })
+            .collect();
+        let expected_key = entries[123].key;
+        let expected_id = entries[123].id;
+        db.index
+            .disk_index
+            .push_sorted_segment_owned(entries)
+            .unwrap();
+        let (files, bytes) = db.index.disk_index.cache_segments_in_ram(64 * 1024 * 1024);
+        assert_eq!(files, 1);
+        assert!(bytes > 0);
+        let mut ids = [crate::storage::ibd_engine::OutputId::MAX];
+        db.index
+            .disk_index
+            .batch_query(&[expected_key], &mut ids, 10);
+        assert_eq!(ids[0], expected_id);
+
+        // Under Elevated pressure, DiskIndex must refuse new optional view-RAM reservations.
+        publish_ibd_pressure(PressureLevel::Elevated);
+        assert!(
+            !db.index.disk_index.reserve_view_ram_for_new(4096),
+            "reserve_view_ram_for_new must refuse under Elevated pressure"
+        );
+        publish_ibd_pressure(PressureLevel::None);
+        assert!(
+            db.index.disk_index.reserve_view_ram_for_new(4096),
+            "reserve_view_ram_for_new should allow when pressure is None"
+        );
+
+        // Normal clear_hot_pins_keep_seed keeps seg 0, whereas hard shed_all_optional_caches
+        // clears even seg 0 so host_oom_backstop / RSS_HARD_GATE releases all optional RAM.
+        db.index.disk_index.clear_hot_pins_keep_seed();
+        assert!(
+            db.index.disk_index.segments.read()[0].has_hot_body(),
+            "keep_seed retains seg 0"
+        );
+        db.shed_all_optional_caches();
+        assert!(
+            !db.index.disk_index.segments.read()[0].has_hot_body(),
+            "shed_all_optional_caches must clear seg 0 hot_body too"
+        );
+        reset_ibd_pressure_on_session_end();
+    }
+}
+
+fn view_ram_budget_bytes(avail_mb: u64, rss_budget_mb: u64) -> usize {
+    // Optional anonymous-RAM view cache (`hot_body` + `ram_prefix` + `ram_tail`).
+    // Never impose a fixed 1 GiB floor that steals 50% of a 2-4 GiB container/SBC, and
+    // cap at 45% of `rss_budget_mb` on larger hosts so blooms/directories (~1.3 GiB),
+    // MemoryAge runs, rayon arenas, and export sort buffers fit cleanly inside `rss_budget_mb`
+    // without thrashing pressure transitions.
+    let default_mb: usize = if rss_budget_mb > 0 {
+        if rss_budget_mb <= 2048 {
+            0
+        } else if rss_budget_mb <= 3072 {
+            (rss_budget_mb.saturating_mul(25) / 100) as usize
+        } else {
+            ((rss_budget_mb.saturating_mul(45) / 100) as usize).clamp(512, 8192)
+        }
+    } else if avail_mb >= 4096 {
+        2048
+    } else if avail_mb >= 2048 {
+        512
+    } else {
+        0
+    };
+    let mb = std::env::var("BLVM_IBD_VIEW_RAM_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(default_mb);
+    mb.saturating_mul(1024 * 1024)
+}
+
+fn warm_file(path: &Path) -> u64 {
+    use std::io::Read;
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return 0,
+    };
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut total = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => total += n as u64,
+        }
+    }
+    total
 }

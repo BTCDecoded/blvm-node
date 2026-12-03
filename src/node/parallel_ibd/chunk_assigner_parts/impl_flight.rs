@@ -47,8 +47,9 @@ impl ChunkAssigner {
             }
             return Self::top_peer_in_flight_cap();
         }
-        let scores = self.peer_scores.lock().unwrap();
-        Self::max_in_flight_for_scores(&scores, peer_id)
+        // Non-sticky cap is uniform (`ibd_peer_depth()`); do not lock `peer_scores` here
+        // (callers such as `handoff_prime_fallback_ok` may inspect scores without re-entry risk).
+        super::ibd_peer_depth()
     }
 
     fn max_in_flight_for_scores(_scores: &HashMap<String, f64>, _peer_id: &str) -> usize {

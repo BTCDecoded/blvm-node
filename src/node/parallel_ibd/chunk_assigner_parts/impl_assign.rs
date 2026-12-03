@@ -626,8 +626,13 @@ impl ChunkAssigner {
     pub(crate) fn set_confirmed_body_height_at_start(&self, height: u64) {
         self.confirmed_body_height_at_start
             .store(height, Ordering::Relaxed);
+        super::tip_stage::publish_confirmed_body_height_at_start(height);
         // Default WAN tip gate to confirmed; raise to live/sparse tip via [`Self::set_wan_body_tip`].
         self.set_wan_body_tip(height);
+    }
+
+    pub(crate) fn confirmed_body_height_at_start(&self) -> u64 {
+        self.confirmed_body_height_at_start.load(Ordering::Relaxed)
     }
 
     /// Align assigner WAN tip crawl with coordinator `live_body_tip` (confirmed ∨ sparse ∨ probe).
@@ -788,7 +793,10 @@ impl ChunkAssigner {
             return false;
         }
         let preferred = self.preferred_tip_owner.lock().unwrap().clone();
-        let scores = self.peer_scores.lock().unwrap();
+        // Snapshot scores before calling peer_has_flight_capacity -> max_in_flight_for;
+        // holding peer_scores across the filter self-deadlocked while holding in_flight_per_peer,
+        // freezing every download worker and the coordinator at next_needed == body_tip.
+        let scores = self.peer_scores.lock().unwrap().clone();
         let best_idle = scores
             .iter()
             .filter(|(p, _)| {
@@ -3114,6 +3122,20 @@ impl ChunkAssigner {
 
     pub(crate) fn next_needed_height(&self) -> u64 {
         self.validation_height.load(Ordering::Relaxed) + 1
+    }
+
+    /// True when a tip-crawl sample would wait. The coordinator skips the
+    /// sample instead of blocking fast-forward.
+    pub(crate) fn crawl_locks_busy(&self) -> bool {
+        self.in_flight_per_peer.try_lock().is_err()
+            || self.tip_cover_claims.try_lock().is_err()
+            || self.preferred_tip_owner.try_lock().is_err()
+            || self.tip_hole_depth.try_lock().is_err()
+            || self.ibd_ready_peers.try_lock().is_err()
+            || self.peer_tip_streams.try_lock().is_err()
+            || self.tip_trial.try_lock().is_err()
+            || self.last_a6m_rotate_at.try_lock().is_err()
+            || self.tip_progress_samples.try_lock().is_err()
     }
 
     /// W17/W28d diagnostics: `(raw_covering, in_flight_ranges, busy_peers)`.
