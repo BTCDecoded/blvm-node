@@ -3304,7 +3304,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     );
                 }
                 let read_from_disk = super::local_block::take_block_read_from_disk(next_height);
-                let already_persisted = super::local_block::should_skip_block_store_write(
+                let already_persisted = super::local_block::should_skip_block_store_write_loaded(
                     blockstore.as_ref(),
                     next_height,
                     &block_hash,

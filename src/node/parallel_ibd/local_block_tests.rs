@@ -180,15 +180,11 @@ fn should_skip_pruned_midchain_without_body_on_disk() {
     let blockstore = temp_blockstore();
     let missing = [0xCCu8; 32];
     // Leftover dest: header tip 961k, window 144, validation at 223k — never persist.
-    assert!(
-        should_skip_block_store_write(&blockstore, 223_000, &missing, 0, 961_493, false).unwrap()
-    );
+    assert!(should_skip_block_store_write(&blockstore, 223_000, &missing, 0, 961_493).unwrap());
     // Inclusive window start (tip − 144) must still flush.
-    assert!(
-        !should_skip_block_store_write(&blockstore, 961_493, &missing, 0, 961_493, false).unwrap()
-    );
+    assert!(!should_skip_block_store_write(&blockstore, 961_493, &missing, 0, 961_493).unwrap());
     // Archive / warehouse: horizon 0 never skips on prune.
-    assert!(!should_skip_block_store_write(&blockstore, 223_000, &missing, 0, 0, false).unwrap());
+    assert!(!should_skip_block_store_write(&blockstore, 223_000, &missing, 0, 0).unwrap());
 }
 
 #[test]
@@ -361,11 +357,8 @@ fn sparse_body_probe_finds_max_without_height_one() {
         probe_highest_stored_body_height(&blockstore).unwrap(),
         height
     );
-    assert!(should_skip_block_store_write(&blockstore, height, &hash, 0, 0, false).unwrap());
-    assert!(
-        !should_skip_block_store_write(&blockstore, height + 1, &[0xBBu8; 32], 0, 0, false)
-            .unwrap()
-    );
+    assert!(should_skip_block_store_write(&blockstore, height, &hash, 0, 0).unwrap());
+    assert!(!should_skip_block_store_write(&blockstore, height + 1, &[0xBBu8; 32], 0, 0).unwrap());
 }
 
 #[test]
@@ -1647,8 +1640,8 @@ fn disk_loaded_range_does_not_cover_a_hole_or_an_earlier_height() {
 fn disk_load_flag_skips_the_body_probe_without_a_stored_body() {
     let blockstore = temp_blockstore();
     let missing = [0x11u8; 32];
-    assert!(should_skip_block_store_write(&blockstore, 50, &missing, 0, 0, true).unwrap());
-    assert!(!should_skip_block_store_write(&blockstore, 50, &missing, 0, 0, false).unwrap());
+    assert!(should_skip_block_store_write_loaded(&blockstore, 50, &missing, 0, 0, true).unwrap());
+    assert!(!should_skip_block_store_write(&blockstore, 50, &missing, 0, 0).unwrap());
 }
 
 #[test]
@@ -1768,7 +1761,7 @@ fn noted_disk_load_covers_only_the_contiguous_inserts() {
     assert!(!disk_load_covers(800_003));
     assert!(!disk_load_covers(800_004));
     assert!(
-        should_skip_block_store_write(
+        should_skip_block_store_write_loaded(
             &blockstore,
             800_001,
             &missing,
@@ -1779,7 +1772,7 @@ fn noted_disk_load_covers_only_the_contiguous_inserts() {
         .unwrap()
     );
     assert!(
-        !should_skip_block_store_write(
+        !should_skip_block_store_write_loaded(
             &blockstore,
             800_004,
             &missing,

@@ -450,6 +450,23 @@ pub fn should_skip_block_store_write(
     block_hash: &Hash,
     local_replay_max_height: u64,
     prune_horizon: u64,
+) -> Result<bool> {
+    should_skip_block_store_write_loaded(
+        blockstore,
+        height,
+        block_hash,
+        local_replay_max_height,
+        prune_horizon,
+        false,
+    )
+}
+
+pub(crate) fn should_skip_block_store_write_loaded(
+    blockstore: &BlockStore,
+    height: u64,
+    block_hash: &Hash,
+    local_replay_max_height: u64,
+    prune_horizon: u64,
     loaded_from_disk: bool,
 ) -> Result<bool> {
     if loaded_from_disk {
