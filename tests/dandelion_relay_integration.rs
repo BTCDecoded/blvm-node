@@ -1,5 +1,4 @@
 #![cfg(feature = "dandelion")]
-use blvm_node::network::relay::RelayManager;
 use blvm_protocol::Hash;
 
 fn hash_from_u8(v: u8) -> Hash {

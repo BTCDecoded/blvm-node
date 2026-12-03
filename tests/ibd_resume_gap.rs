@@ -30,7 +30,7 @@ fn coordinator_inject_returns_false_when_body_missing() {
     let mut buf = std::collections::BTreeMap::new();
     let mut logged = FxHashSet::default();
     let blockstore = temp_blockstore();
-    let mut already = FxHashSet::default();
+    let already = FxHashSet::default();
     let ok = coordinator_inject_local_gap(
         &blockstore,
         ProtocolVersion::BitcoinV1,
