@@ -1848,6 +1848,9 @@ impl NetworkManager {
                         }
                     }
                 }
+                // Drop remaining in-flight `connect_to_peer` futures before acquiring
+                // `peer_manager` below to avoid fair-mutex intra-task self-deadlock.
+                drop(stream);
                 if connected > 0 {
                     // Give new connections time to complete version/verack handshake.
                     tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;

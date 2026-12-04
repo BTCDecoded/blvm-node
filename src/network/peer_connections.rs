@@ -478,52 +478,8 @@ impl NetworkManager {
             return Ok(0);
         }
 
-        // Connect to multiple candidates simultaneously to avoid serializing 10s timeouts.
-        // Use FuturesUnordered so each candidate races concurrently; we collect results as
-        // they arrive and stop early once `needed` connections succeed.
-        use futures::StreamExt as _;
-        let mut stream = futures::stream::FuturesUnordered::new();
-        let role_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
-            open_roles,
-        )));
-        for socket in sockets {
-            let roles = Arc::clone(&role_queue);
-            stream.push(async move { (socket, self.connect_to_peer(socket).await, roles) });
-        }
-
-        let mut connected = 0;
-        while let Some((socket, result, roles)) = stream.next().await {
-            match result {
-                Ok(()) => {
-                    self.address_database().write().await.promote_tried(socket);
-                    let role = roles
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .pop_front();
-                    if let Some(role) = role {
-                        self.stamp_outbound_role(socket, role).await;
-                        connected += 1;
-                    }
-                    if roles
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .is_empty()
-                    {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    self.address_database()
-                        .write()
-                        .await
-                        .note_dial_failure(socket);
-                    debug!("Failed to connect to {}: {}", socket, e);
-                }
-            }
-        }
-        // Remaining in-progress connection futures are dropped here, but the underlying
-        // TCP SYN packets may already be in flight. That is harmless: if they connect,
-        // `PeerConnected` will be processed normally; if they fail, no resources are held.
+        let (mut connected, roles_filled) =
+            self.dial_outbound_candidates(sockets, open_roles).await;
 
         info!("Connected to {} new peers from address database", connected);
 
@@ -533,24 +489,115 @@ impl NetworkManager {
             connected += iroh_connected;
         }
 
-        if role_queue
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .is_empty()
-        {
+        if roles_filled {
             connected += self.dial_one_feeler().await?;
         }
 
         Ok(connected)
     }
 
+    /// Dial candidate sockets concurrently and stamp outbound roles only after the
+    /// `FuturesUnordered` stream is dropped.
+    ///
+    /// CRITICAL: do NOT `.await` any `tokio::sync::Mutex` / `RwLock` (such as `peer_manager`
+    /// or `address_database`) inside the `stream.next().await` loop body, and drop `stream`
+    /// before acquiring those locks afterward. `FuturesUnordered` polls all sub-futures in
+    /// this same task: if another sub-future holds a woken FIFO permit on `peer_manager`
+    /// while the loop body awaits `peer_manager`, the task deadlocks on itself because that
+    /// sub-future cannot be polled again until the loop body completes.
+    async fn dial_outbound_candidates(
+        &self,
+        sockets: Vec<SocketAddr>,
+        open_roles: Vec<peer::OutboundRole>,
+    ) -> (usize, bool) {
+        use futures::StreamExt as _;
+        let mut remaining_roles = std::collections::VecDeque::from(open_roles);
+        let mut connected_roles: Vec<(SocketAddr, peer::OutboundRole)> = Vec::new();
+        let mut failed_sockets: Vec<SocketAddr> = Vec::new();
+        {
+            let mut stream = futures::stream::FuturesUnordered::new();
+            for socket in sockets {
+                stream.push(async move { (socket, self.connect_to_peer(socket).await) });
+            }
+
+            while let Some((socket, result)) = stream.next().await {
+                match result {
+                    Ok(()) => {
+                        if let Some(role) = remaining_roles.pop_front() {
+                            connected_roles.push((socket, role));
+                        }
+                        if remaining_roles.is_empty() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        failed_sockets.push(socket);
+                        debug!("Failed to connect to {}: {}", socket, e);
+                    }
+                }
+            }
+            // Drop `stream` here so every incomplete `connect_to_peer` future releases any
+            // `peer_manager` / `address_database` FIFO waiter permit before we lock below.
+            // Any TCP SYN packets already in flight are harmless: if they connect,
+            // `PeerConnected` handles them normally; if they fail, no resources are held.
+        }
+
+        if !connected_roles.is_empty() || !failed_sockets.is_empty() {
+            let mut db = self.address_database().write().await;
+            for (socket, _) in &connected_roles {
+                db.promote_tried(*socket);
+            }
+            for socket in &failed_sockets {
+                db.note_dial_failure(*socket);
+            }
+        }
+
+        let mut connected = 0;
+        let mut block_only_sockets: Vec<SocketAddr> = Vec::new();
+        if !connected_roles.is_empty() {
+            let mut pm = self.peer_manager_mutex().lock().await;
+            for (socket, role) in connected_roles {
+                let transport = pm
+                    .find_transport_addr_by_socket(socket)
+                    .unwrap_or(TransportAddr::Tcp(socket));
+                if let Some(peer) = pm.get_peer_mut(&transport) {
+                    peer.set_outbound_role(Some(role));
+                }
+                if role == peer::OutboundRole::BlockRelayOnly {
+                    block_only_sockets.push(socket);
+                }
+                connected += 1;
+            }
+        }
+        if !block_only_sockets.is_empty() {
+            // If `handle_version` ran before this batch finished stamping roles, ensure
+            // `PeerState::relay_tx` matches `BlockRelayOnly` (no transaction relay).
+            let mut states = self.peer_states().write().await;
+            for socket in block_only_sockets {
+                if let Some(state) = states.get_mut(&socket) {
+                    state.relay_tx = false;
+                }
+            }
+        }
+
+        (connected, remaining_roles.is_empty())
+    }
+
     async fn stamp_outbound_role(&self, addr: SocketAddr, role: peer::OutboundRole) {
-        let mut pm = self.peer_manager_mutex().lock().await;
-        let transport = pm
-            .find_transport_addr_by_socket(addr)
-            .unwrap_or(TransportAddr::Tcp(addr));
-        if let Some(peer) = pm.get_peer_mut(&transport) {
-            peer.set_outbound_role(Some(role));
+        {
+            let mut pm = self.peer_manager_mutex().lock().await;
+            let transport = pm
+                .find_transport_addr_by_socket(addr)
+                .unwrap_or(TransportAddr::Tcp(addr));
+            if let Some(peer) = pm.get_peer_mut(&transport) {
+                peer.set_outbound_role(Some(role));
+            }
+        }
+        if role == peer::OutboundRole::BlockRelayOnly {
+            let mut states = self.peer_states().write().await;
+            if let Some(state) = states.get_mut(&addr) {
+                state.relay_tx = false;
+            }
         }
     }
 
@@ -1179,6 +1226,93 @@ mod tests {
                 .lock()
                 .await
                 .contains_key(&addr)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dial_outbound_candidates_does_not_self_deadlock_on_contended_peer_manager() {
+        use crate::config::RequestTimeoutConfig;
+        use crate::network::transport::TransportPreference;
+        use tokio::net::TcpListener;
+
+        // Both listeners bind loopback; eclipse prevention allows up to 3 peers per /24.
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let a2 = l2.local_addr().unwrap();
+
+        let accept1 = tokio::spawn(async move {
+            let _ = l1.accept().await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        });
+        let accept2 = tokio::spawn(async move {
+            let _ = l2.accept().await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        });
+
+        let mut cfg = NodeConfig::default();
+        let mut timeouts = RequestTimeoutConfig::default();
+        timeouts.connect_timeout_secs = 2;
+        cfg.request_timeouts = Some(timeouts);
+        let nm = Arc::new(NetworkManager::with_config(
+            "127.0.0.1:0".parse().unwrap(),
+            8,
+            TransportPreference::TCP_ONLY,
+            Some(&cfg),
+        ));
+
+        // Hold `peer_manager` briefly while both `connect_to_peer` sub-futures inside
+        // `FuturesUnordered` queue on `peer_manager.lock().await`. When released, the
+        // first sub-future completes while the second holds the next FIFO waiter permit;
+        // `dial_outbound_candidates` must drop the stream before locking `peer_manager`
+        // to stamp roles so it cannot self-deadlock.
+        let nm_hold = Arc::clone(&nm);
+        let holder = tokio::spawn(async move {
+            let _guard = nm_hold.peer_manager_mutex().lock().await;
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            nm.dial_outbound_candidates(
+                vec![a1, a2],
+                vec![
+                    peer::OutboundRole::FullRelay,
+                    peer::OutboundRole::BlockRelayOnly,
+                ],
+            ),
+        )
+        .await;
+        assert!(
+            res.is_ok(),
+            "dial_outbound_candidates deadlocked under peer_manager contention"
+        );
+        let (connected, roles_filled) = res.unwrap();
+        assert_eq!(connected, 2);
+        assert!(roles_filled);
+        let _ = holder.await;
+        accept1.abort();
+        accept2.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stamp_outbound_role_block_relay_only_clears_existing_relay_tx() {
+        let nm = NetworkManager::new("127.0.0.1:0".parse().unwrap());
+        let addr: SocketAddr = "198.51.100.10:8333".parse().unwrap();
+        {
+            let mut states = nm.peer_states().write().await;
+            let mut state = blvm_protocol::network::PeerState::new();
+            state.version = 70016;
+            state.relay_tx = true;
+            states.insert(addr, state);
+        }
+        nm.stamp_outbound_role(addr, peer::OutboundRole::BlockRelayOnly)
+            .await;
+        let states = nm.peer_states().read().await;
+        assert!(
+            !states.get(&addr).unwrap().relay_tx,
+            "stamping BlockRelayOnly after Version must clear PeerState::relay_tx"
         );
     }
 }
