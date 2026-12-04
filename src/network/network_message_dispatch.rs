@@ -408,9 +408,16 @@ async fn handle_peer_disconnected(nm: &NetworkManager, addr: TransportAddr) {
         #[cfg(feature = "iroh")]
         TransportAddr::Iroh(_) => None,
     };
-    let handshake_done = {
+    const SHORT_LIVED_OUTBOUND_SECS: u64 = 30;
+    let (handshake_done, short_lived_outbound) = {
         let pm = nm.peer_manager_mutex().lock().await;
-        pm.get_peer(&addr).is_some_and(|peer| peer.version() > 0)
+        pm.get_peer(&addr).map_or((false, false), |peer| {
+            let age = crate::utils::current_timestamp().saturating_sub(peer.conntime());
+            (
+                peer.version() > 0,
+                peer.is_outbound() && age < SHORT_LIVED_OUTBOUND_SECS,
+            )
+        })
     };
 
     nm.clear_companion_udp_peer_on_disconnect(&addr).await;
@@ -427,7 +434,7 @@ async fn handle_peer_disconnected(nm: &NetworkManager, addr: TransportAddr) {
     drop(pm);
 
     if let Some(sock) = sock_opt
-        && !handshake_done
+        && (!handshake_done || short_lived_outbound)
     {
         crate::network::peer_connections::note_dial_failure(sock);
     }
@@ -457,7 +464,7 @@ async fn handle_peer_disconnected(nm: &NetworkManager, addr: TransportAddr) {
         nm.fill_high_bandwidth_slots().await;
 
         // Decrement eclipse-prevention diversity counter for this peer's IP.
-        nm.remove_peer_diversity(sock.ip());
+        nm.remove_peer_diversity_async(sock.ip()).await;
 
         // Decrement per-IP connection count.
         {

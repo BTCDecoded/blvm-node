@@ -1474,6 +1474,16 @@ pub(crate) fn missing_peer_semaphore(
         .map(String::as_str)
 }
 
+pub(crate) fn should_reissue_absent_tip_dispatch(
+    in_reorder: bool,
+    in_feeder: bool,
+    in_bridge: bool,
+    tip_taken: bool,
+    block_rx_empty: bool,
+) -> bool {
+    !in_reorder && !in_feeder && !in_bridge && !tip_taken && block_rx_empty
+}
+
 pub(crate) fn clamped_worker_count(requested: Option<usize>, cap: usize) -> Option<usize> {
     let cap = cap.max(1);
     requested.map(|n| n.clamp(1, cap))
@@ -6476,13 +6486,17 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
             ibd_ready_refresh_at = std::time::Instant::now();
             let ready_refresh_t0 = std::time::Instant::now();
             if let Some(ref net) = network_for_coord {
+                let net_diag = Arc::clone(net);
                 let net = Arc::clone(net);
                 let assigner = Arc::clone(&assigner_for_coord);
                 let scorer = Arc::clone(&peer_scorer_for_coord);
                 let blockstore = Arc::clone(&blockstore_for_coord);
                 let live_body = live_body_tip_for_coord;
                 let vh = Arc::clone(&validation_height_for_coord);
+                let refresh_step = Arc::new(std::sync::atomic::AtomicU8::new(0));
+                let refresh_step_in = Arc::clone(&refresh_step);
                 let refresh = async move {
+                    refresh_step_in.store(1, Ordering::Relaxed);
                     let mut candidates: HashSet<String> =
                         assigner.peer_ids_for_ibd_ready().into_iter().collect();
                     // Local-disk bulk: never scan TCP peers (vacuous LIMITED → DNS).
@@ -6495,6 +6509,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                             candidates.insert(addr.to_string());
                         }
                     }
+                    refresh_step_in.store(2, Ordering::Relaxed);
                     let mut ready = HashSet::new();
                     for p in candidates.iter() {
                         if is_snapshot_sourced_peer(p) {
@@ -6507,6 +6522,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                             ready.insert(p.clone());
                         }
                     }
+                    refresh_step_in.store(3, Ordering::Relaxed);
                     // Active local-disk workers are always ready (no handshake).
                     for p in assigner.active_download_worker_ids() {
                         if is_snapshot_sourced_peer(&p) {
@@ -6535,9 +6551,11 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                         assigner.set_peer_scores(&scored);
                     }
                     assigner.set_ibd_ready_peers(ready);
+                    refresh_step_in.store(4, Ordering::Relaxed);
                     if let Ok(Some(ht)) = blockstore.highest_stored_height() {
                         assigner.set_header_tip(ht);
                     }
+                    refresh_step_in.store(5, Ordering::Relaxed);
                     if n == 0
                         && live_body > 0
                         && vh.load(Ordering::Relaxed).saturating_add(1) > live_body
@@ -6561,8 +6579,12 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     .await
                     .is_err()
                 {
+                    let step = refresh_step.load(Ordering::Relaxed);
+                    let pm_free = net_diag.peer_manager_mutex().try_lock().is_ok();
+                    let ps_free = net_diag.peer_states().try_read().is_ok();
                     warn!(
-                        "[IBD_READY_REFRESH_TIMEOUT] 250ms — skipped to keep tip channel draining (W67)"
+                        "[IBD_READY_REFRESH_TIMEOUT] 250ms — skipped to keep tip channel draining (W67) step={} pm_free={} ps_free={}",
+                        step, pm_free, ps_free
                     );
                 }
                 if !synthetic_wan::bulk_local_disk_stream()
@@ -7508,12 +7530,20 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 let in_bridge = ready_bridge_for_coord
                     .as_ref()
                     .is_some_and(|b| b.pending_contains(next_needed_dispatch));
+                let tip_taken = tip_stage::tip_taken_by_validation(next_needed_dispatch);
                 // Resume21: the hole was re-marked delivered and every peer
                 // was on a tile ~400 above it. covers==0, so the old yield
                 // (which requires a holder) never released them.
-                assigner_for_coord
-                    .set_window_tip_uncovered(!in_reorder && !in_feeder && !in_bridge);
-                if !in_reorder {
+                assigner_for_coord.set_window_tip_uncovered(
+                    !in_reorder && !in_feeder && !in_bridge && !tip_taken,
+                );
+                if should_reissue_absent_tip_dispatch(
+                    in_reorder,
+                    in_feeder,
+                    in_bridge,
+                    tip_taken,
+                    block_rx.is_empty(),
+                ) {
                     assigner_for_coord.window_reissue_absent(next_needed_dispatch, until);
                 }
             }
@@ -8714,7 +8744,7 @@ impl ParallelIBD {
                     {
                         break;
                     }
-                    let have = net_clone.peer_count();
+                    let have = net_clone.get_connected_peer_addresses().await.len();
                     if have >= target {
                         continue;
                     }

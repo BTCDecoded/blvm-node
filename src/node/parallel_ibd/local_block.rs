@@ -536,7 +536,13 @@ pub fn try_repair_missing_witness(
         return Ok(false);
     }
     if !blockstore.has_witness_blob(&block_hash)? {
-        if block_in_memory.is_none() && blockstore.get_block(&block_hash)?.is_none() {
+        // Only backfill when the body is already on disk as a non-wire bincode row.
+        // Freshly downloaded blocks not yet persisted (even when `block_in_memory` is `Some`)
+        // must NOT trigger an unbatched synchronous witness write before `persist_lane`; and
+        // `BLVW` wire-body blobs already embed their witnesses.
+        if !blockstore.has_block_body(&block_hash)?
+            || blockstore.has_wire_block_body(&block_hash)?
+        {
             return Ok(false);
         }
     } else if let Some(w) = blockstore.get_witness(&block_hash)?

@@ -295,6 +295,14 @@ impl NetworkManager {
             loop {
                 interval.tick().await;
 
+                // During active parallel IBD we intentionally hold a multi-peer
+                // download roster; steady-state 4-peer eviction must not tear it down.
+                if crate::node::parallel_ibd::PARALLEL_IBD_SESSION_ACTIVE
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    continue;
+                }
+
                 let mut pm = peer_manager.lock().await;
 
                 let mut outbound_peers: Vec<(TransportAddr, Option<u64>)> = pm
@@ -594,8 +602,11 @@ impl NetworkManager {
                                 peer.set_is_outbound(true);
                                 peer.set_ping_timeout_seconds(ping_timeout);
 
-                                let mut pm = peer_manager_clone.lock().await;
-                                if let Err(e) = pm.add_peer(TransportAddr::Tcp(addr_clone), peer) {
+                                let add_res = {
+                                    let mut pm = peer_manager_clone.lock().await;
+                                    pm.add_peer(TransportAddr::Tcp(addr_clone), peer)
+                                };
+                                if let Err(e) = add_res {
                                     warn!("Failed to add reconnected peer {}: {}", addr_clone, e);
                                     let _ = peer_tx_clone.send(NetworkMessage::PeerDisconnected(
                                         TransportAddr::Tcp(addr_clone),
@@ -618,9 +629,12 @@ impl NetworkManager {
                         }
                     });
 
-                    if !queue.is_empty() {
+                    let has_more = !queue.is_empty();
+                    drop(queue);
+                    if has_more {
                         tokio::time::sleep(BACKGROUND_TASK_BACKOFF_SLEEP).await;
                     }
+                    queue = reconnection_queue.lock().await;
                 }
             }
         });

@@ -20,7 +20,6 @@ fn shared_empty_witness_stacks(block: &Block) -> Arc<Vec<Vec<Witness>>> {
     Arc::new(super::local_block::empty_witness_stacks_for_block(block))
 }
 
-
 /// Opt out: `BLVM_IBD_ASYNC_ENGINE_APPEND=0`. Default **on** — Phase 1 `SpendSession::append`
 /// runs on a dedicated serial thread so the orchestrator can keep taking from the feeder /
 /// waiting on validate results while append of prior heights proceeds. Height order is preserved
@@ -99,9 +98,11 @@ fn classify_ibd_binder(
         return "SUPPLY_FEEDER_STARVE";
     }
     if let Some(ms) = gd_ewma_ms
-        && ms >= 200 && feeder < 16 {
-            return "SUPPLY_GD_SLOW";
-        }
+        && ms >= 200
+        && feeder < 16
+    {
+        return "SUPPLY_GD_SLOW";
+    }
     if contig == 0 && feeder < 8 {
         return "SUPPLY_THIN_RUNWAY";
     }
@@ -154,12 +155,10 @@ pub(crate) fn maybe_log_tip_hole_anatomy(
     );
 }
 
-
 use super::IbdBlockFlushOpts;
 use super::ParallelIBD;
 
 use blvm_protocol::block::UtxoDelta;
-
 
 /// True when this height should emit a profile sample line for interval `sample`.
 /// `sample == 0` means interval sampling is off (e.g. only `disk` / `blocked` in BLVM_IBD_DEBUG)
@@ -281,7 +280,11 @@ fn pipeline_depth_for_pressure(level: PressureLevel, nominal: usize) -> usize {
     if prev != live as u64 {
         crate::node::parallel_ibd::memory::log_pressure_behavior(
             "pipeline_depth",
-            if live < nominal { "shrink" } else { "hold_configured" },
+            if live < nominal {
+                "shrink"
+            } else {
+                "hold_configured"
+            },
             &format!("configured={nominal} live={live}"),
         );
     }
@@ -310,7 +313,6 @@ pub(crate) struct IbdRetireWork {
     pub(crate) blocks_buf: Vec<Arc<Block>>,
     pub(crate) block: Option<Arc<Block>>,
 }
-
 
 /// Join one UTXO flush worker and return its sub-MuHash (for batching before a global fold).
 fn join_utxo_flush_handle_collect_sub_mh(
@@ -528,9 +530,10 @@ impl DeferredDropper {
     fn close_and_join(&mut self) {
         drop(self.tx.take());
         if let Some(h) = self.handle.take()
-            && let Err(e) = h.join() {
-                warn!("IBD deferred-drop join error: {:?}", e);
-            }
+            && let Err(e) = h.join()
+        {
+            warn!("IBD deferred-drop join error: {:?}", e);
+        }
     }
 }
 
@@ -634,9 +637,10 @@ impl TipSyncer {
     fn close_and_join(&mut self) {
         drop(self.tx.take());
         if let Some(h) = self.handle.take()
-            && let Err(e) = h.join() {
-                warn!("IBD tip-sync join error: {:?}", e);
-            }
+            && let Err(e) = h.join()
+        {
+            warn!("IBD tip-sync join error: {:?}", e);
+        }
     }
 }
 
@@ -939,13 +943,47 @@ struct InFlightEntry {
 /// backpressure check, so adaptive shrink/grow takes effect within one block. A loaded
 /// value of `0` disables the limit entirely (high-RAM hosts where the full pipeline
 /// trivially fits in RAM).
+/// Owned payload for off-worker per-block MuHash folding.
+///
+/// `SpendSession` releases its age-0 pin inside `complete()`, so handing it to a
+/// dedicated MuHash worker pool keeps validation workers on script/UTXO verification
+/// without delaying engine compaction.
+struct EngineMuHashJob {
+    block_arc: Arc<Block>,
+    tx_ids: Vec<Hash>,
+    height: u64,
+    session: crate::storage::ibd_engine::SpendSession,
+}
+
+fn run_engine_muhash_worker(
+    rx: crossbeam_channel::Receiver<EngineMuHashJob>,
+    mh_tx: crossbeam_channel::Sender<super::muhash_fold::MuHashSub>,
+) {
+    while let Ok(job) = rx.recv() {
+        let t_mh = std::time::Instant::now();
+        let mut sub = blvm_muhash::MuHash3072::new();
+        crate::storage::ibd_utxo_muhash::fold_block_engine_muhash(
+            job.block_arc.as_ref(),
+            &job.tx_ids,
+            job.height,
+            &job.session,
+            &mut sub,
+        );
+        let _ = mh_tx.send(super::muhash_fold::MuHashSub {
+            height: job.height,
+            sub,
+            compute_us: t_mh.elapsed().as_micros() as u64,
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_validation_worker_shared(
     rx: crossbeam_channel::Receiver<ValidateJob>,
     tx: crossbeam_channel::Sender<ValidateResult>,
-    // R-359: per-block MuHash subs leave on this side channel *after* the result is sent, so
-    // the fold is off the head-of-line path the orchestrator blocks on.
-    mh_tx: crossbeam_channel::Sender<super::muhash_fold::MuHashSub>,
+    // Off-worker MuHash job sender: when present, workers hand off `(block, tx_ids, session)`
+    // right after sending `ValidateResult` instead of blocking ~15–20ms/blk on MuHash.
+    mh_job_tx: Option<crossbeam_channel::Sender<EngineMuHashJob>>,
     parallel_ibd: Arc<super::ParallelIBD>,
     blockstore: Arc<crate::storage::blockstore::BlockStore>,
     protocol: Arc<blvm_protocol::BitcoinProtocolEngine>,
@@ -1111,22 +1149,22 @@ fn run_validation_worker_shared(
                 let raw = match recent_opt {
                     Err(e) => Err(e),
                     Ok(headers) => parallel_ibd.validate_block_only(
-                    &blockstore,
-                    protocol.as_ref(),
-                    &mut utxo_base,
-                    Some(&mut lj.bip30_index),
-                    lj.block_arc.as_ref(),
-                    Some(Arc::clone(&lj.block_arc)),
-                    lj.witnesses_storage.as_slice(),
-                    Some(&lj.witnesses_storage),
-                    lj.height,
-                    Some(headers),
-                    lj.cached_network_time,
-                    Some(&lj.tx_ids),
-                    Some(lj.best_header_chainwork),
-                    None,
-                    lj.ibd_block_outputs.clone(),
-                ),
+                        &blockstore,
+                        protocol.as_ref(),
+                        &mut utxo_base,
+                        Some(&mut lj.bip30_index),
+                        lj.block_arc.as_ref(),
+                        Some(Arc::clone(&lj.block_arc)),
+                        lj.witnesses_storage.as_slice(),
+                        Some(&lj.witnesses_storage),
+                        lj.height,
+                        Some(headers),
+                        lj.cached_network_time,
+                        Some(&lj.tx_ids),
+                        Some(lj.best_header_chainwork),
+                        None,
+                        lj.ibd_block_outputs.clone(),
+                    ),
                 };
                 let elapsed = t_val.elapsed();
                 let (result, undo_log) = match raw {
@@ -1301,41 +1339,32 @@ fn run_validation_worker_shared(
                 // A3: if connect parked ECDSA SoA, submit to wave and continue collecting.
                 #[cfg(all(feature = "production"))]
                 {
-                    if result_ok
-                        && let Some(soa) = blvm_consensus::ecdsa_wave::take_parked() {
-                            let wrx = blvm_consensus::ecdsa_wave::submit(height, soa);
-                            if let Some(vr) = vr_opt.take() {
-                                wave_pending.push(WavePending { vr, rx: wrx });
-                            }
-                            // Join this height before taking more work when pending==1 would
-                            // otherwise HOL the orch (in_flight=1 VALRES_STALL). Overlap only
-                            // when wave_depth allows multiple pending ECDSA joins.
-                            flush_wave_ready(&mut wave_pending, &tx);
-                            if wave_pending.len() >= wave_depth.max(1) {
-                                block_wave_oldest(&mut wave_pending, &tx);
-                            } else if wave_pending.len() == 1 {
-                                // Safe default: complete ECDSA before next collect.
-                                block_wave_oldest(&mut wave_pending, &tx);
-                            }
+                    if result_ok && let Some(soa) = blvm_consensus::ecdsa_wave::take_parked() {
+                        let wrx = blvm_consensus::ecdsa_wave::submit(height, soa);
+                        if let Some(vr) = vr_opt.take() {
+                            wave_pending.push(WavePending { vr, rx: wrx });
                         }
+                        // Join this height before taking more work when pending==1 would
+                        // otherwise HOL the orch (in_flight=1 VALRES_STALL). Overlap only
+                        // when wave_depth allows multiple pending ECDSA joins.
+                        flush_wave_ready(&mut wave_pending, &tx);
+                        if wave_pending.len() >= wave_depth.max(1) {
+                            block_wave_oldest(&mut wave_pending, &tx);
+                        } else if wave_pending.len() == 1 {
+                            // Safe default: complete ECDSA before next collect.
+                            block_wave_oldest(&mut wave_pending, &tx);
+                        }
+                    }
                 }
                 if let Some(vr) = vr_opt {
                     let _ = tx.send(vr);
                 }
-                if fold_muhash {
-                    let t_mh = std::time::Instant::now();
-                    let mut sub = blvm_muhash::MuHash3072::new();
-                    crate::storage::ibd_utxo_muhash::fold_block_engine_muhash(
-                        ej.block_arc.as_ref(),
-                        &ej.tx_ids,
+                if fold_muhash && let Some(ref job_tx) = mh_job_tx {
+                    let _ = job_tx.send(EngineMuHashJob {
+                        block_arc: ej.block_arc,
+                        tx_ids: ej.tx_ids,
                         height,
-                        &session,
-                        &mut sub,
-                    );
-                    let _ = mh_tx.send(super::muhash_fold::MuHashSub {
-                        height,
-                        sub,
-                        compute_us: t_mh.elapsed().as_micros() as u64,
+                        session,
                     });
                 }
                 continue;

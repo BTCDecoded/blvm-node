@@ -19,9 +19,9 @@ use super::types::{SharedBlock, SharedWitnesses};
 use crate::storage::blockstore::BlockStore;
 use blvm_protocol::{Hash, ProtocolVersion};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 pub(crate) struct PersistJob {
@@ -83,6 +83,16 @@ fn queue_cap() -> usize {
         .clamp(64, 65_536)
 }
 
+/// Coalescing window (ms) to batch staggered WAN block arrivals into one LMDB write txn
+/// (`BLVM_IBD_PERSIST_COALESCE_MS`, default 25 ms; 0 = drain immediately with `try_recv` only).
+fn coalesce_ms() -> u64 {
+    std::env::var("BLVM_IBD_PERSIST_COALESCE_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(25)
+        .min(200)
+}
+
 /// Idempotent. Starts the writer thread on first call when the lane is enabled.
 pub(crate) fn start(
     blockstore: Arc<BlockStore>,
@@ -97,6 +107,7 @@ pub(crate) fn start(
         let (tx, rx) = std::sync::mpsc::sync_channel::<PersistJob>(queue_cap());
         let bb = batch_blocks();
         let bbytes = batch_bytes();
+        let c_ms = coalesce_ms();
         match std::thread::Builder::new()
             .name("ibd-persist-lane".into())
             .spawn(move || {
@@ -107,13 +118,15 @@ pub(crate) fn start(
                     protocol_version,
                     bb,
                     bbytes,
+                    Duration::from_millis(c_ms),
                 )
             }) {
             Ok(_) => {
                 info!(
-                    "[IBD_PERSIST_LANE] on batch={} batch_mb={} queue={}",
+                    "[IBD_PERSIST_LANE] on batch={} batch_mb={} coalesce_ms={} queue={}",
                     bb,
                     bbytes / 1_000_000,
+                    c_ms,
                     queue_cap()
                 );
                 Some(Lane { tx })
@@ -157,6 +170,51 @@ pub(crate) fn stats() -> (u64, u64, u64, u64, usize, u64, usize) {
     )
 }
 
+fn collect_batch<T>(
+    rx: &Receiver<T>,
+    first: T,
+    item_bytes: impl Fn(&T) -> usize,
+    batch_blocks: usize,
+    batch_bytes: usize,
+    coalesce: Duration,
+    out: &mut Vec<T>,
+) {
+    let mut bytes = item_bytes(&first);
+    out.push(first);
+    let deadline = if coalesce.is_zero() {
+        None
+    } else {
+        Some(Instant::now() + coalesce)
+    };
+    while out.len() < batch_blocks && bytes < batch_bytes {
+        match rx.try_recv() {
+            Ok(j) => {
+                bytes += item_bytes(&j);
+                out.push(j);
+                continue;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        let Some(dl) = deadline else {
+            break;
+        };
+        let Some(remaining) = dl.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(j) => {
+                bytes += item_bytes(&j);
+                out.push(j);
+            }
+            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
 fn run(
     rx: Receiver<PersistJob>,
     blockstore: Arc<BlockStore>,
@@ -164,25 +222,25 @@ fn run(
     protocol_version: ProtocolVersion,
     batch_blocks: usize,
     batch_bytes: usize,
+    coalesce: Duration,
 ) {
     let mut jobs: Vec<PersistJob> = Vec::with_capacity(batch_blocks);
     loop {
-        // Block for the first job, then drain what is already queued up to the caps.
+        // Block for the first job, then drain queued jobs (and briefly coalesce staggered WAN
+        // arrivals when below cap) so LMDB commits amortize across multiple blocks.
         let Ok(first) = rx.recv() else {
             info!("[IBD_PERSIST_LANE] channel closed — exiting");
             return;
         };
-        jobs.push(first);
-        let mut bytes = jobs[0].bytes as usize;
-        while jobs.len() < batch_blocks && bytes < batch_bytes {
-            match rx.try_recv() {
-                Ok(j) => {
-                    bytes += j.bytes as usize;
-                    jobs.push(j);
-                }
-                Err(_) => break,
-            }
-        }
+        collect_batch(
+            &rx,
+            first,
+            |j| j.bytes as usize,
+            batch_blocks,
+            batch_bytes,
+            coalesce,
+            &mut jobs,
+        );
         QUEUED.fetch_sub(jobs.len(), Ordering::Relaxed);
         let t0 = Instant::now();
         persist_batch(
@@ -227,17 +285,73 @@ fn persist_batch(
         return;
     }
     if super::local_block::wire_bytes_store_enabled() {
-        // Wire-blob path is per-block (its own txn each); keep the tested code.
+        let mut wire_jobs: Vec<&PersistJob> = Vec::with_capacity(to_write.len());
+        let mut bincode_jobs: Vec<&PersistJob> = Vec::new();
         for j in &to_write {
-            if let Err(e) = gap_persist_write_one(
-                blockstore,
-                j.height,
-                j.hash,
-                j.block.as_ref(),
-                j.witnesses.as_ref(),
-                j.wire.as_deref().map(|v| v.as_slice()),
-            ) {
-                warn!("[IBD_GAP_PERSIST] height {}: persist failed: {e}", j.height);
+            if j.wire.as_deref().is_some_and(|w| !w.is_empty()) {
+                wire_jobs.push(j);
+            } else {
+                bincode_jobs.push(j);
+            }
+        }
+        if !wire_jobs.is_empty() {
+            let wire_items: Vec<(&blvm_protocol::Block, u64, &[u8])> = wire_jobs
+                .iter()
+                .map(|j| {
+                    (
+                        j.block.as_ref(),
+                        j.height,
+                        j.wire.as_deref().map(|v| v.as_slice()).unwrap_or(&[]),
+                    )
+                })
+                .collect();
+            if let Err(e) = blockstore.store_blocks_wire_bytes_batch(&wire_items) {
+                warn!(
+                    "[IBD_GAP_PERSIST] wire batch of {} ({}..{}) failed: {e} — retrying one by one",
+                    wire_items.len(),
+                    wire_items.first().map(|i| i.1).unwrap_or(0),
+                    wire_items.last().map(|i| i.1).unwrap_or(0)
+                );
+                for j in &wire_jobs {
+                    if let Err(e) = gap_persist_write_one(
+                        blockstore,
+                        j.height,
+                        j.hash,
+                        j.block.as_ref(),
+                        j.witnesses.as_ref(),
+                        j.wire.as_deref().map(|v| v.as_slice()),
+                    ) {
+                        warn!("[IBD_GAP_PERSIST] height {}: persist failed: {e}", j.height);
+                    }
+                }
+            }
+        }
+        if !bincode_jobs.is_empty() {
+            let items: Vec<(
+                &blvm_protocol::Block,
+                &[Vec<blvm_protocol::segwit::Witness>],
+                u64,
+            )> = bincode_jobs
+                .iter()
+                .map(|j| (j.block.as_ref(), j.witnesses.as_ref().as_slice(), j.height))
+                .collect();
+            if let Err(e) = blockstore.store_blocks_with_witness_batch(&items) {
+                warn!(
+                    "[IBD_GAP_PERSIST] fallback bincode batch of {} failed: {e} — retrying one by one",
+                    items.len()
+                );
+                for j in &bincode_jobs {
+                    if let Err(e) = gap_persist_write_one(
+                        blockstore,
+                        j.height,
+                        j.hash,
+                        j.block.as_ref(),
+                        j.witnesses.as_ref(),
+                        None,
+                    ) {
+                        warn!("[IBD_GAP_PERSIST] height {}: persist failed: {e}", j.height);
+                    }
+                }
             }
         }
         return;
@@ -281,5 +395,34 @@ mod tests {
         assert!((1..=512).contains(&batch_blocks()));
         assert!(batch_bytes() >= 1_000_000);
         assert!(queue_cap() >= 64);
+        assert!(coalesce_ms() <= 200);
+    }
+
+    #[test]
+    fn collect_batch_coalesces_staggered_arrivals_and_respects_caps() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<usize>(16);
+        let producer = std::thread::spawn(move || {
+            for sz in [100usize, 100, 100, 100] {
+                tx.send(sz).unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let first = rx.recv().unwrap();
+        let mut out = Vec::new();
+        collect_batch(
+            &rx,
+            first,
+            |&b| b,
+            3,
+            10_000,
+            Duration::from_millis(80),
+            &mut out,
+        );
+        assert_eq!(out.len(), 3, "should coalesce up to batch_blocks=3");
+        let last = rx.recv().unwrap();
+        out.clear();
+        collect_batch(&rx, last, |&b| b, 3, 10_000, Duration::ZERO, &mut out);
+        assert_eq!(out.len(), 1);
+        producer.join().unwrap();
     }
 }

@@ -1946,14 +1946,21 @@ impl NetworkManager {
                 let ban_list = self.ban_list().read().await.clone();
                 let candidates: Vec<SocketAddr> = {
                     let db = self.address_database().read().await;
+                    let evicted = self.ibd_evicted_ips.read().unwrap();
                     // IBD-ordered: full-history first, unknown second, limited last.
-                    let fresh = db.select_outbound(128, outbound_pick_tried());
+                    let fresh = db.select_outbound(256, outbound_pick_tried());
                     let filtered = db.filter_addresses(fresh, &ban_list, &current);
-                    // Split into non-limited (preferred) and limited (fallback).
+                    // Split into non-limited (preferred) and limited (fallback), skipping
+                    // already-evicted IPs and dial-cooled sockets so we actually replace the slot.
                     let mut preferred = Vec::new();
                     let mut fallback = Vec::new();
                     for a in &filtered {
                         let sock = db.network_addr_to_socket(a);
+                        if evicted.contains(&sock.ip())
+                            || crate::network::peer_connections::dial_is_cooled(sock)
+                        {
+                            continue;
+                        }
                         // services==0 means we don't know yet — include optimistically.
                         // services with LIMITED bit set → skip if we have alternatives.
                         let entry_services = db.services_for_socket(sock);
@@ -2012,7 +2019,7 @@ impl NetworkManager {
                 } else {
                     candidates
                 };
-                for sock in candidates.into_iter().take(3) {
+                for sock in candidates.into_iter().take(8) {
                     match self.connect_to_peer(sock).await {
                         Ok(()) => {
                             info!("IBD: replacement peer connected: {}", sock);
@@ -2977,6 +2984,20 @@ impl NetworkManager {
             std::net::IpAddr::V6(ipv6) => {
                 let octets = ipv6.octets();
                 [octets[0], octets[1], octets[2]]
+            }
+        }
+    }
+
+    /// Async diversity removal (avoids `block_in_place` + `block_on` inside async callers).
+    pub(crate) async fn remove_peer_diversity_async(&self, ip: std::net::IpAddr) {
+        let prefix = self.get_ip_prefix(ip);
+        let mut diversity = self.peer_diversity.lock().await;
+        if let Some(count) = diversity.get_mut(&prefix) {
+            if *count > 0 {
+                *count -= 1;
+            }
+            if *count == 0 {
+                diversity.remove(&prefix);
             }
         }
     }

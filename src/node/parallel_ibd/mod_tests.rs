@@ -3374,6 +3374,37 @@ fn r290_min_scored_counts_seated_not_connected() {
     );
 }
 
+#[serial_test::serial(ibd)]
+#[test]
+fn rotate_does_not_evict_fast_peers_above_max_mbps() {
+    download::test_reset_rotate_state();
+    unsafe {
+        std::env::remove_var("BLVM_IBD_PEER_ROTATE_MAX_MBPS");
+    }
+    // Seed 3 seated peers.
+    for p in ["10.1.0.1:8333", "10.1.0.2:8333", "10.1.0.3:8333"] {
+        download::test_note_assigned(p, 16);
+        download::test_note_download_block_bytes(p, 1_000_000);
+    }
+    assert!(download::download_rotate_slowest("10.1.0.1:8333", 2).is_none());
+
+    // Window 2 (dt=2s): all peers stream well above 8 Mbps (4 MB / 2 s = 16 Mbps,
+    // 10 MB / 2 s = 40 Mbps). Even if 10.1.0.2 has a lower db/da yield because it
+    // was assigned more blocks near the snapshot boundary, it must NOT be evicted.
+    download::test_note_assigned("10.1.0.1:8333", 16);
+    download::test_note_download_block_bytes("10.1.0.1:8333", 10_000_000);
+    download::test_note_assigned("10.1.0.2:8333", 64);
+    download::test_note_download_block_bytes("10.1.0.2:8333", 4_000_000); // ~15.3 Mbps
+    download::test_note_assigned("10.1.0.3:8333", 16);
+    download::test_note_download_block_bytes("10.1.0.3:8333", 10_000_000);
+    download::test_rotate_backdate_secs(2);
+
+    assert!(
+        download::download_rotate_slowest("10.1.0.1:8333", 2).is_none(),
+        "fast seated peers (>= 8 Mbps) must not be evicted by slow-peer rotation"
+    );
+}
+
 /// R-291: default depth 1 is current DNA (one stripe per non-sticky). Env 8 is
 /// same-peer sequential pipelining, clamped to Core's 16. Sticky/tip path is
 /// not this knob (max_in_flight_for / TOP_PEER / sole_tip).
@@ -3813,4 +3844,27 @@ fn bridge_pending_max_cannot_exceed_the_reorder_limit() {
     assert_eq!(clamped_bridge_pending_max(None, 64), 128);
     assert_eq!(clamped_bridge_pending_max(None, 2000), 512);
     assert_eq!(clamped_bridge_pending_max(None, 200), 200);
+}
+
+#[test]
+fn absent_tip_dispatch_reissue_skips_blocks_in_pipeline_or_channel() {
+    use super::should_reissue_absent_tip_dispatch;
+    assert!(should_reissue_absent_tip_dispatch(
+        false, false, false, false, true
+    ));
+    assert!(!should_reissue_absent_tip_dispatch(
+        true, false, false, false, true
+    ));
+    assert!(!should_reissue_absent_tip_dispatch(
+        false, true, false, false, true
+    ));
+    assert!(!should_reissue_absent_tip_dispatch(
+        false, false, true, false, true
+    ));
+    assert!(!should_reissue_absent_tip_dispatch(
+        false, false, false, true, true
+    ));
+    assert!(!should_reissue_absent_tip_dispatch(
+        false, false, false, false, false
+    ));
 }
