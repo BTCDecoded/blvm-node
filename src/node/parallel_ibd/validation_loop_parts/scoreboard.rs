@@ -7,7 +7,10 @@ pub(crate) fn duplicate_coinbase_serial_height(height: u64) -> bool {
 
 /// Run the IBD validation loop. Called from std::thread::spawn.
 /// Skip-path undo rows queued per background LMDB batch.
-const SKIP_UNDO_BATCH: usize = 1024;
+/// Must be well below the 1000-block `should_advance_tip_on_skip_path` cadence so
+/// `ibd-skip-undo` flushes continuously in the background instead of stalling
+/// `skip_undo_flusher.sync` on all 1000 blocks at every `% 1000` boundary.
+const SKIP_UNDO_BATCH: usize = 128;
 
 pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     let feeder_state = params.feeder_state;
@@ -259,14 +262,16 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             .flatten()
             .unwrap_or(0);
         let near_tip = mtp_tip_window_fallback_ok(start_height, tip_h);
-        if recent_headers_buf.is_empty() && near_tip
-            && let Ok(stored) = blockstore.get_recent_headers(11) {
-                for header in stored {
-                    blvm_protocol::types::ARC_BLOCKHEADER_CREATED
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    recent_headers_buf.push_back(Arc::new(header));
-                }
+        if recent_headers_buf.is_empty()
+            && near_tip
+            && let Ok(stored) = blockstore.get_recent_headers(11)
+        {
+            for header in stored {
+                blvm_protocol::types::ARC_BLOCKHEADER_CREATED
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                recent_headers_buf.push_back(Arc::new(header));
             }
+        }
         if !recent_headers_buf.is_empty() {
             info!(
                 "Seeded {} recent header(s) from blockstore for BIP113 MTP (before height {})",
@@ -688,17 +693,12 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
 
     // ── N-parallel validation worker pool ───────────────────────────────────
     // `BLVM_IBD_MAX_PARALLEL` overrides. Otherwise default scales with **RAM**:
-    // low-memory hosts stay at half-cores (capped) to limit RSS. 32+ GiB hosts
-    // cap at 8: cpus-1 up to 24 built ~3–4 GB of per-thread allocator cache.
+    // low-memory hosts stay at half-cores (capped) to limit RSS. With jemalloc
+    // `retain:false,narenas:16`, 32+ GiB hosts can safely match the 16-worker ceiling
+    // used on 16–31 GiB hosts while engine `pipeline_depth` stays 16.
     let worker_cap = {
         let total_gb = MemoryGuard::total_gb_rounded(system_total_ram_mb);
-        if total_gb >= 32 {
-            8
-        } else if total_gb >= 16 {
-            16
-        } else {
-            6
-        }
+        if total_gb >= 16 { 16 } else { 6 }
     };
     let n_validate_workers: usize = crate::node::parallel_ibd::clamped_worker_count(
         std::env::var("BLVM_IBD_MAX_PARALLEL")
@@ -712,7 +712,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             .unwrap_or(4);
         let total_gb = MemoryGuard::total_gb_rounded(system_total_ram_mb);
         if total_gb >= 32 {
-            cpus.saturating_sub(1).clamp(4, 8)
+            cpus.saturating_sub(2).clamp(4, 16)
         } else if total_gb >= 24 {
             (cpus * 3 / 4).clamp(2, 16)
         } else if total_gb >= 16 {
@@ -800,9 +800,10 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 }
             }
             if let Some(h) = self.handle.take()
-                && let Err(e) = h.join() {
-                    warn!("IBD engine append join error: {:?}", e);
-                }
+                && let Err(e) = h.join()
+            {
+                warn!("IBD engine append join error: {:?}", e);
+            }
         }
     }
     impl Drop for EngineAppendPipeline {
@@ -988,7 +989,12 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     #[cfg(feature = "production")]
     let verified_skip_undo_floor: u64 = {
         const SKIP_UNDO_REPAIR_TAIL: u64 = 1024;
-        let durable_tip = storage_clone.chain().get_height().ok().flatten().unwrap_or(0);
+        let durable_tip = storage_clone
+            .chain()
+            .get_height()
+            .ok()
+            .flatten()
+            .unwrap_or(0);
         let candidate = durable_tip.saturating_sub(SKIP_UNDO_REPAIR_TAIL);
         if candidate > 0
             && let Ok(Some(floor_hash)) = blockstore.get_hash_by_height(candidate)
@@ -1005,11 +1011,40 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     };
     #[cfg(feature = "production")]
     let mut skip_undo_flusher = SkipUndoFlusher::spawn(Arc::clone(&blockstore));
+    let (muhash_job_tx, mut _muhash_workers): (
+        Option<crossbeam_channel::Sender<EngineMuHashJob>>,
+        Vec<JoinHandle<()>>,
+    ) = if muhash_fold_active {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let n_muhash_workers = (cpus / 4).clamp(2, 6);
+        let (job_tx, job_rx) = crossbeam_channel::bounded::<EngineMuHashJob>(64);
+        let mut handles = Vec::with_capacity(n_muhash_workers);
+        for i in 0..n_muhash_workers {
+            let rx = job_rx.clone();
+            let sub_tx = muhash_tx.clone();
+            handles.push(
+                std::thread::Builder::new()
+                    .name(format!("ibd-muhash-{i}"))
+                    .spawn(move || run_engine_muhash_worker(rx, sub_tx))
+                    .expect("spawn IBD muhash worker"),
+            );
+        }
+        drop(job_rx);
+        info!(
+            "IBD: off-worker MuHash pool enabled (workers={}, queue_cap=64)",
+            n_muhash_workers
+        );
+        (Some(job_tx), handles)
+    } else {
+        (None, Vec::new())
+    };
     let mut _validate_workers: Vec<JoinHandle<()>> = Vec::with_capacity(n_validate_workers);
     for i in 0..n_validate_workers {
         let rx = valjob_rx.clone();
         let tx = valres_tx.clone();
-        let mh = muhash_tx.clone();
+        let mh = muhash_job_tx.clone();
         let pi = Arc::clone(&parallel_ibd);
         let bs = Arc::clone(&blockstore);
         let pr = Arc::clone(&protocol);
@@ -1025,7 +1060,8 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     }
     drop(valjob_rx); // workers hold all live Receiver clones; dropping the prototype lets shutdown propagate
     drop(valres_tx); // workers (+ optional append thread) hold live Sender clones
-    drop(muhash_tx); // workers hold the live sub senders; orchestrator keeps only muhash_rx
+    drop(muhash_job_tx); // validation workers hold the live job senders; closing wakes ibd-muhash workers on shutdown
+    drop(muhash_tx); // ibd-muhash workers hold the live sub senders; orchestrator keeps only muhash_rx
     // ────────────────────────────────────────────────────────────────────────
 
     // ────────────────────────────────────────────────────────────────────────
@@ -1946,7 +1982,11 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             break;
                         }
                         if paused_ms.is_multiple_of(5_000) {
-                            #[cfg(all(feature = "jemalloc", not(test), not(target_os = "windows")))]
+                            #[cfg(all(
+                                feature = "jemalloc",
+                                not(test),
+                                not(target_os = "windows")
+                            ))]
                             {
                                 use std::os::raw::c_void;
                                 unsafe extern "C" {
@@ -1989,135 +2029,136 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
         // too many runs. Age-2 alone was insufficient: with eviction_age=4, a2→a3 merges are
         // cheap while a3→disk takes 20–30s; a3 piled to 58 runs / 12GB with a2 still healthy.
         // Skip while shutting down — we only drain in-flight, not grow the pipeline.
-        if !shutdown_now
-            && let Some(db) = utxo_engine.as_deref() {
-                compacter_gate_check_block = compacter_gate_check_block.wrapping_add(1);
-                if compacter_gate_check_block.is_multiple_of(COMPACTER_GATE_INTERVAL) {
-                    let a2_runs = db.age_run_count(2);
-                    let spill_age = db.eviction_age_live().saturating_sub(1);
-                    let spill_runs = if spill_age >= 3 {
-                        db.age_run_count(spill_age)
-                    } else {
-                        0
-                    };
-                    let spill_pause = COMPACTER_PAUSE_RUNS; // same 16-run threshold
-                    let spill_resume = COMPACTER_RESUME_RUNS;
-                    let a2_blocked = a2_runs > COMPACTER_PAUSE_RUNS;
-                    let spill_blocked = spill_runs > spill_pause;
-                    if a2_blocked || spill_blocked {
-                        warn!(
-                            "[COMPACTER_GATE] h={} a2_runs={} spill_age={} spill_runs={} \
+        if !shutdown_now && let Some(db) = utxo_engine.as_deref() {
+            compacter_gate_check_block = compacter_gate_check_block.wrapping_add(1);
+            if compacter_gate_check_block.is_multiple_of(COMPACTER_GATE_INTERVAL) {
+                let a2_runs = db.age_run_count(2);
+                let spill_age = db.eviction_age_live().saturating_sub(1);
+                let spill_runs = if spill_age >= 3 {
+                    db.age_run_count(spill_age)
+                } else {
+                    0
+                };
+                let spill_pause = COMPACTER_PAUSE_RUNS; // same 16-run threshold
+                let spill_resume = COMPACTER_RESUME_RUNS;
+                let a2_blocked = a2_runs > COMPACTER_PAUSE_RUNS;
+                let spill_blocked = spill_runs > spill_pause;
+                if a2_blocked || spill_blocked {
+                    warn!(
+                        "[COMPACTER_GATE] h={} a2_runs={} spill_age={} spill_runs={} \
                          (pause_a2={} pause_spill={}) spill_merging={} disk_compact={} \
                          disk_segs={} — pausing dispatch to let compacter drain",
-                            next_validation_height,
-                            a2_runs,
-                            spill_age,
-                            spill_runs,
-                            COMPACTER_PAUSE_RUNS,
-                            spill_pause,
-                            if spill_age >= 3 {
-                                db.age_is_merging(spill_age)
-                            } else {
-                                false
-                            },
-                            db.disk_is_compacting(),
-                            db.disk_segment_count(),
-                        );
-                        let mut paused_ms = 0u32;
-                        loop {
-                            if crate::node::parallel_ibd::IBD_SHUTDOWN_REQUESTED
-                                .load(std::sync::atomic::Ordering::Acquire)
-                            {
-                                break;
-                            }
-                            // Explicitly kick the compacter — pausing the dispatcher stops
-                            // UtxoIndex::append() calls, which are normally the only source of
-                            // compacter enqueue notifications. Without this, compacter threads
-                            // would drain the channel and block on recv(), never processing the
-                            // stalled runs. memory_pressure_tick(2) enqueues all merge-ready
-                            // ages so compacter threads have work even with dispatch paused.
-                            db.memory_pressure_tick(2);
-                            std::thread::sleep(std::time::Duration::from_millis(200));
-                            paused_ms += 200;
-                            let current_a2 = db.age_run_count(2);
-                            let current_spill = if spill_age >= 3 {
-                                db.age_run_count(spill_age)
-                            } else {
-                                0
-                            };
-                            let a2_ok = current_a2 <= COMPACTER_RESUME_RUNS;
-                            let spill_ok = current_spill <= spill_resume;
-                            if a2_ok && spill_ok {
-                                info!(
-                                    "[COMPACTER_GATE] resumed h={} a2_runs={} spill_age={} spill_runs={} \
-                                 after {}ms disk_compact={} disk_segs={}",
-                                    next_validation_height,
-                                    current_a2,
-                                    spill_age,
-                                    current_spill,
-                                    paused_ms,
-                                    db.disk_is_compacting(),
-                                    db.disk_segment_count(),
-                                );
-                                break;
-                            }
-                            if paused_ms.is_multiple_of(5_000) {
-                                warn!(
-                                    "[COMPACTER_GATE] still waiting h={} a2_runs={} spill_age={} \
-                                 spill_runs={} spill_merging={} disk_compact={} disk_segs={} \
-                                 paused={}ms",
-                                    next_validation_height,
-                                    current_a2,
-                                    spill_age,
-                                    current_spill,
-                                    if spill_age >= 3 {
-                                        db.age_is_merging(spill_age)
-                                    } else {
-                                        false
-                                    },
-                                    db.disk_is_compacting(),
-                                    db.disk_segment_count(),
-                                    paused_ms
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-
-        // === SPILL IO GATE (HP-M5) ===
-        // Pause dispatch while a DiskIndex spill file write is in flight so tip complete
-        // (query/pread) does not share the disk with ~10–13s mega writes.
-        if !shutdown_now && spill_io_gate
-            && let Some(db) = utxo_engine.as_deref()
-                && db.spill_io_busy() {
-                    warn!(
-                        "[SPILL_IO_GATE] h={} — pausing dispatch (DiskIndex spill write busy)",
-                        next_validation_height
+                        next_validation_height,
+                        a2_runs,
+                        spill_age,
+                        spill_runs,
+                        COMPACTER_PAUSE_RUNS,
+                        spill_pause,
+                        if spill_age >= 3 {
+                            db.age_is_merging(spill_age)
+                        } else {
+                            false
+                        },
+                        db.disk_is_compacting(),
+                        db.disk_segment_count(),
                     );
                     let mut paused_ms = 0u32;
-                    while db.spill_io_busy() {
+                    loop {
                         if crate::node::parallel_ibd::IBD_SHUTDOWN_REQUESTED
                             .load(std::sync::atomic::Ordering::Acquire)
                         {
                             break;
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                        paused_ms += 50;
+                        // Explicitly kick the compacter — pausing the dispatcher stops
+                        // UtxoIndex::append() calls, which are normally the only source of
+                        // compacter enqueue notifications. Without this, compacter threads
+                        // would drain the channel and block on recv(), never processing the
+                        // stalled runs. memory_pressure_tick(2) enqueues all merge-ready
+                        // ages so compacter threads have work even with dispatch paused.
+                        db.memory_pressure_tick(2);
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        paused_ms += 200;
+                        let current_a2 = db.age_run_count(2);
+                        let current_spill = if spill_age >= 3 {
+                            db.age_run_count(spill_age)
+                        } else {
+                            0
+                        };
+                        let a2_ok = current_a2 <= COMPACTER_RESUME_RUNS;
+                        let spill_ok = current_spill <= spill_resume;
+                        if a2_ok && spill_ok {
+                            info!(
+                                "[COMPACTER_GATE] resumed h={} a2_runs={} spill_age={} spill_runs={} \
+                                 after {}ms disk_compact={} disk_segs={}",
+                                next_validation_height,
+                                current_a2,
+                                spill_age,
+                                current_spill,
+                                paused_ms,
+                                db.disk_is_compacting(),
+                                db.disk_segment_count(),
+                            );
+                            break;
+                        }
                         if paused_ms.is_multiple_of(5_000) {
                             warn!(
-                                "[SPILL_IO_GATE] still waiting h={} paused={}ms",
-                                next_validation_height, paused_ms
+                                "[COMPACTER_GATE] still waiting h={} a2_runs={} spill_age={} \
+                                 spill_runs={} spill_merging={} disk_compact={} disk_segs={} \
+                                 paused={}ms",
+                                next_validation_height,
+                                current_a2,
+                                spill_age,
+                                current_spill,
+                                if spill_age >= 3 {
+                                    db.age_is_merging(spill_age)
+                                } else {
+                                    false
+                                },
+                                db.disk_is_compacting(),
+                                db.disk_segment_count(),
+                                paused_ms
                             );
                         }
                     }
-                    if paused_ms > 0 {
-                        info!(
-                            "[SPILL_IO_GATE] resumed h={} after {}ms",
-                            next_validation_height, paused_ms
-                        );
-                    }
                 }
+            }
+        }
+
+        // === SPILL IO GATE (HP-M5) ===
+        // Pause dispatch while a DiskIndex spill file write is in flight so tip complete
+        // (query/pread) does not share the disk with ~10–13s mega writes.
+        if !shutdown_now
+            && spill_io_gate
+            && let Some(db) = utxo_engine.as_deref()
+            && db.spill_io_busy()
+        {
+            warn!(
+                "[SPILL_IO_GATE] h={} — pausing dispatch (DiskIndex spill write busy)",
+                next_validation_height
+            );
+            let mut paused_ms = 0u32;
+            while db.spill_io_busy() {
+                if crate::node::parallel_ibd::IBD_SHUTDOWN_REQUESTED
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                paused_ms += 50;
+                if paused_ms.is_multiple_of(5_000) {
+                    warn!(
+                        "[SPILL_IO_GATE] still waiting h={} paused={}ms",
+                        next_validation_height, paused_ms
+                    );
+                }
+            }
+            if paused_ms > 0 {
+                info!(
+                    "[SPILL_IO_GATE] resumed h={} after {}ms",
+                    next_validation_height, paused_ms
+                );
+            }
+        }
 
         // === DISPATCH PHASE: fill pipeline up to pipeline_depth_live ===
         // The two historical duplicate-coinbase blocks are 91842 and 91880. Force depth=1
@@ -2251,27 +2292,28 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     drop(guard);
                     // One height from the body store. Do not hold the feeder lock across heed3.
                     // store_absent → miss → WaitFeeder as before. Not inject-2048.
-                    if utxo_engine.is_some() && super::local_block::store_apply_enabled()
+                    if utxo_engine.is_some()
+                        && super::local_block::store_apply_enabled()
                         && let Ok(Some((arc_b, w))) = super::local_block::leftover_stall_try_load(
                             blockstore.as_ref(),
                             next_validation_height,
                             protocol.get_protocol_version(),
-                        ) {
-                            let est =
-                                super::types::estimate_block_bytes(arc_b.as_ref(), w.as_ref());
-                            super::local_block::note_store_apply(next_validation_height);
-                            super::tip_stage::mark_taken_from_feeder(next_validation_height);
-                            break Some((
-                                next_validation_height,
-                                arc_b,
-                                w,
-                                Vec::new(),
-                                super::prefetch::engine_empty_prefetch_arc(),
-                                Vec::new(),
-                                super::prefetch::engine_empty_spec_adds(),
-                                est,
-                            ));
-                        }
+                        )
+                    {
+                        let est = super::types::estimate_block_bytes(arc_b.as_ref(), w.as_ref());
+                        super::local_block::note_store_apply(next_validation_height);
+                        super::tip_stage::mark_taken_from_feeder(next_validation_height);
+                        break Some((
+                            next_validation_height,
+                            arc_b,
+                            w,
+                            Vec::new(),
+                            super::prefetch::engine_empty_prefetch_arc(),
+                            Vec::new(),
+                            super::prefetch::engine_empty_spec_adds(),
+                            est,
+                        ));
+                    }
                     let mut guard = feeder_state.0.lock();
                     if let Some((arc_b, w, input_keys, u, tx_ids, spec_adds, est_bytes)) =
                         guard.0.remove(next_validation_height)
@@ -3044,47 +3086,44 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             }
         }
         if let Some(ref dur) = engine_durability
-            && next_height > 0 && next_height % dur.muhash_persist_interval == 0 {
-                let gap_replay =
-                    engine_gap_export_defer_until.is_some_and(|until| next_height < until);
-                if !gap_replay {
-                    // R-359 barrier: the persisted running state must be exactly blocks ≤ h.
-                    if muhash_fold_active
-                        && let Err(e) = muhash_fold_through(
-                            &mut muhash_folder,
-                            &muhash_rx,
-                            &ibd_muhash_accumulator,
-                            next_height,
-                        ) {
-                            return match retire_thread_shutdown(
-                                &mut _retire_dispatcher,
-                                &retire_err,
-                            ) {
-                                Ok(()) => Err(e),
-                                Err(e2) => Err(e2),
-                            };
-                        }
-                    let running = ibd_muhash_accumulator.lock().serialize_running_state();
-                    if let Err(e) = storage_clone
-                        .chain()
-                        .persist_ibd_utxo_muhash_running_only(&running)
-                    {
-                        warn!(
-                            "IBD engine: failed to persist incremental MuHash at h={next_height}: {e:#}"
-                        );
-                    }
+            && next_height > 0
+            && next_height % dur.muhash_persist_interval == 0
+        {
+            let gap_replay = engine_gap_export_defer_until.is_some_and(|until| next_height < until);
+            if !gap_replay {
+                // R-359 barrier: the persisted running state must be exactly blocks ≤ h.
+                if muhash_fold_active
+                    && let Err(e) = muhash_fold_through(
+                        &mut muhash_folder,
+                        &muhash_rx,
+                        &ibd_muhash_accumulator,
+                        next_height,
+                    )
+                {
+                    return match retire_thread_shutdown(&mut _retire_dispatcher, &retire_err) {
+                        Ok(()) => Err(e),
+                        Err(e2) => Err(e2),
+                    };
                 }
-                let persist_tip = !gap_replay || next_height % 10_000 == 0;
-                if persist_tip
-                    && let Err(e) = storage_clone
-                        .chain()
-                        .persist_engine_validation_tip(next_height)
-                    {
-                        warn!(
-                            "IBD engine: failed to persist validation tip at h={next_height}: {e:#}"
-                        );
-                    }
+                let running = ibd_muhash_accumulator.lock().serialize_running_state();
+                if let Err(e) = storage_clone
+                    .chain()
+                    .persist_ibd_utxo_muhash_running_only(&running)
+                {
+                    warn!(
+                        "IBD engine: failed to persist incremental MuHash at h={next_height}: {e:#}"
+                    );
+                }
             }
+            let persist_tip = !gap_replay || next_height % 10_000 == 0;
+            if persist_tip
+                && let Err(e) = storage_clone
+                    .chain()
+                    .persist_engine_validation_tip(next_height)
+            {
+                warn!("IBD engine: failed to persist validation tip at h={next_height}: {e:#}");
+            }
+        }
         let validation_time = vres.elapsed;
         super::ms_breakdown::note_engine(
             vres.engine_append_ms,
@@ -3103,8 +3142,8 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 warn!("IBD engine: body flush before commit at h={next_height} failed: {e:#}");
             } else if let Some(db) = utxo_engine.as_ref() {
                 let tip_hash = blockstore.get_block_hash(entry.block_arc.as_ref());
-                let payload = bincode::serialize(undo_log_opt.as_ref().expect("undo"))
-                    .unwrap_or_default();
+                let payload =
+                    bincode::serialize(undo_log_opt.as_ref().expect("undo")).unwrap_or_default();
                 if let Err(e) = db.seal_commit(next_height as i32, tip_hash, &payload) {
                     warn!(
                         "IBD engine: commit seal failed at h={next_height} (previous slot kept): {e:#}"
@@ -3291,12 +3330,14 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 }
                 if utxo_engine.is_some()
                     && let Some(until) = engine_gap_export_defer_until
-                        && next_height == until.saturating_add(1) && until >= start_height {
-                            info!(
-                                "[IBD_ENGINE_REPLAY] validation passed gap target h={until} \
+                    && next_height == until.saturating_add(1)
+                    && until >= start_height
+                {
+                    info!(
+                        "[IBD_ENGINE_REPLAY] validation passed gap target h={until} \
                                  at h={next_height} — download-led sync / checkpoint export active"
-                            );
-                        }
+                    );
+                }
                 // DIAGNOSTIC: sample Arc strong_count before pushing to pending_blocks.
                 // Expected: 2 (entry.block_arc + block_arc) when retire thread has already
                 // consumed IbdRetireWork, or 3 if IbdRetireWork is still in-flight.
@@ -3761,10 +3802,11 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 }
                 error!("Failed to validate block at height {}: {}", next_height, e);
                 if e.to_string().contains("prev_block_hash does not match")
-                    && let Ok(true) = crate::node::parallel_ibd::headers::discard_nonextending_successor(
-                        blockstore.as_ref(),
-                        next_height.saturating_sub(1),
-                    )
+                    && let Ok(true) =
+                        crate::node::parallel_ibd::headers::discard_nonextending_successor(
+                            blockstore.as_ref(),
+                            next_height.saturating_sub(1),
+                        )
                 {
                     warn!(
                         "[IBD_BAD_LOCAL_BODY] height {next_height} does not extend its parent \
@@ -3818,11 +3860,11 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 };
                 if crate::storage::ibd_autorepair::validation_error_suggests_utxo_repair(&e)
                     && let Some(dir) = storage_clone.data_dir()
-                        && let Err(flag_e) =
-                            crate::storage::ibd_autorepair::set_ibd_utxo_repair_flag(&dir)
-                        {
-                            warn!("Could not write IBD UTXO repair marker: {flag_e}");
-                        }
+                    && let Err(flag_e) =
+                        crate::storage::ibd_autorepair::set_ibd_utxo_repair_flag(&dir)
+                {
+                    warn!("Could not write IBD UTXO repair marker: {flag_e}");
+                }
                 // Re-derive input keys ONLY on error: the dispatcher hot-path no longer
                 // recomputes them per-block. dump_failed_block diagnostics still need the
                 // full key list, so build it here.
@@ -4170,6 +4212,11 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             warn!("IBD validate worker join error: {:?}", e);
         }
     }
+    for worker in _muhash_workers.drain(..) {
+        if let Err(e) = worker.join() {
+            warn!("IBD muhash worker join error: {:?}", e);
+        }
+    }
     // R-359 barrier: every drained block's MuHash sub is in `muhash_rx` now (all worker
     // senders are gone). Fold through the last drained height before any accumulator read.
     if muhash_fold_active {
@@ -4387,7 +4434,10 @@ fn parse_smaps_report(text: &str) -> SmapsReport {
             }
         } else if in_mi {
             if line.starts_with("Rss:")
-                && let Some(v) = line.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok())
+                && let Some(v) = line
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|v| v.parse::<u64>().ok())
             {
                 mi_rss_mb += v / 1024;
             }

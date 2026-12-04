@@ -1561,6 +1561,107 @@ fn witness_repair_stores_row_key_when_body_exists() {
 }
 
 #[test]
+fn try_repair_missing_witness_skips_when_body_not_on_disk_even_with_block_in_memory() {
+    let blockstore = temp_blockstore();
+    let height = 500_002u64;
+    let block = Block {
+        header: BlockHeader {
+            version: 4,
+            timestamp: 1_600_000_000,
+            ..Default::default()
+        },
+        transactions: vec![Transaction {
+            version: 1,
+            inputs: blvm_protocol::tx_inputs![],
+            outputs: blvm_protocol::tx_outputs![TransactionOutput {
+                value: 50_0000_0000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+        }]
+        .into(),
+    };
+    let hash = blockstore.get_block_hash(&block);
+    blockstore.store_height(height, &hash).unwrap();
+    // Body is NOT persisted on disk yet (fresh WAN download).
+    assert!(!blockstore.has_block_body(&hash).unwrap());
+
+    let witnesses: Vec<Vec<Witness>> = vec![vec![vec![vec![0x51u8]]]];
+    let repaired = try_repair_missing_witness(
+        &blockstore,
+        height,
+        hash,
+        witnesses.as_slice(),
+        ProtocolVersion::BitcoinV1,
+        Some(&block),
+    )
+    .unwrap();
+    assert!(
+        !repaired,
+        "must not write witness row before body is on disk"
+    );
+    assert!(!blockstore.has_witness_blob(&hash).unwrap());
+}
+
+#[test]
+fn store_blocks_wire_bytes_batch_roundtrips_and_skips_duplicate_witness_repair() {
+    use blvm_protocol::serialization::serialize_block_with_witnesses;
+
+    let blockstore = temp_blockstore();
+    let height = 500_003u64;
+    let block = Block {
+        header: BlockHeader {
+            version: 4,
+            timestamp: 1_600_000_000,
+            ..Default::default()
+        },
+        transactions: vec![Transaction {
+            version: 1,
+            inputs: blvm_protocol::tx_inputs![TransactionInput {
+                prevout: OutPoint {
+                    hash: [0u8; 32],
+                    index: 0xffff_ffff,
+                },
+                script_sig: vec![0x01].into(),
+                sequence: 0xffff_ffff,
+            }],
+            outputs: blvm_protocol::tx_outputs![TransactionOutput {
+                value: 50_0000_0000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+        }]
+        .into(),
+    };
+    let witnesses: Vec<Vec<Witness>> = vec![vec![vec![vec![0x51u8]]]];
+    let payload = serialize_block_with_witnesses(&block, &witnesses, true);
+    let hash = blockstore.get_block_hash(&block);
+
+    blockstore
+        .store_blocks_wire_bytes_batch(&[(&block, height, payload.as_slice())])
+        .unwrap();
+    assert!(blockstore.has_block_body(&hash).unwrap());
+    assert!(blockstore.has_wire_block_body(&hash).unwrap());
+
+    let (loaded_block, loaded_wit) = blockstore.get_block_and_witnesses(&hash).unwrap().unwrap();
+    assert_eq!(blockstore.get_block_hash(&loaded_block), hash);
+    assert!(has_real_witnesses(&loaded_wit));
+
+    // Wire body embeds witnesses; repair must not write a duplicate witness row.
+    let repaired = try_repair_missing_witness(
+        &blockstore,
+        height,
+        hash,
+        witnesses.as_slice(),
+        ProtocolVersion::BitcoinV1,
+        Some(&block),
+    )
+    .unwrap();
+    assert!(!repaired);
+    assert!(!blockstore.has_witness_blob(&hash).unwrap());
+}
+
+#[test]
 fn inject_chain_stops_when_the_reorder_buffer_is_at_its_limit() {
     let blockstore = temp_blockstore();
     let vh = Arc::new(AtomicU64::new(499));

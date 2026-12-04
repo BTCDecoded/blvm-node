@@ -94,17 +94,19 @@ fn resync_next_to_send_with_validation_tip(
         // `try_stream_validation_gap` can deliver it — silent remove caused multi-minute stalls.
         if h == need || (h == need.saturating_sub(1) && received.contains_key(&h)) {
             if in_flight_heights.contains(&h)
-                && let Some(&hash) = block_hash_by_height.get(&h) {
-                    network.cancel_block_request(peer_addr, hash);
-                }
+                && let Some(&hash) = block_hash_by_height.get(&h)
+            {
+                network.cancel_block_request(peer_addr, hash);
+            }
             *next_to_send += 1;
             continue;
         }
         let _ = received_take(received, h);
         if in_flight_heights.contains(&h)
-            && let Some(&hash) = block_hash_by_height.get(&h) {
-                network.cancel_block_request(peer_addr, hash);
-            }
+            && let Some(&hash) = block_hash_by_height.get(&h)
+        {
+            network.cancel_block_request(peer_addr, hash);
+        }
         *next_to_send += 1;
     }
     *last_gap_at = std::time::Instant::now();
@@ -331,7 +333,10 @@ pub(crate) fn abort_flush_heights(keys: &[u64], tip_needed: u64) -> Vec<u64> {
     if keys[0] > tip_needed {
         return Vec::new();
     }
-    keys.iter().copied().take_while(|&h| h <= tip_needed).collect()
+    keys.iter()
+        .copied()
+        .take_while(|&h| h <= tip_needed)
+        .collect()
 }
 
 /// Returns the number of blocks successfully flushed.
@@ -907,6 +912,18 @@ fn rotate_prev() -> &'static Mutex<RotateSnap> {
     PREV.get_or_init(|| Mutex::new((HashMap::new(), HashMap::new(), None)))
 }
 
+/// Throughput ceiling (Mbps) above which slow-peer rotation will not evict a seated peer
+/// (`BLVM_IBD_PEER_ROTATE_MAX_MBPS`, default `8.0`; `0` disables the ceiling).
+/// Prevents evicting healthy 20–160 Mbps peers solely because their snapshot `db/da` ratio
+/// lagged by a few in-flight blocks at the 30 s boundary.
+fn ibd_peer_rotate_max_mbps() -> f64 {
+    std::env::var("BLVM_IBD_PEER_ROTATE_MAX_MBPS")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(8.0)
+}
+
 /// Rotation-owned window. Deliberately does NOT read `recv_mbps_cache` (only
 /// refreshed inside `wan_tip_crawl && should_log`).
 ///
@@ -919,10 +936,7 @@ fn rotate_prev() -> &'static Mutex<RotateSnap> {
 /// Score = delivered bytes per assigned block. Mbps treats a 1-block seat the
 /// same as a 16-block hung pipe; yield is occupancy-normalized. A hung seat
 /// (assigned 16, delivered 0) scores 0 and is the worst seated peer.
-pub(crate) fn download_rotate_slowest(
-    exclude: &str,
-    min_scored: usize,
-) -> Option<RotateVictim> {
+pub(crate) fn download_rotate_slowest(exclude: &str, min_scored: usize) -> Option<RotateVictim> {
     let now_bytes = download_bytes_peer_store()
         .lock()
         .map(|g| g.clone())
@@ -998,9 +1012,12 @@ pub(crate) fn download_rotate_slowest(
     if seated_n < min_scored {
         return None;
     }
+    let max_mbps = ibd_peer_rotate_max_mbps();
     seated
         .into_iter()
-        .filter(|(p, _, _, _)| p.as_str() != exclude)
+        .filter(|(p, recv_mbps, _, _)| {
+            p.as_str() != exclude && (max_mbps == 0.0 || *recv_mbps < max_mbps)
+        })
         .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(peer, recv_mbps, _, _)| RotateVictim {
             peer,
@@ -1985,8 +2002,7 @@ async fn wait_tip_enter_abort(
             return;
         }
         if leftover_force {
-            static LAST_MS: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0);
+            static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
@@ -2005,8 +2021,7 @@ async fn wait_tip_enter_abort(
             }
         }
         if assigner.should_abort_tip_walk_in(peer_id, start_height, end_height) {
-            static REASON_LOG: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0);
+            static REASON_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -2029,13 +2044,8 @@ async fn wait_tip_enter_abort(
                     need,
                 );
                 let gap = assigner.tip_gap_is_missing();
-                let reason = tip_enter_abort_reason(
-                    leftover_abort,
-                    gap,
-                    start_height,
-                    end_height,
-                    need,
-                );
+                let reason =
+                    tip_enter_abort_reason(leftover_abort, gap, start_height, end_height, need);
                 tracing::warn!(
                     "[IBD_TIP_ENTER] aborting ahead chunk {}-{} (peer={}) reason={} tip={} gap_missing={} — tip walked in",
                     start_height,

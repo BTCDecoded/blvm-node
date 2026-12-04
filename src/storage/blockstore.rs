@@ -776,6 +776,61 @@ impl BlockStore {
         Ok(())
     }
 
+    /// Batched wire-bytes store for `BLVM_IBD_WIRE_BYTES_STORE=1` (`ibd-persist-lane`).
+    ///
+    /// Writes `BLVW` raw wire blobs (which embed witnesses) plus header/height/metadata/recent
+    /// indexes in a single heed3 write transaction — skipping `bincode::serialize` for both the
+    /// block body and witness tree.
+    pub fn store_blocks_wire_bytes_batch(&self, items: &[(&Block, u64, &[u8])]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        #[cfg(feature = "heed3")]
+        {
+            let n = items.len();
+            let mut flush_order = Vec::with_capacity(n);
+            let mut heights = Vec::with_capacity(n);
+            let mut hashes = Vec::with_capacity(n);
+            let mut bodies = Vec::with_capacity(n);
+            let mut headers = Vec::with_capacity(n);
+            let mut witness_blobs: Vec<Option<Vec<u8>>> = Vec::with_capacity(n);
+            let mut metas = Vec::with_capacity(n);
+            let mut recent = Vec::with_capacity(n);
+            for (i, (block, height, wire_payload)) in items.iter().enumerate() {
+                let block_hash = self.block_hash(block);
+                let block_data = encode_wire_body_blob(wire_payload);
+                let header_data = bincode::serialize(&block.header)?;
+                let metadata_data = bincode::serialize(&BlockMetadata {
+                    n_tx: block.transactions.len() as u32,
+                })?;
+                flush_order.push(i);
+                heights.push(*height);
+                hashes.push(block_hash);
+                bodies.push(block_data);
+                headers.push(Arc::new(header_data.clone()));
+                witness_blobs.push(None);
+                metas.push(metadata_data);
+                recent.push((*height, header_data));
+            }
+            if self.try_ibd_flush_heed3_unified(
+                &flush_order,
+                &heights,
+                &hashes,
+                &bodies,
+                &headers,
+                &witness_blobs,
+                &metas,
+                &recent,
+            )? {
+                return Ok(());
+            }
+        }
+        for (block, height, wire_payload) in items {
+            self.store_block_wire_bytes(block, *height, wire_payload)?;
+        }
+        Ok(())
+    }
+
     /// True when a witness blob exists at the height row key or legacy hash-only key.
     pub fn has_witness_blob(&self, block_hash: &Hash) -> Result<bool> {
         if let Some(h) = self.get_height_by_hash(block_hash)? {
@@ -1753,6 +1808,13 @@ impl BlockStore {
             }
         }
         self.blocks.contains_key(hash.as_slice())
+    }
+
+    /// True when the stored block body is a `BLVW` raw wire blob (which embeds witnesses).
+    pub fn has_wire_block_body(&self, hash: &Hash) -> Result<bool> {
+        Ok(self
+            .load_block_blob(hash)?
+            .is_some_and(|b| is_wire_body_blob(&b)))
     }
 
     // ============================================================

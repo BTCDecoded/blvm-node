@@ -9,7 +9,7 @@
 use super::local_block::{
     cached_feature_registry, empty_witness_unacceptable, ibd_stall_aborts_inflight_gap_fetch,
     is_local_witness_hole, try_load_local_ibd_block, try_persist_gap_block_for_local_inject,
-    try_persist_gap_block_for_local_inject_with_wire, try_repair_missing_witness,
+    try_persist_gap_block_for_local_inject_with_wire,
 };
 use super::types::{SharedBlock, SharedWitnesses};
 use crate::network::NetworkManager;
