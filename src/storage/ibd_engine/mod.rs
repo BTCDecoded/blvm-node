@@ -57,6 +57,7 @@ pub use export::{
     ckpt_inactive_slot, ckpt_tree_for_slot, is_ibd_utxo_tree_name, phase3_path,
     run_checkpoint_export_replace, run_watermark_export, sync_tree_after_persist,
 };
+pub(crate) use export::{apply_incremental_phase3_delta, should_use_incremental_phase3_delta};
 pub use import::{bootstrap_ckpt_from_legacy_standalone, seed_from_ibd_utxos};
 pub use index::take_last_query_split_ms;
 pub use memory_run::{

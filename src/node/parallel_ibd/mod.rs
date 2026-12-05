@@ -6225,52 +6225,131 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
             }
             crate::storage::ibd_engine::Phase3Finish::CatchupThenAlias => {
                 crate::storage::ibd_engine::set_gc_fence(tip_i32);
-                storage
-                    .prepare_heed3_for_phase3_promote()
-                    .context("prepare heed3 for Phase 3 catch-up")?;
-                let write_slot = crate::storage::ibd_engine::ckpt_inactive_slot(active_slot);
-                let write_name = crate::storage::ibd_engine::ckpt_tree_for_slot(write_slot);
-                info!(
-                    "IBD engine: Phase 3 catch-up export {export_h} → {tip_u} into {write_name} \
-                         (then promote; not a second full copy into ibd_utxos)"
-                );
-                let tree = storage
-                    .open_tree(write_name)
-                    .with_context(|| format!("open {write_name} for Phase 3 catch-up"))?;
-                let (muhash, count, timings) =
-                    crate::storage::ibd_engine::run_checkpoint_export_replace(
-                        db,
-                        &tree,
-                        tip_i32,
-                        storage.utxo_value_codec(),
-                    )
-                    .context("Phase 3 catch-up checkpoint export")?;
-                crate::storage::ibd_engine::sync_tree_after_persist(tree.as_ref())
-                    .context("Phase 3 catch-up sync")?;
-                let bytes = muhash.serialize_running_state();
-                let stored_checkpoint = storage
+                let mut incremental_result = None;
+                if crate::storage::ibd_engine::should_use_incremental_phase3_delta(
+                    export_h,
+                    tip_u,
+                    slot_h,
+                    ckpt_nonempty,
+                ) && let Some(prev_count) = storage
                     .chain()
-                    .persist_engine_checkpoint_complete(
-                        tip_u,
-                        write_slot,
-                        count as u64,
-                        timings.wall_ms / 1000,
-                        &bytes,
-                    )
-                    .context("persist Phase 3 catch-up checkpoint")?;
-                if !stored_checkpoint {
-                    anyhow::bail!("Phase 3 catch-up refused checkpoint at height {tip_u}");
+                    .get_engine_export_utxo_count()
+                    .ok()
+                    .flatten()
+                {
+                    let prev_muhash = storage
+                        .chain()
+                        .get_engine_export_muhash()
+                        .ok()
+                        .flatten()
+                        .unwrap_or([0u8; blvm_muhash::MUHASH_RUNNING_STATE_BYTES]);
+                    if let Ok(active_tree) = storage.open_tree(active_name) {
+                        match crate::storage::ibd_engine::apply_incremental_phase3_delta(
+                            active_tree.as_ref(),
+                            storage.blocks().as_ref(),
+                            export_h,
+                            tip_u,
+                            prev_count,
+                            prev_muhash,
+                            storage.utxo_value_codec(),
+                        ) {
+                            Ok(Some((new_count, bytes, wall_ms))) => {
+                                crate::storage::ibd_engine::sync_tree_after_persist(
+                                    active_tree.as_ref(),
+                                )
+                                .context("Phase 3 incremental delta sync")?;
+                                let stored_checkpoint = storage
+                                    .chain()
+                                    .persist_engine_checkpoint_complete(
+                                        tip_u,
+                                        active_slot,
+                                        new_count as u64,
+                                        wall_ms / 1000,
+                                        &bytes,
+                                    )
+                                    .context("persist Phase 3 incremental delta checkpoint")?;
+                                if !stored_checkpoint {
+                                    anyhow::bail!(
+                                        "Phase 3 incremental delta refused checkpoint at height {tip_u}"
+                                    );
+                                }
+                                storage
+                                    .chain()
+                                    .set_ibd_utxo_canonical_tree(active_name)
+                                    .context(
+                                        "set canonical IBD UTXO tree after incremental delta",
+                                    )?;
+                                info!(
+                                    "IBD engine: Phase 3 incremental delta {export_h} → {tip_u} \
+                                         on {active_name} (utxos={new_count}, wall_ms={wall_ms})"
+                                );
+                                incremental_result = Some(bytes);
+                            }
+                            Ok(None) => {
+                                info!(
+                                    "IBD engine: Phase 3 incremental delta {export_h} → {tip_u} \
+                                         bailed out — falling back to full catch-up export"
+                                );
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "IBD engine: Phase 3 incremental delta {export_h} → {tip_u} \
+                                         failed ({e:#}) — falling back to full catch-up export"
+                                );
+                            }
+                        }
+                    }
                 }
-                storage
-                    .chain()
-                    .set_ibd_utxo_canonical_tree(write_name)
-                    .context("set canonical IBD UTXO tree after catch-up")?;
-                info!(
-                    "IBD engine: Phase 3 catch-up done — canonical → {write_name} \
-                         utxos={count} wall_ms={}",
-                    timings.wall_ms
-                );
-                bytes
+                if let Some(bytes) = incremental_result {
+                    bytes
+                } else {
+                    storage
+                        .prepare_heed3_for_phase3_promote()
+                        .context("prepare heed3 for Phase 3 catch-up")?;
+                    let write_slot = crate::storage::ibd_engine::ckpt_inactive_slot(active_slot);
+                    let write_name = crate::storage::ibd_engine::ckpt_tree_for_slot(write_slot);
+                    info!(
+                        "IBD engine: Phase 3 catch-up export {export_h} → {tip_u} into {write_name} \
+                             (then promote; not a second full copy into ibd_utxos)"
+                    );
+                    let tree = storage
+                        .open_tree(write_name)
+                        .with_context(|| format!("open {write_name} for Phase 3 catch-up"))?;
+                    let (muhash, count, timings) =
+                        crate::storage::ibd_engine::run_checkpoint_export_replace(
+                            db,
+                            &tree,
+                            tip_i32,
+                            storage.utxo_value_codec(),
+                        )
+                        .context("Phase 3 catch-up checkpoint export")?;
+                    crate::storage::ibd_engine::sync_tree_after_persist(tree.as_ref())
+                        .context("Phase 3 catch-up sync")?;
+                    let bytes = muhash.serialize_running_state();
+                    let stored_checkpoint = storage
+                        .chain()
+                        .persist_engine_checkpoint_complete(
+                            tip_u,
+                            write_slot,
+                            count as u64,
+                            timings.wall_ms / 1000,
+                            &bytes,
+                        )
+                        .context("persist Phase 3 catch-up checkpoint")?;
+                    if !stored_checkpoint {
+                        anyhow::bail!("Phase 3 catch-up refused checkpoint at height {tip_u}");
+                    }
+                    storage
+                        .chain()
+                        .set_ibd_utxo_canonical_tree(write_name)
+                        .context("set canonical IBD UTXO tree after catch-up")?;
+                    info!(
+                        "IBD engine: Phase 3 catch-up done — canonical → {write_name} \
+                             utxos={count} wall_ms={}",
+                        timings.wall_ms
+                    );
+                    bytes
+                }
             }
             crate::storage::ibd_engine::Phase3Finish::FullWatermarkExport => {
                 crate::storage::ibd_engine::set_gc_fence(tip_i32);

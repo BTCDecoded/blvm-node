@@ -1010,6 +1010,155 @@ pub enum Phase3Finish {
     FullWatermarkExport,
 }
 
+/// Maximum block lag (`tip_h - export_h`) eligible for in-place incremental Phase 3
+/// delta application on the active checkpoint tree instead of clearing and re-exporting
+/// the full ~167M-entry UTXO set.
+pub(crate) const PHASE3_INCREMENTAL_MAX_BLOCKS: u64 = 64;
+
+/// True when Phase 3 catch-up can apply `(export_h + 1)..=tip_h` incrementally onto the
+/// active checkpoint tree instead of running a full ~167M-UTXO ping-pong re-export.
+pub(crate) fn should_use_incremental_phase3_delta(
+    export_h: u64,
+    tip_h: u64,
+    active_ckpt_slot_height: u64,
+    active_ckpt_nonempty: bool,
+) -> bool {
+    active_ckpt_nonempty
+        && export_h > 0
+        && active_ckpt_slot_height == export_h
+        && tip_h > export_h
+        && tip_h.saturating_sub(export_h) <= PHASE3_INCREMENTAL_MAX_BLOCKS
+}
+
+/// Apply `(export_h + 1)..=tip_h` incrementally onto `active_tree` in one atomic batch.
+///
+/// Validates and assembles the full delta in memory first (zero writes on bailout).
+/// Returns `Ok(None)` if any block or spent prevout is missing so the caller can fall
+/// back cleanly to the full `CatchupThenAlias` re-export.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_incremental_phase3_delta(
+    active_tree: &dyn Tree,
+    blockstore: &crate::storage::blockstore::BlockStore,
+    export_h: u64,
+    tip_h: u64,
+    prev_count: u64,
+    prev_muhash: [u8; blvm_muhash::MUHASH_RUNNING_STATE_BYTES],
+    codec: ValueCodec,
+) -> Result<Option<(usize, [u8; blvm_muhash::MUHASH_RUNNING_STATE_BYTES], u64)>> {
+    use blvm_protocol::types::OutPoint;
+    use rustc_hash::{FxHashMap, FxHashSet};
+
+    let t0 = std::time::Instant::now();
+    let mut muhash = if prev_muhash.iter().any(|&b| b != 0) {
+        Some(MuHash3072::deserialize_running_state(&prev_muhash))
+    } else {
+        None
+    };
+
+    let mut delta_adds: FxHashMap<OutPoint, (UTXO, Vec<u8>)> = FxHashMap::default();
+    let mut delta_deletes: FxHashSet<OutPoint> = FxHashSet::default();
+    let mut net_delta: i64 = 0;
+
+    for h in export_h.saturating_add(1)..=tip_h {
+        let Some(hash) = blockstore.get_hash_by_height(h)? else {
+            return Ok(None);
+        };
+        let Some(block) = blockstore.get_block(&hash)? else {
+            return Ok(None);
+        };
+        let tx_ids: Vec<blvm_protocol::Hash> = block
+            .transactions
+            .iter()
+            .map(blvm_protocol::block::calculate_tx_id)
+            .collect();
+
+        for (tx_idx, tx) in block.transactions.iter().enumerate() {
+            let is_coinbase = tx_idx == 0;
+            if !is_coinbase {
+                for input in &tx.inputs {
+                    let op = input.prevout;
+                    let spent_utxo = if let Some((utxo, _)) = delta_adds.remove(&op) {
+                        utxo
+                    } else {
+                        if delta_deletes.contains(&op) {
+                            return Ok(None);
+                        }
+                        let key = outpoint_to_key(&op);
+                        let Some(bytes) = active_tree.get(&key)? else {
+                            return Ok(None);
+                        };
+                        let utxo = crate::storage::utxo_value_codec::decode_utxo_with_codec(
+                            codec, &bytes,
+                        )?;
+                        delta_deletes.insert(op);
+                        utxo
+                    };
+                    if let Some(ref mut mh) = muhash {
+                        let preimage = serialize_coin_for_muhash(
+                            &op.hash,
+                            op.index,
+                            spent_utxo.height as u32,
+                            spent_utxo.is_coinbase,
+                            spent_utxo.value,
+                            spent_utxo.script_pubkey.as_ref(),
+                        );
+                        mh.remove_mut(&preimage);
+                    }
+                    net_delta -= 1;
+                }
+            }
+
+            let tx_id = tx_ids[tx_idx];
+            for (vout, out) in tx.outputs.iter().enumerate() {
+                if super::types::is_provably_unspendable(&out.script_pubkey) {
+                    continue;
+                }
+                let op = OutPoint {
+                    hash: tx_id,
+                    index: vout as u32,
+                };
+                let utxo = UTXO {
+                    value: out.value,
+                    script_pubkey: SharedByteString::from(out.script_pubkey.as_slice()),
+                    height: h,
+                    is_coinbase,
+                };
+                let row = encode_utxo_with_codec(codec, &utxo)?;
+                if let Some(ref mut mh) = muhash {
+                    let preimage = serialize_coin_for_muhash(
+                        &op.hash,
+                        op.index,
+                        utxo.height as u32,
+                        utxo.is_coinbase,
+                        utxo.value,
+                        utxo.script_pubkey.as_ref(),
+                    );
+                    mh.insert_mut(&preimage);
+                }
+                delta_deletes.remove(&op);
+                delta_adds.insert(op, (utxo, row));
+                net_delta += 1;
+            }
+        }
+    }
+
+    let mut batch = active_tree.batch()?;
+    for op in &delta_deletes {
+        batch.delete(&outpoint_to_key(op));
+    }
+    for (op, (_, row)) in &delta_adds {
+        batch.put(&outpoint_to_key(op), row);
+    }
+    batch.commit()?;
+
+    let new_count = (prev_count as i64).saturating_add(net_delta).max(0) as usize;
+    let next_muhash = muhash
+        .map(|mh| mh.serialize_running_state())
+        .unwrap_or([0u8; blvm_muhash::MUHASH_RUNNING_STATE_BYTES]);
+    let wall_ms = t0.elapsed().as_millis() as u64;
+    Ok(Some((new_count, next_muhash, wall_ms)))
+}
+
 /// Decide Phase 3 path from durable export height vs tip and whether the active ckpt is usable.
 pub fn phase3_path(
     export_h: u64,
@@ -1841,5 +1990,186 @@ mod tests {
         assert!(path.exists(), "ensure_spill creates the file");
         drop(w);
         assert!(!path.exists(), "a dropped writer must remove its spill");
+    }
+
+    #[serial_test::serial(ibd)]
+    #[test]
+    fn incremental_phase3_delta_matches_full_export_and_muhash() {
+        use crate::storage::blockstore::BlockStore;
+        use crate::storage::database::{create_database, default_backend};
+        use blvm_protocol::types::{
+            Block, BlockHeader, OutPoint, Transaction, TransactionInput, TransactionOutput,
+        };
+
+        assert!(should_use_incremental_phase3_delta(
+            978_880, 978_882, 978_880, true
+        ));
+        assert!(!should_use_incremental_phase3_delta(
+            978_880, 978_880, 978_880, true
+        ));
+        assert!(!should_use_incremental_phase3_delta(
+            978_800, 978_882, 978_800, true
+        ));
+        assert!(!should_use_incremental_phase3_delta(
+            978_880, 978_882, 978_879, true
+        ));
+        assert!(!should_use_incremental_phase3_delta(
+            978_880, 978_882, 978_880, false
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let raw_db: Arc<dyn crate::storage::database::Database> =
+            Arc::from(create_database(dir.path(), default_backend(), None).unwrap());
+        let blockstore = BlockStore::new(raw_db).unwrap();
+        let tmp_tbl = NamedTempFile::new().unwrap();
+        let db = UtxoDatabase::open(tmp_tbl.path(), 0).unwrap();
+
+        let mk_hdr = |nonce: u64| BlockHeader {
+            version: 1,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [nonce as u8; 32],
+            timestamp: 1_700_000_000 + nonce,
+            bits: 0x1d00ffff,
+            nonce,
+        };
+        let coinbase_tx = |tag: u8, value: i64| Transaction {
+            version: 1,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: [0u8; 32],
+                    index: 0xffff_ffff,
+                },
+                script_sig: vec![tag, tag, tag],
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value,
+                script_pubkey: vec![0x51, 0x20, tag],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+
+        // Block 1: coinbase output (spendable) + OP_RETURN (unspendable).
+        let mut cb1 = coinbase_tx(1, 50_000);
+        let mut cb1_outs = cb1.outputs.to_vec();
+        cb1_outs.push(TransactionOutput {
+            value: 0,
+            script_pubkey: vec![0x6a, 0x04, 1, 2, 3, 4],
+        });
+        cb1.outputs = cb1_outs.into();
+        let cb1_id = blvm_protocol::block::calculate_tx_id(&cb1);
+        let b1 = Block {
+            header: mk_hdr(1),
+            transactions: vec![cb1].into(),
+        };
+
+        // Block 2: coinbase + tx spending block 1's coinbase + intra-block spend + OP_RETURN.
+        let cb2 = coinbase_tx(2, 50_000);
+        let spend_b1 = Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: cb1_id,
+                    index: 0,
+                },
+                script_sig: vec![],
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![
+                TransactionOutput {
+                    value: 30_000,
+                    script_pubkey: vec![0x51, 0x20, 10],
+                },
+                TransactionOutput {
+                    value: 19_000,
+                    script_pubkey: vec![0x51, 0x20, 11],
+                },
+                TransactionOutput {
+                    value: 0,
+                    script_pubkey: vec![0x6a, 0x02, 9, 9],
+                },
+            ]
+            .into(),
+            lock_time: 0,
+        };
+        let spend_b1_id = blvm_protocol::block::calculate_tx_id(&spend_b1);
+        let intra_spend = Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: spend_b1_id,
+                    index: 0,
+                },
+                script_sig: vec![],
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 29_000,
+                script_pubkey: vec![0x51, 0x20, 12],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let b2 = Block {
+            header: mk_hdr(2),
+            transactions: vec![cb2, spend_b1, intra_spend].into(),
+        };
+
+        for (h, blk) in [(1u64, &b1), (2u64, &b2)] {
+            let hash = blockstore.get_block_hash(blk);
+            blockstore.store_height(h, &hash).unwrap();
+            blockstore.store_block_with_witness(blk, &[], h).unwrap();
+            let tx_ids: Vec<[u8; 32]> = blk
+                .transactions
+                .iter()
+                .map(blvm_protocol::block::calculate_tx_id)
+                .collect();
+            let _pin = db.append(blk, &tx_ids, h as i32).unwrap();
+        }
+
+        // Export height 1 into `inc_tree` as baseline snapshot.
+        let inc_tree: Arc<dyn Tree> = Arc::new(MockTree::new());
+        let (mh1, count1, _) =
+            run_checkpoint_export_replace(&db, &inc_tree, 1, ValueCodec::Bincode).unwrap();
+        assert_eq!(count1, 1);
+
+        // Apply height 2 incrementally onto `inc_tree`.
+        let (inc_count, inc_mh, _) = apply_incremental_phase3_delta(
+            inc_tree.as_ref(),
+            &blockstore,
+            1,
+            2,
+            count1 as u64,
+            mh1.serialize_running_state(),
+            ValueCodec::Bincode,
+        )
+        .unwrap()
+        .expect("incremental delta must succeed");
+
+        // Compare against a full height-2 export into `full_tree`.
+        let full_tree: Arc<dyn Tree> = Arc::new(MockTree::new());
+        let (full_mh, full_count, _) =
+            run_checkpoint_export_replace(&db, &full_tree, 2, ValueCodec::Bincode).unwrap();
+
+        assert_eq!(inc_count, full_count, "UTXO counts must match");
+        // Incremental remove_mut updates the MuHash3072 denominator while full export
+        // only inserts (denominator=1); finalize() reduces num/den to the canonical digest.
+        assert_eq!(
+            MuHash3072::deserialize_running_state(&inc_mh).finalize(),
+            full_mh.finalize(),
+            "finalized MuHash3072 digest must match full export bit-for-bit"
+        );
+        let mut inc_rows: Vec<(Vec<u8>, Vec<u8>)> = inc_tree.iter().map(|r| r.unwrap()).collect();
+        let mut full_rows: Vec<(Vec<u8>, Vec<u8>)> = full_tree.iter().map(|r| r.unwrap()).collect();
+        inc_rows.sort();
+        full_rows.sort();
+        assert_eq!(
+            inc_rows, full_rows,
+            "UTXO tree KV contents must match exactly"
+        );
     }
 }
