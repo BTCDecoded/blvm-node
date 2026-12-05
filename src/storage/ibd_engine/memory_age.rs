@@ -605,6 +605,28 @@ impl MemoryAge {
         result
     }
 
+    /// Batch query across all runs in this age, visiting only indices in `unresolved`
+    /// and compacting `unresolved` in-place as keys resolve.
+    pub fn batch_query_indexed(
+        &self,
+        keys: &[[u8; 36]],
+        ids: &mut [OutputId],
+        unresolved: &mut Vec<usize>,
+        since: i32,
+        before: i32,
+    ) {
+        if unresolved.is_empty() {
+            return;
+        }
+        let runs_guard = super::timed_age_runs_read(&self.runs);
+        for run in runs_guard.iter().rev() {
+            if unresolved.is_empty() {
+                break;
+            }
+            run.batch_lookup_indexed(keys, ids, unresolved, since, before);
+        }
+    }
+
     /// Batch query across all runs in this age.
     ///
     /// For each key in `keys`, fills `ids[i]` with the found `OutputId` (or leaves it as

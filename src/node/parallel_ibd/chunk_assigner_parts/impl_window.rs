@@ -1111,49 +1111,91 @@ impl ChunkAssigner {
         const OOO_HEDGE_SPAN: u64 = 256;
         const THIRD_COVER_NEAR_SPAN: u64 = 8;
         const THIRD_COVER_MIN_AGE_MS: u128 = 1_000;
-        let near_tip_hedge_age_ms: u128 = {
+        let (base_near_tip_ms, near_tip_env_override): (u128, bool) = {
             #[cfg(not(test))]
             {
-                static CACHED: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+                static CACHED: std::sync::OnceLock<(u128, bool)> = std::sync::OnceLock::new();
                 *CACHED.get_or_init(|| {
-                    std::env::var("BLVM_IBD_NEAR_TIP_HEDGE_MS")
+                    match std::env::var("BLVM_IBD_NEAR_TIP_HEDGE_MS")
                         .ok()
                         .and_then(|v| v.trim().parse::<u128>().ok())
-                        .unwrap_or(250)
-                        .clamp(50, 5_000)
+                    {
+                        Some(ms) => (ms.clamp(50, 5_000), true),
+                        None => (250, false),
+                    }
                 })
             }
             #[cfg(test)]
             {
-                std::env::var("BLVM_IBD_NEAR_TIP_HEDGE_MS")
+                match std::env::var("BLVM_IBD_NEAR_TIP_HEDGE_MS")
                     .ok()
                     .and_then(|v| v.trim().parse::<u128>().ok())
-                    .unwrap_or(250)
-                    .clamp(50, 5_000)
+                {
+                    Some(ms) => (ms.clamp(50, 5_000), true),
+                    None => (250, false),
+                }
             }
         };
-        let ooo_hedge_age_ms: u128 = {
+        let (base_ooo_ms, ooo_env_override): (u128, bool) = {
             #[cfg(not(test))]
             {
-                static CACHED: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+                static CACHED: std::sync::OnceLock<(u128, bool)> = std::sync::OnceLock::new();
                 *CACHED.get_or_init(|| {
-                    std::env::var("BLVM_IBD_OOO_HEDGE_MS")
+                    match std::env::var("BLVM_IBD_OOO_HEDGE_MS")
                         .ok()
                         .and_then(|v| v.trim().parse::<u128>().ok())
-                        .unwrap_or(4_000)
-                        .clamp(500, 15_000)
+                    {
+                        Some(ms) => (ms.clamp(500, 15_000), true),
+                        None => (4_000, false),
+                    }
                 })
             }
             #[cfg(test)]
             {
-                std::env::var("BLVM_IBD_OOO_HEDGE_MS")
+                match std::env::var("BLVM_IBD_OOO_HEDGE_MS")
                     .ok()
                     .and_then(|v| v.trim().parse::<u128>().ok())
-                    .unwrap_or(4_000)
-                    .clamp(500, 15_000)
+                {
+                    Some(ms) => (ms.clamp(500, 15_000), true),
+                    None => (4_000, false),
+                }
             }
         };
-        let tip_urgent_age_ms: u128 = (near_tip_hedge_age_ms * 3 / 5).max(100);
+        // Scale non-blocking hedge thresholds to measured WAN `getdata -> body` delivery latency.
+        // Without this, a fixed 250 ms near-tip threshold fires below normal 400–1500 ms WAN
+        // chunk latency, flooding peers with 1-block duplicate hedges and starving forward
+        // 16-block prefetch (`gd_slow` regression). Keep `tip_urgent_age_ms` aggressive ONLY
+        // when `next_needed` is actively blocking retirement (`tip_blocking_ready`).
+        let gd_ewma_ms: Option<u128> =
+            super::tip_stage::getdata_body_ewma_ms().map(|(ms, _)| ms as u128);
+        let near_tip_hedge_age_ms: u128 = if near_tip_env_override {
+            base_near_tip_ms
+        } else if let Some(ewma) = gd_ewma_ms {
+            base_near_tip_ms
+                .max(ewma.saturating_mul(3) / 2)
+                .clamp(base_near_tip_ms, 4_000)
+        } else {
+            base_near_tip_ms
+        };
+        let ooo_hedge_age_ms: u128 = if ooo_env_override {
+            base_ooo_ms
+        } else if let Some(ewma) = gd_ewma_ms {
+            base_ooo_ms
+                .max(ewma.saturating_mul(2))
+                .clamp(base_ooo_ms, 15_000)
+        } else {
+            base_ooo_ms
+        };
+        let third_cover_min_age_ms: u128 = THIRD_COVER_MIN_AGE_MS.max(near_tip_hedge_age_ms);
+        let tip_urgent_age_ms: u128 = if near_tip_env_override {
+            (base_near_tip_ms * 3 / 5).max(100)
+        } else if let Some(ewma) = gd_ewma_ms {
+            (base_near_tip_ms * 3 / 5)
+                .max(100)
+                .max((ewma / 2).min(500))
+        } else {
+            (base_near_tip_ms * 3 / 5).max(100)
+        };
         let front_runway_covered = match free_span {
             None => true,
             Some((start, _)) => start > next_needed.saturating_add(NEAR_TIP_HEDGE_SPAN),
@@ -1244,7 +1286,7 @@ impl ChunkAssigner {
                 } else if covers == 2
                     && hh <= next_needed.saturating_add(THIRD_COVER_NEAR_SPAN)
                     && min_age_ms != u128::MAX
-                    && min_age_ms >= THIRD_COVER_MIN_AGE_MS
+                    && min_age_ms >= third_cover_min_age_ms
                 {
                     candidate = Some((hh, min_age_ms));
                     break;

@@ -132,13 +132,14 @@ impl UtxoDatabase {
         let mut tail_budget = 0usize;
 
         if ram_budget > 0 {
-            // Allocate 75% of view-RAM headroom to `DiskIndex` FIRST (existing + newly evicted
-            // `seg_*.bin` files) and 25% to `UtxoTable` (`ram_prefix` + `ram_tail`).
+            // Allocate view-RAM headroom to `DiskIndex` FIRST (existing + newly evicted
+            // `seg_*.bin` files), capping `UtxoTable` at min(25%, 1 GiB) on high-RAM hosts.
             // A cold DiskIndex segment is probed on every input that misses RAM (100–2000
-            // random preads/block at 300k–900k), whereas `utxo_table` only misses on true older
-            // UTXO hits fetched via io_uring — so DiskIndex RAM has ~10x higher leverage and
-            // must never be starved by a multi-GiB `utxo_table.bin` prefix cache on resume.
-            let table_total_budget = ram_budget / 4;
+            // random preads/block at 300k–900k), whereas `utxo_table` only needs a modest
+            // recent tail cache and fetches older UTXO scripts via batched io_uring — so
+            // DiskIndex RAM has ~10x higher leverage and must never be starved on 400k–979k.
+            const MAX_TABLE_VIEW_RAM_BYTES: usize = 1024 * 1024 * 1024;
+            let table_total_budget = (ram_budget / 4).min(MAX_TABLE_VIEW_RAM_BYTES);
             seg_budget = ram_budget.saturating_sub(table_total_budget);
             let (seg_files, seg_bytes) = self.index.cache_disk_segments_in_ram(seg_budget);
             ram_files += seg_files;

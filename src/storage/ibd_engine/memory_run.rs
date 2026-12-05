@@ -26,23 +26,29 @@ pub(super) const RAYON_BATCH_THRESHOLD: usize = 64;
 /// Below this length, external-key sorts use `sort_unstable` instead of `par_sort_unstable`.
 pub(super) const RAYON_SORT_THRESHOLD: usize = 128;
 
-/// Default on. `BLVM_IBD_QUERY_RAYON=0` forces serial `batch_lookup` (findings bisect).
-fn query_rayon_enabled() -> bool {
-    !matches!(
-        std::env::var("BLVM_IBD_QUERY_RAYON")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("0") | Some("false") | Some("no") | Some("off")
-    )
+/// Default off: IBD already runs `N` concurrent validation workers across blocks, so nested
+/// Rayon `par_iter`/`par_sort` per `MemoryRun` (~2,000 dispatches/sec) oversubscribes the
+/// global pool and inflates `ages_ms` ~5x vs serial `DiskSegment::batch_lookup_hot`.
+/// Opt in via `BLVM_IBD_QUERY_RAYON=1` for single-worker microbenches.
+pub(super) fn query_rayon_enabled() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        matches!(
+            std::env::var("BLVM_IBD_QUERY_RAYON")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1") | Some("true") | Some("yes") | Some("on")
+        )
+    })
 }
 
-/// Sort output keys for batch_query; parallel only when the slice is large enough.
+/// Sort output keys for batch_query; parallel only when `BLVM_IBD_QUERY_RAYON=1` and large.
 #[inline]
 pub(super) fn sort_external_keys(keys: &mut [OutputKey]) {
     #[cfg(feature = "rayon")]
     {
-        if keys.len() >= RAYON_SORT_THRESHOLD {
+        if keys.len() >= RAYON_SORT_THRESHOLD && query_rayon_enabled() {
             use rayon::prelude::*;
             keys.par_sort_unstable();
         } else {
@@ -840,6 +846,32 @@ impl MemoryRun {
         for (key, id) in keys.iter().zip(ids.iter_mut()) {
             lookup_one(key, id);
         }
+    }
+
+    /// Serial batch lookup visiting ONLY indices currently in `unresolved`, shrinking
+    /// `unresolved` in-place as keys resolve. Avoids rescanning already-resolved keys
+    /// across older runs and eliminates `ids.contains(&OutputId::MAX)` scans.
+    #[inline]
+    pub fn batch_lookup_indexed(
+        &self,
+        keys: &[[u8; 36]],
+        ids: &mut [OutputId],
+        unresolved: &mut Vec<usize>,
+        since: i32,
+        before: i32,
+    ) {
+        debug_assert_eq!(keys.len(), ids.len());
+        if unresolved.is_empty() || self.height_range.1 < since || self.height_range.0 >= before {
+            return;
+        }
+        unresolved.retain(|&idx| {
+            if let Some(found) = self.lookup_key(&keys[idx], since, before) {
+                ids[idx] = found;
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// K-way merge of multiple `MemoryRun`s into one frozen run.
