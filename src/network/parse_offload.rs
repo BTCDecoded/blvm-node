@@ -21,12 +21,45 @@ static PEER_RX_DEPTH: AtomicUsize = AtomicUsize::new(0);
 static PEER_RX_MAX: AtomicUsize = AtomicUsize::new(0);
 static PEER_RX_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-/// Bytes of `RawMessageReceived` frames allowed to sit unread.
+/// Bytes of `RawMessageReceived` frames allowed to sit unread in steady state.
 pub(crate) const PEER_RX_BYTE_CAP: usize = 32 * 1024 * 1024;
+
+/// Expanded inbound frame cap during active parallel IBD (under normal memory pressure).
+///
+/// At heights 650k–978k blocks average 1.5–4.0 MB; with up to 96 outbound IBD peers
+/// bursting tiles concurrently, a 32 MiB global cap holds only ~18 blocks and previously
+/// caused 1,237 receive-queue disconnects of the fastest block-delivering peers.
+/// Contracts back to [`PEER_RX_BYTE_CAP`] under `Critical` / `Emergency` memory pressure
+/// so 4–8 GiB hosts stay bounded.
+pub(crate) const IBD_PEER_RX_BYTE_CAP: usize = 128 * 1024 * 1024;
+
+#[inline]
+pub(crate) fn active_peer_rx_byte_cap_for(
+    ibd_active: bool,
+    pressure: crate::node::parallel_ibd::memory::PressureLevel,
+) -> usize {
+    if ibd_active && pressure < crate::node::parallel_ibd::memory::PressureLevel::Critical {
+        IBD_PEER_RX_BYTE_CAP
+    } else {
+        PEER_RX_BYTE_CAP
+    }
+}
+
+#[inline]
+pub(crate) fn active_peer_rx_byte_cap() -> usize {
+    let ibd_active = crate::node::parallel_ibd::PARALLEL_IBD_SESSION_ACTIVE.load(Ordering::Acquire);
+    let pressure = crate::node::parallel_ibd::memory::ibd_pressure_level_snapshot();
+    active_peer_rx_byte_cap_for(ibd_active, pressure)
+}
 
 /// Reserve `n` bytes against [`PEER_RX_BYTE_CAP`]. False when `n` does not fit.
 pub(crate) fn try_reserve_peer_rx(n: usize) -> bool {
-    if n > PEER_RX_BYTE_CAP {
+    try_reserve_peer_rx_with_cap(n, PEER_RX_BYTE_CAP)
+}
+
+/// Reserve `n` bytes against `cap`. False when `n` does not fit.
+pub(crate) fn try_reserve_peer_rx_with_cap(n: usize, cap: usize) -> bool {
+    if n > cap {
         return false;
     }
     loop {
@@ -34,7 +67,7 @@ pub(crate) fn try_reserve_peer_rx(n: usize) -> bool {
         let Some(next) = cur.checked_add(n) else {
             return false;
         };
-        if next > PEER_RX_BYTE_CAP {
+        if next > cap {
             return false;
         }
         if PEER_RX_BYTES
@@ -239,6 +272,31 @@ mod tests {
         assert!(
             (4..=8).contains(&n),
             "R-302: parse pool must stay 4..=8 (chose 6); got {n}"
+        );
+    }
+
+    #[test]
+    fn peer_rx_cap_expands_during_ibd_and_contracts_under_pressure() {
+        use crate::node::parallel_ibd::memory::PressureLevel;
+        assert_eq!(
+            active_peer_rx_byte_cap_for(false, PressureLevel::None),
+            PEER_RX_BYTE_CAP
+        );
+        assert_eq!(
+            active_peer_rx_byte_cap_for(true, PressureLevel::None),
+            IBD_PEER_RX_BYTE_CAP
+        );
+        assert_eq!(
+            active_peer_rx_byte_cap_for(true, PressureLevel::Elevated),
+            IBD_PEER_RX_BYTE_CAP
+        );
+        assert_eq!(
+            active_peer_rx_byte_cap_for(true, PressureLevel::Critical),
+            PEER_RX_BYTE_CAP
+        );
+        assert_eq!(
+            active_peer_rx_byte_cap_for(true, PressureLevel::Emergency),
+            PEER_RX_BYTE_CAP
         );
     }
 }

@@ -282,7 +282,8 @@ impl UtxoDatabase {
             super::commit::truncate_logs(&table_path, rec)?;
         }
         let commit_mode = record.is_some() || fresh_commit_dir(&table_path, record.is_some());
-        let table = UtxoTable::open(&table_path)?;
+        let mutable_window = UtxoTable::mutable_window_for_avail_mb(avail_mb);
+        let table = UtxoTable::open_with_mutable_window(&table_path, mutable_window)?;
         if let Some(rec) = record.as_ref() {
             table.truncate_to(rec.table_len)?;
         }

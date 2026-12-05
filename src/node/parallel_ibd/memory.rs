@@ -497,8 +497,16 @@ pub(crate) fn classify_node_pressure(
     snap: &MemorySnapshot,
 ) -> PressureLevel {
     let mut level = PressureLevel::None;
+    let count_swap = our_swap_counts(snap.sys_avail_mb);
+    // When our swapped pages reflect genuine paging (`count_swap`), include `vm_swap_mb`
+    // in the process anonymous footprint so kernel swap-out cannot hide over-budget heap
+    // growth on 4–16 GiB hosts.
     let r = if snap.rss_anon_mb > 0 {
-        snap.rss_anon_mb
+        if count_swap {
+            snap.rss_anon_mb.saturating_add(snap.vm_swap_mb)
+        } else {
+            snap.rss_anon_mb
+        }
     } else {
         0
     };
@@ -536,15 +544,26 @@ pub(crate) fn classify_node_pressure(
         }
     }
     let our_swap = snap.vm_swap_mb;
-    if !our_swap_counts(snap.sys_avail_mb) {
+    if !count_swap {
         return level;
     }
-    if our_swap > 1024 {
+    // Scale swap-out tripwires with the process budget so 4–8 GiB hosts react before
+    // half their budget is paged to disk, while preserving 64 / 256 / 1024 MiB on large hosts.
+    let (elev_swap, crit_swap, emerg_swap) = if limit_mb > 0 {
+        (
+            (limit_mb / 32).clamp(32, 64),
+            (limit_mb / 16).clamp(64, 256),
+            (limit_mb / 8).clamp(128, 1024),
+        )
+    } else {
+        (64, 256, 1024)
+    };
+    if our_swap > emerg_swap {
         return PressureLevel::Emergency;
     }
-    if our_swap > 256 {
+    if our_swap > crit_swap {
         level = level.max(PressureLevel::Critical);
-    } else if our_swap > 64 {
+    } else if our_swap > elev_swap {
         level = level.max(PressureLevel::Elevated);
     }
     level
@@ -4048,6 +4067,49 @@ mod memory_tier_tests {
 
         // No swap at boot is always constrained.
         assert!(swap_is_constrained(true, &dest_bc));
+    }
+
+    #[test]
+    fn low_ram_host_counts_swapped_anon_and_scales_swap_tripwires() {
+        // 4 GiB host (budget = 2,048 MiB, avail = 1,200 MiB):
+        // 1,650 MiB resident + 450 MiB swapped = 2,100 MiB total anon (>= 2,048 MiB limit)
+        // must hit Emergency instead of looking under-budget at 1,650 MiB.
+        let paged_over_budget = MemorySnapshot {
+            rss_anon_mb: 1_650,
+            vm_swap_mb: 450,
+            mem_total_mb: 4_096,
+            sys_avail_mb: 1_200,
+            swap_total_mb: 2_048,
+            swap_free_mb: 1_400,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_node_pressure(2_048, false, PressureLevel::None, &paged_over_budget),
+            PressureLevel::Emergency
+        );
+
+        // Same 4 GiB host with 150 MiB swapped (> 128 MiB scaled crit_swap) triggers Critical
+        // before waiting for the 256/1024 MiB large-host thresholds.
+        let paged_crit = MemorySnapshot {
+            rss_anon_mb: 1_100,
+            vm_swap_mb: 150,
+            ..paged_over_budget
+        };
+        assert_eq!(
+            classify_node_pressure(2_048, false, PressureLevel::None, &paged_crit),
+            PressureLevel::Critical
+        );
+
+        // Same 4 GiB host with 300 MiB swapped (> 256 MiB scaled emerg_swap) triggers Emergency.
+        let paged_emerg = MemorySnapshot {
+            rss_anon_mb: 1_100,
+            vm_swap_mb: 300,
+            ..paged_over_budget
+        };
+        assert_eq!(
+            classify_node_pressure(2_048, false, PressureLevel::None, &paged_emerg),
+            PressureLevel::Emergency
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -769,6 +769,31 @@ impl DiskIndex {
         anon_mb.saturating_add(swap_mb).saturating_add(net_add_mb) <= headroom_limit_mb
     }
 
+    /// Reserve view-RAM headroom for `new_bytes` ONLY if free budget remains without
+    /// evicting any existing `hot_body` segment.
+    ///
+    /// Used after background cold compaction (`checkpoint_height < 0`): older compacted
+    /// cold segments must never evict newer, hotter spilled segments out of view-RAM
+    /// (which previously caused a 30s `FanInYoung` + 5 GiB `load_all_entries()` thrash).
+    fn reserve_view_ram_without_evicting(&self, new_bytes: usize) -> bool {
+        let budget = self.view_ram_budget_bytes.load(Ordering::Relaxed);
+        if budget == 0 || new_bytes == 0 || new_bytes > budget {
+            return false;
+        }
+        if crate::node::parallel_ibd::memory::ibd_pressure_level_snapshot() as u8 >= 1 {
+            return false;
+        }
+        let pinned_bytes: usize = self
+            .segments
+            .read()
+            .iter()
+            .filter(|s| s.has_hot_body())
+            .map(|s| s.body_bytes())
+            .sum();
+        pinned_bytes.saturating_add(new_bytes) <= budget
+            && Self::view_ram_headroom_allows(new_bytes, 0)
+    }
+
     fn reserve_view_ram_for_segment(
         &self,
         new_bytes: usize,
@@ -1988,7 +2013,12 @@ impl DiskIndex {
             if view_budget == 0 || batch_cached_bytes.saturating_add(seg_bytes) > view_budget {
                 break;
             }
-            if !self.reserve_view_ram_for_segment(seg_bytes, Some(Arc::as_ptr(seg))) {
+            let reserved = if checkpoint_height >= 0 {
+                self.reserve_view_ram_for_segment(seg_bytes, Some(Arc::as_ptr(seg)))
+            } else {
+                self.reserve_view_ram_without_evicting(seg_bytes)
+            };
+            if !reserved {
                 break;
             }
             let t_load = std::time::Instant::now();

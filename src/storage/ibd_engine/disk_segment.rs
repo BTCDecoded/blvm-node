@@ -573,6 +573,13 @@ pub struct DiskSegment {
     pub(super) path: PathBuf,
     pub(super) height_range: (i32, i32),
     pub(super) entry_count: usize,
+    /// Inclusive `(min_key, max_key)` bounds of sorted entries in this segment.
+    ///
+    /// Compacted 20M-entry output chunks have disjoint key ranges (`[0x00..0x20]`,
+    /// `[0x20..0x40]`, ...). Checking this 72-byte L1-resident bound before the ~30 MiB
+    /// bloom filter skips `(N-1)/N` of compacted chunks with zero bloom cache misses and
+    /// zero false-positive preads.
+    key_range: Option<([u8; 36], [u8; 36])>,
     /// In-memory bloom filter (~12 bits/entry). Used for fast misses.
     filter: BloomFilter,
     /// In-memory directory (prefix buckets). Narrows binary search to ~4 KB.
@@ -645,6 +652,10 @@ impl DiskSegment {
         let mmap = maybe_mmap_segment(&file, entry_count);
         let filter = BloomFilter::build(&entries);
         let directory = Directory::build(&entries);
+        let key_range = entries
+            .first()
+            .zip(entries.last())
+            .map(|(a, b)| (a.key, b.key));
         let hot_body = if pin {
             tracing::info!(
                 "DiskSegment: hot-pin install entries={} (~{} MiB)",
@@ -661,6 +672,7 @@ impl DiskSegment {
             path,
             height_range,
             entry_count,
+            key_range,
             filter,
             directory,
             file: Arc::new(file),
@@ -764,10 +776,15 @@ impl DiskSegment {
         let mmap = maybe_mmap_segment(&file, entry_count);
         let filter = BloomFilter::build(entries);
         let directory = Directory::build(entries);
+        let key_range = entries
+            .first()
+            .zip(entries.last())
+            .map(|(a, b)| (a.key, b.key));
         Ok(Self {
             path,
             height_range,
             entry_count,
+            key_range,
             filter,
             directory,
             file: Arc::new(file),
@@ -802,6 +819,8 @@ impl DiskSegment {
         let file_end = HEADER_SIZE + (entry_count as u64) * (OutputKV::SIZE as u64);
 
         let mut filter = BloomFilter::new_for_capacity(entry_count.max(1));
+        let mut first_key: Option<[u8; 36]> = None;
+        let mut last_key = [0u8; 36];
         {
             let mut reader = SegmentReader {
                 file: Arc::new(file.try_clone()?),
@@ -811,9 +830,14 @@ impl DiskSegment {
                 file_end,
             };
             while let Some(kv) = reader.advance()? {
+                if first_key.is_none() {
+                    first_key = Some(kv.key);
+                }
+                last_key = kv.key;
                 filter.insert(&kv.key);
             }
         }
+        let key_range = first_key.map(|first| (first, last_key));
 
         let file = Arc::new(file);
         let directory = {
@@ -824,7 +848,7 @@ impl DiskSegment {
                 file_offset: HEADER_SIZE,
                 file_end,
             };
-            Directory::build_streaming(&mut reader, entry_count)?
+            Directory::build_streaming(&mut reader, entry_count, key_range)?
         };
 
         let mmap = maybe_mmap_segment(&file, entry_count);
@@ -832,6 +856,7 @@ impl DiskSegment {
             path: path.to_path_buf(),
             height_range: (min_height, max_height),
             entry_count,
+            key_range,
             filter,
             directory,
             file,
@@ -1080,6 +1105,8 @@ impl DiskSegment {
         let mut entry_count = 0u64;
         let mut min_height = i32::MAX;
         let mut max_height = i32::MIN;
+        let mut first_key: Option<[u8; 36]> = None;
+        let mut last_key = [0u8; 36];
         {
             let mut file = OpenOptions::new()
                 .write(true)
@@ -1096,6 +1123,10 @@ impl DiskSegment {
 
             let mut write_buf: Vec<u8> = Vec::with_capacity(WRITER_CHUNK * OutputKV::SIZE);
             for entry in iter {
+                if first_key.is_none() {
+                    first_key = Some(entry.key);
+                }
+                last_key = entry.key;
                 if entry.height < min_height {
                     min_height = entry.height;
                 }
@@ -1127,6 +1158,7 @@ impl DiskSegment {
             file.write_all(&max_height.to_le_bytes())?;
             file.flush()?;
         } // file closed here
+        let key_range = first_key.map(|first| (first, last_key));
         ACC_WRITE_PASS1_MS.with(|c| c.set(t_pass1.elapsed().as_millis() as u64));
 
         // ── Pass 2: directory + bloom sized to actual n (not caller capacity) ─
@@ -1140,7 +1172,7 @@ impl DiskSegment {
                 file_offset: HEADER_SIZE,
                 file_end: HEADER_SIZE + entry_count * OutputKV::SIZE as u64,
             };
-            Directory::build_streaming_with_bloom(&mut reader, entry_count as usize)?
+            Directory::build_streaming_with_bloom(&mut reader, entry_count as usize, key_range)?
         };
         ACC_WRITE_DIR_MS.with(|c| c.set(t_dir.elapsed().as_millis() as u64));
 
@@ -1154,6 +1186,7 @@ impl DiskSegment {
             path: final_path,
             height_range: (min_height, max_height),
             entry_count: entry_count as usize,
+            key_range,
             filter,
             directory,
             file: Arc::new(file),
@@ -1222,6 +1255,11 @@ impl DiskSegment {
 
                 for (idx, (key, id)) in keys.iter().zip(ids.iter()).enumerate() {
                     if *id != OutputId::MAX {
+                        continue;
+                    }
+                    if let Some((min_k, max_k)) = &self.key_range
+                        && (key < min_k || key > max_k)
+                    {
                         continue;
                     }
                     if !self.filter.may_contain(key) {
@@ -1330,7 +1368,8 @@ impl DiskSegment {
                 let _ = parallel;
                 TLS_BUCKET.with(|bucket_cell| {
                     let mut bucket = bucket_cell.borrow_mut();
-                    // Overlap this block's bucket seeks. Probe ranges stay serial;
+                    // Overlap this block's bucket seeks into a single reusable TLS slab
+                    // (zero per-span Vec allocs, zero double-copy). Probe ranges stay serial;
                     // their reads depend on the previous page.
                     let mut batch_idx = Vec::new();
                     for (i, r) in ranges.iter().enumerate() {
@@ -1338,9 +1377,10 @@ impl DiskSegment {
                             batch_idx.push(i);
                         }
                     }
-                    let mut prefetched: Vec<Option<Vec<OutputKV>>> = vec![None; ranges.len()];
-                    if batch_idx.len() >= 2 {
-                        let filled = {
+                    let mut slab_ranges: Vec<Option<(usize, usize)>> = vec![None; ranges.len()];
+                    TLS_URING_SLAB.with(|slab_cell| -> anyhow::Result<()> {
+                        let mut slab = slab_cell.borrow_mut();
+                        if batch_idx.len() >= 2 {
                             let spans: Vec<(usize, usize)> = batch_idx
                                 .iter()
                                 .map(|&i| {
@@ -1348,65 +1388,81 @@ impl DiskSegment {
                                     (r.lo, r.hi.min(self.entry_count))
                                 })
                                 .collect();
-                            uring_read_buckets(&self.file, &spans)
-                        };
-                        if let Ok(filled) = filled {
-                            for (ri, entries) in batch_idx.into_iter().zip(filled) {
-                                prefetched[ri] = Some(entries);
-                            }
-                        }
-                    }
-                    for (ri, r) in ranges.iter().enumerate() {
-                        if probe_ok(r) {
-                            // R-342/R-345: fat bucket(s) — page-wise probe per candidate.
-                            for c in &candidates[r.ci..r.cj] {
-                                let (clo, chi) = (c.lo.max(r.lo), c.hi.min(r.hi));
-                                if clo >= chi {
-                                    continue;
+                            if let Ok(offsets) =
+                                uring_read_buckets_into_slab(&self.file, &spans, &mut slab)
+                            {
+                                for (ri, off_len) in batch_idx.into_iter().zip(offsets) {
+                                    slab_ranges[ri] = Some(off_len);
                                 }
-                                let (nlo, nhi) =
-                                    probe_narrow(clo, chi, PROBE_PAGE_ENTRIES, &c.key, |a, b| {
-                                        self.read_bucket_into(a, b, &mut bucket)?;
-                                        note_pread((b - a) * OutputKV::SIZE);
-                                        let first = bucket.first().map(|e| e.key);
-                                        let last = bucket.last().map(|e| e.key);
-                                        match (first, last) {
-                                            (Some(f), Some(l)) => Ok((f, l)),
-                                            _ => anyhow::bail!(
-                                                "DiskSegment probe: empty page {a}..{b}"
-                                            ),
-                                        }
-                                    })?;
-                                self.read_bucket_into(nlo, nhi, &mut bucket)?;
-                                note_pread((nhi - nlo) * OutputKV::SIZE);
-                                resolve_key_in_slice(&bucket, &c.key, c.idx, ids, since, before);
                             }
-                            continue;
                         }
-                        if let Some(entries) = prefetched[ri].take() {
+                        for (ri, r) in ranges.iter().enumerate() {
+                            if probe_ok(r) {
+                                // R-342/R-345: fat bucket(s) — page-wise probe per candidate.
+                                for c in &candidates[r.ci..r.cj] {
+                                    let (clo, chi) = (c.lo.max(r.lo), c.hi.min(r.hi));
+                                    if clo >= chi {
+                                        continue;
+                                    }
+                                    let (nlo, nhi) = probe_narrow(
+                                        clo,
+                                        chi,
+                                        PROBE_PAGE_ENTRIES,
+                                        &c.key,
+                                        |a, b| {
+                                            self.read_bucket_into(a, b, &mut bucket)?;
+                                            note_pread((b - a) * OutputKV::SIZE);
+                                            let first = bucket.first().map(|e| e.key);
+                                            let last = bucket.last().map(|e| e.key);
+                                            match (first, last) {
+                                                (Some(f), Some(l)) => Ok((f, l)),
+                                                _ => anyhow::bail!(
+                                                    "DiskSegment probe: empty page {a}..{b}"
+                                                ),
+                                            }
+                                        },
+                                    )?;
+                                    self.read_bucket_into(nlo, nhi, &mut bucket)?;
+                                    note_pread((nhi - nlo) * OutputKV::SIZE);
+                                    resolve_key_in_slice(
+                                        &bucket, &c.key, c.idx, ids, since, before,
+                                    );
+                                }
+                                continue;
+                            }
+                            if let Some((slab_off, slab_len)) = slab_ranges[ri] {
+                                let entries = &slab[slab_off..slab_off + slab_len];
+                                for c in &candidates[r.ci..r.cj] {
+                                    let sub_lo = c.lo.saturating_sub(r.lo);
+                                    let sub_hi = (c.hi.min(self.entry_count)).saturating_sub(r.lo);
+                                    if sub_lo >= sub_hi || sub_lo >= entries.len() {
+                                        continue;
+                                    }
+                                    let slice = &entries[sub_lo..sub_hi.min(entries.len())];
+                                    resolve_key_in_slice(slice, &c.key, c.idx, ids, since, before);
+                                }
+                                continue;
+                            }
+                            self.read_bucket_into(r.lo, r.hi, &mut bucket)?;
                             for c in &candidates[r.ci..r.cj] {
                                 let sub_lo = c.lo.saturating_sub(r.lo);
                                 let sub_hi = (c.hi.min(self.entry_count)).saturating_sub(r.lo);
-                                if sub_lo >= sub_hi || sub_lo >= entries.len() {
+                                if sub_lo >= sub_hi || sub_lo >= bucket.len() {
                                     continue;
                                 }
-                                let slice = &entries[sub_lo..sub_hi.min(entries.len())];
+                                let slice = &bucket[sub_lo..sub_hi.min(bucket.len())];
                                 resolve_key_in_slice(slice, &c.key, c.idx, ids, since, before);
                             }
-                            continue;
                         }
-                        self.read_bucket_into(r.lo, r.hi, &mut bucket)?;
-                        for c in &candidates[r.ci..r.cj] {
-                            let sub_lo = c.lo.saturating_sub(r.lo);
-                            let sub_hi = (c.hi.min(self.entry_count)).saturating_sub(r.lo);
-                            if sub_lo >= sub_hi || sub_lo >= bucket.len() {
-                                continue;
-                            }
-                            let slice = &bucket[sub_lo..sub_hi.min(bucket.len())];
-                            resolve_key_in_slice(slice, &c.key, c.idx, ids, since, before);
+                        // Cap retained slab memory (4 MiB) so rare huge consolidation blocks
+                        // never permanently pin hundreds of MiB in worker TLS on low-RAM hosts.
+                        const MAX_RETAINED_SLAB_ENTRIES: usize = (4 * 1024 * 1024) / OutputKV::SIZE;
+                        if slab.capacity() > MAX_RETAINED_SLAB_ENTRIES {
+                            slab.clear();
+                            slab.shrink_to(MAX_RETAINED_SLAB_ENTRIES);
                         }
-                    }
-                    Ok(())
+                        Ok(())
+                    })
                 })
             })
         })
@@ -1426,6 +1482,11 @@ impl DiskSegment {
         let mut cands = 0u64;
         for (idx, key) in keys.iter().enumerate() {
             if ids[idx] != OutputId::MAX {
+                continue;
+            }
+            if let Some((min_k, max_k)) = &self.key_range
+                && (key < min_k || key > max_k)
+            {
                 continue;
             }
             if !self.filter.may_contain(key) {
@@ -1448,13 +1509,22 @@ impl DiskSegment {
     }
 }
 
-/// Submit every non-probe bucket in one io_uring batch.
+thread_local! {
+    /// Reusable flat `OutputKV` slab for batched `io_uring` bucket reads (zero per-span
+    /// heap allocations and zero second copy vs `Vec<Vec<u8>>` -> `Vec<Vec<OutputKV>>`).
+    static TLS_URING_SLAB: RefCell<Vec<OutputKV>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Submit every non-probe bucket in one zero-copy `io_uring` batch directly into `slab`.
 ///
-/// Serial `pread` pays one round trip per bucket. The ranges are independent,
-/// so one submission overlaps them. A short or failed read returns `Err` and
-/// the caller uses the existing `pread` path.
+/// Returns `(slab_offset, entry_count)` per span. A short or failed read returns `Err`
+/// (leaving `slab` empty) and the caller falls back to `pread`.
 #[cfg(target_os = "linux")]
-fn uring_read_buckets(file: &File, spans: &[(usize, usize)]) -> anyhow::Result<Vec<Vec<OutputKV>>> {
+fn uring_read_buckets_into_slab(
+    file: &File,
+    spans: &[(usize, usize)],
+    slab: &mut Vec<OutputKV>,
+) -> anyhow::Result<Vec<(usize, usize)>> {
     use io_uring::{IoUring, opcode, types};
     use std::os::unix::io::AsRawFd;
 
@@ -1465,19 +1535,28 @@ fn uring_read_buckets(file: &File, spans: &[(usize, usize)]) -> anyhow::Result<V
     if spans.len() < 2 {
         anyhow::bail!("uring batch needs two buckets");
     }
-    let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(spans.len());
+    let mut layout: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    let mut total_entries = 0usize;
     for &(lo, hi) in spans {
         if hi <= lo {
             anyhow::bail!("empty bucket");
         }
-        let n = hi.saturating_sub(lo).saturating_mul(OutputKV::SIZE);
-        if n == 0 || n > u32::MAX as usize {
-            anyhow::bail!("bucket length {n}");
+        let count = hi - lo;
+        let byte_len = count.saturating_mul(OutputKV::SIZE);
+        if byte_len == 0 || byte_len > u32::MAX as usize {
+            anyhow::bail!("bucket length {byte_len}");
         }
-        bufs.push(vec![0u8; n]);
+        layout.push((total_entries, count));
+        total_entries = total_entries
+            .checked_add(count)
+            .ok_or_else(|| anyhow::anyhow!("uring slab entry overflow"))?;
     }
 
-    RING.with(|cell| -> anyhow::Result<()> {
+    slab.clear();
+    slab.reserve(total_entries);
+    let base_ptr = slab.as_mut_ptr();
+
+    let io_res = RING.with(|cell| -> anyhow::Result<()> {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
             *slot = Some(IoUring::new(256)?);
@@ -1491,8 +1570,12 @@ fn uring_read_buckets(file: &File, spans: &[(usize, usize)]) -> anyhow::Result<V
                 let mut sq = ring.submission();
                 for j in i..end {
                     let (lo, _) = spans[j];
-                    let ptr = bufs[j].as_mut_ptr();
-                    let sqe = opcode::Read::new(types::Fd(fd), ptr, bufs[j].len() as u32)
+                    let (slab_off, count) = layout[j];
+                    let byte_len = (count * OutputKV::SIZE) as u32;
+                    // Safety: `slab` has capacity >= `total_entries`, spans are disjoint
+                    // inside `[0..total_entries)`, and `OutputKV` is `#[repr(C)]` POD.
+                    let ptr = unsafe { base_ptr.add(slab_off) as *mut u8 };
+                    let sqe = opcode::Read::new(types::Fd(fd), ptr, byte_len)
                         .offset(HEADER_SIZE + (lo as u64) * (OutputKV::SIZE as u64))
                         .build()
                         .user_data(j as u64);
@@ -1506,7 +1589,7 @@ fn uring_read_buckets(file: &File, spans: &[(usize, usize)]) -> anyhow::Result<V
             let mut bad = false;
             for cqe in ring.completion() {
                 let j = cqe.user_data() as usize;
-                if j >= bufs.len() || cqe.result() != bufs[j].len() as i32 {
+                if j >= layout.len() || cqe.result() != (layout[j].1 * OutputKV::SIZE) as i32 {
                     bad = true;
                 }
             }
@@ -1516,25 +1599,31 @@ fn uring_read_buckets(file: &File, spans: &[(usize, usize)]) -> anyhow::Result<V
             i = end;
         }
         Ok(())
-    })?;
+    });
 
-    let mut out = Vec::with_capacity(bufs.len());
-    for raw in bufs {
-        let mut entries = Vec::with_capacity(raw.len() / OutputKV::SIZE);
-        for chunk in raw.chunks_exact(OutputKV::SIZE) {
-            let kv = unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const OutputKV) };
-            entries.push(kv);
+    match io_res {
+        Ok(()) => {
+            // Safety: every byte in `0..total_entries` was completely filled by verified
+            // `io_uring` reads from valid on-disk `#[repr(C)]` `OutputKV` records.
+            unsafe {
+                slab.set_len(total_entries);
+            }
+            Ok(layout)
         }
-        out.push(entries);
+        Err(e) => {
+            slab.clear();
+            Err(e)
+        }
     }
-    Ok(out)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn uring_read_buckets(
+fn uring_read_buckets_into_slab(
     _file: &File,
     _spans: &[(usize, usize)],
-) -> anyhow::Result<Vec<Vec<OutputKV>>> {
+    slab: &mut Vec<OutputKV>,
+) -> anyhow::Result<Vec<(usize, usize)>> {
+    slab.clear();
     anyhow::bail!("io_uring buckets are linux-only")
 }
 

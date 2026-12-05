@@ -120,7 +120,38 @@ pub struct UtxoTable {
 }
 
 impl UtxoTable {
+    /// Default in-memory tail window (blocks) for hosts with ≥16 GiB available RAM.
+    pub(crate) const DEFAULT_MUTABLE_WINDOW: i32 = 512;
+
+    /// Scale the un-evictable in-memory tail window to host available RAM.
+    ///
+    /// At height 800k+, 512 blocks of `BlockOutputs` hold ~200–350 MiB of anonymous RAM
+    /// even when optional `ram_tail` / `view_ram` caches are disabled (`0`). Shrinking the
+    /// window on ≤16 GiB hosts keeps the fixed floor small without changing ≥16 GiB behavior.
+    #[inline]
+    pub(crate) fn mutable_window_for_avail_mb(avail_mb: u64) -> i32 {
+        if avail_mb == 0 {
+            Self::DEFAULT_MUTABLE_WINDOW
+        } else if avail_mb < 4 * 1024 {
+            64
+        } else if avail_mb < 8 * 1024 {
+            128
+        } else if avail_mb < 16 * 1024 {
+            256
+        } else {
+            Self::DEFAULT_MUTABLE_WINDOW
+        }
+    }
+
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Arc<Self>> {
+        Self::open_with_mutable_window(path, Self::DEFAULT_MUTABLE_WINDOW)
+    }
+
+    pub(crate) fn open_with_mutable_window(
+        path: impl AsRef<Path>,
+        mutable_window: i32,
+    ) -> anyhow::Result<Arc<Self>> {
+        let mutable_window = mutable_window.max(16);
         let mut write_file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -140,7 +171,7 @@ impl UtxoTable {
             next_offset: AtomicU64::new(existing_len),
             committed_fence: AtomicU64::new(existing_len),
             tail: parking_lot::RwLock::new(Arc::new(Vec::new())),
-            mutable_window: 512,
+            mutable_window,
             max_height_seen: AtomicI32::new(i32::MIN),
             flusher_tx: tx,
             ram_prefix: parking_lot::RwLock::new(None),
@@ -893,15 +924,64 @@ mod uring {
     use std::cell::RefCell;
     use std::os::unix::io::AsRawFd;
 
+    /// Merge consecutive offset-sorted flat-file reads within one 4 KiB NVMe page
+    /// (up to 64 KiB per merged SQE) without dropping io_uring parallelism or issuing
+    /// wide `fadvise(WILLNEED)` across sparse offsets.
+    const URING_COALESCE_GAP_BYTES: u64 = 4096;
+    const URING_COALESCE_MAX_SPAN_BYTES: usize = 64 * 1024;
+    const MAX_RETAINED_COALESCE_BUF_BYTES: usize = 4 * 1024 * 1024;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct UringSpan {
+        pub first_entry: usize,
+        pub entry_count: usize,
+        pub file_offset: u64,
+        pub byte_len: usize,
+    }
+
+    pub(super) fn coalesce_spans(
+        entries: &[super::DiskRead],
+        gap: u64,
+        max_span_bytes: usize,
+    ) -> Vec<UringSpan> {
+        let mut spans = Vec::with_capacity(entries.len());
+        let mut i = 0usize;
+        while i < entries.len() {
+            let start_off = entries[i].offset;
+            let mut end_off = start_off + entries[i].length as u64;
+            let mut j = i + 1;
+            while j < entries.len() {
+                let e = &entries[j];
+                // Only merge monotonic offset-sorted entries; unsorted input stays singleton.
+                if e.offset < start_off || e.offset > end_off.saturating_add(gap) {
+                    break;
+                }
+                let next_end = end_off.max(e.offset + e.length as u64);
+                if (next_end - start_off) as usize > max_span_bytes {
+                    break;
+                }
+                end_off = next_end;
+                j += 1;
+            }
+            spans.push(UringSpan {
+                first_entry: i,
+                entry_count: j - i,
+                file_offset: start_off,
+                byte_len: (end_off - start_off) as usize,
+            });
+            i = j;
+        }
+        spans
+    }
+
     thread_local! {
         // (actual SQ depth, ring) — env read once at first create (process-lifetime).
         static RING: RefCell<Option<(u32, IoUring)>> = const { RefCell::new(None) };
+        static COALESCE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// Submit all `entries` as a single io_uring read batch.
-    ///
-    /// Each entry `i` is read from `file` at `entries[i].offset` (length `entries[i].length`)
-    /// into `staging[stage_offs[i]..stage_offs[i]+length]`.
+    /// Submit all `entries` as a single io_uring read batch, coalescing adjacent reads
+    /// within one 4 KiB page while keeping singleton reads zero-copy into `staging`.
     ///
     /// Processes in chunks of `BLVM_IBD_UTXO_FETCH_URING_DEPTH` (default 1024).
     pub fn read_batch(
@@ -913,6 +993,11 @@ mod uring {
         if entries.is_empty() {
             return Ok(());
         }
+        let spans = coalesce_spans(
+            entries,
+            URING_COALESCE_GAP_BYTES,
+            URING_COALESCE_MAX_SPAN_BYTES,
+        );
         let fd = file.as_raw_fd();
         // We capture the raw pointer BEFORE handing staging to io_uring.
         // staging is exclusively owned and not moved until after submit_and_wait.
@@ -937,47 +1022,97 @@ mod uring {
             }
             let (actual_depth, ring) = opt.as_mut().unwrap();
             let chunk = *actual_depth as usize;
-            let mut i = 0;
-            while i < entries.len() {
-                let end = (i + chunk).min(entries.len());
 
-                // Push SQEs.
-                {
-                    let mut sq = ring.submission();
-                    for j in i..end {
-                        let e = &entries[j];
-                        // SAFETY: staging_ptr is valid and exclusively owned.
-                        // Each (j, stage_off) covers a non-overlapping region.
-                        // staging is not touched until submit_and_wait returns.
-                        let ptr = unsafe { staging_ptr.add(stage_offs[j]) };
-                        let sqe = opcode::Read::new(types::Fd(fd), ptr, e.length as u32)
-                            .offset(e.offset)
-                            .build()
-                            .user_data(j as u64);
-                        // SAFETY: buf_ptr is valid for the duration of the kernel op.
-                        unsafe {
-                            sq.push(&sqe)
-                                .map_err(|_| anyhow::anyhow!("io_uring sq full"))?;
+            COALESCE_BUF.with(|cbuf_cell| -> anyhow::Result<()> {
+                let mut cbuf = cbuf_cell.borrow_mut();
+                let mut i = 0;
+                while i < spans.len() {
+                    let end = (i + chunk).min(spans.len());
+
+                    // Lay out multi-entry spans in the reusable coalesce buffer; singletons
+                    // read directly into `staging` (zero extra copy).
+                    let mut cbuf_needed = 0usize;
+                    let mut cbuf_offs = Vec::with_capacity(end - i);
+                    for span in &spans[i..end] {
+                        if span.entry_count > 1 {
+                            cbuf_offs.push(Some(cbuf_needed));
+                            cbuf_needed = cbuf_needed.saturating_add(span.byte_len);
+                        } else {
+                            cbuf_offs.push(None);
                         }
                     }
-                } // drop sq borrow before submit
-
-                ring.submit_and_wait(end - i)?;
-
-                for cqe in ring.completion() {
-                    if cqe.result() < 0 {
-                        tracing::warn!(
-                            "io_uring read err={} idx={}",
-                            cqe.result(),
-                            cqe.user_data()
-                        );
-                        // Staging region stays zeroed → will be skipped in unpack.
+                    if cbuf_needed > 0 {
+                        cbuf.clear();
+                        cbuf.resize(cbuf_needed, 0u8);
                     }
+                    let cbuf_ptr = cbuf.as_mut_ptr();
+
+                    // Push SQEs.
+                    {
+                        let mut sq = ring.submission();
+                        for (rel_idx, span) in spans[i..end].iter().enumerate() {
+                            let ptr = if let Some(off) = cbuf_offs[rel_idx] {
+                                // SAFETY: disjoint regions within `cbuf[0..cbuf_needed]`.
+                                unsafe { cbuf_ptr.add(off) }
+                            } else {
+                                // SAFETY: disjoint regions within `staging`.
+                                unsafe { staging_ptr.add(stage_offs[span.first_entry]) }
+                            };
+                            let sqe = opcode::Read::new(types::Fd(fd), ptr, span.byte_len as u32)
+                                .offset(span.file_offset)
+                                .build()
+                                .user_data((i + rel_idx) as u64);
+                            unsafe {
+                                sq.push(&sqe)
+                                    .map_err(|_| anyhow::anyhow!("io_uring sq full"))?;
+                            }
+                        }
+                    } // drop sq borrow before submit
+
+                    ring.submit_and_wait(end - i)?;
+
+                    let mut ok_mask = vec![true; end - i];
+                    for cqe in ring.completion() {
+                        let idx = cqe.user_data() as usize;
+                        if cqe.result() < 0 {
+                            tracing::warn!("io_uring read err={} idx={}", cqe.result(), idx);
+                            if idx >= i && idx < end {
+                                ok_mask[idx - i] = false;
+                            }
+                        } else if idx >= i && idx < end {
+                            let span = spans[idx];
+                            if (cqe.result() as usize) < span.byte_len {
+                                ok_mask[idx - i] = false;
+                            }
+                        }
+                    }
+
+                    // Scatter coalesced multi-entry spans into `staging`.
+                    for (rel_idx, span) in spans[i..end].iter().enumerate() {
+                        let Some(buf_off) = cbuf_offs[rel_idx] else {
+                            continue;
+                        };
+                        if !ok_mask[rel_idx] {
+                            continue;
+                        }
+                        for k in span.first_entry..span.first_entry + span.entry_count {
+                            let e = &entries[k];
+                            let rel = (e.offset - span.file_offset) as usize;
+                            let soff = stage_offs[k];
+                            staging[soff..soff + e.length]
+                                .copy_from_slice(&cbuf[buf_off + rel..buf_off + rel + e.length]);
+                        }
+                    }
+
+                    i = end;
                 }
 
-                i = end;
-            }
-            Ok(())
+                if cbuf.capacity() > MAX_RETAINED_COALESCE_BUF_BYTES {
+                    cbuf.clear();
+                    cbuf.shrink_to(MAX_RETAINED_COALESCE_BUF_BYTES);
+                }
+                Ok(())
+            })
         })
     }
 }
@@ -1106,5 +1241,48 @@ mod tests {
                 "reopen wrote the second block at byte 0"
             );
         }
+    }
+
+    #[test]
+    fn mutable_window_scales_down_on_low_ram_hosts() {
+        assert_eq!(UtxoTable::mutable_window_for_avail_mb(2_048), 64);
+        assert_eq!(UtxoTable::mutable_window_for_avail_mb(3_900), 64);
+        assert_eq!(UtxoTable::mutable_window_for_avail_mb(6_144), 128);
+        assert_eq!(UtxoTable::mutable_window_for_avail_mb(12_288), 256);
+        assert_eq!(UtxoTable::mutable_window_for_avail_mb(16_384), 512);
+        assert_eq!(UtxoTable::mutable_window_for_avail_mb(65_536), 512);
+        assert_eq!(UtxoTable::mutable_window_for_avail_mb(0), 512);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uring_coalesce_spans_merges_same_page_reads_and_respects_gap_and_cap() {
+        let reads = vec![
+            DiskRead {
+                slot: 0,
+                offset: 100,
+                length: 40,
+            },
+            DiskRead {
+                slot: 1,
+                offset: 300, // 160B gap <= 4096 -> merges with 0
+                length: 50,
+            },
+            DiskRead {
+                slot: 2,
+                offset: 10_000, // 9650B gap > 4096 -> new span
+                length: 60,
+            },
+        ];
+        let spans = uring::coalesce_spans(&reads, 4096, 65536);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].first_entry, 0);
+        assert_eq!(spans[0].entry_count, 2);
+        assert_eq!(spans[0].file_offset, 100);
+        assert_eq!(spans[0].byte_len, 250);
+        assert_eq!(spans[1].first_entry, 2);
+        assert_eq!(spans[1].entry_count, 1);
+        assert_eq!(spans[1].file_offset, 10_000);
+        assert_eq!(spans[1].byte_len, 60);
     }
 }

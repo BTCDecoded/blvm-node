@@ -1096,18 +1096,18 @@ impl ChunkAssigner {
             break;
         }
 
-        // Proactive near-tip hole hedge: when the front 256-block runway is already covered
-        // (either window full or the next uncovered block is >256 ahead), let an idle fast
+        // Proactive near-tip hole hedge: once the immediate 32-block front runway is covered
+        // (either window full or the next uncovered block is >32 ahead), let an idle fast
         // peer (`mine == 0`) hedge the lowest still-missing single-holder height inside
         // `[next_needed + 1 .. next_needed + 32]` whose holder is >= 500ms old BEFORE
-        // sending it out to chase far-ahead blocks.
+        // sending it out to chase far-ahead blocks (+33..+256).
+        const NEAR_TIP_HEDGE_SPAN: u64 = 32;
+        const NEAR_TIP_HEDGE_AGE_MS: u128 = 500;
         let front_runway_covered = match free_span {
             None => true,
-            Some((start, _)) => start > next_needed.saturating_add(256),
+            Some((start, _)) => start > next_needed.saturating_add(NEAR_TIP_HEDGE_SPAN),
         };
         if front_runway_covered && !slow && !cooled && mine == 0 {
-            const NEAR_TIP_HEDGE_SPAN: u64 = 32;
-            const NEAR_TIP_HEDGE_AGE_MS: u128 = 500;
             let hedge_hi = next_needed
                 .saturating_add(NEAR_TIP_HEDGE_SPAN)
                 .min(window_hi);
