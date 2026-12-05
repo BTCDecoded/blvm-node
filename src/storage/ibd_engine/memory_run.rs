@@ -195,9 +195,12 @@ pub fn advance_gc_fence_between_exports(height: i32, export_active: bool) -> boo
 /// given prefix — limiting binary search to ~4 KB of entries.
 #[derive(Debug, Clone)]
 pub struct Directory {
-    /// `buckets[b]` = first index in entries[] where prefix == b. Length = (1 << prefix_bits) + 1.
+    /// `buckets[b]` = first index in entries[] where normalized prefix == b.
+    /// Length = num_buckets + 1.
     buckets: Vec<u32>,
-    prefix_bits: u32,
+    min_prefix: u32,
+    max_prefix: u32,
+    shift: u32,
 }
 
 /// Ceiling on directory prefix bits — a **RAM bound**, not a sizing policy.
@@ -248,33 +251,61 @@ pub(crate) fn directory_prefix_bits(entry_count: usize) -> u32 {
     }
 }
 
+#[inline]
+fn raw_prefix32(key: &[u8; 36]) -> u32 {
+    u32::from_be_bytes([key[0], key[1], key[2], key[3]])
+}
+
+#[inline]
+fn directory_range_params(
+    entry_count: usize,
+    key_range: Option<([u8; 36], [u8; 36])>,
+) -> (u32, u32, u32, usize) {
+    let prefix_bits = directory_prefix_bits(entry_count);
+    let (min_prefix, max_prefix) = match key_range {
+        Some((lo, hi)) => {
+            let a = raw_prefix32(&lo);
+            let b = raw_prefix32(&hi);
+            if a <= b { (a, b) } else { (0, u32::MAX) }
+        }
+        None => (0, u32::MAX),
+    };
+    let span = max_prefix - min_prefix;
+    let used_bits = 32 - span.leading_zeros();
+    let shift = used_bits.saturating_sub(prefix_bits);
+    let num_buckets = ((span >> shift) as usize + 1).min(1usize << prefix_bits);
+    (min_prefix, max_prefix, shift, num_buckets)
+}
+
 impl Directory {
+    fn empty() -> Self {
+        Self {
+            buckets: vec![0, 0],
+            min_prefix: 1,
+            max_prefix: 0,
+            shift: 0,
+        }
+    }
+
     pub fn build(entries: &[OutputKV]) -> Self {
         if entries.is_empty() {
-            return Self {
-                buckets: vec![0, 0],
-                prefix_bits: 1,
-            };
+            return Self::empty();
         }
-        // Target ~85 entries per bucket (85 × 52B ≈ 4420B ≈ 4 KB).
-        let n = entries.len();
-        let prefix_bits = directory_prefix_bits(n);
-        let num_buckets = 1usize << prefix_bits;
-        let mut buckets = vec![0u32; num_buckets + 1];
+        let key_range = entries
+            .first()
+            .zip(entries.last())
+            .map(|(a, b)| (a.key, b.key));
+        let (min_prefix, max_prefix, shift, num_buckets) =
+            directory_range_params(entries.len(), key_range);
 
-        for (i, kv) in entries.iter().enumerate() {
-            let prefix = key_prefix(&kv.key, prefix_bits) as usize;
-            // Count entries per bucket (will prefix-sum below)
-            buckets[prefix + 1] = buckets[prefix + 1].max((i + 1) as u32);
-        }
-
-        // Build proper start-offset array: buckets[b] = first index with prefix == b.
-        // Since entries are sorted, we do a single linear scan.
+        // Single linear scan over sorted entries: bucket_start[b] = first index with bucket == b.
         let mut bucket_start = vec![0u32; num_buckets + 1];
         let mut cur_bucket = 0usize;
         for (i, kv) in entries.iter().enumerate() {
-            let prefix = key_prefix(&kv.key, prefix_bits) as usize;
-            while cur_bucket <= prefix {
+            let p = raw_prefix32(&kv.key);
+            let bucket = ((p.saturating_sub(min_prefix)) >> shift) as usize;
+            let bucket = bucket.min(num_buckets - 1);
+            while cur_bucket <= bucket {
                 bucket_start[cur_bucket] = i as u32;
                 cur_bucket += 1;
             }
@@ -286,7 +317,9 @@ impl Directory {
 
         Self {
             buckets: bucket_start,
-            prefix_bits,
+            min_prefix,
+            max_prefix,
+            shift,
         }
     }
 
@@ -299,33 +332,37 @@ impl Directory {
     /// Caller does binary search within `entries[lo..hi]`.
     #[inline]
     pub fn lookup_range(&self, key: &[u8; 36]) -> (usize, usize) {
-        let prefix = key_prefix(key, self.prefix_bits) as usize;
-        let lo = self.buckets[prefix] as usize;
-        let hi = self.buckets[prefix + 1] as usize;
+        let p = raw_prefix32(key);
+        if p < self.min_prefix || p > self.max_prefix {
+            return (0, 0);
+        }
+        let bucket = ((p - self.min_prefix) >> self.shift) as usize;
+        let lo = self.buckets[bucket] as usize;
+        let hi = self.buckets[bucket + 1] as usize;
         (lo, hi)
     }
 
     /// Build a directory by streaming `entry_count` entries from `reader`.
     /// The reader must be positioned at the first entry (i.e. just after the
-    /// segment header). Uses O(`2^prefix_bits`) memory — at most 4 MiB at 20 bits.
+    /// segment header). Uses O(`2^prefix_bits`) memory — at most 4 MiB at 20 bits.
     pub(super) fn build_streaming(
         reader: &mut super::disk_segment::SegmentReader,
         entry_count: usize,
+        key_range: Option<([u8; 36], [u8; 36])>,
     ) -> anyhow::Result<Self> {
         if entry_count == 0 {
-            return Ok(Self {
-                buckets: vec![0, 0],
-                prefix_bits: 1,
-            });
+            return Ok(Self::empty());
         }
-        let prefix_bits = directory_prefix_bits(entry_count);
-        let num_buckets = 1usize << prefix_bits;
+        let (min_prefix, max_prefix, shift, num_buckets) =
+            directory_range_params(entry_count, key_range);
         let mut bucket_start = vec![0u32; num_buckets + 1];
         let mut cur_bucket = 0usize;
         let mut i = 0usize;
         while let Some(kv) = reader.advance()? {
-            let prefix = key_prefix(&kv.key, prefix_bits) as usize;
-            while cur_bucket <= prefix {
+            let p = raw_prefix32(&kv.key);
+            let bucket = ((p.saturating_sub(min_prefix)) >> shift) as usize;
+            let bucket = bucket.min(num_buckets - 1);
+            while cur_bucket <= bucket {
                 bucket_start[cur_bucket] = i as u32;
                 cur_bucket += 1;
             }
@@ -337,7 +374,9 @@ impl Directory {
         }
         Ok(Self {
             buckets: bucket_start,
-            prefix_bits,
+            min_prefix,
+            max_prefix,
+            shift,
         })
     }
 
@@ -346,26 +385,23 @@ impl Directory {
     pub(super) fn build_streaming_with_bloom(
         reader: &mut super::disk_segment::SegmentReader,
         entry_count: usize,
+        key_range: Option<([u8; 36], [u8; 36])>,
     ) -> anyhow::Result<(Self, BloomFilter)> {
         if entry_count == 0 {
-            return Ok((
-                Self {
-                    buckets: vec![0, 0],
-                    prefix_bits: 1,
-                },
-                BloomFilter::new_for_capacity(1),
-            ));
+            return Ok((Self::empty(), BloomFilter::new_for_capacity(1)));
         }
-        let prefix_bits = directory_prefix_bits(entry_count);
-        let num_buckets = 1usize << prefix_bits;
+        let (min_prefix, max_prefix, shift, num_buckets) =
+            directory_range_params(entry_count, key_range);
         let mut bucket_start = vec![0u32; num_buckets + 1];
         let mut cur_bucket = 0usize;
         let mut i = 0usize;
         let mut filter = BloomFilter::new_for_capacity(entry_count);
         while let Some(kv) = reader.advance()? {
             filter.insert(&kv.key);
-            let prefix = key_prefix(&kv.key, prefix_bits) as usize;
-            while cur_bucket <= prefix {
+            let p = raw_prefix32(&kv.key);
+            let bucket = ((p.saturating_sub(min_prefix)) >> shift) as usize;
+            let bucket = bucket.min(num_buckets - 1);
+            while cur_bucket <= bucket {
                 bucket_start[cur_bucket] = i as u32;
                 cur_bucket += 1;
             }
@@ -378,18 +414,13 @@ impl Directory {
         Ok((
             Self {
                 buckets: bucket_start,
-                prefix_bits,
+                min_prefix,
+                max_prefix,
+                shift,
             },
             filter,
         ))
     }
-}
-
-#[inline]
-fn key_prefix(key: &[u8; 36], bits: u32) -> u32 {
-    // Use first 4 bytes of txid (big-endian) as prefix source.
-    let raw = u32::from_be_bytes(key[..4].try_into().unwrap());
-    raw >> (32 - bits)
 }
 
 // ─── BloomFilter ─────────────────────────────────────────────────────────────
@@ -1195,6 +1226,46 @@ mod tests {
             bloom_2m < bloom_20m,
             "pair-GC survivor bloom must not inherit 20M cap: 2M={bloom_2m} 20M={bloom_20m}"
         );
+    }
+
+    #[test]
+    fn range_normalized_directory_keeps_narrow_buckets_on_disjoint_chunk() {
+        // Simulate a 1/8th key-space compacted chunk: key[0..4] uniformly spans [0x2000_0000 .. 0x3fff_ffff].
+        let n = 4096usize;
+        let step: u32 = (0x2000_0000u32) / (n as u32);
+        let entries: Vec<OutputKV> = (0..n)
+            .map(|i| {
+                let mut k = [0u8; 36];
+                let p = 0x2000_0000u32 + (i as u32) * step;
+                k[..4].copy_from_slice(&p.to_be_bytes());
+                OutputKV::new_add(k, 100, (i + 1) as u64)
+            })
+            .collect();
+        let dir = Directory::build(&entries);
+        // Every entry must be found inside its directory bucket, and max bucket width must stay
+        // close to the ~85-entry target (with global prefix indexing, 7/8 of buckets would be empty
+        // and widths would blow up by 8x).
+        let mut max_width = 0usize;
+        for (idx, kv) in entries.iter().enumerate() {
+            let (lo, hi) = dir.lookup_range(&kv.key);
+            assert!(
+                lo <= idx && idx < hi,
+                "key {idx} missing from range {lo}..{hi}"
+            );
+            max_width = max_width.max(hi - lo);
+        }
+        assert!(
+            max_width <= 128,
+            "normalized chunk bucket width should stay near ~85, got {max_width}"
+        );
+
+        // Keys outside [min_prefix, max_prefix] must return an empty range immediately.
+        let mut below = [0u8; 36];
+        below[0] = 0x1f;
+        assert_eq!(dir.lookup_range(&below), (0, 0));
+        let mut above = [0u8; 36];
+        above[0] = 0x40;
+        assert_eq!(dir.lookup_range(&above), (0, 0));
     }
 
     #[serial_test::serial(ibd)]
