@@ -573,6 +573,13 @@ pub struct DiskSegment {
     pub(super) path: PathBuf,
     pub(super) height_range: (i32, i32),
     pub(super) entry_count: usize,
+    /// Inclusive `(min_key, max_key)` bounds of sorted entries in this segment.
+    ///
+    /// Compacted 20M-entry output chunks have disjoint key ranges (`[0x00..0x20]`,
+    /// `[0x20..0x40]`, ...). Checking this 72-byte L1-resident bound before the ~30 MiB
+    /// bloom filter skips `(N-1)/N` of compacted chunks with zero bloom cache misses and
+    /// zero false-positive preads.
+    key_range: Option<([u8; 36], [u8; 36])>,
     /// In-memory bloom filter (~12 bits/entry). Used for fast misses.
     filter: BloomFilter,
     /// In-memory directory (prefix buckets). Narrows binary search to ~4 KB.
@@ -645,6 +652,10 @@ impl DiskSegment {
         let mmap = maybe_mmap_segment(&file, entry_count);
         let filter = BloomFilter::build(&entries);
         let directory = Directory::build(&entries);
+        let key_range = entries
+            .first()
+            .zip(entries.last())
+            .map(|(a, b)| (a.key, b.key));
         let hot_body = if pin {
             tracing::info!(
                 "DiskSegment: hot-pin install entries={} (~{} MiB)",
@@ -661,6 +672,7 @@ impl DiskSegment {
             path,
             height_range,
             entry_count,
+            key_range,
             filter,
             directory,
             file: Arc::new(file),
@@ -764,10 +776,15 @@ impl DiskSegment {
         let mmap = maybe_mmap_segment(&file, entry_count);
         let filter = BloomFilter::build(entries);
         let directory = Directory::build(entries);
+        let key_range = entries
+            .first()
+            .zip(entries.last())
+            .map(|(a, b)| (a.key, b.key));
         Ok(Self {
             path,
             height_range,
             entry_count,
+            key_range,
             filter,
             directory,
             file: Arc::new(file),
@@ -802,6 +819,8 @@ impl DiskSegment {
         let file_end = HEADER_SIZE + (entry_count as u64) * (OutputKV::SIZE as u64);
 
         let mut filter = BloomFilter::new_for_capacity(entry_count.max(1));
+        let mut first_key: Option<[u8; 36]> = None;
+        let mut last_key = [0u8; 36];
         {
             let mut reader = SegmentReader {
                 file: Arc::new(file.try_clone()?),
@@ -811,9 +830,14 @@ impl DiskSegment {
                 file_end,
             };
             while let Some(kv) = reader.advance()? {
+                if first_key.is_none() {
+                    first_key = Some(kv.key);
+                }
+                last_key = kv.key;
                 filter.insert(&kv.key);
             }
         }
+        let key_range = first_key.map(|first| (first, last_key));
 
         let file = Arc::new(file);
         let directory = {
@@ -832,6 +856,7 @@ impl DiskSegment {
             path: path.to_path_buf(),
             height_range: (min_height, max_height),
             entry_count,
+            key_range,
             filter,
             directory,
             file,
@@ -1080,6 +1105,8 @@ impl DiskSegment {
         let mut entry_count = 0u64;
         let mut min_height = i32::MAX;
         let mut max_height = i32::MIN;
+        let mut first_key: Option<[u8; 36]> = None;
+        let mut last_key = [0u8; 36];
         {
             let mut file = OpenOptions::new()
                 .write(true)
@@ -1096,6 +1123,10 @@ impl DiskSegment {
 
             let mut write_buf: Vec<u8> = Vec::with_capacity(WRITER_CHUNK * OutputKV::SIZE);
             for entry in iter {
+                if first_key.is_none() {
+                    first_key = Some(entry.key);
+                }
+                last_key = entry.key;
                 if entry.height < min_height {
                     min_height = entry.height;
                 }
@@ -1127,6 +1158,7 @@ impl DiskSegment {
             file.write_all(&max_height.to_le_bytes())?;
             file.flush()?;
         } // file closed here
+        let key_range = first_key.map(|first| (first, last_key));
         ACC_WRITE_PASS1_MS.with(|c| c.set(t_pass1.elapsed().as_millis() as u64));
 
         // ── Pass 2: directory + bloom sized to actual n (not caller capacity) ─
@@ -1154,6 +1186,7 @@ impl DiskSegment {
             path: final_path,
             height_range: (min_height, max_height),
             entry_count: entry_count as usize,
+            key_range,
             filter,
             directory,
             file: Arc::new(file),
@@ -1222,6 +1255,11 @@ impl DiskSegment {
 
                 for (idx, (key, id)) in keys.iter().zip(ids.iter()).enumerate() {
                     if *id != OutputId::MAX {
+                        continue;
+                    }
+                    if let Some((min_k, max_k)) = &self.key_range
+                        && (key < min_k || key > max_k)
+                    {
                         continue;
                     }
                     if !self.filter.may_contain(key) {
@@ -1426,6 +1464,11 @@ impl DiskSegment {
         let mut cands = 0u64;
         for (idx, key) in keys.iter().enumerate() {
             if ids[idx] != OutputId::MAX {
+                continue;
+            }
+            if let Some((min_k, max_k)) = &self.key_range
+                && (key < min_k || key > max_k)
+            {
                 continue;
             }
             if !self.filter.may_contain(key) {

@@ -2116,3 +2116,129 @@ fn checkpoint_compacts_hot_pinned_adds_against_cold_deletes() {
     super::super::set_gc_fence(i32::MAX);
     std::mem::forget(tmp);
 }
+
+#[serial_test::serial(ibd)]
+#[test]
+fn compacted_disjoint_chunks_prune_out_of_range_segments_on_lookup() {
+    let _guard = hot_pin_env_lock();
+    unsafe {
+        std::env::remove_var("BLVM_IBD_HOT_PIN");
+        std::env::set_var("BLVM_IBD_DISK_FAN_IN", "2");
+        std::env::set_var("BLVM_IBD_COMPACT_MAX_ENTRIES", "10");
+    }
+    super::super::set_gc_fence(100);
+    LAST_COMPACT_FINISH.store(0, Ordering::Relaxed);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (disk, _) = DiskIndex::new_empty(tmp.path()).expect("DiskIndex");
+    let disk = Arc::new(disk);
+    let mk = |i: u8| {
+        let mut k = [0u8; 36];
+        k[0] = i;
+        k
+    };
+    // Two spills totaling 40 distinct keys -> compaction splits into 4 disjoint 10-entry chunks:
+    // [0..10), [10..20), [20..30), [30..40).
+    disk.push_run_no_compact(MemoryRun::build(
+        (0u8..20)
+            .map(|i| OutputKV::new_add(mk(i * 2), 10, 100 + u64::from(i)))
+            .collect(),
+    ))
+    .expect("spill 0");
+    disk.push_run_no_compact(MemoryRun::build(
+        (0u8..20)
+            .map(|i| OutputKV::new_add(mk(i * 2 + 1), 20, 200 + u64::from(i)))
+            .collect(),
+    ))
+    .expect("spill 1");
+    disk.compact_oldest_if_needed().expect("compact");
+    assert_eq!(disk.segment_count(), 4, "40 entries / cap 10 = 4 chunks");
+
+    // Lookup a single key in chunk 0: key_range must skip chunks 1, 2, 3 completely.
+    let keys = [mk(2)];
+    let mut ids = [OutputId::MAX];
+    disk.batch_query(&keys, &mut ids, 100);
+    assert_eq!(ids[0], 101);
+    let (_, _, _, _, segs_touched) = super::super::disk_segment::take_disk_io_stats();
+    assert_eq!(
+        segs_touched, 1,
+        "only the single matching disjoint chunk may be touched (got segs={segs_touched})"
+    );
+
+    // Reopen from disk and confirm key_range is restored identically.
+    let (reopened, _) = DiskIndex::new(tmp.path()).expect("reopen");
+    assert_eq!(reopened.segment_count(), 4);
+    let keys2 = [mk(39)];
+    let mut ids2 = [OutputId::MAX];
+    reopened.batch_query(&keys2, &mut ids2, 100);
+    assert_eq!(ids2[0], 219);
+    let (_, _, _, _, segs_touched2) = super::super::disk_segment::take_disk_io_stats();
+    assert_eq!(
+        segs_touched2, 1,
+        "reopened segments must preserve key_range pruning (got segs={segs_touched2})"
+    );
+
+    unsafe {
+        std::env::remove_var("BLVM_IBD_DISK_FAN_IN");
+        std::env::remove_var("BLVM_IBD_COMPACT_MAX_ENTRIES");
+    }
+    super::super::set_gc_fence(i32::MAX);
+    std::mem::forget(tmp);
+}
+
+#[serial_test::serial(ibd)]
+#[test]
+fn background_cold_compaction_does_not_evict_newer_hot_view_ram() {
+    let _guard = hot_pin_env_lock();
+    unsafe {
+        std::env::remove_var("BLVM_IBD_HOT_PIN");
+        std::env::set_var("BLVM_IBD_DISK_FAN_IN", "2");
+        std::env::set_var("BLVM_IBD_COMPACT_MAX_ENTRIES", "100");
+    }
+    super::super::set_gc_fence(1000);
+    LAST_COMPACT_FINISH.store(0, Ordering::Relaxed);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (disk, _) = DiskIndex::new_empty(tmp.path()).expect("DiskIndex");
+    let disk = Arc::new(disk);
+    let mk_run = |base: u8, h: i32| {
+        let mut entries = Vec::new();
+        for i in 0..10u8 {
+            let mut k = [0u8; 36];
+            k[0] = base;
+            k[1] = i;
+            entries.push(OutputKV::new_add(
+                k,
+                h,
+                u64::from(base) * 100 + u64::from(i),
+            ));
+        }
+        MemoryRun::build(entries)
+    };
+    // Budget fits exactly 2 segments (20 entries): base seg[0] + newest spill.
+    disk.cache_segments_in_ram(20 * OutputKV::SIZE);
+    disk.push_run_no_compact(mk_run(1, 100)).unwrap();
+    disk.push_run_no_compact(mk_run(2, 200)).unwrap();
+    disk.push_run_no_compact(mk_run(3, 300)).unwrap();
+    disk.push_run_no_compact(mk_run(4, 400)).unwrap();
+    // Now seg[0] (base) and seg[3] (newest) are hot; seg[1] and seg[2] are cold.
+    // Compacting cold [1..=2] produces a 20-entry segment; because budget is already full
+    // with base + newest, background compaction must NOT evict newest seg[3] to pin it.
+    disk.compact_oldest_if_needed().unwrap();
+    let segs = disk.segments.read();
+    assert_eq!(segs.len(), 3);
+    assert!(segs[0].has_hot_body(), "base seg[0] must stay hot");
+    assert!(
+        !segs[1].has_hot_body(),
+        "background compacted cold seg must stay cold when view RAM is already full"
+    );
+    assert!(
+        segs[2].has_hot_body(),
+        "newer hot spill must NOT be evicted by background cold compaction"
+    );
+
+    unsafe {
+        std::env::remove_var("BLVM_IBD_DISK_FAN_IN");
+        std::env::remove_var("BLVM_IBD_COMPACT_MAX_ENTRIES");
+    }
+    super::super::set_gc_fence(i32::MAX);
+    std::mem::forget(tmp);
+}
