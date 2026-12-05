@@ -4,9 +4,15 @@ use crate::storage::database::{create_database, default_backend};
 use blvm_protocol::{
     Block, BlockHeader, OutPoint, Transaction, TransactionInput, TransactionOutput,
 };
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tempfile::TempDir;
+
+/// `FLUSH_PATH_BODY_TIP` is process-global. These tests must not reset it under each other.
+fn flush_tip_test_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
 
 fn temp_blockstore() -> BlockStore {
     let dir = TempDir::new().unwrap();
@@ -623,6 +629,7 @@ fn store_body_at(blockstore: &BlockStore, h: u64) {
 
 #[test]
 fn available_body_bumps_without_disk_or_flush_commit() {
+    let _flush_tip = flush_tip_test_lock();
     reset_flush_path_body_tip_for_test();
     note_available_body(1);
     assert_eq!(flush_path_body_tip(), 1, "feeder-take / insert of 1 bumps");
@@ -641,6 +648,7 @@ fn available_body_bumps_without_disk_or_flush_commit() {
 
 #[test]
 fn flush_path_tip_advances_on_write_not_sparse_jump() {
+    let _flush_tip = flush_tip_test_lock();
     reset_flush_path_body_tip_for_test();
     let blockstore = temp_blockstore();
     for h in [3u64, 5] {
@@ -670,6 +678,7 @@ fn flush_path_tip_advances_on_write_not_sparse_jump() {
 
 #[test]
 fn flush_path_tip_batch_1_to_50_holds() {
+    let _flush_tip = flush_tip_test_lock();
     reset_flush_path_body_tip_for_test();
     let blockstore = temp_blockstore();
     let heights: Vec<u64> = (1..=50).collect();
@@ -861,6 +870,7 @@ fn persist_wrote_body(blockstore: &BlockStore, h: u64) -> bool {
 
 #[test]
 fn r196_persist_ahead_prefix() {
+    let _flush_tip = flush_tip_test_lock();
     // Persist writes disk. It must not publish FLUSH_PATH_TIP (R-196 leftover).
     reset_flush_path_body_tip_for_test();
     let ahead = temp_blockstore();
