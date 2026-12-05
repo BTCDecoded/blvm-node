@@ -724,6 +724,9 @@ impl NetworkManager {
                 }
             }
             ProtocolMessage::Tx(tx_msg) => {
+                if self.is_ibd_tx_relay_suppressed() {
+                    return Ok(());
+                }
                 let txid = blvm_protocol::block::calculate_tx_id(&tx_msg.transaction);
                 let follow = self.finish_tx_request(peer_addr, txid);
                 self.request_witness_txs(peer_addr, &follow).await;
@@ -936,35 +939,39 @@ impl NetworkManager {
                         )
                         .await;
                 }
-                let wtxid_relay = self
-                    .peer_states()
-                    .read()
-                    .await
-                    .get(&peer_addr)
-                    .is_some_and(|state| state.wtxid_relay);
-                let mut announced = Vec::new();
-                for inv in &inv_msg.inventory {
-                    let transaction = inv.inv_type == crate::network::inventory::MSG_TX
-                        || inv.inv_type == crate::network::inventory::MSG_WITNESS_TX
-                        || (wtxid_relay && inv.inv_type == crate::network::inventory::MSG_WTX);
-                    if !transaction {
-                        continue;
+                if !self.is_ibd_tx_relay_suppressed() {
+                    let wtxid_relay = self
+                        .peer_states()
+                        .read()
+                        .await
+                        .get(&peer_addr)
+                        .is_some_and(|state| state.wtxid_relay);
+                    let mut announced = Vec::new();
+                    for inv in &inv_msg.inventory {
+                        let transaction = inv.inv_type == crate::network::inventory::MSG_TX
+                            || inv.inv_type == crate::network::inventory::MSG_WITNESS_TX
+                            || (wtxid_relay && inv.inv_type == crate::network::inventory::MSG_WTX);
+                        if !transaction {
+                            continue;
+                        }
+                        let in_pool = self
+                            .mempool_manager()
+                            .and_then(|pool| pool.get_transaction(&inv.hash))
+                            .is_some();
+                        let in_chain = self
+                            .storage()
+                            .as_ref()
+                            .and_then(|storage| {
+                                storage.transactions().has_transaction(&inv.hash).ok()
+                            })
+                            .unwrap_or(false);
+                        if !in_pool && !in_chain {
+                            announced.push(inv.hash);
+                        }
                     }
-                    let in_pool = self
-                        .mempool_manager()
-                        .and_then(|pool| pool.get_transaction(&inv.hash))
-                        .is_some();
-                    let in_chain = self
-                        .storage()
-                        .as_ref()
-                        .and_then(|storage| storage.transactions().has_transaction(&inv.hash).ok())
-                        .unwrap_or(false);
-                    if !in_pool && !in_chain {
-                        announced.push(inv.hash);
-                    }
+                    let wanted = self.admit_announced_txs(peer_addr, &announced);
+                    self.request_witness_txs(peer_addr, &wanted).await;
                 }
-                let wanted = self.admit_announced_txs(peer_addr, &announced);
-                self.request_witness_txs(peer_addr, &wanted).await;
                 let _ = self
                     .peer_tx()
                     .send(NetworkMessage::InventoryReceived(data, peer_addr));
@@ -1304,6 +1311,13 @@ impl NetworkManager {
                     state.handshake_complete = true;
                 }
                 drop(peer_states);
+
+                // Promote to Tried only after a full Version/Verack handshake succeeds so
+                // peers that accept TCP and immediately close do not pollute Tried.
+                self.address_database()
+                    .write()
+                    .await
+                    .promote_tried(peer_addr);
 
                 self.fill_high_bandwidth_slots().await;
 

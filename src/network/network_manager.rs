@@ -235,6 +235,11 @@ pub struct NetworkManager {
     peer_diversity: Arc<Mutex<HashMap<[u8; 3], usize>>>,
     /// Network active state (true = enabled, false = disabled)
     network_active: Arc<Mutex<bool>>,
+    /// True while parallel IBD is active: suppresses P2P tx `inv` DB lookups,
+    /// `getdata(MSG_WITNESS_TX)` requests, and unsolicited P2P `tx` mempool
+    /// admission (which otherwise fire random 4 KiB LMDB point-reads against
+    /// the on-disk UTXO checkpoint for live tip transactions).
+    ibd_tx_relay_suppressed: Arc<std::sync::atomic::AtomicBool>,
     /// Ban list (banned peers with unban timestamp)
     /// Read-heavy: many reads to check if peer is banned, fewer writes when banning/unbanning
     ban_list: Arc<RwLock<HashMap<SocketAddr, u64>>>, // addr -> unban timestamp
@@ -655,6 +660,7 @@ impl NetworkManager {
             peer_states: Arc::new(RwLock::new(HashMap::new())),
             persistent_peers: Arc::new(Mutex::new(HashSet::new())),
             network_active: Arc::new(Mutex::new(true)),
+            ibd_tx_relay_suppressed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ban_list: Arc::new(RwLock::new(loaded_bans)),
             ban_store_dir,
             connections_per_ip: Arc::new(Mutex::new(HashMap::new())),
@@ -1892,6 +1898,18 @@ impl NetworkManager {
         }
     }
 
+    /// Suppress or resume P2P tx `inv` DB lookups, `getdata(tx)` requests, and
+    /// unsolicited P2P `tx` mempool admission while parallel IBD is active.
+    pub fn set_ibd_tx_relay_suppressed(&self, suppressed: bool) {
+        self.ibd_tx_relay_suppressed
+            .store(suppressed, Ordering::Release);
+    }
+
+    /// Whether P2P tx relay / mempool admission is currently suppressed for IBD.
+    pub fn is_ibd_tx_relay_suppressed(&self) -> bool {
+        self.ibd_tx_relay_suppressed.load(Ordering::Acquire)
+    }
+
     /// Called from the IBD download worker when `MAX_CONSECUTIVE_FAILURES` are all block-timeouts.
     pub fn evict_ibd_peer(&self, peer_addr: SocketAddr) {
         use blvm_protocol::service_flags::standard::NODE_NETWORK_LIMITED;
@@ -2572,7 +2590,9 @@ impl NetworkManager {
                 if let TransportAddr::Tcp(sa) = addr {
                     if !handshake_done {
                         crate::network::peer_connections::note_dial_failure(sa);
+                        self.address_database.write().await.note_dial_failure(sa);
                     }
+                    self.peer_states.write().await.remove(&sa);
                     crate::node::parallel_ibd::ibd_peer_gone(&sa.to_string());
                 }
                 self.clear_companion_udp_peer_on_disconnect(&addr).await;
@@ -2836,7 +2856,8 @@ impl NetworkManager {
         }
 
         if let ProtocolMessage::Tx(tx_msg) = &parsed
-            && self.should_drop_tx(peer_addr, &data, tx_msg).await
+            && (self.is_ibd_tx_relay_suppressed()
+                || self.should_drop_tx(peer_addr, &data, tx_msg).await)
         {
             return Ok(());
         }
@@ -2958,6 +2979,14 @@ impl NetworkManager {
     pub async fn get_connected_peer_addresses(&self) -> Vec<SocketAddr> {
         let pm = self.peer_manager.lock().await;
         pm.peer_socket_addresses()
+    }
+
+    /// Async eclipse-prevention check (avoids `block_in_place` + `block_on` inside async callers).
+    pub(crate) async fn check_eclipse_prevention_async(&self, ip: std::net::IpAddr) -> bool {
+        let prefix = self.get_ip_prefix(ip);
+        let diversity = self.peer_diversity.lock().await;
+        let count = diversity.get(&prefix).copied().unwrap_or(0);
+        count < 3
     }
 
     /// Check eclipse prevention for an IP address

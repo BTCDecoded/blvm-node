@@ -109,6 +109,36 @@ pub(crate) fn next_outbound_role(
     }
 }
 
+/// Outbound slots to fill in `connect_peers_from_database`.
+///
+/// Steady-state keeps the 8 full-relay + 2 block-relay-only budget. While an IBD
+/// session is active, additional `BlockRelayOnly` slots are opened up to
+/// `target_count.min(max_peers)` so parallel IBD can build its multi-peer roster.
+pub(crate) fn open_outbound_roles(
+    existing_roles: &[peer::OutboundRole],
+    ibd_active: bool,
+    target_count: usize,
+    max_peers: usize,
+) -> Vec<peer::OutboundRole> {
+    let mut filled: Vec<peer::OutboundRole> = existing_roles.to_vec();
+    let mut open = Vec::new();
+    while let Some(role) = next_outbound_role(&filled, false) {
+        filled.push(role);
+        open.push(role);
+    }
+    if ibd_active {
+        let non_feeler_count = filled
+            .iter()
+            .filter(|r| !matches!(r, peer::OutboundRole::Feeler))
+            .count();
+        let ibd_target = target_count.min(max_peers);
+        for _ in non_feeler_count..ibd_target {
+            open.push(peer::OutboundRole::BlockRelayOnly);
+        }
+    }
+    open
+}
+
 fn claim_feeler_attempt(now: std::time::Instant) -> bool {
     static GATE: std::sync::LazyLock<std::sync::Mutex<FeelerSchedule>> =
         std::sync::LazyLock::new(|| std::sync::Mutex::new(FeelerSchedule::default()));
@@ -197,7 +227,7 @@ impl NetworkManager {
         {
             let mut db = self.address_database().write().await;
             for addr in addresses {
-                db.add_address_from_dns_seed(addr);
+                db.add_address_from_archive_dns_seed(addr);
             }
         }
         info!("IBD: discovered {count} peer addresses for {network} on port {port}");
@@ -357,26 +387,23 @@ impl NetworkManager {
             let pm = self.peer_manager_mutex().lock().await;
             pm.peer_socket_addresses()
         };
+        let ibd_active = crate::node::parallel_ibd::PARALLEL_IBD_SESSION_ACTIVE
+            .load(std::sync::atomic::Ordering::Acquire);
         let open_roles = {
             let pm = self.peer_manager_mutex().lock().await;
-            let mut filled: Vec<peer::OutboundRole> = pm
+            let filled: Vec<peer::OutboundRole> = pm
                 .peers()
                 .values()
                 .filter_map(|peer| peer.outbound_role())
                 .collect();
-            let mut open = Vec::new();
-            while let Some(role) = next_outbound_role(&filled, false) {
-                filled.push(role);
-                open.push(role);
-            }
-            open
+            open_outbound_roles(&filled, ibd_active, target_count, pm.max_peers())
         };
         let needed = open_roles.len();
         if needed == 0 {
             return self.dial_one_feeler().await;
         }
         info!(
-            "Need {needed} more outbound peers on port {network_port} (connected: {}, full-relay {FULL_RELAY_OUTBOUND}, block-relay-only {BLOCK_RELAY_ONLY_OUTBOUND})",
+            "Need {needed} more outbound peers on port {network_port} (connected: {}, target: {target_count}, ibd: {ibd_active}, full-relay {FULL_RELAY_OUTBOUND}, block-relay-only {BLOCK_RELAY_ONLY_OUTBOUND})",
             connected_peers.len()
         );
 
@@ -417,20 +444,32 @@ impl NetworkManager {
 
         // R-347: during a live IBD session race more candidates per call. R-346 top-up ticks
         // connected 3–10 of the 30–44 needed from `needed × 2` sockets (stale seed
-        // addresses); the attempts run concurrently so a wider fan-out costs little.
-        let fanout: usize = if crate::node::parallel_ibd::PARALLEL_IBD_SESSION_ACTIVE
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            4
-        } else {
-            2
+        // addresses); cap concurrency at 24 in-flight dials so a top-up never floods the
+        // 4-worker Tokio runtime with 128 simultaneous TCP SYN + handshake tasks.
+        let fanout: usize = if ibd_active { 4 } else { 2 };
+        let dial_cap: usize = (needed.saturating_mul(fanout)).min(48);
+        let select_cap: usize = (needed.saturating_mul(fanout + 2)).clamp(256, 1024);
+        let evicted_ips: std::collections::HashSet<std::net::IpAddr> = self
+            .ibd_evicted_ips
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let skip_candidate = |sock: SocketAddr| {
+            dial_is_cooled(sock) || (ibd_active && evicted_ips.contains(&sock.ip()))
         };
         let addresses: Vec<_> = {
             let db = self.address_database().read().await;
             // IBD-biased ordering: full-history peers first, unknown second, pruned last.
             let pick_tried = outbound_coin_picks_tried();
-            let fresh = db.select_outbound(needed * (fanout + 1), pick_tried);
-            db.filter_addresses(fresh, &ban_list, &connected_peers)
+            select_outbound_with_fallback(
+                &db,
+                select_cap,
+                dial_cap,
+                pick_tried,
+                &ban_list,
+                &connected_peers,
+                skip_candidate,
+            )
         };
 
         if addresses.is_empty() {
@@ -442,12 +481,15 @@ impl NetworkManager {
             let db = self.address_database().read().await;
             let mapped: Vec<SocketAddr> = addresses
                 .iter()
-                .take(needed * fanout)
                 .map(|addr| db.network_addr_to_socket(addr))
+                .filter(|addr| !skip_candidate(*addr))
                 .collect();
             prefer_network_port(mapped, network_port)
+                .into_iter()
+                .take(dial_cap)
+                .collect()
         };
-        if sockets.iter().all(|addr| addr.port() != network_port) {
+        let sockets: Vec<SocketAddr> = if sockets.iter().all(|addr| addr.port() != network_port) {
             drop(sockets);
             info!(
                 "IBD: no stored peers on {network_name} port {network_port}; seeding that network"
@@ -456,25 +498,31 @@ impl NetworkManager {
             {
                 let _ = self.discover_archive_peers_from_dns().await;
             }
-        }
-        let sockets: Vec<SocketAddr> = {
             let db = self.address_database().read().await;
             let pick_tried = outbound_coin_picks_tried();
-            let fresh = db.select_outbound(needed * (fanout + 1), pick_tried);
-            let filtered = db.filter_addresses(fresh, &ban_list, &connected_peers);
+            let filtered = select_outbound_with_fallback(
+                &db,
+                select_cap,
+                dial_cap,
+                pick_tried,
+                &ban_list,
+                &connected_peers,
+                skip_candidate,
+            );
             let mapped: Vec<SocketAddr> = filtered
                 .iter()
-                .take(needed * fanout)
                 .map(|addr| db.network_addr_to_socket(addr))
+                .filter(|addr| !skip_candidate(*addr))
                 .collect();
             prefer_network_port(mapped, network_port)
+                .into_iter()
+                .take(dial_cap)
+                .collect()
+        } else {
+            sockets
         };
-        let sockets: Vec<SocketAddr> = sockets
-            .into_iter()
-            .filter(|addr| !dial_is_cooled(*addr))
-            .collect();
         if sockets.is_empty() {
-            debug!("IBD: every dial candidate is in cooldown");
+            debug!("IBD: every dial candidate is in cooldown or session-evicted");
             return Ok(0);
         }
 
@@ -515,10 +563,9 @@ impl NetworkManager {
         let mut connected_roles: Vec<(SocketAddr, peer::OutboundRole)> = Vec::new();
         let mut failed_sockets: Vec<SocketAddr> = Vec::new();
         {
-            let mut stream = futures::stream::FuturesUnordered::new();
-            for socket in sockets {
-                stream.push(async move { (socket, self.connect_to_peer(socket).await) });
-            }
+            let mut stream = futures::stream::iter(sockets)
+                .map(|socket| async move { (socket, self.connect_to_peer(socket).await) })
+                .buffer_unordered(24);
 
             while let Some((socket, result)) = stream.next().await {
                 match result {
@@ -542,11 +589,8 @@ impl NetworkManager {
             // `PeerConnected` handles them normally; if they fail, no resources are held.
         }
 
-        if !connected_roles.is_empty() || !failed_sockets.is_empty() {
+        if !failed_sockets.is_empty() {
             let mut db = self.address_database().write().await;
-            for (socket, _) in &connected_roles {
-                db.promote_tried(*socket);
-            }
             for socket in &failed_sockets {
                 db.note_dial_failure(*socket);
             }
@@ -821,7 +865,7 @@ impl NetworkManager {
             ));
         }
 
-        if !self.check_eclipse_prevention(ip) {
+        if !self.check_eclipse_prevention_async(ip).await {
             let prefix = self.get_ip_prefix(ip);
             warn!(
                 "Eclipse attack prevention: too many connections from IP range {:?}, rejecting connection from {}",
@@ -980,7 +1024,12 @@ impl NetworkManager {
     ) -> Result<(peer::Peer, TransportAddr)> {
         match transport_type {
             TransportType::Tcp => {
-                let connect_secs = self.request_timeout_config().connect_timeout_secs;
+                let mut connect_secs = self.request_timeout_config().connect_timeout_secs;
+                if crate::node::parallel_ibd::PARALLEL_IBD_SESSION_ACTIVE
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    connect_secs = connect_secs.min(3);
+                }
                 let stream = self
                     .tcp_transport()
                     .connect_stream_with_timeout(addr, connect_secs)
@@ -1052,6 +1101,46 @@ impl NetworkManager {
     }
 }
 
+/// Select filtered outbound candidates from the coin-flipped table (`Tried` or `New`),
+/// skipping already-connected, banned, cooled, or session-evicted sockets, and falling back
+/// to the opposite table when the first table does not have enough usable peers.
+pub(crate) fn select_outbound_with_fallback(
+    db: &crate::network::address_db::AddressDatabase,
+    select_cap: usize,
+    want: usize,
+    pick_tried: bool,
+    ban_list: &std::collections::HashMap<SocketAddr, u64>,
+    connected_peers: &[SocketAddr],
+    skip_socket: impl Fn(SocketAddr) -> bool,
+) -> Vec<crate::network::protocol::NetworkAddress> {
+    let primary = db.select_outbound(select_cap, pick_tried);
+    let mut filtered: Vec<_> = db
+        .filter_addresses(primary, ban_list, connected_peers)
+        .into_iter()
+        .filter(|a| !skip_socket(db.network_addr_to_socket(a)))
+        .collect();
+    if filtered.len() < want {
+        let mut seen: std::collections::HashSet<SocketAddr> = filtered
+            .iter()
+            .map(|a| db.network_addr_to_socket(a))
+            .collect();
+        let fallback = db.select_outbound(select_cap, !pick_tried);
+        for addr in db.filter_addresses(fallback, ban_list, connected_peers) {
+            let sock = db.network_addr_to_socket(&addr);
+            if skip_socket(sock) {
+                continue;
+            }
+            if seen.insert(sock) {
+                filtered.push(addr);
+                if filtered.len() >= want {
+                    break;
+                }
+            }
+        }
+    }
+    filtered
+}
+
 /// Keep peers on the network P2P port when any are present. A testnet4 node
 /// does not fill its outbound slots with mainnet `:8333` once `:48333` is known.
 pub(crate) fn prefer_network_port(sockets: Vec<SocketAddr>, network_port: u16) -> Vec<SocketAddr> {
@@ -1118,6 +1207,98 @@ mod tests {
         both.extend([BlockRelayOnly, BlockRelayOnly]);
         assert_eq!(next_outbound_role(&both, false), None);
         assert_eq!(next_outbound_role(&both, true), Some(Feeler));
+    }
+
+    #[test]
+    fn ibd_active_opens_block_relay_slots_up_to_target_and_steady_state_stays_eight_plus_two() {
+        use crate::network::peer::OutboundRole::{BlockRelayOnly, Feeler, FullRelay};
+        let steady_full = [
+            vec![FullRelay; FULL_RELAY_OUTBOUND],
+            vec![BlockRelayOnly; BLOCK_RELAY_ONLY_OUTBOUND],
+        ]
+        .concat();
+
+        // Steady-state ignores target_count above 8+2.
+        assert!(open_outbound_roles(&steady_full, false, 96, 100).is_empty());
+
+        // Active IBD opens BlockRelayOnly slots up to target_count.min(max_peers).
+        let ibd_extra = open_outbound_roles(&steady_full, true, 96, 100);
+        assert_eq!(
+            ibd_extra.len(),
+            96 - (FULL_RELAY_OUTBOUND + BLOCK_RELAY_ONLY_OUTBOUND)
+        );
+        assert!(ibd_extra.iter().all(|r| *r == BlockRelayOnly));
+
+        // Capped by max_peers even when target_count is higher.
+        let capped = open_outbound_roles(&steady_full, true, 96, 24);
+        assert_eq!(
+            capped.len(),
+            24 - (FULL_RELAY_OUTBOUND + BLOCK_RELAY_ONLY_OUTBOUND)
+        );
+
+        // Feelers do not consume IBD roster slots, and missing FullRelay slots fill first.
+        let partial = vec![FullRelay, FullRelay, Feeler];
+        let opened = open_outbound_roles(&partial, true, 16, 100);
+        assert_eq!(opened.len(), 14);
+        assert_eq!(
+            opened.iter().filter(|r| **r == FullRelay).count(),
+            FULL_RELAY_OUTBOUND - 2
+        );
+        assert_eq!(
+            opened.iter().filter(|r| **r == BlockRelayOnly).count(),
+            14 - (FULL_RELAY_OUTBOUND - 2)
+        );
+    }
+
+    #[test]
+    fn select_outbound_with_fallback_uses_new_when_tried_only_has_connected_peers() {
+        use crate::network::address_db::AddressDatabase;
+        use crate::network::protocol::NetworkAddress;
+        use blvm_protocol::service_flags::standard::NODE_NETWORK;
+
+        let mut db = AddressDatabase::new(64);
+        let make_addr = |last_octet: u8| -> (SocketAddr, NetworkAddress) {
+            let sock: SocketAddr = format!("203.0.113.{last_octet}:8333").parse().unwrap();
+            let mut ip = [0u8; 16];
+            ip[10] = 0xff;
+            ip[11] = 0xff;
+            ip[12] = 203;
+            ip[13] = 0;
+            ip[14] = 113;
+            ip[15] = last_octet;
+            let net_addr = NetworkAddress {
+                time: current_timestamp() as u32,
+                services: NODE_NETWORK,
+                ip,
+                port: 8333,
+            };
+            (sock, net_addr)
+        };
+
+        let (tried_sock, tried_net) = make_addr(1);
+        let (new_sock, new_net) = make_addr(2);
+        db.add_address(tried_net, NODE_NETWORK);
+        db.promote_tried(tried_sock);
+        db.add_address(new_net, NODE_NETWORK);
+
+        let bans = std::collections::HashMap::new();
+        // Tried table has only the already-connected peer; pick_tried=true must fall back to New.
+        let picked =
+            select_outbound_with_fallback(&db, 16, 4, true, &bans, &[tried_sock], |_| false);
+        let picked_socks: Vec<SocketAddr> = picked
+            .iter()
+            .map(|a| db.network_addr_to_socket(a))
+            .collect();
+        assert_eq!(picked_socks, vec![new_sock]);
+
+        // When Tried only holds a cooled/evicted peer, skip_socket must skip it and fall back to New.
+        let picked_cooled =
+            select_outbound_with_fallback(&db, 16, 4, true, &bans, &[], |s| s == tried_sock);
+        let picked_cooled_socks: Vec<SocketAddr> = picked_cooled
+            .iter()
+            .map(|a| db.network_addr_to_socket(a))
+            .collect();
+        assert_eq!(picked_cooled_socks, vec![new_sock]);
     }
 
     #[test]
