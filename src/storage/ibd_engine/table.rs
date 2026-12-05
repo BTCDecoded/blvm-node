@@ -385,17 +385,20 @@ impl UtxoTable {
     }
 
     /// Append a block's outputs to the tail.
-    pub fn append_outputs(
-        &self,
+    /// Encode a block's spendable outputs into a flat byte buffer and push `Add` index entries
+    /// with relative offsets (`0`-based inside the returned buffer).
+    ///
+    /// Pure function of `(block, tx_ids, height)` — safe to run in parallel on `ibd-engine-prep`
+    /// threads before serial commit on `ibd-engine-append`.
+    pub fn encode_outputs_prepared(
         block: &blvm_protocol::Block,
         tx_ids: &[[u8; 32]],
         height: i32,
         entries: &mut Vec<OutputKV>,
-    ) -> anyhow::Result<usize> {
+    ) -> Vec<u8> {
         debug_assert_eq!(block.transactions.len(), tx_ids.len());
 
         let mut local_buf: Vec<u8> = Vec::with_capacity(block.transactions.len() * 64);
-        let first_entry_idx = entries.len();
 
         for (tx_idx, (tx, txid)) in block.transactions.iter().zip(tx_ids.iter()).enumerate() {
             for (vout, output) in tx.outputs.iter().enumerate() {
@@ -403,6 +406,7 @@ impl UtxoTable {
                 if super::types::is_provably_unspendable(script) {
                     continue;
                 }
+                let rel_offset = local_buf.len() as u64;
                 let header = OutputHeader {
                     height,
                     flags: if tx_idx == 0 { 1 } else { 0 },
@@ -424,30 +428,19 @@ impl UtxoTable {
                 entries.push(OutputKV::new_add(
                     key,
                     height,
-                    IdCodec::encode(0, entry_len),
+                    IdCodec::encode(rel_offset, entry_len),
                 ));
             }
         }
 
+        local_buf
+    }
+
+    /// Commit a pre-encoded block output buffer onto the in-memory tail, assigning its global
+    /// byte offset (`block_base`). Serial/in-order step paired with [`Self::encode_outputs_prepared`].
+    pub fn commit_encoded_outputs(&self, local_buf: Vec<u8>, height: i32) -> u64 {
         let total = local_buf.len() as u64;
         let block_base = self.next_offset.fetch_add(total, Ordering::Relaxed);
-
-        // Fix up entry offsets now that block_base is known.
-        let mut file_offset = block_base;
-        let mut entry_idx = first_entry_idx;
-        for tx in block.transactions.iter() {
-            for output in tx.outputs.iter() {
-                let script: &[u8] = output.script_pubkey.as_ref();
-                if super::types::is_provably_unspendable(script) {
-                    continue;
-                }
-                let entry_len = OutputHeader::SIZE + script.len();
-                entries[entry_idx].id = IdCodec::encode(file_offset, entry_len);
-                file_offset += entry_len as u64;
-                entry_idx += 1;
-            }
-        }
-
         {
             BLOCK_OUTPUTS_LIVE.fetch_add(1, Ordering::Relaxed);
             let new_block = Arc::new(BlockOutputs {
@@ -459,6 +452,25 @@ impl UtxoTable {
             Arc::make_mut(&mut *w).push(new_block);
         }
         self.max_height_seen.fetch_max(height, Ordering::Relaxed);
+        block_base
+    }
+
+    pub fn append_outputs(
+        &self,
+        block: &blvm_protocol::Block,
+        tx_ids: &[[u8; 32]],
+        height: i32,
+        entries: &mut Vec<OutputKV>,
+    ) -> anyhow::Result<usize> {
+        let first_entry_idx = entries.len();
+        let local_buf = Self::encode_outputs_prepared(block, tx_ids, height, entries);
+        let block_base = self.commit_encoded_outputs(local_buf, height);
+
+        // Fix up entry offsets now that block_base is known.
+        for kv in &mut entries[first_entry_idx..] {
+            let (rel_offset, entry_len) = IdCodec::decode(kv.id);
+            kv.id = IdCodec::encode(block_base + rel_offset, entry_len);
+        }
 
         Ok(entries.len())
     }

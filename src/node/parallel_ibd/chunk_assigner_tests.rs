@@ -16644,3 +16644,39 @@ fn idle_fast_peer_hedges_aged_near_tip_hole_before_chasing_past_32() {
     assert_eq!(hedge, (210_002, 210_002));
     ChunkAssigner::window_test_force(false);
 }
+
+#[serial_test::serial(ibd)]
+#[test]
+fn idle_fast_peer_hedges_aged_tip_next_needed_before_1s_floor() {
+    ChunkAssigner::window_test_force(true);
+    let peers = ["p0", "p1"];
+    let assigner = wan_tip_assigner(210_000, 209_900, 300_000, &peers);
+    // p0 covers the entire 32-block front runway [210_001..=210_033] and was issued 300ms ago
+    // (< 1s integer floor in `window_front_dup_ok`), while 210_002 is already delivered
+    // (making next_needed = 210_001 the sole blocking tip hole).
+    let old = std::time::Instant::now() - std::time::Duration::from_millis(300);
+    {
+        let mut inflight = assigner.in_flight_per_peer.lock().unwrap();
+        let mut started = assigner.window_started.lock().unwrap();
+        inflight
+            .entry("p0".to_string())
+            .or_default()
+            .push((210_001, 210_033));
+        started.insert(("p0".to_string(), 210_001, 210_033), old);
+        assigner
+            .window_done
+            .lock()
+            .unwrap()
+            .insert(210_002, std::time::Instant::now());
+    }
+
+    let hedge = assigner
+        .get_work("p1", 128)
+        .expect("idle fast peer must hedge blocking tip hole next_needed at <1s age");
+    assert_eq!(
+        hedge,
+        (210_001, 210_001),
+        "must hedge next_needed itself before chasing past +32"
+    );
+    ChunkAssigner::window_test_force(false);
+}

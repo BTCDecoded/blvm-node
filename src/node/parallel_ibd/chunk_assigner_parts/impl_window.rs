@@ -1099,10 +1099,16 @@ impl ChunkAssigner {
         // Proactive near-tip hole hedge: once the immediate 32-block front runway is covered
         // (either window full or the next uncovered block is >32 ahead), let an idle fast
         // peer (`mine == 0`) hedge the lowest still-missing single-holder height inside
-        // `[next_needed + 1 .. next_needed + 32]` whose holder is >= 500ms old BEFORE
-        // sending it out to chase far-ahead blocks (+33..+256).
+        // `[next_needed ..= next_needed + 32]` (including `next_needed` itself, which otherwise
+        // waits the 1s integer floor in `window_front_dup_ok`) BEFORE sending it out to chase
+        // far-ahead blocks (+33..+256).
         const NEAR_TIP_HEDGE_SPAN: u64 = 32;
-        const NEAR_TIP_HEDGE_AGE_MS: u128 = 500;
+        let near_tip_hedge_age_ms: u128 = std::env::var("BLVM_IBD_NEAR_TIP_HEDGE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u128>().ok())
+            .unwrap_or(250)
+            .clamp(50, 5_000);
+        let tip_urgent_age_ms: u128 = (near_tip_hedge_age_ms * 3 / 5).max(100);
         let front_runway_covered = match free_span {
             None => true,
             Some((start, _)) => start > next_needed.saturating_add(NEAR_TIP_HEDGE_SPAN),
@@ -1113,8 +1119,10 @@ impl ChunkAssigner {
                 .min(window_hi);
             let done = self.window_done.lock().unwrap();
             let started = self.window_started.lock().unwrap();
+            let tip_blocking_ready = self.window_tip_uncovered.load(Ordering::Relaxed)
+                || done.contains_key(&next_needed.saturating_add(1));
             let mut candidate: Option<(u64, u128)> = None;
-            for hh in next_needed.saturating_add(1)..=hedge_hi {
+            for hh in next_needed..=hedge_hi {
                 if done.contains_key(&hh) || failed_by_me(hh) {
                     continue;
                 }
@@ -1134,7 +1142,12 @@ impl ChunkAssigner {
                         }
                     }
                 }
-                if covers == 1 && !held_by_me && age_ms >= NEAR_TIP_HEDGE_AGE_MS {
+                let min_age = if hh == next_needed && tip_blocking_ready {
+                    tip_urgent_age_ms
+                } else {
+                    near_tip_hedge_age_ms
+                };
+                if covers == 1 && !held_by_me && age_ms >= min_age {
                     candidate = Some((hh, age_ms));
                     break;
                 }
@@ -1147,6 +1160,9 @@ impl ChunkAssigner {
                     .lock()
                     .unwrap()
                     .insert((peer_id.to_string(), hh, hh), now);
+                if hh == next_needed {
+                    self.note_tip_cover_claim(peer_id, hh, hh);
+                }
                 crate::node::parallel_ibd::ms_breakdown::note_peers_inflight(
                     guard.values().filter(|v| !v.is_empty()).count(),
                 );

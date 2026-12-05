@@ -59,6 +59,17 @@ pub struct UtxoDatabase {
     intra_block_ids: Mutex<HashMap<i32, Vec<(OutputKey, OutputId)>>>,
 }
 
+/// Pre-encoded outputs and classified/sorted inputs produced off the serial append thread
+/// by [`UtxoDatabase::prepare_append`] and committed in height order by
+/// [`UtxoDatabase::commit_prepared_append`].
+pub struct PreparedAppend {
+    pub height: i32,
+    local_buf: Vec<u8>,
+    entries: Vec<OutputKV>,
+    external_keys: Vec<OutputKey>,
+    intra_block_rel_ids: Vec<(OutputKey, OutputId)>,
+}
+
 impl UtxoDatabase {
     /// Open or create the database at `table_path`.
     ///
@@ -121,28 +132,34 @@ impl UtxoDatabase {
         let mut tail_budget = 0usize;
 
         if ram_budget > 0 {
-            match self.table.cache_prefix_in_ram(ram_budget) {
-                Ok(n) if n > 0 => {
-                    ram_files += 1;
-                    ram_bytes += n;
-                    table_cached = true;
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!("[IBD_VIEW_WARM] table RAM cache failed: {e:#}");
-                }
-            }
-            let remaining = ram_budget.saturating_sub(ram_bytes as usize);
-            // Allocate 75% of remaining view-RAM headroom to `DiskIndex` (existing +
-            // newly evicted `seg_*.bin` files) and 25% to `UtxoTable::ram_tail`.
-            // A cold DiskIndex segment is probed on every input that misses RAM (100–400
-            // random preads/block at 300k+), whereas `ram_tail` misses only on true older
-            // UTXO hits fetched via io_uring — so DiskIndex RAM has ~10x higher leverage.
-            tail_budget = remaining / 4;
-            seg_budget = remaining.saturating_sub(tail_budget);
+            // Allocate 75% of view-RAM headroom to `DiskIndex` FIRST (existing + newly evicted
+            // `seg_*.bin` files) and 25% to `UtxoTable` (`ram_prefix` + `ram_tail`).
+            // A cold DiskIndex segment is probed on every input that misses RAM (100–2000
+            // random preads/block at 300k–900k), whereas `utxo_table` only misses on true older
+            // UTXO hits fetched via io_uring — so DiskIndex RAM has ~10x higher leverage and
+            // must never be starved by a multi-GiB `utxo_table.bin` prefix cache on resume.
+            let table_total_budget = ram_budget / 4;
+            seg_budget = ram_budget.saturating_sub(table_total_budget);
             let (seg_files, seg_bytes) = self.index.cache_disk_segments_in_ram(seg_budget);
             ram_files += seg_files;
             ram_bytes += seg_bytes;
+
+            let mut table_prefix_bytes = 0usize;
+            if table_total_budget > 0 {
+                match self.table.cache_prefix_in_ram(table_total_budget) {
+                    Ok(n) if n > 0 => {
+                        ram_files += 1;
+                        ram_bytes += n;
+                        table_cached = true;
+                        table_prefix_bytes = n as usize;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!("[IBD_VIEW_WARM] table RAM cache failed: {e:#}");
+                    }
+                }
+            }
+            tail_budget = table_total_budget.saturating_sub(table_prefix_bytes);
             if tail_budget > 0 {
                 self.table.set_ram_tail_budget(tail_budget);
             }
@@ -347,6 +364,123 @@ impl UtxoDatabase {
         Ok(pin)
     }
 
+    /// Pure per-block append preparation: encodes outputs into a contiguous buffer with
+    /// relative offsets, classifies inputs into external vs intra-block spends, strips
+    /// intra-block `Add`s, and sorts/dedups external input keys.
+    ///
+    /// Safe to run in parallel on `ibd-engine-prep` threads before serial height-order
+    /// commit via [`Self::commit_prepared_append`].
+    pub fn prepare_append(block: &Block, tx_ids: &[[u8; 32]], height: i32) -> PreparedAppend {
+        let mut entries: Vec<OutputKV> = Vec::with_capacity(
+            block
+                .transactions
+                .iter()
+                .map(|tx| tx.outputs.len() + tx.inputs.len())
+                .sum(),
+        );
+
+        // Phase 1: encode outputs → Add entries with relative offsets inside `local_buf`.
+        let local_buf = UtxoTable::encode_outputs_prepared(block, tx_ids, height, &mut entries);
+
+        // Phase 2: build Delete entries + classify inputs in a single walk.
+        // tx_ids[0] is the coinbase txid; tx_ids[1..] are the spendable non-coinbase txids.
+        let mut external_keys: Vec<OutputKey> = Vec::new();
+        let mut intra_block_keys: Vec<OutputKey> = Vec::new();
+
+        APPEND_TX_ID_SET.with(|cell| {
+            let mut tx_id_set = cell.borrow_mut();
+            tx_id_set.clear();
+            tx_id_set.extend(tx_ids[1..].iter().copied());
+
+            for tx in block.transactions.iter() {
+                if is_coinbase(tx) {
+                    continue;
+                }
+                for input in tx.inputs.iter() {
+                    let key = outpoint_to_output_key(&input.prevout);
+                    if tx_id_set.contains(&input.prevout.hash) {
+                        // Intra-block spend: capture its relative OutputId directly and drop the
+                        // Add from `entries` so it never enters the persistent UTXO index.
+                        intra_block_keys.push(key);
+                    } else {
+                        external_keys.push(key);
+                        entries.push(OutputKV::new_delete(key, height));
+                    }
+                }
+            }
+        });
+
+        let mut intra_block_rel_ids: Vec<(OutputKey, OutputId)> = Vec::new();
+        if !intra_block_keys.is_empty() {
+            let intra_set: rustc_hash::FxHashSet<OutputKey> =
+                intra_block_keys.into_iter().collect();
+            intra_block_rel_ids.reserve(intra_set.len());
+            entries.retain(|kv| {
+                if kv.is_add() && intra_set.contains(&kv.key) {
+                    intra_block_rel_ids.push((kv.key, kv.id));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
+        // Sort + dedup external keys for Phase-2 batch_query (binary search).
+        super::memory_run::sort_external_keys(&mut external_keys);
+        external_keys.dedup();
+
+        PreparedAppend {
+            height,
+            local_buf,
+            entries,
+            external_keys,
+            intra_block_rel_ids,
+        }
+    }
+
+    /// Serial height-order commit of a [`PreparedAppend`] produced by [`Self::prepare_append`].
+    ///
+    /// Assigns the block's global `UtxoTable` offset, fixes up `Add` and intra-block IDs in a
+    /// single linear pass, appends to `MemoryAge[0]`, and updates `contiguous_length`.
+    pub fn commit_prepared_append(
+        &self,
+        mut prepared: PreparedAppend,
+    ) -> anyhow::Result<(Pin, Vec<OutputKey>, Vec<(OutputKey, OutputId)>)> {
+        let height = prepared.height;
+        let block_base = self
+            .table
+            .commit_encoded_outputs(prepared.local_buf, height);
+
+        for kv in &mut prepared.entries {
+            if kv.is_add() {
+                let (rel_off, entry_len) = IdCodec::decode(kv.id);
+                kv.id = IdCodec::encode(block_base + rel_off, entry_len);
+            }
+        }
+        for (_, id) in &mut prepared.intra_block_rel_ids {
+            let (rel_off, entry_len) = IdCodec::decode(*id);
+            *id = IdCodec::encode(block_base + rel_off, entry_len);
+        }
+
+        if self.commit_mode.load(Ordering::Acquire) {
+            let wal_before = super::commit::wal_len(&self.table_path);
+            let table_before = self.table.append_offset();
+            let wal_after = super::commit::append_wal(&self.table_path, &prepared.entries)?;
+            self.pending
+                .lock()
+                .expect("commit pending")
+                .push(CommitPending {
+                    height,
+                    wal_before,
+                    table_before,
+                    wal_after,
+                });
+        }
+        let pin = self.index.append(prepared.entries, height);
+        self.persist_contiguous_length();
+        Ok((pin, prepared.external_keys, prepared.intra_block_rel_ids))
+    }
+
     /// Like `append` but also classifies inputs into external vs intra-block in a single pass.
     ///
     /// Eliminates the duplicate `HashSet` construction + input iteration that `SpendSession::append`
@@ -360,83 +494,8 @@ impl UtxoDatabase {
         tx_ids: &[[u8; 32]],
         height: i32,
     ) -> anyhow::Result<(Pin, Vec<OutputKey>, Vec<(OutputKey, OutputId)>)> {
-        let mut entries: Vec<OutputKV> = Vec::with_capacity(
-            block
-                .transactions
-                .iter()
-                .map(|tx| tx.outputs.len() + tx.inputs.len())
-                .sum(),
-        );
-
-        // Phase 1: encode outputs → Add entries with table IDs.
-        self.table
-            .append_outputs(block, tx_ids, height, &mut entries)?;
-
-        // Phase 2: build Delete entries + classify inputs in a single walk.
-        // tx_ids[0] is the coinbase txid; tx_ids[1..] are the spendable non-coinbase txids.
-        let mut external_keys: Vec<OutputKey> = Vec::new();
-        let mut intra_block_keys: Vec<OutputKey> = Vec::new();
-
-        // Borrow ends before `index.append` so a re-entrant append cannot see this set.
-        APPEND_TX_ID_SET.with(|cell| {
-            let mut tx_id_set = cell.borrow_mut();
-            tx_id_set.clear();
-            tx_id_set.extend(tx_ids[1..].iter().copied());
-
-            for tx in block.transactions.iter() {
-                if is_coinbase(tx) {
-                    continue;
-                }
-                for input in tx.inputs.iter() {
-                    let key = outpoint_to_output_key(&input.prevout);
-                    if tx_id_set.contains(&input.prevout.hash) {
-                        // Intra-block spend: capture its table OutputId directly and drop the
-                        // Add from `entries` so it never enters the persistent UTXO index.
-                        intra_block_keys.push(key);
-                    } else {
-                        external_keys.push(key);
-                        entries.push(OutputKV::new_delete(key, height));
-                    }
-                }
-            }
-        });
-
-        let mut intra_block_ids: Vec<(OutputKey, OutputId)> = Vec::new();
-        if !intra_block_keys.is_empty() {
-            let intra_set: rustc_hash::FxHashSet<OutputKey> =
-                intra_block_keys.into_iter().collect();
-            intra_block_ids.reserve(intra_set.len());
-            entries.retain(|kv| {
-                if kv.is_add() && intra_set.contains(&kv.key) {
-                    intra_block_ids.push((kv.key, kv.id));
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-
-        // Sort + dedup external keys for Phase-2 batch_query (binary search).
-        super::memory_run::sort_external_keys(&mut external_keys);
-        external_keys.dedup();
-
-        if self.commit_mode.load(Ordering::Acquire) {
-            let wal_before = super::commit::wal_len(&self.table_path);
-            let table_before = self.table.append_offset();
-            let wal_after = super::commit::append_wal(&self.table_path, &entries)?;
-            self.pending
-                .lock()
-                .expect("commit pending")
-                .push(CommitPending {
-                    height,
-                    wal_before,
-                    table_before,
-                    wal_after,
-                });
-        }
-        let pin = self.index.append(entries, height);
-        self.persist_contiguous_length();
-        Ok((pin, external_keys, intra_block_ids))
+        let prepared = Self::prepare_append(block, tx_ids, height);
+        self.commit_prepared_append(prepared)
     }
 
     /// Batch-resolve `sorted_keys` to `OutputId`s across all index ages.
@@ -1272,7 +1331,8 @@ mod tests {
             assert_eq!(view_ram_budget_bytes(17_800, 9_800), 4_410 * 1024 * 1024);
             assert_eq!(view_ram_budget_bytes(4_096, 2_048), 0);
             assert_eq!(view_ram_budget_bytes(4_096, 2_560), 640 * 1024 * 1024);
-            assert_eq!(view_ram_budget_bytes(64_000, 47_081), 8_192 * 1024 * 1024);
+            assert_eq!(view_ram_budget_bytes(64_000, 47_081), 21_186 * 1024 * 1024);
+            assert_eq!(view_ram_budget_bytes(96_000, 80_000), 24_576 * 1024 * 1024);
         }
     }
 
@@ -1336,6 +1396,131 @@ mod tests {
         );
         reset_ibd_pressure_on_session_end();
     }
+
+    #[serial_test::serial(ibd_pressure)]
+    #[test]
+    fn test_warm_view_files_reserves_disk_index_before_table_prefix() {
+        use crate::node::parallel_ibd::memory::reset_ibd_pressure_on_session_end;
+        use crate::storage::ibd_engine::{IdCodec, OutputKV};
+        reset_ibd_pressure_on_session_end();
+
+        let tmp = NamedTempFile::new().unwrap();
+        let db = UtxoDatabase::open(tmp.path(), 8 * 1024).unwrap();
+        // Write a segment to DiskIndex and warm with a 4 GiB rss_budget (ram_budget = 1.8 GiB).
+        let entries: Vec<OutputKV> = (0u32..256)
+            .map(|i| {
+                let mut key = [0u8; 36];
+                key[0..4].copy_from_slice(&i.to_be_bytes());
+                OutputKV::new_add(key, 1, IdCodec::encode((i as u64) * 64, 32))
+            })
+            .collect();
+        db.index
+            .disk_index
+            .push_sorted_segment_owned(entries)
+            .unwrap();
+        db.warm_view_files_with_rss_budget(4_096);
+        assert!(
+            db.index.disk_index.segments.read()[0].has_hot_body(),
+            "DiskIndex segment must be cached in view RAM ahead of utxo_table prefix"
+        );
+        reset_ibd_pressure_on_session_end();
+    }
+
+    #[test]
+    fn test_prepare_and_commit_append_matches_append_and_classify() {
+        use blvm_protocol::{BlockHeader, OutPoint, Transaction, TransactionInput, TransactionOutput};
+
+        let tmp = NamedTempFile::new().unwrap();
+        let db = UtxoDatabase::open(tmp.path(), 64 * 1024).unwrap();
+
+        let cb1 = Transaction {
+            version: 1,
+            inputs: vec![].into(),
+            outputs: vec![TransactionOutput {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51, 0xaa].into(),
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let txid_cb1 = [0x11u8; 32];
+        let block1 = Block {
+            header: BlockHeader::default(),
+            transactions: vec![cb1].into(),
+        };
+        let prep1 = UtxoDatabase::prepare_append(&block1, &[txid_cb1], 1);
+        let (_pin1, ext1, intra1) = db.commit_prepared_append(prep1).unwrap();
+        assert!(ext1.is_empty());
+        assert!(intra1.is_empty());
+
+        // Block 2: tx1 spends block1 coinbase (external), tx2 spends tx1 output (intra-block).
+        let cb2 = Transaction {
+            version: 1,
+            inputs: vec![].into(),
+            outputs: vec![TransactionOutput {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x52].into(),
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let tx1 = Transaction {
+            version: 1,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: txid_cb1,
+                    index: 0,
+                },
+                script_sig: vec![].into(),
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 4_999_990_000,
+                script_pubkey: vec![0x53, 0xbb, 0xcc].into(),
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let txid_tx1 = [0x22u8; 32];
+        let tx2 = Transaction {
+            version: 1,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: txid_tx1,
+                    index: 0,
+                },
+                script_sig: vec![].into(),
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 4_999_980_000,
+                script_pubkey: vec![0x54].into(),
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let block2 = Block {
+            header: BlockHeader::default(),
+            transactions: vec![cb2, tx1, tx2].into(),
+        };
+        let tx_ids2 = [[0x20u8; 32], txid_tx1, [0x33u8; 32]];
+        let prep2 = UtxoDatabase::prepare_append(&block2, &tx_ids2, 2);
+        let (_pin2, ext2, intra2) = db.commit_prepared_append(prep2).unwrap();
+        assert_eq!(ext2.len(), 1);
+        assert_eq!(intra2.len(), 1);
+        // Fetch both external and intra-block resolved outputs to verify offset fixup.
+        let mut ext_ids = vec![crate::storage::ibd_engine::OutputId::MAX; 1];
+        db.query(&ext2, &mut ext_ids, 2);
+        assert_ne!(ext_ids[0], crate::storage::ibd_engine::OutputId::MAX);
+        let mut details = Vec::new();
+        db.fetch(&[ext_ids[0], intra2[0].1], &mut details).unwrap();
+        assert_eq!(details.len(), 2);
+        assert_eq!(details[0].header.amount, 5_000_000_000);
+        assert_eq!(details[1].header.amount, 4_999_990_000);
+        assert_eq!(details[1].utxo.script_pubkey.as_ref(), &[0x53, 0xbb, 0xcc]);
+    }
 }
 
 fn view_ram_budget_bytes(avail_mb: u64, rss_budget_mb: u64) -> usize {
@@ -1350,7 +1535,10 @@ fn view_ram_budget_bytes(avail_mb: u64, rss_budget_mb: u64) -> usize {
         } else if rss_budget_mb <= 3072 {
             (rss_budget_mb.saturating_mul(25) / 100) as usize
         } else {
-            ((rss_budget_mb.saturating_mul(45) / 100) as usize).clamp(512, 8192)
+            // Allow up to 24 GiB on high-RAM hosts (still capped at 45% of `rss_budget_mb`
+            // and guarded by `DiskIndex::view_ram_headroom_allows` + `MemoryGuard` shedding)
+            // so the full ~9.4 GiB mainnet UTXO DiskIndex stays hot in RAM through 978k+.
+            ((rss_budget_mb.saturating_mul(45) / 100) as usize).clamp(512, 24_576)
         }
     } else if avail_mb >= 4096 {
         2048
