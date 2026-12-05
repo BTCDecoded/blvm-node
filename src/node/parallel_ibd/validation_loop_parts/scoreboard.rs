@@ -850,12 +850,18 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     }
                     while let Some(job) = queue.pop_ready() {
                         let t_append = Instant::now();
-                        match SpendSession::append(
-                            Arc::clone(&job.db),
-                            job.block_arc.as_ref(),
-                            job.tx_ids.as_slice(),
-                            job.height as i32,
-                        ) {
+                        let append_res = match job.prepared_append {
+                            Some(prepared) => {
+                                SpendSession::append_prepared(Arc::clone(&job.db), prepared)
+                            }
+                            None => SpendSession::append(
+                                Arc::clone(&job.db),
+                                job.block_arc.as_ref(),
+                                job.tx_ids.as_slice(),
+                                job.height as i32,
+                            ),
+                        };
+                        match append_res {
                             Ok(partial) => {
                                 let engine_append_ms = t_append.elapsed().as_millis() as u64;
                                 if vjob_tx
@@ -924,18 +930,30 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         .name(format!("ibd-engine-prep-{i}"))
                         .spawn(move || {
                             while let Ok(mut job) = rx.recv() {
+                                let t_prep = Instant::now();
                                 if job.prep_deferred {
-                                    let t_prep = Instant::now();
                                     job.ibd_block_outputs = engine_prep_deferred(
                                         job.block_arc.as_ref(),
                                         job.height,
                                         blvm_consensus::block::get_assume_valid_height(),
                                         &mut job.tx_ids,
                                     );
-                                    crate::node::parallel_ibd::ms_breakdown::note_engine_prep_us(
-                                        t_prep.elapsed().as_micros() as u64,
+                                }
+                                // Pre-encode outputs and classify/sort input keys in parallel
+                                // so `ibd-engine-append` only assigns table offsets and appends
+                                // to `MemoryAge[0]` serially.
+                                if job.tx_ids.len() == job.block_arc.transactions.len() {
+                                    job.prepared_append = Some(
+                                        crate::storage::ibd_engine::database::UtxoDatabase::prepare_append(
+                                            job.block_arc.as_ref(),
+                                            job.tx_ids.as_slice(),
+                                            job.height as i32,
+                                        ),
                                     );
                                 }
+                                crate::node::parallel_ibd::ms_breakdown::note_engine_prep_us(
+                                    t_prep.elapsed().as_micros() as u64,
+                                );
                                 if out.send(job).is_err() {
                                     break;
                                 }
@@ -2769,6 +2787,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             cached_network_time,
                             ibd_block_outputs: ibd_block_outputs.clone(),
                             prep_deferred,
+                            prepared_append: None,
                         })
                         .map_err(|_| ())
                 } else {
@@ -3345,13 +3364,17 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     );
                 }
                 let read_from_disk = super::local_block::take_block_read_from_disk(next_height);
+                let persisted_by_lane =
+                    super::local_block::take_block_persisted_by_lane(next_height, &block_hash);
                 let already_persisted = super::local_block::should_skip_block_store_write_loaded(
                     blockstore.as_ref(),
                     next_height,
                     &block_hash,
                     local_replay_max_height,
                     prune_horizon,
-                    super::local_block::disk_load_covers(next_height) || read_from_disk,
+                    super::local_block::disk_load_covers(next_height)
+                        || read_from_disk
+                        || persisted_by_lane,
                 )
                 .unwrap_or(false);
                 let drain_skipchk_us = t_drain_skipchk.elapsed().as_micros() as u64;

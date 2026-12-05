@@ -234,11 +234,25 @@ pub(crate) const DIRECTORY_PREFIX_BITS_MAX: u32 = 20;
 /// directory is built, including [`Directory::build_streaming`] on segment load, and is
 /// never persisted - there is no on-disk format to migrate.
 pub(crate) fn directory_prefix_bits_max() -> u32 {
-    std::env::var("BLVM_IBD_DIR_PREFIX_BITS_MAX")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(DIRECTORY_PREFIX_BITS_MAX)
-        .clamp(4, 28)
+    #[cfg(not(test))]
+    {
+        static CACHED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *CACHED.get_or_init(|| {
+            std::env::var("BLVM_IBD_DIR_PREFIX_BITS_MAX")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(DIRECTORY_PREFIX_BITS_MAX)
+                .clamp(4, 28)
+        })
+    }
+    #[cfg(test)]
+    {
+        std::env::var("BLVM_IBD_DIR_PREFIX_BITS_MAX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DIRECTORY_PREFIX_BITS_MAX)
+            .clamp(4, 28)
+    }
 }
 
 /// Target ~85 entries per bucket (85 × 56 B ≈ 4.7 KB).

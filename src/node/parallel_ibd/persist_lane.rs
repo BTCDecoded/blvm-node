@@ -266,6 +266,7 @@ fn persist_batch(
     protocol_version: ProtocolVersion,
 ) {
     let mut to_write: Vec<&PersistJob> = Vec::with_capacity(jobs.len());
+    let mut on_disk: Vec<(u64, blvm_protocol::Hash)> = Vec::new();
     for j in jobs {
         match gap_persist_gate(
             blockstore,
@@ -277,9 +278,13 @@ fn persist_batch(
             protocol_version,
         ) {
             Ok(GapPersistGate::Write) => to_write.push(j),
-            Ok(_) => {}
+            Ok(GapPersistGate::OnDisk(_)) => on_disk.push((j.height, j.hash)),
+            Ok(GapPersistGate::Skip) => {}
             Err(e) => warn!("[IBD_GAP_PERSIST] height {}: gate failed: {e}", j.height),
         }
+    }
+    if !on_disk.is_empty() {
+        super::local_block::note_blocks_persisted_by_lane(on_disk);
     }
     if to_write.is_empty() {
         return;
@@ -324,6 +329,10 @@ fn persist_batch(
                         warn!("[IBD_GAP_PERSIST] height {}: persist failed: {e}", j.height);
                     }
                 }
+            } else {
+                super::local_block::note_blocks_persisted_by_lane(
+                    wire_jobs.iter().map(|j| (j.height, j.hash)),
+                );
             }
         }
         if !bincode_jobs.is_empty() {
@@ -352,6 +361,10 @@ fn persist_batch(
                         warn!("[IBD_GAP_PERSIST] height {}: persist failed: {e}", j.height);
                     }
                 }
+            } else {
+                super::local_block::note_blocks_persisted_by_lane(
+                    bincode_jobs.iter().map(|j| (j.height, j.hash)),
+                );
             }
         }
         return;
@@ -383,6 +396,10 @@ fn persist_batch(
                 warn!("[IBD_GAP_PERSIST] height {}: persist failed: {e}", j.height);
             }
         }
+    } else {
+        super::local_block::note_blocks_persisted_by_lane(
+            to_write.iter().map(|j| (j.height, j.hash)),
+        );
     }
 }
 

@@ -510,6 +510,73 @@ fn disk_read_heights() -> &'static std::sync::Mutex<std::collections::HashSet<u6
     DISK_READ_HEIGHTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
+/// Heights whose block bodies were durably committed to `BlockStore` by the background
+/// persist lane (or confirmed already on disk by `gap_persist_gate`), keyed by height and
+/// verified by block hash so validation drain can skip redundant synchronous LMDB
+/// `has_block_body` probes under write contention.
+static PERSIST_LANE_COMMITTED: std::sync::OnceLock<
+    std::sync::Mutex<rustc_hash::FxHashMap<u64, Hash>>,
+> = std::sync::OnceLock::new();
+
+fn persist_lane_committed() -> &'static std::sync::Mutex<rustc_hash::FxHashMap<u64, Hash>> {
+    PERSIST_LANE_COMMITTED.get_or_init(|| std::sync::Mutex::new(rustc_hash::FxHashMap::default()))
+}
+
+const PERSIST_LANE_COMMITTED_MAX: usize = 65_536;
+
+fn trim_persist_lane_committed(map: &mut rustc_hash::FxHashMap<u64, Hash>, newest_height: u64) {
+    if map.len() > PERSIST_LANE_COMMITTED_MAX {
+        let floor = newest_height.saturating_sub((PERSIST_LANE_COMMITTED_MAX / 2) as u64);
+        map.retain(|&h, _| h >= floor);
+    }
+}
+
+/// Record a block body committed to `BlockStore` by `persist_lane` / `gap_persist_write_one`.
+pub(crate) fn note_block_persisted_by_lane(height: u64, hash: Hash) {
+    if height == 0 {
+        return;
+    }
+    let mut map = persist_lane_committed()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.insert(height, hash);
+    trim_persist_lane_committed(&mut map, height);
+}
+
+/// Record a batch of committed `(height, hash)` pairs under a single lock acquisition.
+pub(crate) fn note_blocks_persisted_by_lane(items: impl IntoIterator<Item = (u64, Hash)>) {
+    let mut map = persist_lane_committed()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut max_h = 0u64;
+    for (height, hash) in items {
+        if height == 0 {
+            continue;
+        }
+        max_h = max_h.max(height);
+        map.insert(height, hash);
+    }
+    if max_h > 0 {
+        trim_persist_lane_committed(&mut map, max_h);
+    }
+}
+
+/// Consume the persist-lane commit mark for `(height, hash)`. Returns `true` only when
+/// `persist_lane` committed the exact same block hash at `height`, avoiding a synchronous
+/// LMDB `has_block_body` lookup on the validation orchestrator thread.
+pub(crate) fn take_block_persisted_by_lane(height: u64, hash: &Hash) -> bool {
+    let mut map = persist_lane_committed()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match map.get(&height) {
+        Some(committed) if committed == hash => {
+            map.remove(&height);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// A download worker read this height from the block store.
 ///
 /// Validation is sequential and the loads are not, so this is a per-height set
@@ -587,6 +654,10 @@ fn disk_loaded_ahead() -> &'static std::sync::Mutex<std::collections::BTreeSet<u
 pub(crate) fn reset_disk_loaded_for_test() {
     DISK_LOADED_RANGE.store(0, Ordering::Relaxed);
     disk_loaded_ahead()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+    persist_lane_committed()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clear();
@@ -990,6 +1061,7 @@ pub(crate) fn gap_persist_write_one(
             if has_real_witnesses(witnesses) {
                 blockstore.store_witness_at_height(&block_hash, height, witnesses)?;
             }
+            note_block_persisted_by_lane(height, block_hash);
             debug!(
                 "[IBD_GAP_PERSIST] stored wire-bytes gap block height {} ({} payload bytes)",
                 height,
@@ -1004,6 +1076,7 @@ pub(crate) fn gap_persist_write_one(
         );
     }
     blockstore.store_block_with_witness(block, witnesses, height)?;
+    note_block_persisted_by_lane(height, block_hash);
     debug!(
         "[IBD_GAP_PERSIST] stored gap block height {} for coordinator local inject",
         height

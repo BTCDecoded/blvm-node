@@ -1906,3 +1906,20 @@ fn disk_read_mark_is_taken_once() {
     note_block_read_from_disk(0);
     assert!(!take_block_read_from_disk(0));
 }
+
+#[test]
+fn persist_lane_commit_mark_verifies_hash_and_is_taken_once() {
+    let height = u64::MAX - 11;
+    let hash_a = [0xAA; 32];
+    let hash_b = [0xBB; 32];
+    assert!(!take_block_persisted_by_lane(height, &hash_a));
+    note_blocks_persisted_by_lane([(height, hash_a)]);
+    // Mismatched hash must NOT match or consume the committed mark.
+    assert!(!take_block_persisted_by_lane(height, &hash_b));
+    // Matching hash succeeds once and consumes the entry.
+    assert!(take_block_persisted_by_lane(height, &hash_a));
+    assert!(!take_block_persisted_by_lane(height, &hash_a));
+    // Height 0 is ignored.
+    note_block_persisted_by_lane(0, hash_a);
+    assert!(!take_block_persisted_by_lane(0, &hash_a));
+}

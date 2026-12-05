@@ -40,8 +40,8 @@ fn async_engine_append_enabled() -> bool {
 /// `BLVM_IBD_PREP_THREADS`.
 fn engine_prep_threads() -> usize {
     match std::env::var("BLVM_IBD_PREP_THREADS") {
-        Ok(v) => v.trim().parse::<usize>().unwrap_or(2).min(8),
-        Err(_) => 2,
+        Ok(v) => v.trim().parse::<usize>().unwrap_or(4).min(8),
+        Err(_) => 4,
     }
 }
 
@@ -450,6 +450,10 @@ struct EngineAppendJob {
     /// R-360: when true the orchestrator skipped txid SHA and the output cache; the append
     /// thread computes both (`tx_ids` arrives empty, `ibd_block_outputs` arrives `None`).
     prep_deferred: bool,
+    /// Pre-encoded outputs and sorted/classified input keys prepared in parallel on
+    /// `ibd-engine-prep` threads so the serial `ibd-engine-append` thread only assigns
+    /// offsets and appends to `UtxoTable` / `MemoryAge[0]`.
+    prepared_append: Option<crate::storage::ibd_engine::database::PreparedAppend>,
 }
 
 /// R-361: the orchestrator held the **last** reference to every validated block (`[ARC_BLOCK_ENTRY_SC]

@@ -260,7 +260,18 @@ impl SpendSession {
         tx_ids: &[[u8; 32]],
         height: i32,
     ) -> anyhow::Result<PartialSpendSession> {
-        let (pin, external_keys, intra_pairs) = db.append_and_classify(block, tx_ids, height)?;
+        let prepared = UtxoDatabase::prepare_append(block, tx_ids, height);
+        Self::append_prepared(db, prepared)
+    }
+
+    /// Phase 1 commit for a block pre-encoded and classified off-thread by
+    /// [`UtxoDatabase::prepare_append`] (e.g., on `ibd-engine-prep` threads).
+    pub fn append_prepared(
+        db: Arc<UtxoDatabase>,
+        prepared: super::database::PreparedAppend,
+    ) -> anyhow::Result<PartialSpendSession> {
+        let height = prepared.height;
+        let (pin, external_keys, intra_pairs) = db.commit_prepared_append(prepared)?;
         let intra_block_keys: Vec<OutputKey> = intra_pairs.iter().map(|(key, _)| *key).collect();
         db.stash_intra_block_ids(height, intra_pairs);
         Ok(PartialSpendSession {
