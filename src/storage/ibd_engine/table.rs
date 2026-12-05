@@ -120,7 +120,38 @@ pub struct UtxoTable {
 }
 
 impl UtxoTable {
+    /// Default in-memory tail window (blocks) for hosts with ≥16 GiB available RAM.
+    pub(crate) const DEFAULT_MUTABLE_WINDOW: i32 = 512;
+
+    /// Scale the un-evictable in-memory tail window to host available RAM.
+    ///
+    /// At height 800k+, 512 blocks of `BlockOutputs` hold ~200–350 MiB of anonymous RAM
+    /// even when optional `ram_tail` / `view_ram` caches are disabled (`0`). Shrinking the
+    /// window on ≤16 GiB hosts keeps the fixed floor small without changing ≥16 GiB behavior.
+    #[inline]
+    pub(crate) fn mutable_window_for_avail_mb(avail_mb: u64) -> i32 {
+        if avail_mb == 0 {
+            Self::DEFAULT_MUTABLE_WINDOW
+        } else if avail_mb < 4 * 1024 {
+            64
+        } else if avail_mb < 8 * 1024 {
+            128
+        } else if avail_mb < 16 * 1024 {
+            256
+        } else {
+            Self::DEFAULT_MUTABLE_WINDOW
+        }
+    }
+
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Arc<Self>> {
+        Self::open_with_mutable_window(path, Self::DEFAULT_MUTABLE_WINDOW)
+    }
+
+    pub(crate) fn open_with_mutable_window(
+        path: impl AsRef<Path>,
+        mutable_window: i32,
+    ) -> anyhow::Result<Arc<Self>> {
+        let mutable_window = mutable_window.max(16);
         let mut write_file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -140,7 +171,7 @@ impl UtxoTable {
             next_offset: AtomicU64::new(existing_len),
             committed_fence: AtomicU64::new(existing_len),
             tail: parking_lot::RwLock::new(Arc::new(Vec::new())),
-            mutable_window: 512,
+            mutable_window,
             max_height_seen: AtomicI32::new(i32::MIN),
             flusher_tx: tx,
             ram_prefix: parking_lot::RwLock::new(None),
@@ -1106,5 +1137,16 @@ mod tests {
                 "reopen wrote the second block at byte 0"
             );
         }
+    }
+
+    #[test]
+    fn mutable_window_scales_down_on_low_ram_hosts() {
+        assert_eq!(UtxoTable::mutable_window_for_avail_mb(2_048), 64);
+        assert_eq!(UtxoTable::mutable_window_for_avail_mb(3_900), 64);
+        assert_eq!(UtxoTable::mutable_window_for_avail_mb(6_144), 128);
+        assert_eq!(UtxoTable::mutable_window_for_avail_mb(12_288), 256);
+        assert_eq!(UtxoTable::mutable_window_for_avail_mb(16_384), 512);
+        assert_eq!(UtxoTable::mutable_window_for_avail_mb(65_536), 512);
+        assert_eq!(UtxoTable::mutable_window_for_avail_mb(0), 512);
     }
 }
