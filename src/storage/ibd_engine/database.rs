@@ -1428,7 +1428,9 @@ mod tests {
 
     #[test]
     fn test_prepare_and_commit_append_matches_append_and_classify() {
-        use blvm_protocol::{BlockHeader, OutPoint, Transaction, TransactionInput, TransactionOutput};
+        use blvm_protocol::{
+            BlockHeader, OutPoint, Transaction, TransactionInput, TransactionOutput,
+        };
 
         let tmp = NamedTempFile::new().unwrap();
         let db = UtxoDatabase::open(tmp.path(), 64 * 1024).unwrap();

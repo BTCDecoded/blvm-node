@@ -519,8 +519,7 @@ static PERSIST_LANE_COMMITTED: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 fn persist_lane_committed() -> &'static std::sync::Mutex<rustc_hash::FxHashMap<u64, Hash>> {
-    PERSIST_LANE_COMMITTED
-        .get_or_init(|| std::sync::Mutex::new(rustc_hash::FxHashMap::default()))
+    PERSIST_LANE_COMMITTED.get_or_init(|| std::sync::Mutex::new(rustc_hash::FxHashMap::default()))
 }
 
 const PERSIST_LANE_COMMITTED_MAX: usize = 65_536;
