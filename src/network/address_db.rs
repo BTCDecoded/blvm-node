@@ -59,6 +59,9 @@ pub struct AddressEntry {
     pub services: u64,
     /// Number of times we've seen this address
     pub seen_count: u32,
+    /// True for untried entries returned by archive (`x1.`) DNS seeds so they are
+    /// tried ahead of unverified `Addr` gossip on fresh datadirs. Cleared once dialed.
+    pub(crate) archive_seed: bool,
 }
 
 impl AddressEntry {
@@ -71,6 +74,7 @@ impl AddressEntry {
             last_seen: now,
             services,
             seen_count: 1,
+            archive_seed: false,
         }
     }
 
@@ -211,6 +215,33 @@ impl AddressDatabase {
         self.place_socket_new(socket_addr);
     }
 
+    /// Add an address returned by an archive (`x1.`) DNS seed.
+    ///
+    /// Archive DNS seeds pre-filter for reachable full-history (`NODE_NETWORK`) nodes.
+    /// Marking `NODE_NETWORK` and `archive_seed` keeps them from being buried behind
+    /// unverified `Addr` gossip in `select_outbound` on a fresh datadir.
+    pub fn add_address_from_archive_dns_seed(&mut self, mut addr: NetworkAddress) {
+        use blvm_protocol::service_flags::standard::{NODE_NETWORK, NODE_NETWORK_LIMITED};
+        addr.services = (addr.services & !NODE_NETWORK_LIMITED) | NODE_NETWORK;
+        let socket_addr = self.network_addr_to_socket(&addr);
+        match self.addresses.get_mut(&socket_addr) {
+            Some(entry) => {
+                entry.update_seen();
+                entry.services = (entry.services & !NODE_NETWORK_LIMITED) | NODE_NETWORK;
+                entry.archive_seed = true;
+            }
+            None => {
+                if self.total_count() >= self.max_addresses {
+                    self.evict_oldest_unified();
+                }
+                let mut entry = AddressEntry::new(addr, NODE_NETWORK);
+                entry.archive_seed = true;
+                self.addresses.insert(socket_addr, entry);
+            }
+        }
+        self.place_socket_new(socket_addr);
+    }
+
     /// Add multiple addresses
     pub fn add_addresses(&mut self, addresses: Vec<NetworkAddress>, services: u64) {
         for addr in addresses {
@@ -305,6 +336,7 @@ impl AddressDatabase {
         let Some(side) = choose_side(new_has, tried_has, pick_tried) else {
             return Vec::new();
         };
+        let mut seeded = Vec::new();
         let mut full = Vec::new();
         let mut unknown = Vec::new();
         let mut limited = Vec::new();
@@ -316,7 +348,9 @@ impl AddressDatabase {
                 continue;
             };
             let row = (entry.last_seen, entry.addr.clone());
-            if entry.services == 0 {
+            if entry.archive_seed && (entry.services & NODE_NETWORK) != 0 {
+                seeded.push(row);
+            } else if entry.services == 0 {
                 unknown.push(row);
             } else if (entry.services & NODE_NETWORK) != 0 {
                 full.push(row);
@@ -327,10 +361,13 @@ impl AddressDatabase {
         let by_mix = |a: &(u64, NetworkAddress), b: &(u64, NetworkAddress)| {
             rank_address(self.outbound_mix, &a.1).cmp(&rank_address(self.outbound_mix, &b.1))
         };
+        seeded.sort_by(by_mix);
         full.sort_by(by_mix);
         unknown.sort_by(by_mix);
         limited.sort_by(by_mix);
-        full.into_iter()
+        seeded
+            .into_iter()
+            .chain(full)
             .chain(unknown)
             .chain(limited)
             .take(count)
@@ -340,6 +377,9 @@ impl AddressDatabase {
 
     pub fn promote_tried(&mut self, addr: SocketAddr) {
         let now = current_timestamp();
+        if let Some(entry) = self.addresses.get_mut(&addr) {
+            entry.archive_seed = false;
+        }
         self.table.note_attempt(addr, true);
         let terrible = self.terrible_sockets(now);
         self.table
@@ -348,6 +388,9 @@ impl AddressDatabase {
     }
 
     pub fn note_dial_failure(&mut self, addr: SocketAddr) {
+        if let Some(entry) = self.addresses.get_mut(&addr) {
+            entry.archive_seed = false;
+        }
         self.table.note_attempt(addr, false);
     }
 
@@ -726,6 +769,33 @@ mod tests {
         let from_tried = db.select_outbound(10, true);
         assert_eq!(from_tried.len(), 1);
         assert!(db.anchors().len() <= 2);
+    }
+
+    #[test]
+    fn archive_dns_seeds_are_selected_before_unverified_gossip_until_dialed() {
+        use blvm_protocol::service_flags::standard::NODE_NETWORK;
+        let mut db = AddressDatabase::new(100);
+        let gossip = create_test_address("198.51.100.10", 8333);
+        let seed = create_test_address("203.0.113.20", 8333);
+        db.add_address(gossip.clone(), NODE_NETWORK);
+        db.add_address_from_archive_dns_seed(seed.clone());
+
+        let picked = db.select_outbound(1, false);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(
+            db.network_addr_to_socket(&picked[0]),
+            db.network_addr_to_socket(&seed),
+            "untried archive DNS seed must rank ahead of unverified NODE_NETWORK gossip"
+        );
+        assert_ne!(
+            db.services_for_socket(db.network_addr_to_socket(&seed)) & NODE_NETWORK,
+            0
+        );
+
+        // Once dialed (and failed), archive_seed priority is cleared.
+        let seed_sock = db.network_addr_to_socket(&seed);
+        db.note_dial_failure(seed_sock);
+        assert!(!db.addresses.get(&seed_sock).unwrap().archive_seed);
     }
 
     #[test]
