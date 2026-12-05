@@ -2040,3 +2040,79 @@ fn prefix20_large_seg_pread_budget() {
     );
     drop(tmp);
 }
+
+#[serial_test::serial(ibd)]
+#[test]
+fn checkpoint_compacts_hot_pinned_adds_against_cold_deletes() {
+    let _guard = hot_pin_env_lock();
+    unsafe {
+        std::env::set_var("BLVM_IBD_HOT_PIN", "1");
+        std::env::set_var("BLVM_IBD_HOT_PIN_MIN_ENTRIES", "2");
+        std::env::set_var("BLVM_IBD_HOT_PIN_MAX_ENTRIES", "1000");
+        std::env::remove_var("BLVM_IBD_HOT_PIN_MAX_SEGS");
+        std::env::remove_var("BLVM_IBD_ASYNC_DISK_SPILL");
+        std::env::set_var("BLVM_IBD_DISK_FAN_IN", "8");
+        std::env::set_var("BLVM_IBD_COMPACT_MAX_ENTRIES", "100");
+    }
+    super::super::set_gc_fence(100);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (disk, _) = DiskIndex::new_empty(tmp.path()).expect("DiskIndex");
+    let disk = Arc::new(disk);
+    let mk = |i: u8| {
+        let mut k = [0u8; 36];
+        k[0] = i;
+        k
+    };
+    // Segment 0 (hot-pinned): Adds for keys 1..=10 at h=10.
+    disk.push_run_no_compact(MemoryRun::build(
+        (1u8..=10)
+            .map(|i| OutputKV::new_add(mk(i), 10, 1000 + u64::from(i)))
+            .collect(),
+    ))
+    .expect("adds");
+    assert!(disk.segments.read()[0].has_hot_body());
+
+    // Segment 1 (cold): Deletes for keys 1..=8 at h=50.
+    disk.push_run_no_compact(MemoryRun::build(
+        (1u8..=8).map(|i| OutputKV::new_delete(mk(i), 50)).collect(),
+    ))
+    .expect("deletes");
+    assert_eq!(disk.segment_count(), 2);
+
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_cb = std::sync::Arc::clone(&seen);
+    let (tee, _) = disk
+        .compact_for_checkpoint_sync_with_sink(
+            50,
+            Some(move |kv: OutputKV| {
+                if kv.is_add() {
+                    seen_cb.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }),
+        )
+        .expect("checkpoint compact with hot pin");
+
+    assert_eq!(tee, 2, "only unspent keys 9 and 10 must tee");
+    assert_eq!(seen.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        disk.segment_count(),
+        1,
+        "hot-pinned Adds + cold Deletes must collapse into 1 compacted segment"
+    );
+    assert_eq!(
+        disk.segments.read()[0].entry_count,
+        2,
+        "spent keys 1..=8 must be GC'd out of disk segments"
+    );
+
+    unsafe {
+        std::env::remove_var("BLVM_IBD_HOT_PIN");
+        std::env::remove_var("BLVM_IBD_HOT_PIN_MIN_ENTRIES");
+        std::env::remove_var("BLVM_IBD_HOT_PIN_MAX_ENTRIES");
+        std::env::remove_var("BLVM_IBD_DISK_FAN_IN");
+        std::env::remove_var("BLVM_IBD_COMPACT_MAX_ENTRIES");
+    }
+    super::super::set_gc_fence(i32::MAX);
+    std::mem::forget(tmp);
+}

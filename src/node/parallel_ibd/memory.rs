@@ -81,6 +81,10 @@ static IBD_PRESSURE_LEVEL: AtomicU8 = AtomicU8::new(0);
 /// Depth-only Land E hold reads this; raw pressure / flush / poll do not.
 static IBD_RSS_ANON_MB: AtomicU64 = AtomicU64::new(0);
 
+/// Latest dynamic anonymous-RSS ceiling (MiB) computed from `footprint_limit_mb` and
+/// live host `MemAvailable` headroom. `0` = not initialized yet (tests / non-IBD callers).
+static IBD_LIVE_RSS_LIMIT_MB: AtomicU64 = AtomicU64::new(0);
+
 /// Process-level workload class latch (0xff = not yet set, 0 = Shared, 1 = Dedicated).
 ///
 /// Once the first `MemoryGuard::new_for_ibd` call determines the workload class, it stores
@@ -107,6 +111,47 @@ pub(crate) fn ibd_rss_anon_mb_snapshot() -> u64 {
     IBD_RSS_ANON_MB.load(Ordering::Relaxed)
 }
 
+#[inline]
+pub(crate) fn publish_live_rss_limit_mb(mb: u64) {
+    IBD_LIVE_RSS_LIMIT_MB.store(mb, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn live_rss_limit_mb_snapshot() -> u64 {
+    IBD_LIVE_RSS_LIMIT_MB.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn host_oom_backstop_active() -> bool {
+    LAST_PRESSURE_SOURCE.load(Ordering::Relaxed) == 1
+}
+
+/// Purge jemalloc dirty pages back to the OS on Linux/macOS release builds.
+pub(crate) fn purge_jemalloc_arenas() {
+    #[cfg(all(feature = "jemalloc", not(test), not(target_os = "windows")))]
+    {
+        use std::os::raw::c_void;
+        unsafe extern "C" {
+            fn _rjem_mallctl(
+                name: *const std::ffi::c_char,
+                oldp: *mut c_void,
+                oldlenp: *mut usize,
+                newp: *mut c_void,
+                newlen: usize,
+            ) -> i32;
+        }
+        unsafe {
+            _rjem_mallctl(
+                c"arena.4294967295.purge".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_seed_ibd_rss_anon_mb(mb: u64) {
     publish_ibd_rss_anon_mb(mb);
@@ -128,7 +173,12 @@ pub(crate) fn ibd_memory_pressure_maintenance(
     };
     storage.ibd_memory_pressure_tick(level as u8);
     if let Some(db) = utxo_engine {
-        db.memory_pressure_tick(level as u8);
+        if host_oom_backstop_active() {
+            db.shed_all_optional_caches();
+            purge_jemalloc_arenas();
+        } else {
+            db.memory_pressure_tick(level as u8);
+        }
     }
     level
 }
@@ -148,6 +198,8 @@ pub(crate) fn ibd_pressure_is_critical_or_worse() -> bool {
 pub(crate) fn reset_ibd_pressure_on_session_end() {
     IBD_PRESSURE_LEVEL.store(PressureLevel::None as u8, Ordering::Release);
     IBD_RSS_ANON_MB.store(0, Ordering::Release);
+    IBD_LIVE_RSS_LIMIT_MB.store(0, Ordering::Release);
+    LAST_PRESSURE_SOURCE.store(0, Ordering::Release);
 }
 
 /// Thresholds for stepping down a **stale** `Emergency` flag (see
@@ -291,31 +343,114 @@ pub(crate) fn cgroup_memory_limit_mb() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
+fn parse_cgroup_limit_mb(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "max" {
+        return None;
+    }
+    let bytes = raw.parse::<u64>().ok()?;
+    // Cgroup v1 signals "unlimited" with values near PAGE_COUNTER_MAX (~2^63).
+    if bytes >= (1u64 << 60) {
+        return None;
+    }
+    let mb = bytes / (1024 * 1024);
+    (mb > 0).then_some(mb)
+}
+
+#[cfg(target_os = "linux")]
 fn read_cgroup_memory_max_mb() -> Option<u64> {
+    let cg = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let mut best: Option<u64> = None;
+
+    // Cgroup v2: walk the process cgroup AND all ancestor slices up to root so
+    // limits set on a parent pod / systemd slice are honored, not missed.
+    if let Some(rel) = cg
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .map(str::trim)
+    {
+        let mut cur = rel.trim_end_matches('/');
+        loop {
+            for name in ["memory.max", "memory.high"] {
+                let path = if cur.is_empty() {
+                    format!("/sys/fs/cgroup/{name}")
+                } else {
+                    format!("/sys/fs/cgroup{cur}/{name}")
+                };
+                if let Ok(raw) = std::fs::read_to_string(&path)
+                    && let Some(mb) = parse_cgroup_limit_mb(&raw)
+                {
+                    best = Some(best.map_or(mb, |b| b.min(mb)));
+                }
+            }
+            if cur.is_empty() {
+                break;
+            }
+            match cur.rsplit_once('/') {
+                Some((parent, _)) => cur = parent,
+                None => break,
+            }
+        }
+    }
+
+    // Cgroup v1 fallback: memory controller hierarchy.
+    if best.is_none()
+        && let Some(rel) = cg.lines().find_map(|l| {
+            let mut parts = l.splitn(3, ':');
+            let _id = parts.next()?;
+            let ctrls = parts.next()?;
+            let path = parts.next()?.trim();
+            ctrls.split(',').any(|c| c == "memory").then_some(path)
+        })
+    {
+        let mut cur = rel.trim_end_matches('/');
+        loop {
+            let path = if cur.is_empty() {
+                "/sys/fs/cgroup/memory/memory.limit_in_bytes".to_string()
+            } else {
+                format!("/sys/fs/cgroup/memory{cur}/memory.limit_in_bytes")
+            };
+            if let Ok(raw) = std::fs::read_to_string(&path)
+                && let Some(mb) = parse_cgroup_limit_mb(&raw)
+            {
+                best = Some(best.map_or(mb, |b| b.min(mb)));
+            }
+            if cur.is_empty() {
+                break;
+            }
+            match cur.rsplit_once('/') {
+                Some((parent, _)) => cur = parent,
+                None => break,
+            }
+        }
+    }
+
+    best
+}
+
+/// Current non-reclaimable cgroup memory footprint (MiB), if readable on Linux cgroup v2.
+#[cfg(target_os = "linux")]
+fn read_cgroup_memory_used_mb() -> Option<u64> {
     let cg = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let rel = cg
         .lines()
         .find_map(|l| l.strip_prefix("0::"))
         .map(str::trim)?;
-    for name in ["memory.max", "memory.high"] {
-        let path = format!("/sys/fs/cgroup{rel}/{name}");
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let raw = raw.trim();
-        if raw == "max" {
-            continue;
-        }
-        if let Some(mb) = raw
-            .parse::<u64>()
-            .ok()
-            .map(|b| b / 1024 / 1024)
-            .filter(|&m| m > 0)
-        {
-            return Some(mb);
-        }
-    }
-    None
+    let base = format!("/sys/fs/cgroup{}", rel.trim_end_matches('/'));
+    let current = std::fs::read_to_string(format!("{base}/memory.current"))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    let inactive_file = std::fs::read_to_string(format!("{base}/memory.stat"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("inactive_file "))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    Some(current.saturating_sub(inactive_file) / (1024 * 1024))
 }
 
 /// Absolute MiB used on a large host, capped so it cannot exceed `pct` of this host.
@@ -415,9 +550,63 @@ pub(crate) fn classify_node_pressure(
     level
 }
 
+/// Host reserve floor (MiB) that triggers the host OOM backstop and scales dynamic
+/// headroom across hardware tiers:
+/// - `mem_total_mb == 0` (unknown / unit tests): `HOST_OOM_BACKSTOP_AVAIL_MB` (1536 MiB).
+/// - 4–8 GiB SBC / VPS: 512 MiB (avoids permanent Emergency lockup on 4 GiB devices).
+/// - 16 GiB laptop: ~983 MiB.
+/// - 32 GiB workstation: ~1966 MiB.
+/// - 64–96+ GiB workstation/server: 4096 MiB (catches full-zram direct-reclaim livelock
+///   before co-tenants + background compaction exhaust page cache).
+#[inline]
+pub(crate) fn host_oom_reserve_mb(mem_total_mb: u64) -> u64 {
+    if mem_total_mb == 0 {
+        return HOST_OOM_BACKSTOP_AVAIL_MB;
+    }
+    (mem_total_mb.saturating_mul(6) / 100).clamp(512, 4096)
+}
+
+/// True when swap cannot absorb an allocation burst: either no swap exists at all, or
+/// system swap is nearly exhausted (<10% free, capped at 2 GiB) **and** host `MemAvailable`
+/// is already below `2 × host_oom_reserve_mb`. Keeps full-zram hosts with ample free RAM
+/// (e.g. 12–32 GiB free) on normal thresholds while switching to strict no-swap thresholds
+/// as soon as RAM tightens.
+#[inline]
+pub(crate) fn swap_is_constrained(no_swap_at_boot: bool, snap: &MemorySnapshot) -> bool {
+    if no_swap_at_boot {
+        return true;
+    }
+    if snap.swap_total_mb == 0 || snap.sys_avail_mb == 0 {
+        return false;
+    }
+    let low_swap_mb = (snap.swap_total_mb / 10).clamp(1, 2048);
+    let tight_ram_mb = host_oom_reserve_mb(snap.mem_total_mb).saturating_mul(2);
+    snap.swap_free_mb < low_swap_mb && snap.sys_avail_mb < tight_ram_mb
+}
+
+/// Live anonymous-RSS ceiling (MiB): `footprint_limit_mb` dynamically contracted when
+/// co-tenants reduce host `MemAvailable` toward `host_oom_reserve_mb`. When host free RAM
+/// is ample, returns `footprint_limit_mb` unchanged.
+#[inline]
+pub(crate) fn effective_live_limit_mb(footprint_limit: u64, snap: &MemorySnapshot) -> u64 {
+    if footprint_limit == 0 || snap.sys_avail_mb == 0 {
+        return footprint_limit;
+    }
+    let reserve = host_oom_reserve_mb(snap.mem_total_mb);
+    let anon = if snap.rss_anon_mb > 0 {
+        snap.rss_anon_mb
+    } else {
+        snap.rss_mb
+    };
+    let host_ceiling = anon.saturating_add(snap.sys_avail_mb.saturating_sub(reserve));
+    let floor = mb_floor(snap.mem_total_mb.max(footprint_limit), 512, 25).max(256);
+    footprint_limit.min(host_ceiling.max(floor))
+}
+
 /// Genuine host OOM only. `MemAvailable` 32 GiB + full swap is **not** this.
 pub(crate) fn classify_host_oom_backstop(snap: &MemorySnapshot) -> Option<PressureLevel> {
-    if snap.sys_avail_mb > 0 && snap.sys_avail_mb < HOST_OOM_BACKSTOP_AVAIL_MB {
+    let reserve = host_oom_reserve_mb(snap.mem_total_mb);
+    if snap.sys_avail_mb > 0 && snap.sys_avail_mb < reserve {
         Some(PressureLevel::Emergency)
     } else {
         None
@@ -1127,12 +1316,28 @@ pub(crate) fn read_proc_anon_and_swap_mb() -> (u64, u64) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), feature = "sysinfo"))]
+pub(crate) fn read_proc_anon_rss_mb() -> u64 {
+    use sysinfo::{Pid, System};
+    let mut sys = System::new();
+    let pid = Pid::from(std::process::id() as usize);
+    sys.refresh_process(pid);
+    sys.process(pid)
+        .map(|p| p.memory() / (1024 * 1024))
+        .unwrap_or(0)
+}
+
+#[cfg(all(not(target_os = "linux"), not(feature = "sysinfo")))]
 pub(crate) fn read_proc_anon_rss_mb() -> u64 {
     0
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), feature = "sysinfo"))]
+pub(crate) fn read_proc_anon_and_swap_mb() -> (u64, u64) {
+    (read_proc_anon_rss_mb(), 0)
+}
+
+#[cfg(all(not(target_os = "linux"), not(feature = "sysinfo")))]
 pub(crate) fn read_proc_anon_and_swap_mb() -> (u64, u64) {
     (0, 0)
 }
@@ -1375,6 +1580,22 @@ impl MemoryGuard {
         }
     }
 
+    /// Same as [`Self::workload_for_startup_swap`], except an explicit `BLVM_IBD_EXCLUSIVE=1`
+    /// override on a host with ≥32 GiB `MemAvailable` is not downgraded by a full zram swap
+    /// device owned by idle co-tenants.
+    pub(crate) fn workload_for_startup_swap_with_exclusive(
+        detected: WorkloadClass,
+        swap_total_mb: u64,
+        swap_free_mb: u64,
+        available_mb: u64,
+        explicit_exclusive: bool,
+    ) -> WorkloadClass {
+        if explicit_exclusive && available_mb >= 32 * 1024 {
+            return detected;
+        }
+        Self::workload_for_startup_swap(detected, swap_total_mb, swap_free_mb)
+    }
+
     /// RAM headroom reserved inside the RSS envelope for storage-engine pipeline buffers.
     /// RocksDB block cache + WBM dominate; heed3/LMDB uses mmap and smaller txn buffers.
     pub(crate) fn pipeline_reserve_mb(backend: crate::storage::database::DatabaseBackend) -> u64 {
@@ -1496,7 +1717,13 @@ impl MemoryGuard {
             return from_total.min(from_avail.max(floor)).max(floor);
         }
         let os_reserve_pct: u64 = if total_mb >= 32 * 1024 { 25 } else { 22 };
-        let os_reserve = (total_mb * os_reserve_pct / 100).max(2816);
+        // Cap the OS reserve to 45% of `avail_mb` (preserving the 2816 MiB floor) so a
+        // large shared host with moderate free RAM (e.g. 92 GiB total, 17 GiB available)
+        // does not underflow `avail_mb - 25% * total_mb` to 0 or trip Critical pressure
+        // evictions while 10+ GiB of host RAM remains free.
+        let os_reserve = (total_mb * os_reserve_pct / 100)
+            .min(avail_mb * 45 / 100)
+            .max(2816);
         let from_spare = avail_mb.saturating_sub(os_reserve);
         let cap_pct = match workload {
             // 25% on large Shared machines: leaves room for co-tenants (LLM, IDE, etc.).
@@ -1609,8 +1836,33 @@ impl MemoryGuard {
             if available_mb == 0 {
                 available_mb = s.available_memory() / (1024 * 1024);
             }
+            #[cfg(not(target_os = "linux"))]
+            {
+                if startup_swap_total_mb == 0 {
+                    startup_swap_total_mb = s.total_swap() / (1024 * 1024);
+                }
+                if startup_swap_free_mb == 0 {
+                    startup_swap_free_mb = s.free_swap() / (1024 * 1024);
+                }
+            }
             s
         };
+
+        // Honor container / systemd cgroup memory limits BEFORE sizing caches, pipeline
+        // depth, and engine view RAM (BLVM_TOTAL_RAM_MB / BLVM_SYS_AVAIL_MB below can
+        // still override for testing).
+        #[cfg(target_os = "linux")]
+        if let Some(cg_max_mb) = cgroup_memory_limit_mb() {
+            if total_mb == 0 || cg_max_mb < total_mb {
+                total_mb = cg_max_mb;
+            }
+            let cg_avail_mb = read_cgroup_memory_used_mb()
+                .map(|used| cg_max_mb.saturating_sub(used))
+                .unwrap_or(cg_max_mb);
+            if available_mb == 0 || cg_avail_mb < available_mb {
+                available_mb = cg_avail_mb;
+            }
+        }
 
         // Optional BLVM_* env overrides for A/B testing or constrained environments.
         if let Some(mb) = std::env::var("BLVM_TOTAL_RAM_MB")
@@ -1682,11 +1934,19 @@ impl MemoryGuard {
             // A Dedicated latch then reserves a 16 GiB UTXO cache and a ~47 GiB RSS
             // budget on top of that full swap (testnet4 av2, 2026-10-27: 1 GiB swap
             // free, cache latched at 16384 MiB).
+            let explicit_exclusive = std::env::var("BLVM_IBD_EXCLUSIVE")
+                .map(|v| {
+                    let v = v.trim();
+                    v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+                })
+                .unwrap_or(false);
             let detected = Self::detect_workload_class(total_mb, available_mb, ctx.memory_request);
-            let wc = Self::workload_for_startup_swap(
+            let wc = Self::workload_for_startup_swap_with_exclusive(
                 detected,
                 startup_swap_total_mb,
                 startup_swap_free_mb,
+                available_mb,
+                explicit_exclusive,
             );
             if wc != detected {
                 tracing::warn!(
@@ -2136,6 +2396,10 @@ impl MemoryGuard {
             );
         }
 
+        // Publish initial dynamic RSS ceiling so subsystems (DiskIndex view-RAM pinning,
+        // checkpoint export, [RSS_HARD_GATE]) see the budget immediately before the first tick.
+        publish_live_rss_limit_mb(footprint_limit_mb(rss_budget_mb));
+
         Self {
             total_mb,
             avail_mb: available_mb,
@@ -2333,27 +2597,32 @@ impl MemoryGuard {
             return;
         }
         let source = pressure_source_name(LAST_PRESSURE_SOURCE.load(Ordering::Relaxed));
-        let limit = footprint_limit_mb(self.rss_budget_mb);
+        let base_limit = footprint_limit_mb(self.rss_budget_mb);
+        let limit = effective_live_limit_mb(base_limit, snap);
+        let host_reserve = host_oom_reserve_mb(snap.mem_total_mb);
         tracing::info!(
-            "[IBD_PRESSURE] {} → {} source={} anon={}MB limit={}MB proc_swap={}MB \
-             cgroup={:?} rss_budget={}MB sys_avail={}MB host_swap_used={}MB ({})",
+            "[IBD_PRESSURE] {} → {} source={} anon={}MB limit={}MB (base={}MB) proc_swap={}MB \
+             cgroup={:?} rss_budget={}MB sys_avail={}MB host_reserve={}MB host_swap_used={}MB ({})",
             Self::pressure_level_name(prev),
             Self::pressure_level_name(new),
             source,
             snap.rss_anon_mb,
             limit,
+            base_limit,
             snap.vm_swap_mb,
             cgroup_memory_limit_mb(),
             self.rss_budget_mb,
             snap.sys_avail_mb,
+            host_reserve,
             snap.swap_used_mb(),
             snap
         );
         if source == "host_oom_backstop" {
             tracing::warn!(
-                "[IBD_HOST_OOM_BACKSTOP] sys_avail={}MB < {}MB — host Emergency distinct from node footprint",
+                "[IBD_HOST_OOM_BACKSTOP] sys_avail={}MB < {}MB (mem_total={}MB) — host Emergency distinct from node footprint",
                 snap.sys_avail_mb,
-                HOST_OOM_BACKSTOP_AVAIL_MB
+                host_reserve,
+                snap.mem_total_mb
             );
         }
         if new >= (PressureLevel::Critical as u8) && prev < (PressureLevel::Critical as u8) {
@@ -2373,8 +2642,11 @@ impl MemoryGuard {
     /// `cancel_all_background_work` calls in the hot validation path.
     pub(crate) fn pressure_level(&self, snap: &MemorySnapshot) -> PressureLevel {
         let current = PressureLevel::from_u8(self.last_reported_pressure.load(Ordering::Relaxed));
-        let limit = footprint_limit_mb(self.rss_budget_mb);
-        let node = classify_node_pressure(limit, self.no_swap_at_boot, current, snap);
+        let base_limit = footprint_limit_mb(self.rss_budget_mb);
+        let limit = effective_live_limit_mb(base_limit, snap);
+        publish_live_rss_limit_mb(limit);
+        let swap_tight = swap_is_constrained(self.no_swap_at_boot, snap);
+        let node = classify_node_pressure(limit, swap_tight, current, snap);
         if let Some(host) = classify_host_oom_backstop(snap) {
             LAST_PRESSURE_SOURCE.store(1, Ordering::Relaxed);
             node.max(host)
@@ -3126,8 +3398,38 @@ impl MemoryGuard {
         snap
     }
 
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) fn memory_snapshot(&self) -> MemorySnapshot {
+    #[cfg(all(not(target_os = "linux"), feature = "sysinfo"))]
+    pub(crate) fn memory_snapshot(&mut self) -> MemorySnapshot {
+        use sysinfo::Pid;
+        let pid = Pid::from(std::process::id() as usize);
+        self.sys.refresh_memory();
+        self.sys.refresh_process(pid);
+        let rss_mb = self
+            .sys
+            .process(pid)
+            .map(|p| p.memory() / (1024 * 1024))
+            .unwrap_or(0);
+        let vm_size_mb = self
+            .sys
+            .process(pid)
+            .map(|p| p.virtual_memory() / (1024 * 1024))
+            .unwrap_or(0);
+        MemorySnapshot {
+            rss_mb,
+            rss_anon_mb: rss_mb,
+            rss_file_mb: 0,
+            vm_size_mb,
+            vm_swap_mb: 0,
+            mem_total_mb: self.sys.total_memory() / (1024 * 1024),
+            sys_avail_mb: self.sys.available_memory() / (1024 * 1024),
+            swap_total_mb: self.sys.total_swap() / (1024 * 1024),
+            swap_free_mb: self.sys.free_swap() / (1024 * 1024),
+            cached_mb: 0,
+        }
+    }
+
+    #[cfg(all(not(target_os = "linux"), not(feature = "sysinfo")))]
+    pub(crate) fn memory_snapshot(&mut self) -> MemorySnapshot {
         MemorySnapshot::default()
     }
 
@@ -3259,13 +3561,16 @@ pub(crate) fn c2_working_set_track_ok(verdict: MemReportAccountedVerdict) -> boo
 
 #[cfg(test)]
 mod memory_tier_tests {
+    #[cfg(target_os = "linux")]
+    use super::parse_cgroup_limit_mb;
     use super::{
-        MemReportAccountedVerdict, MemoryGuard, MemorySnapshot, PressureLevel,
-        ROCKSDB_PIPELINE_RESERVE_MB, WorkloadClass, c2_working_set_track_ok,
+        HOST_OOM_BACKSTOP_AVAIL_MB, MemReportAccountedVerdict, MemoryGuard, MemorySnapshot,
+        PressureLevel, ROCKSDB_PIPELINE_RESERVE_MB, WorkloadClass, c2_working_set_track_ok,
         classify_host_oom_backstop, classify_mem_report_accounted, classify_node_pressure,
-        emergency_entry_anon_mb, engine_index_budget_mb, ibd_pressure_is_emergency,
-        ibd_pressure_level_snapshot, publish_ibd_pressure, reset_ibd_pressure_on_session_end,
-        stale_emergency_step_down_level,
+        effective_live_limit_mb, emergency_entry_anon_mb, engine_index_budget_mb,
+        host_oom_reserve_mb, ibd_pressure_is_emergency, ibd_pressure_level_snapshot,
+        publish_ibd_pressure, reset_ibd_pressure_on_session_end, stale_emergency_step_down_level,
+        swap_is_constrained,
     };
     use crate::storage::database::DatabaseBackend;
 
@@ -3399,6 +3704,20 @@ mod memory_tier_tests {
             MemoryGuard::workload_for_startup_swap(detected, 0, 0),
             WorkloadClass::Dedicated
         );
+        // Explicit BLVM_IBD_EXCLUSIVE=1 with >=32 GiB MemAvailable keeps Dedicated despite full zram swap.
+        assert_eq!(
+            MemoryGuard::workload_for_startup_swap_with_exclusive(
+                detected, 16_383, 18, 53_610, true
+            ),
+            WorkloadClass::Dedicated
+        );
+        // Without >=32 GiB MemAvailable, full swap still forces Shared even with exclusive.
+        assert_eq!(
+            MemoryGuard::workload_for_startup_swap_with_exclusive(
+                detected, 16_383, 18, 16_000, true
+            ),
+            WorkloadClass::Shared
+        );
     }
 
     #[test]
@@ -3513,6 +3832,22 @@ mod memory_tier_tests {
             rss >= 18_000 && rss <= 28_000,
             "rss_budget={rss} should be ~23 GiB Shared envelope"
         );
+    }
+
+    #[test]
+    fn shared_large_host_moderate_avail_does_not_collapse_to_floor() {
+        let total = 94_161_u64;
+        // 16.7 GiB free on a 92 GiB shared workstation: old `avail - 25% * total`
+        // underflowed to 0 and clamped to the 2048 MiB floor (smaller than a 16 GiB laptop).
+        let moderate =
+            MemoryGuard::compute_rss_budget_mb_auto(total, 17_142, WorkloadClass::Shared);
+        assert!(
+            moderate >= 9_000 && moderate <= 10_500,
+            "moderate avail rss_budget={moderate} should leave ~7.7 GiB for OS without collapsing to 2048"
+        );
+        // Tight free RAM still stays near the floor.
+        let tight = MemoryGuard::compute_rss_budget_mb_auto(total, 5_000, WorkloadClass::Shared);
+        assert_eq!(tight, 2_184);
     }
 
     #[test]
@@ -3634,5 +3969,94 @@ mod memory_tier_tests {
             PressureLevel::Emergency,
             "2.8G of our pages on disk with 4G avail is real paging"
         );
+    }
+
+    #[test]
+    fn host_oom_reserve_scales_across_hardware_tiers() {
+        assert_eq!(host_oom_reserve_mb(0), HOST_OOM_BACKSTOP_AVAIL_MB);
+        assert_eq!(host_oom_reserve_mb(4_096), 512);
+        assert_eq!(host_oom_reserve_mb(8_192), 512);
+        assert_eq!(host_oom_reserve_mb(16_384), 983);
+        assert_eq!(host_oom_reserve_mb(32_768), 1_966);
+        assert_eq!(host_oom_reserve_mb(65_536), 3_932);
+        assert_eq!(host_oom_reserve_mb(94_161), 4_096);
+    }
+
+    #[test]
+    fn effective_live_limit_contracts_when_cotenant_drains_ram() {
+        // Ample host MemAvailable (32 GiB): limit stays at full rss_budget (9,534 MiB).
+        let healthy = MemorySnapshot {
+            rss_anon_mb: 6_500,
+            mem_total_mb: 94_161,
+            sys_avail_mb: 32_000,
+            ..Default::default()
+        };
+        assert_eq!(effective_live_limit_mb(9_534, &healthy), 9_534);
+
+        // Co-tenant (rustc + Electron) drains MemAvailable to 5,500 MiB (reserve = 4,096 MiB):
+        // available headroom above reserve = 1,404 MiB -> live limit contracts from 9,534 to 7,904 MiB
+        // BEFORE host_oom_backstop fires.
+        let squeezed = MemorySnapshot {
+            rss_anon_mb: 6_500,
+            mem_total_mb: 94_161,
+            sys_avail_mb: 5_500,
+            ..Default::default()
+        };
+        assert_eq!(effective_live_limit_mb(9_534, &squeezed), 7_904);
+
+        // Once MemAvailable drops below host reserve (4,096 MiB), host_oom_backstop fires Emergency.
+        let oom_edge = MemorySnapshot {
+            rss_anon_mb: 6_500,
+            mem_total_mb: 94_161,
+            sys_avail_mb: 3_900,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_host_oom_backstop(&oom_edge),
+            Some(PressureLevel::Emergency)
+        );
+    }
+
+    #[test]
+    fn swap_is_constrained_ignores_full_zram_with_ample_ram_and_triggers_when_tight() {
+        // dest-bc / workstation with full zram but 32 GiB MemAvailable: NOT constrained.
+        let dest_bc = MemorySnapshot {
+            mem_total_mb: 94_161,
+            sys_avail_mb: 32_720,
+            swap_total_mb: 16_383,
+            swap_free_mb: 0,
+            ..Default::default()
+        };
+        assert!(!swap_is_constrained(false, &dest_bc));
+
+        // Same host when co-tenant pushes MemAvailable below 2 × 4096 MiB = 8192 MiB: constrained.
+        let zeus_tight = MemorySnapshot {
+            sys_avail_mb: 6_000,
+            ..dest_bc
+        };
+        assert!(swap_is_constrained(false, &zeus_tight));
+
+        // 4 GiB Pi / VPS with full swap and 700 MiB free (< 2 × 512 MiB = 1024 MiB): constrained.
+        let pi_tight = MemorySnapshot {
+            mem_total_mb: 4_096,
+            sys_avail_mb: 700,
+            swap_total_mb: 2_048,
+            swap_free_mb: 10,
+            ..Default::default()
+        };
+        assert!(swap_is_constrained(false, &pi_tight));
+
+        // No swap at boot is always constrained.
+        assert!(swap_is_constrained(true, &dest_bc));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_cgroup_limit_mb_handles_v2_and_v1_sentinels() {
+        assert_eq!(parse_cgroup_limit_mb("max\n"), None);
+        assert_eq!(parse_cgroup_limit_mb(""), None);
+        assert_eq!(parse_cgroup_limit_mb("9223372036854771712\n"), None);
+        assert_eq!(parse_cgroup_limit_mb("4294967296\n"), Some(4096));
+        assert_eq!(parse_cgroup_limit_mb("536870912"), Some(512));
     }
 }

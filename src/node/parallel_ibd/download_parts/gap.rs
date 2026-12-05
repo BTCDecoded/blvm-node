@@ -1031,6 +1031,10 @@ pub(crate) fn download_rotate_slowest(exclude: &str, min_scored: usize) -> Optio
 
 /// Window recv vs `prev` (updated in place). `sticky_recv_mbps` + fattest other peer.
 /// Also caches per-peer mbps for the fat mute-hold (not a seat).
+pub(crate) fn download_diag_lock_busy() -> bool {
+    download_bytes_peer_store().try_lock().is_err() || recv_mbps_cache().try_lock().is_err()
+}
+
 pub(crate) fn download_peer_recv_window(
     sticky: &str,
     prev: &mut HashMap<String, u64>,
@@ -1264,9 +1268,13 @@ pub(crate) fn tip_pipe_has_ahead_buffered(
 /// artifacts, not peer faults. Live 280–294k: walk-in strikes burned the
 /// 594 BPS sticky for 300s and pinned the soak at 11–44 BPS.
 pub(crate) fn chunk_fail_counts_toward_blacklist(err_str: &str) -> bool {
+    // `outer deadline` is the safety-net: the body-wait select never ran, so
+    // the peer was not asked for a block. Counting it to 3 blacklists the IP
+    // for 300s after the socket has already been closed for redial.
     !(err_str.contains("headers must be downloaded first")
         || err_str.contains("header may not be stored")
-        || err_str.contains("tip-enter walk-in"))
+        || err_str.contains("tip-enter walk-in")
+        || err_str.contains("outer deadline"))
 }
 
 /// dest-ap `107.194` @310 BPS: cheese `(H,H)` 5s tip-gap / no-first-block.

@@ -112,6 +112,16 @@ impl OutputKV {
     }
 }
 
+/// True for provably unspendable outputs matching Bitcoin Core's `CScript::IsUnspendable()`:
+/// leading `OP_RETURN` (`0x6a`) or script length exceeding `MAX_SCRIPT_SIZE` (10,000 bytes).
+///
+/// Such outputs can never be spent, are excluded from Bitcoin Core's UTXO set and AssumeUTXO
+/// MuHash, and must not be retained permanently in `ibd_engine`.
+#[inline]
+pub(crate) fn is_provably_unspendable(script: &[u8]) -> bool {
+    script.first() == Some(&0x6a) || script.len() > 10_000
+}
+
 /// Ordering: key asc → height desc (newest first) → Add before Delete for same (key, height).
 ///
 /// `op` is reversed (`other.op.cmp(&self.op)`) so Add (op=0) < Delete (op=-1) in sorted order.

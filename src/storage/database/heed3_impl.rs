@@ -458,7 +458,7 @@ impl Heed3Database {
         let map_size = map_size_mb.saturating_mul(1024).saturating_mul(1024);
 
         tracing::info!(
-            "[HEED3] opening LMDB at {:?} map_size={} MB max_readers={} max_dbs={} nosync={}",
+            "[HEED3] opening LMDB at {:?} map_size={} MB max_readers={} max_dbs={} nosync={} nordahead=true",
             data_path,
             map_size_mb,
             max_readers,
@@ -467,6 +467,13 @@ impl Heed3Database {
         );
 
         let mut options = EnvOpenOptions::new().read_txn_without_tls();
+        // Random B-tree faults in a block database larger than RAM. The kernel
+        // default readahead (8 MiB on this host) fills the rotational queue on
+        // each 4 KiB miss. MDB_NORDAHEAD is posix_madvise(MADV_RANDOM) at mmap.
+        // It does not change durability or what a read returns.
+        unsafe {
+            options.flags(EnvFlags::NO_READ_AHEAD);
+        }
         if ibd_nosync {
             // SAFETY: MDB_NOSYNC | MDB_NOMETASYNC for IBD. Safe because:
             // 1. Blocks can be re-downloaded on crash (no durability required).
@@ -964,7 +971,65 @@ pub fn abort_next_three_put_commit(abort: bool) {
     ABORT_THREE_PUTS_BEFORE_COMMIT.with(|flag| flag.set(abort));
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_READ_TXNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn note_read_txn() {
+    #[cfg(test)]
+    TEST_READ_TXNS.with(|count| count.set(count.get() + 1));
+}
+
 impl Heed3Tree {
+    pub(crate) fn same_env(&self, other: &Heed3Tree) -> bool {
+        Arc::ptr_eq(&self.env, &other.env)
+    }
+
+    /// Height → hash and that hash's header, in one read transaction.
+    ///
+    /// `self` is the height index. The header row is `height_be || hash`, then the bare
+    /// hash, matching `block_height_row_key` and `BlockStore::get_header`.
+    pub(crate) fn read_header_at_height(
+        &self,
+        headers: &Heed3Tree,
+        height: u64,
+    ) -> Result<Option<([u8; 32], Vec<u8>)>> {
+        if !self.same_env(headers) {
+            anyhow::bail!("heed3 header trees do not share an environment");
+        }
+        let _permit = self.txn_gate.enter();
+        note_read_txn();
+        let rtxn = self.env.read_txn().context("heed3 read_txn failed")?;
+        let height_key = height.to_be_bytes();
+        // Copy out before the next mdb_get. The returned slice aliases the transaction.
+        let hash_owned = self
+            .db
+            .get(&rtxn, height_key.as_slice())?
+            .map(|bytes| bytes.to_vec());
+        let Some(hash_bytes) = hash_owned else {
+            return Ok(None);
+        };
+        if hash_bytes.len() != 32 {
+            anyhow::bail!(
+                "height index row for {height} is {} bytes",
+                hash_bytes.len()
+            );
+        }
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&hash_bytes);
+        let mut row = [0u8; 40];
+        row[..8].copy_from_slice(&height_key);
+        row[8..].copy_from_slice(&hash);
+        if let Some(data) = headers.db.get(&rtxn, row.as_slice())? {
+            return Ok(Some((hash, data.to_vec())));
+        }
+        if let Some(data) = headers.db.get(&rtxn, hash.as_slice())? {
+            return Ok(Some((hash, data.to_vec())));
+        }
+        Ok(None)
+    }
+
     /// Open a read transaction whose slices stay valid until the returned value drops.
     /// The permit is held for that whole lifetime so a map resize cannot unmap them.
     pub fn read_txn(&self) -> Result<Heed3ReadTxn<'_>> {
@@ -1009,13 +1074,212 @@ impl Heed3Tree {
         }
         Ok(())
     }
+}
+
+/// Issue `MADV_WILLNEED` for a `(ptr, len)` LMDB mmap extent (>= 4 KiB) so Linux
+/// issues one contiguous DMA read (and `mq-deadline` elevator-sorts batched ranges)
+/// instead of dozens of synchronous 4 KiB page faults under `EnvFlags::NO_READ_AHEAD`.
+#[inline]
+fn willneed_mmap_ptr_len(ptr: *const u8, len: usize) {
+    #[cfg(unix)]
+    {
+        if len < 4096 {
+            return;
+        }
+        const PAGE: usize = 4096;
+        let addr = ptr as usize;
+        let aligned_start = addr & !(PAGE - 1);
+        let aligned_end = addr.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
+        let aligned_len = aligned_end.saturating_sub(aligned_start);
+        if aligned_len > 0 {
+            // SAFETY: `ptr..ptr+len` is a live LMDB mmap borrow within an active read txn;
+            // rounding outward to the enclosing 4 KiB pages stays strictly inside
+            // the mapped file pages that back the value. `MADV_WILLNEED` is advisory.
+            unsafe {
+                let _ = libc::madvise(
+                    aligned_start as *mut libc::c_void,
+                    aligned_len,
+                    libc::MADV_WILLNEED,
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (ptr, len);
+    }
+}
+
+#[inline]
+fn willneed_mmap_slice(slice: &[u8]) {
+    willneed_mmap_ptr_len(slice.as_ptr(), slice.len());
+}
+
+/// Page-align each `(addr, len)` extent outward to 4 KiB pages and coalesce
+/// nearby ascending extents separated by at most `max_gap_bytes`, capping each
+/// merged span at `max_span_bytes`.
+///
+/// Every input extent comes from the same live LMDB `data.mdb` mmap, so merging
+/// a small gap between two valid extents stays strictly inside the mmap while
+/// turning multiple rotational seeks into one sequential DMA read.
+fn coalesce_sorted_extents(
+    sorted_extents: &[(usize, usize)],
+    max_gap_bytes: usize,
+    max_span_bytes: usize,
+) -> Vec<(usize, usize)> {
+    const PAGE: usize = 4096;
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for &(addr, len) in sorted_extents {
+        if len == 0 {
+            continue;
+        }
+        let start = addr & !(PAGE - 1);
+        let end = addr.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
+        if end <= start {
+            continue;
+        }
+        if let Some((cur_start, cur_end)) = merged.last_mut() {
+            let gap = start.saturating_sub(*cur_end);
+            let new_end = (*cur_end).max(end);
+            let new_span = new_end.saturating_sub(*cur_start);
+            if gap <= max_gap_bytes && new_span <= max_span_bytes {
+                *cur_end = new_end;
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+/// Default coalescing parameters for elevator-sorted `MADV_WILLNEED` waves on
+/// `data.mdb`: merge only strictly contiguous/overlapping 4 KiB pages (`gap = 0`)
+/// so scattered LMDB overflow pages never amplify disk read bytes across
+/// unrelated pages (live 222k–232k test showed `256 KiB` gap coalescing caused
+/// ~3× read amplification and a -42% to -60% throughput regression); 4 MiB matches
+/// `max_sectors_kb`.
+const WILLNEED_COALESCE_GAP_BYTES: usize = 0;
+const WILLNEED_MAX_SPAN_BYTES: usize = 4 * 1024 * 1024;
+
+fn willneed_sorted_extents(extents: &mut [(usize, usize)]) {
+    if extents.is_empty() {
+        return;
+    }
+    extents.sort_unstable_by_key(|&(addr, _)| addr);
+    let coalesced = coalesce_sorted_extents(
+        extents,
+        WILLNEED_COALESCE_GAP_BYTES,
+        WILLNEED_MAX_SPAN_BYTES,
+    );
+    for (start, end) in coalesced {
+        willneed_mmap_ptr_len(start as *const u8, end - start);
+    }
+}
+
+impl Heed3Tree {
+    /// Submit elevator-sorted, gap-coalesced `MADV_WILLNEED` for large LMDB values
+    /// in `start..end` without faulting or copying their bytes.
+    ///
+    /// Sorting by mmap virtual address (= ascending file offset in `data.mdb`) and
+    /// coalescing small gaps lets rotational block schedulers (`mq-deadline`/`bfq`)
+    /// sweep the entire batch in one ascending disk pass while callers validate
+    /// earlier blocks.
+    pub fn willneed_key_range_sorted(&self, start: &[u8], end: &[u8]) -> Result<usize> {
+        self.willneed_key_ranges_sorted(None, start, end)
+    }
+
+    /// Submit one combined elevator-sorted, gap-coalesced `MADV_WILLNEED` wave
+    /// across `self` and an optional sibling tree `extra` sharing the same LMDB env.
+    pub fn willneed_key_ranges_sorted(
+        &self,
+        extra: Option<&Heed3Tree>,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<usize> {
+        let (count, _) = self.willneed_key_ranges_sorted_bounded(extra, start, end, usize::MAX)?;
+        Ok(count)
+    }
+
+    /// Submit one combined elevator-sorted `MADV_WILLNEED` wave capped at `max_bytes`.
+    ///
+    /// Returns `(extents_advised, last_height_advised)` where `last_height_advised` is
+    /// decoded from the big-endian `u64` prefix of the last advised key in `self` (if any).
+    ///
+    /// IMPORTANT: Never dereference `v` bytes here — `v.as_ptr()` and `v.len()` come
+    /// directly from LMDB B-tree leaf metadata without faulting overflow pages.
+    /// Reading even `&v[..4]` would synchronously page-fault every block in random
+    /// key order and defeat ascending elevator `MADV_WILLNEED`.
+    pub fn willneed_key_ranges_sorted_bounded(
+        &self,
+        extra: Option<&Heed3Tree>,
+        start: &[u8],
+        end: &[u8],
+        max_bytes: usize,
+    ) -> Result<(usize, Option<u64>)> {
+        let _permit = self.txn_gate.enter();
+        let rtxn = self
+            .env
+            .read_txn()
+            .context("heed3 willneed read_txn failed")?;
+        let mut extents: Vec<(usize, usize)> = Vec::new();
+        let mut total_bytes: usize = 0;
+        let mut last_height: Option<u64> = None;
+        let bounds = (
+            std::ops::Bound::Included(start),
+            std::ops::Bound::Excluded(end),
+        );
+        for item in self.db.range(&rtxn, &bounds)? {
+            let (k, v) = item?;
+            if v.len() >= 4096 {
+                extents.push((v.as_ptr() as usize, v.len()));
+                total_bytes = total_bytes.saturating_add(v.len());
+            }
+            if k.len() >= 8 {
+                let mut hb = [0u8; 8];
+                hb.copy_from_slice(&k[..8]);
+                last_height = Some(u64::from_be_bytes(hb));
+            }
+            if max_bytes < usize::MAX && total_bytes >= max_bytes && !extents.is_empty() {
+                break;
+            }
+        }
+        if let Some(other) = extra
+            && self.same_env(other)
+        {
+            let extra_end_buf = last_height.map(|h| h.saturating_add(1).to_be_bytes());
+            let extra_end: &[u8] = match (&extra_end_buf, max_bytes < usize::MAX) {
+                (Some(eb), true) => eb.as_slice(),
+                _ => end,
+            };
+            let extra_bounds = (
+                std::ops::Bound::Included(start),
+                std::ops::Bound::Excluded(extra_end),
+            );
+            for item in other.db.range(&rtxn, &extra_bounds)? {
+                let (_k, v) = item?;
+                if v.len() >= 4096 {
+                    extents.push((v.as_ptr() as usize, v.len()));
+                }
+            }
+        }
+        let count = extents.len();
+        willneed_sorted_extents(&mut extents);
+        Ok((count, last_height))
+    }
 
     /// Copy `start..end` in one read transaction. Keys are ordered, so a big-endian
     /// height prefix walks consecutive blocks without a transaction per key.
+    ///
+    /// Two-pass under `EnvFlags::NO_READ_AHEAD`: pass 1 walks B-tree leaf pages
+    /// without faulting overflow values and submits elevator-sorted, gap-coalesced
+    /// `MADV_WILLNEED` for every large value; pass 2 copies values in ascending
+    /// mmap address order (so any not-yet-resident fallback page faults also sweep
+    /// in ascending LBA order) while returning rows in exact LMDB key order.
     pub fn copy_key_range(&self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let _permit = self.txn_gate.enter();
         let rtxn = self.env.read_txn().context("heed3 range read_txn failed")?;
-        let mut out = Vec::new();
+        let mut refs: Vec<(&[u8], &[u8])> = Vec::new();
+        let mut extents: Vec<(usize, usize)> = Vec::new();
         let range = self.db.range(
             &rtxn,
             &(
@@ -1025,9 +1289,26 @@ impl Heed3Tree {
         )?;
         for item in range {
             let (k, v) = item?;
-            out.push((k.to_vec(), v.to_vec()));
+            if v.len() >= 4096 {
+                extents.push((v.as_ptr() as usize, v.len()));
+            }
+            refs.push((k, v));
         }
-        Ok(out)
+        willneed_sorted_extents(&mut extents);
+        if refs.len() <= 1 {
+            return Ok(refs
+                .into_iter()
+                .map(|(k, v)| (k.to_vec(), v.to_vec()))
+                .collect());
+        }
+        let mut order: Vec<usize> = (0..refs.len()).collect();
+        order.sort_unstable_by_key(|&i| refs[i].1.as_ptr() as usize);
+        let mut slots: Vec<Option<(Vec<u8>, Vec<u8>)>> = vec![None; refs.len()];
+        for idx in order {
+            let (k, v) = refs[idx];
+            slots[idx] = Some((k.to_vec(), v.to_vec()));
+        }
+        Ok(slots.into_iter().map(|s| s.expect("slot filled")).collect())
     }
 }
 
@@ -1043,9 +1324,13 @@ impl Tree for Heed3Tree {
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let _permit = self.txn_gate.enter();
+        note_read_txn();
         let rtxn = self.env.read_txn()?;
         match self.db.get(&rtxn, key)? {
-            Some(v) => Ok(Some(v.to_vec())),
+            Some(v) => {
+                willneed_mmap_slice(v);
+                Ok(Some(v.to_vec()))
+            }
             None => Ok(None),
         }
     }
@@ -1053,11 +1338,15 @@ impl Tree for Heed3Tree {
     fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
         let _permit = self.txn_gate.enter();
         let rtxn = self.env.read_txn()?;
-        let mut out = Vec::with_capacity(keys.len());
+        let mut refs: Vec<Option<&[u8]>> = Vec::with_capacity(keys.len());
         for key in keys {
-            out.push(self.db.get(&rtxn, key)?.map(|v| v.to_vec()));
+            let v = self.db.get(&rtxn, key)?;
+            if let Some(slice) = v {
+                willneed_mmap_slice(slice);
+            }
+            refs.push(v);
         }
-        Ok(out)
+        Ok(refs.into_iter().map(|v| v.map(|s| s.to_vec())).collect())
     }
 
     fn get_many_no_cache(&self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
@@ -1183,6 +1472,29 @@ impl Heed3Tree {
             wtxn.commit()?;
         }
         Ok(count)
+    }
+
+    /// Insert pairs whose keys are absent. One write transaction, so a batch of
+    /// missing undo rows does not open a read transaction per key. An existing
+    /// value is left as it was.
+    pub fn put_if_absent<'a>(
+        &self,
+        pairs: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    ) -> Result<usize> {
+        let _guard = self.write_lock.lock();
+        let _permit = self.txn_gate.enter();
+        let mut wtxn = self.env.write_txn()?;
+        let mut written = 0usize;
+        for (key, value) in pairs {
+            if self.db.get(&wtxn, key)?.is_none() {
+                self.db.put(&mut wtxn, key, value)?;
+                written += 1;
+            }
+        }
+        if written > 0 {
+            wtxn.commit()?;
+        }
+        Ok(written)
     }
 
     /// One LMDB write transaction across three trees that share this environment.
@@ -1648,5 +1960,84 @@ mod map_txn_gate_tests {
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         resizer.join().unwrap();
         reader.join().unwrap();
+    }
+
+    #[test]
+    fn coalesce_sorted_extents_merges_small_gaps_and_respects_max_span() {
+        const PAGE: usize = 4096;
+        // Three extents: [16K..24K], [40K..48K] (16K gap -> merge), [512K..520K] (464K gap -> split).
+        let input = [
+            (4 * PAGE + 123, 2 * PAGE),
+            (10 * PAGE, 2 * PAGE),
+            (128 * PAGE, 2 * PAGE),
+        ];
+        let merged = super::coalesce_sorted_extents(&input, 64 * 1024, 1024 * 1024);
+        assert_eq!(
+            merged,
+            vec![(4 * PAGE, 12 * PAGE), (128 * PAGE, 130 * PAGE)],
+            "nearby extents within max_gap should coalesce while distant extents split"
+        );
+
+        // Max span cap stops coalescing once merged length would exceed max_span.
+        let capped = super::coalesce_sorted_extents(&input, 64 * 1024, 6 * PAGE);
+        assert_eq!(
+            capped,
+            vec![
+                (4 * PAGE, 7 * PAGE),
+                (10 * PAGE, 12 * PAGE),
+                (128 * PAGE, 130 * PAGE),
+            ],
+            "extents should not coalesce past max_span"
+        );
+    }
+
+    #[test]
+    fn copy_key_range_preserves_key_order_and_willneed_scans_both_trees() {
+        use crate::storage::database::Database;
+        let dir = tempfile::tempdir().unwrap();
+        let db = super::Heed3Database::new_for_ibd_with_map_size_mb(dir.path(), None, 16).unwrap();
+        let t1 = db.open_tree("blocks").unwrap();
+        let t2 = db.open_tree("witnesses").unwrap();
+        let h1 = t1.as_heed3_tree().unwrap();
+        let h2 = t2.as_heed3_tree().unwrap();
+
+        // Insert out-of-height order with >= 4 KiB values so physical mmap order differs from key order.
+        for &h in &[5u64, 1, 4, 2, 3] {
+            let mut key = Vec::with_capacity(40);
+            key.extend_from_slice(&h.to_be_bytes());
+            key.extend_from_slice(&[h as u8; 32]);
+            let val = vec![h as u8; 8192];
+            t1.insert(&key, &val).unwrap();
+            t2.insert(&key, &vec![(h + 10) as u8; 4096]).unwrap();
+        }
+
+        let start = 1u64.to_be_bytes();
+        let end = 6u64.to_be_bytes();
+        let advised = h1
+            .willneed_key_ranges_sorted(Some(h2), &start, &end)
+            .unwrap();
+        assert_eq!(
+            advised, 10,
+            "both blocks and witnesses large values advised"
+        );
+
+        let rows = h1.copy_key_range(&start, &end).unwrap();
+        assert_eq!(rows.len(), 5);
+        for (idx, (k, v)) in rows.iter().enumerate() {
+            let expected_h = (idx + 1) as u64;
+            assert_eq!(&k[..8], &expected_h.to_be_bytes());
+            assert_eq!(v.len(), 8192);
+            assert!(v.iter().all(|&b| b == expected_h as u8));
+        }
+
+        // Byte-bounded wave stops early and returns the last advised height.
+        let (bounded_count, last_h) = h1
+            .willneed_key_ranges_sorted_bounded(Some(h2), &start, &end, 16_384)
+            .unwrap();
+        assert_eq!(last_h, Some(2), "2 * 8192 == 16384 stops after height 2");
+        assert_eq!(
+            bounded_count, 4,
+            "2 blocks + 2 matching witness rows advised"
+        );
     }
 }

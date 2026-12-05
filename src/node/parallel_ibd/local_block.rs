@@ -23,6 +23,14 @@ static FLUSH_PATH_BODY_TIP: AtomicU64 = AtomicU64::new(0);
 /// Incremental-prune keep boundary. `0` = archive (GAP_PERSIST unchanged).
 /// Heights below this are not written and are not deleted on the validation thread.
 static IBD_PRUNE_HORIZON: AtomicU64 = AtomicU64::new(0);
+
+/// Inclusive range of heights inserted from the block store into reorder.
+/// Packed as `(start << 32) | through`. `0` means nothing has been inserted.
+///
+/// Advanced only to the next height after `through`, or to the first insert
+/// when unset. A later height does not cover a hole, so a network block in
+/// that hole still takes `has_block_body`.
+static DISK_LOADED_RANGE: AtomicU64 = AtomicU64::new(0);
 static GAP_PERSIST_PRUNE_SKIP_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Process-latched [`FeatureRegistry`] — `for_protocol` rebuilds `Vec`+`String` feature
@@ -431,6 +439,11 @@ pub fn ibd_prune_gc_height(validated: u64, window: u64) -> u64 {
 ///
 /// Used during sparse local gap replay when [`probe_confirmed_body_height`] is 0.
 /// `prune_horizon == 0` keeps archive / warehouse / synth persist unchanged.
+///
+/// `loaded_from_disk` is the coordinator insert range ([`disk_load_covers`]).
+/// The drain probe otherwise opens a read transaction per lookup and faults
+/// the body the coordinator just read. The binary-search confirmed tip is not
+/// this range: that search skips holes.
 pub fn should_skip_block_store_write(
     blockstore: &BlockStore,
     height: u64,
@@ -438,6 +451,27 @@ pub fn should_skip_block_store_write(
     local_replay_max_height: u64,
     prune_horizon: u64,
 ) -> Result<bool> {
+    should_skip_block_store_write_loaded(
+        blockstore,
+        height,
+        block_hash,
+        local_replay_max_height,
+        prune_horizon,
+        false,
+    )
+}
+
+pub(crate) fn should_skip_block_store_write_loaded(
+    blockstore: &BlockStore,
+    height: u64,
+    block_hash: &Hash,
+    local_replay_max_height: u64,
+    prune_horizon: u64,
+    loaded_from_disk: bool,
+) -> Result<bool> {
+    if loaded_from_disk {
+        return Ok(true);
+    }
     if height > 0 && height <= local_replay_max_height {
         return Ok(true);
     }
@@ -445,6 +479,165 @@ pub fn should_skip_block_store_write(
         return Ok(true);
     }
     blockstore.has_block_body(block_hash)
+}
+
+fn pack_disk_loaded(start: u64, through: u64) -> u64 {
+    (start << 32) | through
+}
+
+fn unpack_disk_loaded(packed: u64) -> (u64, u64) {
+    (packed >> 32, packed & 0xffff_ffff)
+}
+
+/// Next contiguous insert. A gap leaves the range where it was.
+pub(crate) fn advance_disk_loaded(start: u64, through: u64, height: u64) -> (u64, u64) {
+    if height == 0 || height > u32::MAX as u64 {
+        return (start, through);
+    }
+    if start == 0 {
+        return (height, height);
+    }
+    if height == through.saturating_add(1) {
+        return (start, height);
+    }
+    (start, through)
+}
+
+static DISK_READ_HEIGHTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+    std::sync::OnceLock::new();
+
+fn disk_read_heights() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
+    DISK_READ_HEIGHTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// A download worker read this height from the block store.
+///
+/// Validation is sequential and the loads are not, so this is a per-height set
+/// rather than the contiguous coordinator range.
+pub(crate) fn note_block_read_from_disk(height: u64) {
+    if height == 0 {
+        return;
+    }
+    let mut heights = disk_read_heights()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    heights.insert(height);
+}
+
+/// Take the disk-read mark for `height`. One validation of that height consumes it.
+pub(crate) fn take_block_read_from_disk(height: u64) -> bool {
+    let mut heights = disk_read_heights()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    heights.remove(&height)
+}
+
+/// True when `height` was inserted from the store, contiguously from the first insert.
+pub fn disk_load_covers(height: u64) -> bool {
+    let (start, through) = disk_loaded_span();
+    start > 0 && height >= start && height <= through
+}
+
+static LAST_DISK_MISS_HEIGHT: AtomicU64 = AtomicU64::new(0);
+
+/// Record a confirmed local-gap disk miss at `height` so single-reader local-replay
+/// gates immediately release download workers and stall-store to recover over WAN.
+pub(crate) fn note_disk_miss_height(height: u64) {
+    if height > 0 {
+        LAST_DISK_MISS_HEIGHT.store(height, Ordering::Release);
+    }
+}
+
+/// Clear the recorded disk miss once `height` loads from disk.
+pub(crate) fn clear_disk_miss_if_height(height: u64) {
+    if height > 0 {
+        let _ =
+            LAST_DISK_MISS_HEIGHT.compare_exchange(height, 0, Ordering::Release, Ordering::Relaxed);
+    }
+}
+
+/// True when the most recent disk miss was at `height`.
+pub(crate) fn is_disk_miss_height(height: u64) -> bool {
+    height > 0 && LAST_DISK_MISS_HEIGHT.load(Ordering::Acquire) == height
+}
+
+/// `(start, through)` of the coordinator's contiguous disk inserts. `(0, 0)` before any insert.
+pub(crate) fn disk_loaded_span() -> (u64, u64) {
+    unpack_disk_loaded(DISK_LOADED_RANGE.load(Ordering::Acquire))
+}
+
+/// Raise `live` only when the recorded range touches it. A range that starts
+/// far above `live` is not proof the heights in between are stored.
+pub(crate) fn connected_disk_tip(live: u64, start: u64, through: u64) -> Option<u64> {
+    if start > 0 && start <= live.saturating_add(1) && through > live {
+        Some(through)
+    } else {
+        None
+    }
+}
+
+static DISK_LOADED_AHEAD: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<u64>>> =
+    std::sync::OnceLock::new();
+
+fn disk_loaded_ahead() -> &'static std::sync::Mutex<std::collections::BTreeSet<u64>> {
+    DISK_LOADED_AHEAD.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn reset_disk_loaded_for_test() {
+    DISK_LOADED_RANGE.store(0, Ordering::Relaxed);
+    disk_loaded_ahead()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+}
+
+/// Seed the contiguous disk-loaded range from spawn's verified contiguous island
+/// (`start..=through`). Allows `[IBD_DISK_TIP]` to advance `live_body_tip` past the
+/// bounded `SEED_MAX_STEPS` seed as subsequent local loads extend contiguously past
+/// `through` without any live discovery walk.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn seed_disk_loaded_span(start: u64, through: u64) {
+    if start == 0 || through < start || through > u32::MAX as u64 {
+        return;
+    }
+    let mut ahead = disk_loaded_ahead()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    ahead.retain(|&h| h > through);
+    DISK_LOADED_RANGE.store(pack_disk_loaded(start, through), Ordering::Release);
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn note_disk_loaded_height(height: u64) {
+    if height == 0 || height > u32::MAX as u64 {
+        return;
+    }
+    let mut ahead = disk_loaded_ahead()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let cur = DISK_LOADED_RANGE.load(Ordering::Acquire);
+    let (start, through) = unpack_disk_loaded(cur);
+    let (next_start, mut next_through) = advance_disk_loaded(start, through, height);
+    if start > 0 && height > through.saturating_add(1) {
+        if ahead.len() < 1024 {
+            ahead.insert(height);
+        }
+        return;
+    }
+    if next_start == start && next_through == through {
+        return;
+    }
+    while ahead.remove(&next_through.saturating_add(1)) {
+        next_through = next_through.saturating_add(1);
+    }
+    ahead.retain(|&h| h > next_through);
+    if next_start > 0 && next_through <= u32::MAX as u64 {
+        DISK_LOADED_RANGE.store(
+            pack_disk_loaded(next_start, next_through),
+            Ordering::Release,
+        );
+    }
 }
 
 /// Publish the keep boundary used by validation flush and GAP_PERSIST.
@@ -847,6 +1040,24 @@ pub fn wire_bytes_store_enabled() -> bool {
     })
 }
 
+fn finish_disk_load(
+    loaded: Result<(Block, Vec<Vec<Witness>>), LocalBlockMiss>,
+    height: u64,
+) -> Result<Result<(Block, Vec<Vec<Witness>>), LocalBlockMiss>> {
+    match loaded {
+        Ok(pair) => {
+            // Tests share this process. The release drain is the only reader.
+            #[cfg(not(test))]
+            {
+                note_block_read_from_disk(height);
+                note_disk_loaded_height(height);
+            }
+            Ok(Ok(pair))
+        }
+        Err(miss) => Ok(Err(miss)),
+    }
+}
+
 /// Load block + witnesses from disk; returns structured miss reason on failure.
 pub fn try_load_local_ibd_block_with_reason(
     blockstore: &BlockStore,
@@ -858,14 +1069,17 @@ pub fn try_load_local_ibd_block_with_reason(
     let Some((block, witnesses)) = blockstore.get_block_and_witnesses(&expected_hash)? else {
         return Ok(Err(LocalBlockMiss::NotInStore));
     };
-    Ok(accept_loaded_block(
-        blockstore,
+    finish_disk_load(
+        accept_loaded_block(
+            blockstore,
+            height,
+            expected_hash,
+            protocol_version,
+            block,
+            witnesses,
+        ),
         height,
-        expected_hash,
-        protocol_version,
-        block,
-        witnesses,
-    ))
+    )
 }
 
 fn accept_loaded_block(
@@ -880,6 +1094,7 @@ fn accept_loaded_block(
     if computed != expected_hash {
         return Err(LocalBlockMiss::HashMismatch { computed });
     }
+    blockstore.cache_canonical_header_at_height(height, expected_hash, &block.header);
     let registry = cached_feature_registry(protocol_version);
     let segwit_on = registry.is_feature_active("segwit", height, block.header.timestamp);
 
@@ -1082,11 +1297,9 @@ fn gap_inject_lookahead() -> u64 {
     })
 }
 
-/// Decode a height already copied by [`BlockStore::read_gap_rows`].
-///
-/// A bincode body with no height-keyed witness row falls back to one hash get so
-/// legacy witness rows still load. Wire bodies carry their witnesses in the body.
-fn load_from_gap_rows(
+/// Decode and validate a height from `GapRows` without mutating disk-loaded watermarks.
+/// Safe to invoke concurrently across heights via `rayon::par_iter`.
+fn decode_from_gap_rows(
     blockstore: &BlockStore,
     rows: &crate::storage::blockstore::GapRows,
     height: u64,
@@ -1118,6 +1331,20 @@ fn load_from_gap_rows(
         block,
         witnesses,
     ))
+}
+
+/// Decode a height already copied by [`BlockStore::read_gap_rows`].
+///
+/// A bincode body with no height-keyed witness row falls back to one hash get so
+/// legacy witness rows still load. Wire bodies carry their witnesses in the body.
+fn load_from_gap_rows(
+    blockstore: &BlockStore,
+    rows: &crate::storage::blockstore::GapRows,
+    height: u64,
+    protocol_version: ProtocolVersion,
+) -> Result<Result<(Block, Vec<Vec<Witness>>), LocalBlockMiss>> {
+    let accepted = decode_from_gap_rows(blockstore, rows, height, protocol_version)?;
+    finish_disk_load(accepted, height)
 }
 
 /// Try to load exactly `height` from disk and insert into the coordinator reorder buffer.
@@ -1230,12 +1457,20 @@ pub fn coordinator_inject_local_gap(
     }
     log_miss.retain(|h| *h >= height);
     let lookahead = gap_inject_lookahead();
+    // One cursor of a pipeline-sized run, then return so the caller can dispatch
+    // those heights before the next read. The engine pipeline default is 16.
+    // Copying the whole lookahead (128) before return left the feeder empty for
+    // the copy (live chain gap median 2.3s). One height per call made the
+    // validation thread do the per-key read instead.
+    const NEW_LOADS_PER_CALL: u64 = 16;
     // Cursor only heights this pass will actually load. Already queued or dispatched
     // heights are stepped over without a disk read; including them would re-fault
     // a full lookahead on every coordinator loop once the reorder buffer is full.
+    let mut prefetch_heights: Vec<u64> = Vec::with_capacity(NEW_LOADS_PER_CALL as usize);
     let mut prefetch_lo: Option<u64> = None;
     let mut prefetch_hi = height;
     let mut projected_len = reorder_buffer.len();
+    let mut scheduled_loads = 0u64;
     for i in 0..lookahead {
         let h = height + i;
         if !reorder_buffer.contains_key(&h) && projected_len >= reorder_limit {
@@ -1247,15 +1482,45 @@ pub fn coordinator_inject_local_gap(
         if skip {
             continue;
         }
+        if !height_eligible_for_local_gap_fill(h, confirmed_body_height_at_start) {
+            break;
+        }
         if prefetch_lo.is_none() {
             prefetch_lo = Some(h);
         }
         prefetch_hi = h.saturating_add(1);
+        prefetch_heights.push(h);
         projected_len = projected_len.saturating_add(1);
+        scheduled_loads = scheduled_loads.saturating_add(1);
+        if scheduled_loads >= NEW_LOADS_PER_CALL {
+            break;
+        }
     }
     let rows = match prefetch_lo {
         Some(lo) => blockstore.read_gap_rows(lo, prefetch_hi)?,
         None => None,
+    };
+    // Decode prefetched rows in parallel across rayon workers (pure deserialization +
+    // header hash/segwit check), then apply watermarks and reorder insertion in exact
+    // ascending height order below.
+    let mut predecoded: std::collections::HashMap<
+        u64,
+        Result<(Block, Vec<Vec<Witness>>), LocalBlockMiss>,
+    > = if let Some(ref gap_rows) = rows
+        && prefetch_heights.len() >= 4
+    {
+        use rayon::prelude::*;
+        let decoded: Result<Vec<(u64, Result<(Block, Vec<Vec<Witness>>), LocalBlockMiss>)>> =
+            prefetch_heights
+                .par_iter()
+                .map(|&h| {
+                    let res = decode_from_gap_rows(blockstore, gap_rows, h, protocol_version)?;
+                    Ok((h, res))
+                })
+                .collect();
+        decoded?.into_iter().collect()
+    } else {
+        std::collections::HashMap::new()
     };
     let mut any_success = false;
     // Only count heights newly inserted into reorder. Already-dispatched / already-queued
@@ -1275,22 +1540,56 @@ pub fn coordinator_inject_local_gap(
         }
         // Tip only: reload when not confirmed in-pipeline. Lookahead heights keep skip-on-dispatched.
         let reload_if_dispatched = i == 0 && !tip_in_pipeline;
-        match coordinator_inject_one(
-            blockstore,
-            protocol_version,
-            h,
-            confirmed_body_height_at_start,
-            reorder_buffer,
-            already_dispatched,
-            log_miss,
-            reload_if_dispatched,
-            rows.as_ref(),
-        )? {
+        let step_ok = if let Some(accepted) = predecoded.remove(&h) {
+            if reorder_buffer.contains_key(&h)
+                || (already_dispatched.contains(&h) && !reload_if_dispatched)
+            {
+                log_miss.remove(&h);
+                true
+            } else {
+                match finish_disk_load(accepted, h)? {
+                    Ok((block, witnesses)) => {
+                        ARC_BLOCK_CREATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        reorder_buffer.insert(h, (Arc::new(block), Arc::new(witnesses)));
+                        crate::node::parallel_ibd::tip_stage::mark_reorder(h);
+                        log_miss.remove(&h);
+                        debug!("[IBD_LOCAL_GAP] injected local block height {}", h);
+                        true
+                    }
+                    Err(miss) => {
+                        if log_miss.insert(h) {
+                            warn!("[IBD_LOCAL_GAP] height {}: {miss}", h);
+                        }
+                        false
+                    }
+                }
+            }
+        } else {
+            coordinator_inject_one(
+                blockstore,
+                protocol_version,
+                h,
+                confirmed_body_height_at_start,
+                reorder_buffer,
+                already_dispatched,
+                log_miss,
+                reload_if_dispatched,
+                rows.as_ref(),
+            )?
+        };
+        match step_ok {
             true => {
                 any_success = true;
                 if !had_in_reorder && reorder_buffer.contains_key(&h) {
                     newly_injected += 1;
                     last_new_h = h;
+                    // Unit tests share this process and insert fixture heights.
+                    // The release drain is the only reader.
+                    #[cfg(not(test))]
+                    note_disk_loaded_height(h);
+                    if newly_injected >= NEW_LOADS_PER_CALL {
+                        break;
+                    }
                 }
                 // Continue chaining: next height might also be on disk.
             }

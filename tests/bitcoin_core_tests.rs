@@ -13,7 +13,15 @@ mod bitcoin_core_tests {
     use blvm_node::storage::bitcoin_detection::{BitcoinCoreDetection, CoreDataNetwork};
     use std::fs::{File, create_dir_all};
     use std::io::Write;
+    use std::sync::{Mutex, MutexGuard};
     use tempfile::TempDir;
+
+    /// These tests mutate process-global env vars. Parallel runners otherwise
+    /// observe another test's value.
+    fn env_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    }
 
     #[test]
     fn test_bitcoin_core_detection_paths() {
@@ -216,6 +224,7 @@ mod bitcoin_core_tests {
 
     #[test]
     fn test_storage_config_auto_migrate_env_override() {
+        let _guard = env_lock();
         let cfg = StorageConfig {
             auto_migrate_core: true,
             ..Default::default()
@@ -239,6 +248,7 @@ mod bitcoin_core_tests {
 
     #[test]
     fn test_storage_config_reuse_core_block_files_default() {
+        let _guard = env_lock();
         let cfg = StorageConfig::default();
         assert!(cfg.reuse_core_block_files);
         assert!(cfg.reuse_core_block_files_effective());
@@ -246,6 +256,7 @@ mod bitcoin_core_tests {
 
     #[test]
     fn test_storage_config_reuse_core_block_files_env() {
+        let _guard = env_lock();
         let cfg = StorageConfig {
             reuse_core_block_files: false,
             ..Default::default()

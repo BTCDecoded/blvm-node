@@ -471,6 +471,15 @@ pub(crate) fn worker_chunk_outer_deadline_secs(
     }
 }
 
+fn chunk_end_behind_validation(
+    tip_enter: &Option<Arc<super::chunk_assigner::ChunkAssigner>>,
+    end_height: u64,
+) -> bool {
+    tip_enter
+        .as_ref()
+        .is_some_and(|a| a.chunk_end_is_behind_validation(end_height))
+}
+
 /// Far tile whose handshake has not finished. Resume22 waited out 15s here,
 /// before the download loop's past-hole release could run.
 fn release_if_past_hole(
@@ -602,12 +611,22 @@ async fn wait_for_peer_ibd_ready(
     start_height: u64,
     end_height: u64,
 ) -> Result<()> {
+    if chunk_end_behind_validation(tip_enter, end_height) {
+        return Err(anyhow::anyhow!(
+            "chunk behind validation {start_height}-{end_height}"
+        ));
+    }
     release_if_past_hole(tip_enter, peer_id, start_height, end_height, "handshake")?;
     let deadline = tokio::time::Instant::now() + max_wait;
     let mut poll = tokio::time::interval(Duration::from_millis(200));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     poll.tick().await;
     while tokio::time::Instant::now() < deadline {
+        if chunk_end_behind_validation(tip_enter, end_height) {
+            return Err(anyhow::anyhow!(
+                "chunk behind validation {start_height}-{end_height}"
+            ));
+        }
         if tip_enter
             .as_ref()
             .is_some_and(|a| a.is_peer_blacklisted(peer_id))
@@ -620,8 +639,12 @@ async fn wait_for_peer_ibd_ready(
             let leftover_force = assigner.leftover_force_armed();
             let body_tip = assigner.wan_body_tip();
             let stall = assigner.next_needed_height();
-            if super::leftover_force_aborts_inflight_stripe(leftover_force, body_tip, start_height, stall)
-            {
+            if super::leftover_force_aborts_inflight_stripe(
+                leftover_force,
+                body_tip,
+                start_height,
+                stall,
+            ) {
                 tracing::warn!(
                     target: "blvm_ibd",
                     start = start_height,
@@ -782,9 +805,20 @@ async fn enqueue_network_block_batch(
     }
     // The tip stall is a missing body. This is the send, distinct from assignment age.
     let need = validation_tip.saturating_add(1);
-    if heights_and_hashes.iter().any(|(h, _)| *h <= need.saturating_add(2)) {
-        let lo = heights_and_hashes.iter().map(|(h, _)| *h).min().unwrap_or(0);
-        let hi = heights_and_hashes.iter().map(|(h, _)| *h).max().unwrap_or(0);
+    if heights_and_hashes
+        .iter()
+        .any(|(h, _)| *h <= need.saturating_add(2))
+    {
+        let lo = heights_and_hashes
+            .iter()
+            .map(|(h, _)| *h)
+            .min()
+            .unwrap_or(0);
+        let hi = heights_and_hashes
+            .iter()
+            .map(|(h, _)| *h)
+            .max()
+            .unwrap_or(0);
         tracing::warn!(
             "[IBD_TIP_GETDATA] peer={} need={} batch={}..={} n={} chunk={}-{}",
             peer_id,

@@ -171,6 +171,11 @@ pub(crate) fn fold_block_engine_muhash(
         let tx_id = tx_ids[ti];
         let is_cb = is_coinbase(tx);
         for (oi, out) in tx.outputs.iter().enumerate() {
+            if crate::storage::ibd_engine::types::is_provably_unspendable(
+                out.script_pubkey.as_ref(),
+            ) {
+                continue;
+            }
             let op = blvm_protocol::types::OutPoint {
                 hash: tx_id,
                 index: oi as u32,

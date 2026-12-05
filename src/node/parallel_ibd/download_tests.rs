@@ -548,6 +548,10 @@ fn w110_tip_covering_fail_is_mute_matches_empty_rotate() {
         "real tip-gap timeout still strikes"
     );
     assert!(
+        !chunk_fail_counts_toward_blacklist("Chunk 384999-385002: outer deadline 180s"),
+        "safety-net closes the socket for redial; it must not 300s-blacklist the IP"
+    );
+    assert!(
         cheese_h_timeout_err("tip-gap timeout cap: gap 148449 waited 5s in chunk 148449-148449"),
         "dest-ap cheese H timeout is the no-strike err half"
     );

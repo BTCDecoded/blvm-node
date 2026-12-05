@@ -107,6 +107,16 @@ pub struct UtxoTable {
     /// Highest height seen by `append_outputs`.
     max_height_seen: AtomicI32,
     flusher_tx: crossbeam_channel::Sender<FlushMsg>,
+    /// Optional anonymous-RAM copy of the immutable on-disk prefix `0..len`.
+    /// Immune to Linux clean file page-cache reclaim (`kswapd0`), budgeted by
+    /// `warm_view_files()`, cleared on Emergency memory pressure or truncation.
+    ram_prefix: parking_lot::RwLock<Option<Arc<Vec<u8>>>>,
+    /// Bounded anonymous-RAM cache of recently flushed `BlockOutputs` past `ram_prefix`,
+    /// budgeted from the remaining `BLVM_IBD_VIEW_RAM_MB` headroom so newly flushed
+    /// hot UTXOs stay immune to `kswapd0` clean file page-cache reclaim.
+    ram_tail: parking_lot::RwLock<TailSnap>,
+    ram_tail_budget: std::sync::atomic::AtomicUsize,
+    ram_tail_configured_budget: std::sync::atomic::AtomicUsize,
 }
 
 impl UtxoTable {
@@ -133,6 +143,10 @@ impl UtxoTable {
             mutable_window: 512,
             max_height_seen: AtomicI32::new(i32::MIN),
             flusher_tx: tx,
+            ram_prefix: parking_lot::RwLock::new(None),
+            ram_tail: parking_lot::RwLock::new(Arc::new(Vec::new())),
+            ram_tail_budget: std::sync::atomic::AtomicUsize::new(0),
+            ram_tail_configured_budget: std::sync::atomic::AtomicUsize::new(0),
         });
 
         // Continuous timer-based tail flusher (100 ms wake interval).
@@ -164,7 +178,121 @@ impl UtxoTable {
 
     /// Approximate bytes held in the in-memory tail (script bytes for recent blocks).
     pub fn tail_bytes(&self) -> usize {
-        self.tail.read().iter().map(|b| b.data.capacity()).sum()
+        let tail: usize = self.tail.read().iter().map(|b| b.data.capacity()).sum();
+        tail.saturating_add(self.ram_prefix_bytes())
+            .saturating_add(self.ram_tail_bytes())
+    }
+
+    pub fn ram_prefix_bytes(&self) -> usize {
+        self.ram_prefix
+            .read()
+            .as_ref()
+            .map(|b| b.len())
+            .unwrap_or(0)
+    }
+
+    pub fn ram_tail_bytes(&self) -> usize {
+        self.ram_tail.read().iter().map(|b| b.data.len()).sum()
+    }
+
+    /// Set the anonymous-RAM budget for recently flushed blocks past `ram_prefix`.
+    pub fn set_ram_tail_budget(&self, max_bytes: usize) {
+        self.ram_tail_configured_budget
+            .store(max_bytes, std::sync::atomic::Ordering::Relaxed);
+        self.ram_tail_budget
+            .store(max_bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Re-enable `ram_tail` caching after memory pressure clears back to `None`.
+    pub fn restore_ram_tail_budget(&self) {
+        let configured = self
+            .ram_tail_configured_budget
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if configured > 0
+            && self
+                .ram_tail_budget
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 0
+        {
+            self.ram_tail_budget
+                .store(configured, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(
+                "UtxoTable: restored anonymous-RAM tail cache budget ({} MiB)",
+                configured / (1024 * 1024)
+            );
+        }
+    }
+
+    /// Staged Emergency reclaim: drop `ram_tail` first so a transient spike does not
+    /// permanently nuke `ram_prefix`; only if `ram_tail` is already empty do we drop
+    /// `ram_prefix` as well.
+    pub fn handle_emergency_pressure(&self) {
+        self.ram_tail_budget
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let cleared_tail = {
+            let mut rt = self.ram_tail.write();
+            let non_empty = !rt.is_empty();
+            if non_empty {
+                *rt = Arc::new(Vec::new());
+            }
+            non_empty
+        };
+        if cleared_tail {
+            tracing::info!("UtxoTable: trimmed anonymous-RAM tail cache under Emergency pressure");
+            return;
+        }
+        if self.ram_prefix.write().take().is_some() {
+            tracing::info!(
+                "UtxoTable: cleared anonymous-RAM prefix cache under sustained Emergency pressure"
+            );
+        }
+    }
+
+    /// Snapshot the committed on-disk prefix `0..committed_fence` into anonymous RAM
+    /// when it fits within `max_bytes`. Returns bytes cached (0 if skipped/empty).
+    pub fn cache_prefix_in_ram(&self, max_bytes: usize) -> anyhow::Result<u64> {
+        let fence = self
+            .committed_fence
+            .load(std::sync::atomic::Ordering::Acquire);
+        let Ok(len) = usize::try_from(fence) else {
+            return Ok(0);
+        };
+        if len == 0 || len > max_bytes {
+            return Ok(0);
+        }
+        if let Some(existing) = self.ram_prefix.read().as_ref()
+            && existing.len() >= len
+        {
+            return Ok(existing.len() as u64);
+        }
+        let mut buf = vec![0u8; len];
+        const CHUNK: usize = 4 * 1024 * 1024;
+        let mut off = 0usize;
+        while off < len {
+            let end = off.saturating_add(CHUNK).min(len);
+            file_io::read_at(&self.read_file, &mut buf[off..end], off as u64)?;
+            off = end;
+        }
+        *self.ram_prefix.write() = Some(Arc::new(buf));
+        Ok(len as u64)
+    }
+
+    /// Release the anonymous-RAM table prefix (Emergency memory pressure).
+    pub fn clear_ram_prefix(&self) {
+        let had_prefix = self.ram_prefix.write().take().is_some();
+        self.ram_tail_budget
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let had_tail = {
+            let mut rt = self.ram_tail.write();
+            let non_empty = !rt.is_empty();
+            if non_empty {
+                *rt = Arc::new(Vec::new());
+            }
+            non_empty
+        };
+        if had_prefix || had_tail {
+            tracing::info!("UtxoTable: cleared anonymous-RAM view cache");
+        }
     }
 
     /// Drop script bytes the background flusher will not write. Seed entries share
@@ -202,6 +330,26 @@ impl UtxoTable {
         f.sync_all()?;
         self.next_offset.store(len, Ordering::Release);
         self.committed_fence.store(len, Ordering::Release);
+        {
+            let mut prefix = self.ram_prefix.write();
+            if prefix.as_ref().is_some_and(|b| (b.len() as u64) > len) {
+                *prefix = None;
+            }
+        }
+        {
+            let mut rt = self.ram_tail.write();
+            if rt
+                .iter()
+                .any(|b| b.begin_offset + b.data.len() as u64 > len)
+            {
+                let kept: Vec<Arc<BlockOutputs>> = rt
+                    .iter()
+                    .filter(|b| b.begin_offset + b.data.len() as u64 <= len)
+                    .cloned()
+                    .collect();
+                *rt = Arc::new(kept);
+            }
+        }
         Ok(())
     }
 
@@ -221,6 +369,9 @@ impl UtxoTable {
         for (tx_idx, (tx, txid)) in block.transactions.iter().zip(tx_ids.iter()).enumerate() {
             for (vout, output) in tx.outputs.iter().enumerate() {
                 let script: &[u8] = output.script_pubkey.as_ref();
+                if super::types::is_provably_unspendable(script) {
+                    continue;
+                }
                 let header = OutputHeader {
                     height,
                     flags: if tx_idx == 0 { 1 } else { 0 },
@@ -255,7 +406,11 @@ impl UtxoTable {
         let mut entry_idx = first_entry_idx;
         for tx in block.transactions.iter() {
             for output in tx.outputs.iter() {
-                let entry_len = OutputHeader::SIZE + output.script_pubkey.len();
+                let script: &[u8] = output.script_pubkey.as_ref();
+                if super::types::is_provably_unspendable(script) {
+                    continue;
+                }
+                let entry_len = OutputHeader::SIZE + script.len();
                 entries[entry_idx].id = IdCodec::encode(file_offset, entry_len);
                 file_offset += entry_len as u64;
                 entry_idx += 1;
@@ -350,6 +505,8 @@ impl UtxoTable {
 
         let fence = self.committed_fence.load(Ordering::Acquire);
         let tail_snap: TailSnap = Arc::clone(&*self.tail.read());
+        let ram_prefix: Option<Arc<Vec<u8>>> = self.ram_prefix.read().as_ref().map(Arc::clone);
+        let ram_tail_snap: TailSnap = Arc::clone(&*self.ram_tail.read());
         let n = ids.len();
 
         FETCH_RESULT_SLOTS.with(|slots_cell| {
@@ -372,6 +529,36 @@ impl UtxoTable {
                                 if pos > 0
                                     && let Some((hdr, script)) =
                                         tail_snap[pos - 1].get(offset, length)
+                                {
+                                    result_slots[slot] = Some(output_detail_from_parts(
+                                        hdr,
+                                        SharedByteString::from(script),
+                                    ));
+                                    continue;
+                                }
+                            }
+                            if let Some(ref prefix) = ram_prefix
+                                && let Ok(start) = usize::try_from(offset)
+                                && let Some(end) = start.checked_add(length)
+                                && end <= prefix.len()
+                                && length >= OutputHeader::SIZE
+                            {
+                                let data = &prefix[start..end];
+                                let hdr = unsafe {
+                                    std::ptr::read_unaligned(data.as_ptr() as *const OutputHeader)
+                                };
+                                result_slots[slot] = Some(output_detail_from_parts(
+                                    hdr,
+                                    SharedByteString::from(&data[OutputHeader::SIZE..]),
+                                ));
+                                continue;
+                            }
+                            if !ram_tail_snap.is_empty() {
+                                let pos =
+                                    ram_tail_snap.partition_point(|b| b.begin_offset <= offset);
+                                if pos > 0
+                                    && let Some((hdr, script)) =
+                                        ram_tail_snap[pos - 1].get(offset, length)
                                 {
                                     result_slots[slot] = Some(output_detail_from_parts(
                                         hdr,
@@ -482,6 +669,46 @@ impl UtxoTable {
                 Ok(_) => break,
                 Err(v) => cur = v,
             }
+        }
+
+        // Retain recently flushed blocks in bounded anonymous RAM (FIFO) so
+        // hot newly-created UTXOs stay immune to kswapd0 page-cache reclaim.
+        let ram_tail_budget = self
+            .ram_tail_budget
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if ram_tail_budget > 0 {
+            let prefix_len = self.ram_prefix_bytes() as u64;
+            let mut rt = self.ram_tail.write();
+            let mut next: Vec<Arc<BlockOutputs>> = rt.iter().cloned().collect();
+            for b in &ordered {
+                if b.begin_offset + b.data.len() as u64 <= prefix_len {
+                    continue;
+                }
+                if next
+                    .last()
+                    .is_some_and(|last| last.begin_offset == b.begin_offset)
+                {
+                    continue;
+                }
+                next.push(Arc::clone(b));
+            }
+            if next
+                .windows(2)
+                .any(|w| w[0].begin_offset > w[1].begin_offset)
+            {
+                next.sort_by_key(|b| b.begin_offset);
+                next.dedup_by_key(|b| b.begin_offset);
+            }
+            let mut total: usize = next.iter().map(|b| b.data.len()).sum();
+            let mut drop_n = 0usize;
+            while total > ram_tail_budget && drop_n < next.len() {
+                total = total.saturating_sub(next[drop_n].data.len());
+                drop_n += 1;
+            }
+            if drop_n > 0 {
+                next.drain(0..drop_n);
+            }
+            *rt = Arc::new(next);
         }
 
         // Remove flushed entries from the RCU tail snapshot.
