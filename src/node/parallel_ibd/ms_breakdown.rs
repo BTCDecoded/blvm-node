@@ -157,6 +157,24 @@ struct Buckets {
     eng_view_ms: u64,
     /// Worker `validate_block_only` ms sum (scripts + connect checks).
     eng_validate_ms: u64,
+    /// Exclusive phases of that sum, in nanoseconds. `val_gap_ns` is the part
+    /// of the worker timer the phase marks did not cover.
+    val_setup_ns: u64,
+    val_build_ns: u64,
+    val_script_ns: u64,
+    val_batch_ns: u64,
+    val_post_ns: u64,
+    val_gap_ns: u64,
+    /// Subsets of the phases above. They overlap each other and are not added
+    /// into the phase sum.
+    val_sighash_ns: u64,
+    val_secp_ns: u64,
+    val_overlay_ns: u64,
+    val_interpret_ns: u64,
+    val_multisig_ns: u64,
+    val_inputs: u64,
+    val_txs: u64,
+    val_n2: u64,
     /// R-359: worker per-block MuHash fold µs sum (off the head path since R-359).
     eng_muhash_us: u64,
     /// R-359: orchestrator dispatch split — serial txid SHA256d µs sum.
@@ -365,6 +383,20 @@ impl Buckets {
             eng_append_ms: self.eng_append_ms.saturating_sub(prev.eng_append_ms),
             eng_view_ms: self.eng_view_ms.saturating_sub(prev.eng_view_ms),
             eng_validate_ms: self.eng_validate_ms.saturating_sub(prev.eng_validate_ms),
+            val_setup_ns: self.val_setup_ns.saturating_sub(prev.val_setup_ns),
+            val_build_ns: self.val_build_ns.saturating_sub(prev.val_build_ns),
+            val_script_ns: self.val_script_ns.saturating_sub(prev.val_script_ns),
+            val_batch_ns: self.val_batch_ns.saturating_sub(prev.val_batch_ns),
+            val_post_ns: self.val_post_ns.saturating_sub(prev.val_post_ns),
+            val_gap_ns: self.val_gap_ns.saturating_sub(prev.val_gap_ns),
+            val_sighash_ns: self.val_sighash_ns.saturating_sub(prev.val_sighash_ns),
+            val_secp_ns: self.val_secp_ns.saturating_sub(prev.val_secp_ns),
+            val_overlay_ns: self.val_overlay_ns.saturating_sub(prev.val_overlay_ns),
+            val_interpret_ns: self.val_interpret_ns.saturating_sub(prev.val_interpret_ns),
+            val_multisig_ns: self.val_multisig_ns.saturating_sub(prev.val_multisig_ns),
+            val_inputs: self.val_inputs.saturating_sub(prev.val_inputs),
+            val_txs: self.val_txs.saturating_sub(prev.val_txs),
+            val_n2: self.val_n2.saturating_sub(prev.val_n2),
             eng_muhash_us: self.eng_muhash_us.saturating_sub(prev.eng_muhash_us),
             disp_txid_us: self.disp_txid_us.saturating_sub(prev.disp_txid_us),
             disp_outcache_us: self.disp_outcache_us.saturating_sub(prev.disp_outcache_us),
@@ -400,6 +432,11 @@ struct Shared {
     cum: Buckets,
     last_emit: Buckets,
     last_emit_at: Instant,
+    /// Per-block `validate_block_only` milliseconds since the last emit.
+    val_samples_ms: Vec<u32>,
+    val_max_ms: u32,
+    val_max_h: u64,
+    val_max_tx_in: u32,
 }
 
 fn shared() -> &'static Mutex<Shared> {
@@ -409,6 +446,10 @@ fn shared() -> &'static Mutex<Shared> {
             cum: Buckets::default(),
             last_emit: Buckets::default(),
             last_emit_at: Instant::now(),
+            val_samples_ms: Vec::new(),
+            val_max_ms: 0,
+            val_max_h: 0,
+            val_max_tx_in: 0,
         })
     })
 }
@@ -838,6 +879,52 @@ fn pct(part: u64, whole: u64) -> f64 {
     }
 }
 
+fn ns_ms(ns: u64) -> u64 {
+    ns / 1_000_000
+}
+
+fn emit_val_split(
+    tag: &str,
+    h: u64,
+    w: &Buckets,
+    samples: &mut [u32],
+    max_ms: u32,
+    max_h: u64,
+    max_tx_in: u32,
+) {
+    samples.sort_unstable();
+    let p50 = if samples.is_empty() {
+        0
+    } else {
+        samples[samples.len() / 2]
+    };
+    info!(
+        "[IBD_VAL_SPLIT] {} h={} n={} validate_ms={} setup_ms={} build_ms={} script_ms={} batch_ms={} post_ms={} gap_ms={} sighash_ms={} secp_ms={} overlay_ms={} interpret_ms={} multisig_ms={} inputs={} txs={} max_tx_in={} n2={} p50_ms={} max_ms={} max_h={}",
+        tag,
+        h,
+        w.eng_n,
+        w.eng_validate_ms,
+        ns_ms(w.val_setup_ns),
+        ns_ms(w.val_build_ns),
+        ns_ms(w.val_script_ns),
+        ns_ms(w.val_batch_ns),
+        ns_ms(w.val_post_ns),
+        ns_ms(w.val_gap_ns),
+        ns_ms(w.val_sighash_ns),
+        ns_ms(w.val_secp_ns),
+        ns_ms(w.val_overlay_ns),
+        ns_ms(w.val_interpret_ns),
+        ns_ms(w.val_multisig_ns),
+        w.val_inputs,
+        w.val_txs,
+        max_tx_in,
+        w.val_n2,
+        p50,
+        max_ms,
+        max_h,
+    );
+}
+
 fn emit_line(tag: &str, w: &Buckets, h: u64) {
     let wall = w.wall_total().max(1);
     let tip_supply = w.tip_need_body_ms.max(w.tip_gd_body_ms); // need→body is the true tip wait; gd is subset-ish
@@ -984,7 +1071,23 @@ pub(crate) fn maybe_emit(h: u64, force: bool) {
     }
 
     let window = s.cum.sub_snapshot(&s.last_emit);
+    let max_ms = s.val_max_ms;
+    let max_h = s.val_max_h;
+    let max_tx_in = s.val_max_tx_in;
     emit_line("win", &window, h);
+    emit_val_split(
+        "win",
+        h,
+        &window,
+        &mut s.val_samples_ms,
+        max_ms,
+        max_h,
+        max_tx_in,
+    );
+    s.val_samples_ms.clear();
+    s.val_max_ms = 0;
+    s.val_max_h = 0;
+    s.val_max_tx_in = 0;
     emit_line("cum", &s.cum, h);
     emit_hist(
         "IBD_TIP_HOLE_HIST",

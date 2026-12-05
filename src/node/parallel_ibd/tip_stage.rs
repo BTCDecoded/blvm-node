@@ -1231,6 +1231,17 @@ pub(crate) fn wan_body_tip_published() -> u64 {
     WAN_BODY_TIP.load(Ordering::Relaxed)
 }
 
+static CONFIRMED_BODY_HEIGHT_START: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn publish_confirmed_body_height_at_start(height: u64) {
+    CONFIRMED_BODY_HEIGHT_START.store(height, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn confirmed_body_height_published() -> u64 {
+    CONFIRMED_BODY_HEIGHT_START.load(Ordering::Relaxed)
+}
+
 /// Note a tip-adjacent local-disk stream fill (`[IBD_TIP_LOCAL_STREAM]`).
 pub(crate) fn note_tip_local_stream() {
     LOCAL_STREAM_LAST_MS.store(wall_ms(), Ordering::Relaxed);

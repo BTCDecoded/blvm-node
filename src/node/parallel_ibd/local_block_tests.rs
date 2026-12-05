@@ -1719,3 +1719,180 @@ fn inject_chain_stops_when_the_reorder_buffer_is_at_its_limit() {
     assert!(!reorder_buffer.contains_key(&500));
     assert_eq!(reorder_buffer.len(), 1);
 }
+
+#[test]
+fn disk_loaded_range_does_not_cover_a_hole_or_an_earlier_height() {
+    assert_eq!(advance_disk_loaded(0, 0, 271_400), (271_400, 271_400));
+    assert_eq!(
+        advance_disk_loaded(271_400, 271_400, 271_401),
+        (271_400, 271_401)
+    );
+    // Network block at 271_402, then a later disk insert, must not cover 271_402.
+    assert_eq!(
+        advance_disk_loaded(271_400, 271_401, 271_403),
+        (271_400, 271_401)
+    );
+    let (start, through) = advance_disk_loaded(0, 0, 271_400);
+    assert!(start > 0 && 271_400 >= start && 271_400 <= through);
+    assert!(!(271_399 >= start && 271_399 <= through));
+}
+
+#[test]
+fn disk_load_flag_skips_the_body_probe_without_a_stored_body() {
+    let blockstore = temp_blockstore();
+    let missing = [0x11u8; 32];
+    assert!(should_skip_block_store_write_loaded(&blockstore, 50, &missing, 0, 0, true).unwrap());
+    assert!(!should_skip_block_store_write(&blockstore, 50, &missing, 0, 0).unwrap());
+}
+
+#[test]
+fn inject_loads_a_pipeline_run_then_stops() {
+    let blockstore = temp_blockstore();
+    let mk = |ts| Block {
+        header: BlockHeader {
+            version: 4,
+            timestamp: ts,
+            ..Default::default()
+        },
+        transactions: vec![Transaction {
+            version: 1,
+            inputs: blvm_protocol::tx_inputs![],
+            outputs: blvm_protocol::tx_outputs![TransactionOutput {
+                value: 50_0000_0000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+        }]
+        .into(),
+    };
+    for h in 500u64..=520 {
+        let block = mk(1_600_000_000 + h);
+        let hash = blockstore.get_block_hash(&block);
+        blockstore.store_height(h, &hash).unwrap();
+        blockstore.store_block_with_witness(&block, &[], h).unwrap();
+    }
+    let mut reorder_buffer = std::collections::BTreeMap::new();
+    let already_dispatched = rustc_hash::FxHashSet::default();
+    let mut log_miss = rustc_hash::FxHashSet::default();
+    assert!(
+        coordinator_inject_local_gap(
+            &blockstore,
+            blvm_protocol::ProtocolVersion::BitcoinV1,
+            500,
+            0,
+            499,
+            &mut reorder_buffer,
+            &already_dispatched,
+            &mut log_miss,
+            false,
+            usize::MAX,
+        )
+        .unwrap()
+    );
+    for h in 500..=515 {
+        assert!(reorder_buffer.contains_key(&h), "pipeline run includes {h}");
+    }
+    assert!(
+        !reorder_buffer.contains_key(&516),
+        "the next body waits so dispatch can run before another read"
+    );
+    assert!(
+        coordinator_inject_local_gap(
+            &blockstore,
+            blvm_protocol::ProtocolVersion::BitcoinV1,
+            500,
+            0,
+            499,
+            &mut reorder_buffer,
+            &already_dispatched,
+            &mut log_miss,
+            true,
+            usize::MAX,
+        )
+        .unwrap()
+    );
+    for h in 516..=520 {
+        assert!(
+            reorder_buffer.contains_key(&h),
+            "second call continues at {h}"
+        );
+    }
+}
+
+#[test]
+fn connected_disk_tip_does_not_jump_a_disconnected_range() {
+    assert_eq!(connected_disk_tip(200_513, 200_001, 200_016), None);
+    assert_eq!(connected_disk_tip(200_513, 200_001, 200_520), Some(200_520));
+    assert_eq!(connected_disk_tip(200_513, 395_000, 395_016), None);
+    assert_eq!(connected_disk_tip(200_513, 200_514, 200_530), Some(200_530));
+}
+
+#[test]
+fn seed_disk_loaded_span_lets_contiguous_loads_extend_past_seed_tip() {
+    reset_disk_loaded_for_test();
+    seed_disk_loaded_span(200_001, 200_513);
+    assert_eq!(disk_loaded_span(), (200_001, 200_513));
+    assert_eq!(connected_disk_tip(200_513, 200_001, 200_513), None);
+
+    // Next contiguous height past seed_tip advances the span and connects.
+    note_disk_loaded_height(200_514);
+    let (s, t) = disk_loaded_span();
+    assert_eq!((s, t), (200_001, 200_514));
+    assert_eq!(connected_disk_tip(200_513, s, t), Some(200_514));
+
+    // A gap at 200_515 must NOT jump to 200_516.
+    note_disk_loaded_height(200_516);
+    assert_eq!(disk_loaded_span(), (200_001, 200_514));
+    reset_disk_loaded_for_test();
+}
+
+#[test]
+fn noted_disk_load_covers_only_the_contiguous_inserts() {
+    reset_disk_loaded_for_test();
+    let blockstore = temp_blockstore();
+    let missing = [0x22u8; 32];
+    assert!(!disk_load_covers(800_001));
+    note_disk_loaded_height(800_001);
+    note_disk_loaded_height(800_002);
+    // A hole at 800_003. The next insert must not paint over it.
+    note_disk_loaded_height(800_004);
+    assert!(disk_load_covers(800_001));
+    assert!(disk_load_covers(800_002));
+    assert!(!disk_load_covers(800_000));
+    assert!(!disk_load_covers(800_003));
+    assert!(!disk_load_covers(800_004));
+    assert!(
+        should_skip_block_store_write_loaded(
+            &blockstore,
+            800_001,
+            &missing,
+            0,
+            0,
+            disk_load_covers(800_001),
+        )
+        .unwrap()
+    );
+    assert!(
+        !should_skip_block_store_write_loaded(
+            &blockstore,
+            800_004,
+            &missing,
+            0,
+            0,
+            disk_load_covers(800_004),
+        )
+        .unwrap()
+    );
+    reset_disk_loaded_for_test();
+}
+
+#[test]
+fn disk_read_mark_is_taken_once() {
+    let height = u64::MAX - 7;
+    assert!(!take_block_read_from_disk(height));
+    note_block_read_from_disk(height);
+    assert!(take_block_read_from_disk(height));
+    assert!(!take_block_read_from_disk(height));
+    note_block_read_from_disk(0);
+    assert!(!take_block_read_from_disk(0));
+}

@@ -241,7 +241,7 @@ fn path_label(seq: bool, tip_missing: bool) -> &'static str {
 
 /// Fill loop stopped short of configured depth.
 pub fn on_fill_short(
-    blockstore: &BlockStore,
+    _blockstore: &BlockStore,
     wanted: u64,
     in_flight: usize,
     depth: usize,
@@ -252,7 +252,16 @@ pub fn on_fill_short(
         return;
     }
     note_needed(wanted);
-    let store_has = store_has_body(blockstore, wanted);
+    // The orchestrator calls this on every short fill, and that time sits in the
+    // dispatch timer. `has_block_body` is several heed reads. Use the answer the
+    // coordinator already cached for this height. A cold cache must not open a txn
+    // just to label a log line; treat it as present so the miss is not all
+    // `STORE_ABSENT`.
+    let store_has = if LAST_STORE_H.load(Ordering::Relaxed) == wanted {
+        LAST_STORE_HAS.load(Ordering::Relaxed)
+    } else {
+        true
+    };
     let in_reorder = REORDER_HAS_ORCH.load(Ordering::Relaxed);
     let seq = COORD_SEQUENTIAL.load(Ordering::Relaxed);
     let tip_missing = SEQ_TIP_MISSING.load(Ordering::Relaxed);

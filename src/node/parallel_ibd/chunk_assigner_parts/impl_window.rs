@@ -210,11 +210,7 @@ impl ChunkAssigner {
                 Self::window_peer_cap_for(est, tile, Self::window_peer_bytes())
             }
         };
-        if slow {
-            cap.min(2)
-        } else {
-            cap
-        }
+        if slow { cap.min(2) } else { cap }
     }
 
     /// Pure: `peer_bytes / (tile × est_block_bytes)`, clamped to `[1, 8]`.
@@ -557,6 +553,16 @@ impl ChunkAssigner {
         false
     }
 
+    /// The last height of this chunk is already validated.
+    ///
+    /// An ahead tile stays. Aborting one drops bodies that are still the runway.
+    /// A chunk whose end is at or behind the validated height has nothing left
+    /// to deliver, including a handshake that is still open on `body_tip`.
+    pub(crate) fn chunk_end_is_behind_validation(&self, end_height: u64) -> bool {
+        let validated = self.validation_height.load(Ordering::Relaxed);
+        end_height > 0 && validated >= end_height
+    }
+
     /// R-341: heights at the front of the window reserved for peers that are not slow
     /// (`BLVM_IBD_WINDOW_FRONT_RESERVE`, default 256; 0 disables placement).
     fn window_front_reserve() -> u64 {
@@ -645,9 +651,10 @@ impl ChunkAssigner {
         {
             let b = self.window_bench.lock().unwrap();
             if let Some(until) = b.get(peer_id)
-                && *until > now {
-                    return None;
-                }
+                && *until > now
+            {
+                return None;
+            }
         }
 
         // R-376: do not hand a tile to a peer that has not VerAck'd.
@@ -677,7 +684,8 @@ impl ChunkAssigner {
             c.retain(|_, until| *until > now);
             c.contains_key(peer_id)
         };
-        let slow = Self::window_front_reserve() > 0 && (cooled || self.window_peer_is_slow(peer_id));
+        let slow =
+            Self::window_front_reserve() > 0 && (cooled || self.window_peer_is_slow(peer_id));
         let walk_from = if slow {
             slow_peer_walk_from(next_needed, Self::window_front_reserve(), window_hi)
         } else {
@@ -707,7 +715,8 @@ impl ChunkAssigner {
                                     holds = true;
                                 }
                                 if let Some(t0) = started.get(&(p.clone(), s, e)) {
-                                    oldest = oldest.max(now.saturating_duration_since(*t0).as_secs());
+                                    oldest =
+                                        oldest.max(now.saturating_duration_since(*t0).as_secs());
                                 }
                             }
                         }
@@ -715,10 +724,10 @@ impl ChunkAssigner {
                 }
                 if !holds && covers == 1 && oldest >= floor {
                     Self::insert_in_flight(&mut guard, peer_id, next_needed, next_needed);
-                    self.window_started.lock().unwrap().insert(
-                        (peer_id.to_string(), next_needed, next_needed),
-                        now,
-                    );
+                    self.window_started
+                        .lock()
+                        .unwrap()
+                        .insert((peer_id.to_string(), next_needed, next_needed), now);
                     self.note_tip_cover_claim(peer_id, next_needed, next_needed);
                     crate::node::parallel_ibd::ms_breakdown::note_peers_inflight(
                         guard.values().filter(|v| !v.is_empty()).count(),
@@ -794,9 +803,10 @@ impl ChunkAssigner {
             }
         };
         // Drop issue stamps for ranges no longer in flight (chunk_fail with no peer).
-        self.window_started.lock().unwrap().retain(|(p, s, e), _| {
-            guard.get(p).is_some_and(|v| v.contains(&(*s, *e)))
-        });
+        self.window_started
+            .lock()
+            .unwrap()
+            .retain(|(p, s, e), _| guard.get(p).is_some_and(|v| v.contains(&(*s, *e))));
 
         // Front-of-window stall. Every holder of `next_needed` past the threshold
         // takes a strike (one per threshold interval); on the second strike its
@@ -836,7 +846,9 @@ impl ChunkAssigner {
                 }
                 let strikes = {
                     let mut st = self.window_strikes.lock().unwrap();
-                    let e = st.entry(holder.clone()).or_insert((0, now - Duration::from_secs(3600)));
+                    let e = st
+                        .entry(holder.clone())
+                        .or_insert((0, now - Duration::from_secs(3600)));
                     if now.saturating_duration_since(e.1).as_secs() > 120 {
                         e.0 = 0;
                     }
@@ -893,7 +905,11 @@ impl ChunkAssigner {
                         // left non-delivering holders on the front: age medians 13–24 s vs
                         // R-341's 4–7 s with bench-all.
                         let bench = benched_now < ready / 2;
-                        let bench_secs = if bench { self.window_note_offense(holder, now) } else { 0 };
+                        let bench_secs = if bench {
+                            self.window_note_offense(holder, now)
+                        } else {
+                            0
+                        };
                         let released = guard.remove(holder).map(|v| v.len()).unwrap_or(0);
                         self.window_started
                             .lock()
@@ -963,10 +979,10 @@ impl ChunkAssigner {
                 Self::window_dup_secs(),
             ) {
                 Self::insert_in_flight(&mut guard, peer_id, next_needed, next_needed);
-                self.window_started.lock().unwrap().insert(
-                    (peer_id.to_string(), next_needed, next_needed),
-                    now,
-                );
+                self.window_started
+                    .lock()
+                    .unwrap()
+                    .insert((peer_id.to_string(), next_needed, next_needed), now);
                 self.note_tip_cover_claim(peer_id, next_needed, next_needed);
                 crate::node::parallel_ibd::ms_breakdown::note_peers_inflight(
                     guard.values().filter(|v| !v.is_empty()).count(),
@@ -980,18 +996,16 @@ impl ChunkAssigner {
                 );
                 return Some((next_needed, next_needed));
             } else if front_covers < 2
-                && (Self::window_covered_front_dup_ok(
-                    mine == 0,
-                    covered.iter().all(|c| *c),
-                ) || Self::window_front_dup_ok(
-                    mine == 0,
-                    slow,
-                    oldest_age,
-                    Self::window_dup_secs(),
-                    dup_after,
-                    mine,
-                    stall,
-                ))
+                && (Self::window_covered_front_dup_ok(mine == 0, covered.iter().all(|c| *c))
+                    || Self::window_front_dup_ok(
+                        mine == 0,
+                        slow,
+                        oldest_age,
+                        Self::window_dup_secs(),
+                        dup_after,
+                        mine,
+                        stall,
+                    ))
             {
                 if let Some((holder, hold_end)) = oldest_holder {
                     let end = hold_end.min(next_needed + tile - 1);
@@ -1024,10 +1038,10 @@ impl ChunkAssigner {
                 dedicated,
             ) {
                 Self::insert_in_flight(&mut guard, peer_id, next_needed, next_needed);
-                self.window_started.lock().unwrap().insert(
-                    (peer_id.to_string(), next_needed, next_needed),
-                    now,
-                );
+                self.window_started
+                    .lock()
+                    .unwrap()
+                    .insert((peer_id.to_string(), next_needed, next_needed), now);
                 self.note_tip_cover_claim(peer_id, next_needed, next_needed);
                 crate::node::parallel_ibd::ms_breakdown::note_peers_inflight(
                     guard.values().filter(|v| !v.is_empty()).count(),
@@ -1063,6 +1077,7 @@ impl ChunkAssigner {
         // body that is already in reorder.
         let assign_hi = window_hi;
         let mut h = walk_from;
+        let mut free_span: Option<(u64, u64)> = None;
         while h <= assign_hi {
             if covered[idx(h)] || failed_by_me(h) {
                 h += 1;
@@ -1077,6 +1092,76 @@ impl ChunkAssigner {
             {
                 end += 1;
             }
+            free_span = Some((start, end));
+            break;
+        }
+
+        // Proactive near-tip hole hedge: when the front 256-block runway is already covered
+        // (either window full or the next uncovered block is >256 ahead), let an idle fast
+        // peer (`mine == 0`) hedge the lowest still-missing single-holder height inside
+        // `[next_needed + 1 .. next_needed + 32]` whose holder is >= 500ms old BEFORE
+        // sending it out to chase far-ahead blocks.
+        let front_runway_covered = match free_span {
+            None => true,
+            Some((start, _)) => start > next_needed.saturating_add(256),
+        };
+        if front_runway_covered && !slow && !cooled && mine == 0 {
+            const NEAR_TIP_HEDGE_SPAN: u64 = 32;
+            const NEAR_TIP_HEDGE_AGE_MS: u128 = 500;
+            let hedge_hi = next_needed
+                .saturating_add(NEAR_TIP_HEDGE_SPAN)
+                .min(window_hi);
+            let done = self.window_done.lock().unwrap();
+            let started = self.window_started.lock().unwrap();
+            let mut candidate: Option<(u64, u128)> = None;
+            for hh in next_needed.saturating_add(1)..=hedge_hi {
+                if done.contains_key(&hh) || failed_by_me(hh) {
+                    continue;
+                }
+                let mut covers = 0usize;
+                let mut held_by_me = false;
+                let mut age_ms = 0u128;
+                for (p, ranges) in guard.iter() {
+                    for &(s, e) in ranges {
+                        if s <= hh && hh <= e {
+                            covers += 1;
+                            if p == peer_id {
+                                held_by_me = true;
+                            }
+                            if let Some(t0) = started.get(&(p.clone(), s, e)) {
+                                age_ms = age_ms.max(now.saturating_duration_since(*t0).as_millis());
+                            }
+                        }
+                    }
+                }
+                if covers == 1 && !held_by_me && age_ms >= NEAR_TIP_HEDGE_AGE_MS {
+                    candidate = Some((hh, age_ms));
+                    break;
+                }
+            }
+            drop(started);
+            drop(done);
+            if let Some((hh, age_ms)) = candidate {
+                Self::insert_in_flight(&mut guard, peer_id, hh, hh);
+                self.window_started
+                    .lock()
+                    .unwrap()
+                    .insert((peer_id.to_string(), hh, hh), now);
+                crate::node::parallel_ibd::ms_breakdown::note_peers_inflight(
+                    guard.values().filter(|v| !v.is_empty()).count(),
+                );
+                tracing::debug!(
+                    "[IBD_NEAR_TIP_HEDGE] tip={} hedge={} age_ms={} dup_to={}",
+                    next_needed,
+                    hh,
+                    age_ms,
+                    peer_id
+                );
+                return Some((hh, hh));
+            }
+        }
+
+        if let Some((start, end)) = free_span {
             Self::insert_in_flight(&mut guard, peer_id, start, end);
             self.window_started
                 .lock()
@@ -1114,11 +1199,11 @@ impl ChunkAssigner {
         if !Self::window_assign_enabled() {
             return;
         }
-        let started = self
-            .window_started
-            .lock()
-            .unwrap()
-            .remove(&(peer_id.to_string(), start, end));
+        let started =
+            self.window_started
+                .lock()
+                .unwrap()
+                .remove(&(peer_id.to_string(), start, end));
         let now = Instant::now();
         if let (Some(t0), true) = (started, net_blocks > 0) {
             // R-338: EMA (7/8) of tile wall time drives the stall threshold.
@@ -1130,11 +1215,19 @@ impl ChunkAssigner {
             // R-355: per *wire* block — a half-local tile is not twice as fast.
             let per_blk = ms / net_blocks;
             let g = self.window_blk_ms_ema.load(Ordering::Relaxed);
-            let g_next = if g == 0 { per_blk } else { (g * 7 + per_blk) / 8 };
+            let g_next = if g == 0 {
+                per_blk
+            } else {
+                (g * 7 + per_blk) / 8
+            };
             self.window_blk_ms_ema.store(g_next, Ordering::Relaxed);
             let mut per = self.window_peer_blk_ms.lock().unwrap();
             let e = per.entry(peer_id.to_string()).or_insert((0, 0));
-            e.0 = if e.1 == 0 { per_blk } else { (e.0 * 3 + per_blk) / 4 };
+            e.0 = if e.1 == 0 {
+                per_blk
+            } else {
+                (e.0 * 3 + per_blk) / 4
+            };
             e.1 = e.1.saturating_add(1);
         }
         let next = self.next_needed_height();

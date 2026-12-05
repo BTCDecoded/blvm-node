@@ -265,7 +265,7 @@ pub(crate) async fn download_chunk(
         } else {
             Duration::from_secs(15)
         };
-        wait_for_peer_ibd_ready(
+        if let Err(e) = wait_for_peer_ibd_ready(
             &network,
             peer_addr,
             peer_id,
@@ -274,7 +274,21 @@ pub(crate) async fn download_chunk(
             start_height,
             end_height,
         )
-        .await?;
+        .await
+        {
+            if e.to_string().contains("chunk behind validation") {
+                info!(
+                    "[IBD_CHUNK_OBSOLETE] chunk {}-{} behind validation — releasing peer {}",
+                    start_height, end_height, peer_id
+                );
+                return Ok(DownloadChunkResult {
+                    blocks,
+                    streamed_block_count: 0,
+                    net_block_count: 0,
+                });
+            }
+            return Err(e);
+        }
         if leftover_trace {
             tracing::warn!(
                 "[IBD_LEFTOVER_TRACE] step=handshake_ok start={start_height} peer={peer_id}"

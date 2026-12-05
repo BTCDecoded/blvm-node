@@ -599,6 +599,15 @@ impl OrderedReadyBridge {
     ///
     /// `holes_in_span` counts missing heights in `[next_expected, min(next_expected+512, max_pending)]`
     /// — the sparse-hole signature of the ~1 BPS WAN tip crawl (flush stops at first hole).
+    pub(crate) fn diag_lock_busy(&self) -> bool {
+        self.inner.try_lock().is_err() || self.feeder.try_lock().is_err()
+    }
+
+    /// The bridge map itself, not the attached feeder mutex.
+    pub(crate) fn bridge_inner_busy(&self) -> bool {
+        self.inner.try_lock().is_err()
+    }
+
     pub(crate) fn pending_diag(&self) -> (Option<u64>, usize, Option<u64>, Option<u64>, usize) {
         let g = self
             .inner

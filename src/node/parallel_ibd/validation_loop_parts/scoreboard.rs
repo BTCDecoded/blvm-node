@@ -698,7 +698,13 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     // used on 16–31 GiB hosts while engine `pipeline_depth` stays 16.
     let worker_cap = {
         let total_gb = MemoryGuard::total_gb_rounded(system_total_ram_mb);
-        if total_gb >= 16 { 16 } else { 6 }
+        if total_gb >= 64 {
+            32
+        } else if total_gb >= 16 {
+            16
+        } else {
+            6
+        }
     };
     let n_validate_workers: usize = crate::node::parallel_ibd::clamped_worker_count(
         std::env::var("BLVM_IBD_MAX_PARALLEL")
@@ -1857,20 +1863,18 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
         handle: Some(watchdog_handle),
     };
 
-    // RSS gate: fires when (anon_rss + vm_swap) = total committed anonymous exceeds the limit.
-    // Using total (RAM + swap) catches the case where the kernel is already swapping heavily —
-    // swap usage is a direct signal that physical RAM is exhausted and OOM is approaching.
-    // Limit = max(92% of rss_budget, 80% of total physical RAM) — whichever is larger,
-    // so on a dedicated 91 GB machine the limit is ~73 GB, not the more conservative budget.
+    // RSS gate: fires when (anon_rss + vm_swap) = total committed anonymous exceeds the
+    // live footprint limit (derived from `rss_budget_mb` + cgroup limit, dynamically
+    // contracted when host `MemAvailable` approaches `host_oom_reserve_mb`).
+    // Using `rss_budget_mb` rather than raw `total_mb * 72%` ensures shared workstations
+    // (where 72% of 94 GiB = 67 GiB would never fire!) and containers pause and actively
+    // shed optional caches before causing kernel direct-reclaim livelock.
     let rss_gate_hard_limit_mb: u64 = {
         let g = mem_mtx.lock();
-        // Pause dispatch when total_anon (anon_rss + vm_swap) exceeds 72% of physical RAM.
-        // Gives headroom for the allocator purge thread to return freed pages.
-        // Kill decisions are external (scripts/ibd-mem-monitor.sh) — binary only pauses.
-        g.total_mb * 72 / 100
+        memory::footprint_limit_mb(g.rss_budget_mb)
     };
     info!(
-        "[RSS_GATE] pause_limit={}MB (total_anon = anon_rss + vm_swap; pauses dispatch only — external monitor handles kill)",
+        "[RSS_GATE] pause_limit={}MB (derived from rss_budget/cgroup, dynamically contracts with live host headroom; sheds optional caches + pauses dispatch)",
         rss_gate_hard_limit_mb
     );
     // Block counter for throttling the gate check (~3 µs per /proc read, amortized over 16 blocks).
@@ -1952,70 +1956,98 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
         }
 
         // === RSS HARD GATE ===
-        // Checks total committed anonymous memory (in-RAM + swapped) every 16 blocks.
-        // Using total rather than just in-RAM catches swap pressure early.
+        // Checks total committed anonymous memory (in-RAM + swapped) every 16 blocks against
+        // the live footprint limit (`min(rss_gate_hard_limit_mb, live_rss_limit_mb)`) AND
+        // host OOM backstop. When tripped, actively sheds optional engine caches (`hot_body`,
+        // `ram_prefix`, floors eviction age) and purges jemalloc immediately instead of
+        // waiting passively while direct reclaim stalls the host.
         if !shutdown_now && rss_gate_hard_limit_mb > 0 {
             rss_gate_check_block = rss_gate_check_block.wrapping_add(1);
             if rss_gate_check_block.is_multiple_of(16) {
                 let (anon_mb, swap_mb) = memory::read_proc_anon_and_swap_mb();
                 let total_anon_mb = anon_mb + swap_mb;
-                if total_anon_mb >= rss_gate_hard_limit_mb {
+                let live_limit = memory::live_rss_limit_mb_snapshot();
+                let effective_limit_mb = if live_limit > 0 {
+                    rss_gate_hard_limit_mb.min(live_limit)
+                } else {
+                    rss_gate_hard_limit_mb
+                };
+                let host_backstop = memory::host_oom_backstop_active();
+                if total_anon_mb >= effective_limit_mb || host_backstop {
                     warn!(
-                        "[RSS_HARD_GATE] h={} anon={}MB swap={}MB total={}MB ≥ pause_limit={}MB — pausing dispatch",
+                        "[RSS_HARD_GATE] h={} anon={}MB swap={}MB total={}MB ≥ limit={}MB \
+                         (base={}MB host_backstop={}) — shedding optional caches & pausing dispatch",
                         next_validation_height,
                         anon_mb,
                         swap_mb,
                         total_anon_mb,
-                        rss_gate_hard_limit_mb
+                        effective_limit_mb,
+                        rss_gate_hard_limit_mb,
+                        host_backstop,
                     );
+                    if let Some(db) = utxo_engine.as_deref() {
+                        db.shed_all_optional_caches();
+                    }
+                    memory::purge_jemalloc_arenas();
                     let mut paused_ms = 0u32;
                     loop {
-                        std::thread::sleep(std::time::Duration::from_millis(500));
-                        paused_ms += 500;
-                        let (new_anon, new_swap) = memory::read_proc_anon_and_swap_mb();
-                        let new_total = new_anon + new_swap;
-                        if new_total < rss_gate_hard_limit_mb {
+                        if crate::node::parallel_ibd::IBD_SHUTDOWN_REQUESTED
+                            .load(std::sync::atomic::Ordering::Acquire)
+                        {
                             info!(
-                                "[RSS_HARD_GATE] resumed h={} anon={}MB swap={}MB total={}MB after {}ms",
-                                next_validation_height, new_anon, new_swap, new_total, paused_ms
+                                "[RSS_HARD_GATE] breaking pause at h={} for graceful shutdown",
+                                next_validation_height
                             );
                             break;
                         }
-                        if paused_ms.is_multiple_of(5_000) {
-                            #[cfg(all(
-                                feature = "jemalloc",
-                                not(test),
-                                not(target_os = "windows")
-                            ))]
-                            {
-                                use std::os::raw::c_void;
-                                unsafe extern "C" {
-                                    fn _rjem_mallctl(
-                                        name: *const std::ffi::c_char,
-                                        oldp: *mut c_void,
-                                        oldlenp: *mut usize,
-                                        newp: *mut c_void,
-                                        newlen: usize,
-                                    ) -> i32;
-                                }
-                                unsafe {
-                                    _rjem_mallctl(
-                                        c"arena.4294967295.purge".as_ptr(),
-                                        std::ptr::null_mut(),
-                                        std::ptr::null_mut(),
-                                        std::ptr::null_mut(),
-                                        0,
-                                    );
-                                }
-                            }
-                            warn!(
-                                "[RSS_HARD_GATE] waiting h={} anon={}MB swap={}MB total={}MB pause_limit={}MB paused={}ms \
-                                 (external monitor should kill if swap fills)",
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        paused_ms += 500;
+                        // Refresh live /proc snapshot while paused so host_oom_backstop_active()
+                        // and live_rss_limit_mb_snapshot() reflect memory freed by cache shedding
+                        // or exiting co-tenants (otherwise they would stay stale from pre-pause).
+                        {
+                            let mut mem = mem_mtx.lock();
+                            let snap = mem.memory_snapshot();
+                            let level = mem.pressure_level_reported(&snap);
+                            memory::publish_ibd_pressure(level);
+                            memory::publish_ibd_rss_anon_mb(snap.rss_anon_mb);
+                        }
+                        let (new_anon, new_swap) = memory::read_proc_anon_and_swap_mb();
+                        let new_total = new_anon + new_swap;
+                        let cur_live = memory::live_rss_limit_mb_snapshot();
+                        let cur_limit = if cur_live > 0 {
+                            rss_gate_hard_limit_mb.min(cur_live)
+                        } else {
+                            rss_gate_hard_limit_mb
+                        };
+                        let resume_target = (cur_limit * 95 / 100).max(cur_limit.saturating_sub(256));
+                        if new_total < resume_target && !memory::host_oom_backstop_active() {
+                            info!(
+                                "[RSS_HARD_GATE] resumed h={} anon={}MB swap={}MB total={}MB \
+                                 (target<{}MB) after {}ms",
                                 next_validation_height,
                                 new_anon,
                                 new_swap,
                                 new_total,
-                                rss_gate_hard_limit_mb,
+                                resume_target,
+                                paused_ms
+                            );
+                            break;
+                        }
+                        if paused_ms.is_multiple_of(5_000) {
+                            if let Some(db) = utxo_engine.as_deref() {
+                                db.shed_all_optional_caches();
+                            }
+                            memory::purge_jemalloc_arenas();
+                            warn!(
+                                "[RSS_HARD_GATE] waiting h={} anon={}MB swap={}MB total={}MB \
+                                 limit={}MB host_backstop={} paused={}ms",
+                                next_validation_height,
+                                new_anon,
+                                new_swap,
+                                new_total,
+                                cur_limit,
+                                memory::host_oom_backstop_active(),
                                 paused_ms
                             );
                         }
@@ -3312,12 +3344,14 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         "[IBD_PRUNE_PERSIST_SKIP] h={next_height} horizon={prune_horizon} window={incremental_prune_window}"
                     );
                 }
-                let already_persisted = super::local_block::should_skip_block_store_write(
+                let read_from_disk = super::local_block::take_block_read_from_disk(next_height);
+                let already_persisted = super::local_block::should_skip_block_store_write_loaded(
                     blockstore.as_ref(),
                     next_height,
                     &block_hash,
                     local_replay_max_height,
                     prune_horizon,
+                    super::local_block::disk_load_covers(next_height) || read_from_disk,
                 )
                 .unwrap_or(false);
                 let drain_skipchk_us = t_drain_skipchk.elapsed().as_micros() as u64;

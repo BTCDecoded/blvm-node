@@ -61,11 +61,37 @@ use tracing::{info, warn};
 
 const EXPORT_CHUNK_SIZE: usize = 500_000;
 
-/// Max `OutputKV`s held while sorting an E3c spill by flat-table offset.
+/// Upper bound on `OutputKV`s held while sorting an E3c spill by flat-table offset.
 ///
-/// 8_000_000 × 56 B = 448 MiB. R-376 loaded 291_220_850 entries (~16 GiB) into
-/// one `Vec` during shutdown export and anon hit 26 GiB.
-const E3C_SORT_RAM_ENTRIES: usize = 8_000_000;
+/// 8_000_000 × 56 B = 448 MiB on large hosts; scales down automatically on smaller
+/// or shared budgets via [`e3c_sort_ram_entries`].
+const E3C_SORT_RAM_ENTRIES_MAX: usize = 8_000_000;
+
+/// Adaptive sort batch size (entries) scaled from live anonymous-RSS ceiling so
+/// low-RAM / container / shared hosts do not spike +448 MiB during checkpoint export.
+fn e3c_sort_ram_entries_for_limit_mb(limit_mb: u64) -> usize {
+    if limit_mb == 0 || limit_mb >= 16_384 {
+        E3C_SORT_RAM_ENTRIES_MAX
+    } else if limit_mb >= 8_192 {
+        4_000_000 // ~224 MiB
+    } else if limit_mb >= 4_096 {
+        2_000_000 // ~112 MiB
+    } else {
+        1_000_000 // ~56 MiB
+    }
+}
+
+fn e3c_sort_ram_entries() -> usize {
+    if let Some(v) = std::env::var("BLVM_IBD_EXPORT_SORT_RAM_ENTRIES")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= EXPORT_CHUNK_SIZE)
+    {
+        return v;
+    }
+    let limit_mb = crate::node::parallel_ibd::memory::live_rss_limit_mb_snapshot();
+    e3c_sort_ram_entries_for_limit_mb(limit_mb)
+}
 
 /// E3c: spill live Adds during compact, globally sort by flat-table offset, then fetch.
 ///
@@ -183,6 +209,10 @@ struct CheckpointChunkWriter<'a> {
     append_load: bool,
     append_runs: Vec<PathBuf>,
     append_dir: Option<PathBuf>,
+    /// Keys deleted in the in-memory overlay at/below `checkpoint_height`. Filtered out in
+    /// `absorb_live_add` before fetch/encode/MuHash/LMDB write so `overlay_ms` is 0 and
+    /// checkpoint MuHash never includes spent UTXOs.
+    mem_deletes: rustc_hash::FxHashSet<[u8; 36]>,
 }
 
 impl<'a> CheckpointChunkWriter<'a> {
@@ -215,7 +245,13 @@ impl<'a> CheckpointChunkWriter<'a> {
             append_load: export_append_load(),
             append_runs: Vec::new(),
             append_dir: None,
+            mem_deletes: rustc_hash::FxHashSet::default(),
         }
+    }
+
+    fn with_mem_deletes(mut self, deletes: Vec<[u8; 36]>) -> Self {
+        self.mem_deletes = deletes.into_iter().collect();
+        self
     }
 
     fn ensure_spill(&mut self) -> Result<()> {
@@ -274,7 +310,11 @@ impl<'a> CheckpointChunkWriter<'a> {
     }
 
     fn absorb_live_add(&mut self, kv: OutputKV) -> Result<()> {
-        if !kv.is_add() || kv.id == 0 || kv.height > self.checkpoint_height {
+        if !kv.is_add()
+            || kv.id == 0
+            || kv.height > self.checkpoint_height
+            || self.mem_deletes.contains(&kv.key)
+        {
             return Ok(());
         }
         if self.global_offset_sort {
@@ -482,13 +522,12 @@ impl<'a> CheckpointChunkWriter<'a> {
             let _ = std::fs::remove_file(&path);
             return Ok(());
         }
-        let result = if count <= E3C_SORT_RAM_ENTRIES {
+        let ram_entries = e3c_sort_ram_entries();
+        let result = if count <= ram_entries {
             self.finish_global_offset_sort_in_memory(&path, count)
         } else {
-            info!(
-                "[IBD_EXPORT_E3C] external sort count={count} ram_entries={E3C_SORT_RAM_ENTRIES}"
-            );
-            self.finish_global_offset_sort_external(&path, count)
+            info!("[IBD_EXPORT_E3C] external sort count={count} ram_entries={ram_entries}");
+            self.finish_global_offset_sort_external(&path, count, ram_entries)
         };
         let _ = std::fs::remove_file(&path);
         result
@@ -527,6 +566,7 @@ impl<'a> CheckpointChunkWriter<'a> {
         &mut self,
         path: &std::path::Path,
         count: usize,
+        ram_entries: usize,
     ) -> Result<()> {
         let t_load = std::time::Instant::now();
         let dir = path.parent().context("E3c spill has no parent")?;
@@ -536,7 +576,7 @@ impl<'a> CheckpointChunkWriter<'a> {
         let mut left = count;
         let mut run_idx = 0usize;
         while left > 0 {
-            let n = left.min(E3C_SORT_RAM_ENTRIES);
+            let n = left.min(ram_entries);
             let mut batch = Vec::with_capacity(n);
             let mut buf = [0u8; OutputKV::SIZE];
             for _ in 0..n {
@@ -565,7 +605,7 @@ impl<'a> CheckpointChunkWriter<'a> {
             runs.len(),
             count,
             self.sort_ms,
-            E3C_SORT_RAM_ENTRIES
+            ram_entries
         );
 
         let mut readers: Vec<E3cOffReader> = runs
@@ -921,36 +961,6 @@ fn partition_memory_overlay(
 
 /// Apply memory-age Deletes after disk piggyback + batched Adds.
 ///
-/// Uses LMDB/heed3 `batch()` commits (4k keys) instead of per-key `remove` — late-chain
-/// overlays were spending ~20 min on point inserts (live export_h=500287 overlay_ms≈1176s).
-fn apply_memory_overlay_deletes(
-    tree: &dyn Tree,
-    deletes: &[[u8; 36]],
-    live_count: &mut usize,
-) -> Result<()> {
-    use crate::storage::disk_utxo::OutPointKey;
-    const BATCH: usize = 4096;
-    for chunk in deletes.chunks(BATCH) {
-        let mut to_del: Vec<OutPointKey> = Vec::with_capacity(chunk.len());
-        for key in chunk {
-            let rocks_key = outpoint_to_key(&output_key_to_outpoint(key));
-            if tree.contains_key(&rocks_key)? {
-                to_del.push(rocks_key);
-            }
-        }
-        if to_del.is_empty() {
-            continue;
-        }
-        let mut batch = tree.batch()?;
-        for rk in &to_del {
-            batch.delete(rk);
-        }
-        batch.commit()?;
-        *live_count = live_count.saturating_sub(to_del.len());
-    }
-    Ok(())
-}
-
 fn checkpoint_export_trim() -> u64 {
     let t_trim = std::time::Instant::now();
     #[cfg(all(not(target_os = "windows"), feature = "mimalloc"))]
@@ -1150,7 +1160,8 @@ fn run_checkpoint_export_piggyback(
     };
 
     let (mem_adds, mem_deletes) = partition_memory_overlay(mem_snapshot, checkpoint_height);
-    let mut writer = CheckpointChunkWriter::new(db, tree.as_ref(), codec, checkpoint_height);
+    let mut writer = CheckpointChunkWriter::new(db, tree.as_ref(), codec, checkpoint_height)
+        .with_mem_deletes(mem_deletes);
     let (compact_ms, tee_merged_entries, cold_segs_at_start) = db
         .compact_for_checkpoint_sync_with_sink(
             checkpoint_height,
@@ -1160,13 +1171,12 @@ fn run_checkpoint_export_piggyback(
     // E2.1: fold memory-age Adds into the same chunked bulk_load path as disk piggyback.
     // Per-key tree.insert overlay was the late-chain wall (export_h=500287 overlay≈1176s).
     // With E3c, `finish()` owns all fetch/encode/write — do not attribute that to overlay_ms.
+    // `mem_deletes` were already filtered in `absorb_live_add` before fetch/MuHash/write.
     for kv in mem_adds {
         writer.absorb_live_add(kv)?;
     }
-    let (mut muhash, mut live_count, fetch_ms, encode_ms, write_ms) = writer.finish()?;
-    let t_overlay = std::time::Instant::now();
-    apply_memory_overlay_deletes(tree.as_ref(), &mem_deletes, &mut live_count)?;
-    let overlay_ms = t_overlay.elapsed().as_millis() as u64;
+    let (muhash, live_count, fetch_ms, encode_ms, write_ms) = writer.finish()?;
+    let overlay_ms = 0u64;
     let trim_ms = checkpoint_export_trim();
     let wall_ms = t_wall.elapsed().as_millis() as u64;
     let timings = CheckpointExportTimings {
@@ -1801,8 +1811,13 @@ mod tests {
     fn e3c_sort_ram_cap_rejects_the_r376_full_buffer() {
         // Shutdown export buffered 291_220_850 OutputKVs (56 B, ~16 GiB) and
         // anon reached 26 GiB. That count must take the disk-run path.
-        assert!(291_220_850 > E3C_SORT_RAM_ENTRIES);
-        assert!(E3C_SORT_RAM_ENTRIES * OutputKV::SIZE <= 512 * 1024 * 1024);
+        assert!(291_220_850 > E3C_SORT_RAM_ENTRIES_MAX);
+        assert!(E3C_SORT_RAM_ENTRIES_MAX * OutputKV::SIZE <= 512 * 1024 * 1024);
+        assert_eq!(e3c_sort_ram_entries_for_limit_mb(0), 8_000_000);
+        assert_eq!(e3c_sort_ram_entries_for_limit_mb(32_768), 8_000_000);
+        assert_eq!(e3c_sort_ram_entries_for_limit_mb(9_534), 4_000_000);
+        assert_eq!(e3c_sort_ram_entries_for_limit_mb(5_000), 2_000_000);
+        assert_eq!(e3c_sort_ram_entries_for_limit_mb(2_048), 1_000_000);
         let mut kvs = vec![
             OutputKV::new_add([1; 36], 1, IdCodec::encode(30, 1)),
             OutputKV::new_add([2; 36], 1, IdCodec::encode(10, 1)),

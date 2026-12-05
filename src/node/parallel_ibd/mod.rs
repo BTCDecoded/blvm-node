@@ -26,7 +26,7 @@ pub(crate) use headers::ibd_header_locator_heights;
 mod ibd_staging;
 pub(crate) mod late_body;
 pub mod local_block;
-mod memory;
+pub(crate) mod memory;
 mod ms_breakdown;
 mod muhash_fold;
 pub(crate) mod persist_lane;
@@ -411,6 +411,43 @@ pub(crate) fn default_gap_poll_ms(_next_needed: u64, confirmed_body_height: u64)
     if confirmed_body_height > 0 { 50 } else { 250 }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SequentialDispatchDecision {
+    Allow,
+    SkipTipMissing,
+    SkipBand,
+}
+
+/// Gate sequential-mode reorder dispatch without draining the feeder to 0 every 33 blocks.
+///
+/// Only treats `tip` as missing when it is absent from reorder **and** not already in
+/// the feeder/bridge pipeline. During local replay (`!wan_tip_crawl`), widens the dispatch
+/// band from `32` to `local_band` (`gap_inject_lookahead`, default `128`) so validation
+/// workers stay continuously fed while the coordinator reads the next HDD batch.
+pub(crate) fn sequential_dispatch_decision(
+    h: u64,
+    tip: u64,
+    tip_in_reorder: bool,
+    tip_in_pipeline: bool,
+    wan_tip_crawl: bool,
+    local_band: u64,
+) -> SequentialDispatchDecision {
+    const WAN_SEQ_REORDER_BAND: u64 = 32;
+    let tip_missing = !tip_in_reorder && !tip_in_pipeline;
+    if tip_missing && h != tip {
+        return SequentialDispatchDecision::SkipTipMissing;
+    }
+    let band = if wan_tip_crawl {
+        WAN_SEQ_REORDER_BAND
+    } else {
+        local_band.max(WAN_SEQ_REORDER_BAND)
+    };
+    if h > tip.saturating_add(band) {
+        return SequentialDispatchDecision::SkipBand;
+    }
+    SequentialDispatchDecision::Allow
+}
+
 /// Drop warehouse tip to just below a proven disk miss so GetData owns the hole.
 pub(crate) fn pull_wan_body_tip_for_hole(live_tip: u64, next_needed: u64) -> u64 {
     if next_needed == 0 {
@@ -423,9 +460,115 @@ pub(crate) fn pull_wan_body_tip_for_hole(live_tip: u64, next_needed: u64) -> u64
     }
 }
 
+/// Case D already read a pipeline run this pass. Case C must not start
+/// another `read_gap_rows` before dispatch.
+///
+/// The leftover inject and the following Case D read stay. The seed crossing
+/// that kept chaining (2026-11-30 morning) was that second read, 2 ms, then
+/// the crawl. Skipping Case C did not produce the crawl.
+pub(crate) fn case_c_after_pipeline_inject(pipeline_inject_loaded: bool) -> bool {
+    !pipeline_inject_loaded
+}
+
+/// The tip-crawl sample runs before fast-forward. A lock held there never
+/// reached the crawl warn or `IBD_BRIDGE_FF` (2026-11-30, `from 200506`,
+/// seed tip 200513). Skip the sample and dispatch.
+pub(crate) fn crawl_sample_blocks_dispatch(locks_busy: bool) -> bool {
+    locks_busy
+}
+
+/// Case D has returned and the tip is already in reorder. The next acquire
+/// is the bridge mutex, before fast-forward and before `note_coord_loop`.
+///
+/// 2026-11-30 21:20:18Z: `from 200507 stopped_at=200529` returned, the age
+/// never reset, and `[IBD_BRIDGE_FF]` did not print. That inject covered the
+/// tip, so `window_reissue_absent` did not run. A busy bridge skips this
+/// handoff. The blocks stay in reorder and the loop tries again.
+pub(crate) fn handoff_skips_when_bridge_busy(bridge_busy: bool) -> bool {
+    bridge_busy
+}
+
 /// `LOCAL_GAP_FILL=0` makes inject always return false — that is not a disk miss.
 /// Pulling the warehouse tip there (live: 70669→20000) turns the soak into
 /// wan_gap + (H,H) FORCE and collapses midchain from ~400 BPS to ~50.
+/// Short coordinator `recv_many` wait during local replay (`next_needed <= wan_body_tip`).
+///
+/// While replaying stored bodies, `block_rx` is quiet and the coordinator itself feeds
+/// validation via `try_inject_local_gap`. Parking for `coord_stall_effective_secs` (30–90 s)
+/// whenever `feeder > 0` lets validation drain the 16-block batch in ~150 ms and fall into
+/// single-threaded `[IBD_STALL_STORE]` (`inflight = 1.0`). When `feeder < 64`, wake every
+/// `5 ms` (bounded; max 200 Hz, 3,200 blk/s pump); otherwise wake every `gap_poll_ms`.
+pub(crate) fn local_replay_recv_wait_ms(
+    local_replay_active: bool,
+    feeder_blocks: usize,
+    gap_poll_ms: u64,
+) -> Option<u64> {
+    if !local_replay_active {
+        return None;
+    }
+    const LOCAL_REPLAY_FEEDER_TARGET: usize = 64;
+    const LOCAL_REPLAY_REFILL_MS: u64 = 5;
+    if feeder_blocks < LOCAL_REPLAY_FEEDER_TARGET {
+        Some(gap_poll_ms.min(LOCAL_REPLAY_REFILL_MS))
+    } else {
+        Some(gap_poll_ms)
+    }
+}
+
+/// True while `next_needed` lies inside the coordinator's active local-replay
+/// horizon. While `wan_body_tip` is still extending toward `confirmed_body_height_at_start`
+/// (more than 64 blocks below the final confirmed boundary), allow one in-flight
+/// 16-block coordinator batch ahead of `wan_body_tip` so validation catching up to
+/// `wan_body_tip + 1` mid-batch never flickers download workers or `[IBD_STALL_STORE]`
+/// back on. Immediately returns `false` on any confirmed disk miss at `next_needed`
+/// or within 64 blocks of the final confirmed boundary (`[IBD_HANDOFF_PRIME]`).
+pub(crate) fn local_replay_within_active_horizon(
+    next_needed: u64,
+    wan_body_tip: u64,
+    confirmed_body_height_at_start: u64,
+    disk_miss_at_next: bool,
+) -> bool {
+    const ACTIVE_BATCH_LOOKAHEAD: u64 = 16;
+    const HANDOFF_PRIME_MARGIN: u64 = 64;
+    if wan_body_tip == 0 || disk_miss_at_next {
+        return false;
+    }
+    if wan_body_tip.saturating_add(HANDOFF_PRIME_MARGIN) < confirmed_body_height_at_start {
+        next_needed <= wan_body_tip.saturating_add(ACTIVE_BATCH_LOOKAHEAD)
+    } else {
+        next_needed.saturating_add(HANDOFF_PRIME_MARGIN) <= wan_body_tip
+    }
+}
+
+/// Whether a network download worker should yield while the coordinator's
+/// batched local-gap reader (`read_gap_rows`) is actively serving on-disk blocks.
+///
+/// Prevents 10 download worker threads from simultaneously seeking and re-reading
+/// the same heights from `data.mdb` (measured 2.5x read amplification + 12-thread
+/// rotational head thrashing). Never yields on genesis/WAN IBD (`wan_body_tip == 0`),
+/// zero-peer snapshot workers, leftover-force holes, confirmed disk misses, or within
+/// 64 blocks of the final confirmed disk boundary so `[IBD_HANDOFF_PRIME]` warms WAN
+/// GetData cleanly.
+pub(crate) fn should_download_worker_yield_to_local_replay(
+    local_gap_fill_enabled: bool,
+    is_network_worker: bool,
+    leftover_force_armed: bool,
+    next_needed: u64,
+    wan_body_tip: u64,
+    confirmed_body_height_at_start: u64,
+    disk_miss_at_next: bool,
+) -> bool {
+    if !local_gap_fill_enabled || !is_network_worker || leftover_force_armed {
+        return false;
+    }
+    local_replay_within_active_horizon(
+        next_needed,
+        wan_body_tip,
+        confirmed_body_height_at_start,
+        disk_miss_at_next,
+    )
+}
+
 pub(crate) fn should_pull_wan_body_tip_on_inject(
     local_fill_enabled: bool,
     injected: bool,
@@ -1298,6 +1441,7 @@ impl Drop for ParallelIbdSessionGuard {
         PARALLEL_IBD_SESSION_ACTIVE.store(false, Ordering::Release);
         memory::reset_ibd_pressure_on_session_end();
         if let Some(network) = self.network.take() {
+            network.set_ibd_tx_relay_suppressed(false);
             network.clear_ibd_evicted_ips();
         }
     }
@@ -1482,6 +1626,12 @@ pub(crate) fn should_reissue_absent_tip_dispatch(
     block_rx_empty: bool,
 ) -> bool {
     !in_reorder && !in_feeder && !in_bridge && !tip_taken && block_rx_empty
+}
+
+/// Only advance `chain_info` during a deferred block flush when the batch's highest block
+/// is strictly above the currently stored tip (never rewind backwards).
+pub(crate) const fn should_advance_tip_on_flush(current_tip: u64, batch_tip: u64) -> bool {
+    batch_tip > current_tip
 }
 
 pub(crate) fn clamped_worker_count(requested: Option<usize>, cap: usize) -> Option<usize> {
@@ -2549,7 +2699,7 @@ pub(crate) fn checkpoint_export_validation_caught_up(ckpt: i32, validation_heigh
 }
 
 /// Next checkpoint height ≤ `contiguous_length`, stepping from `last_exported` (not global zero).
-pub(crate) fn aligned_checkpoint_height(
+pub(crate) const fn aligned_checkpoint_height(
     contiguous_length: i32,
     last_exported: i32,
     interval: i32,
@@ -2563,6 +2713,89 @@ pub(crate) fn aligned_checkpoint_height(
         return last_exported;
     }
     last_exported.saturating_add(steps.saturating_mul(interval))
+}
+
+/// Snapshot height to write when IBD stops before the next aligned checkpoint.
+///
+/// A fixed interval of 200000 leaves [`aligned_checkpoint_height`] on
+/// `last_exported` until validation reaches the next step. Live 2026-12-01:
+/// stop at 395993 with `last_exported=200000` joined the export thread, and the
+/// next process re-seeded at 200000. The height returned here is the validated
+/// engine height the chain already has.
+///
+/// Gap replay still returns `None`. That stretch skips block writes, so a
+/// snapshot labeled there does not match the persisted tip. A chain tip at or
+/// behind `last_exported` also returns `None`.
+pub(crate) const fn shutdown_checkpoint_height(
+    contiguous_length: i32,
+    validation_height: i32,
+    last_exported: i32,
+    block_tip: i32,
+    gap_defer_until: i32,
+) -> Option<i32> {
+    if gap_defer_until > 0 && validation_height < gap_defer_until {
+        return None;
+    }
+    let height = {
+        let height = if contiguous_length < validation_height {
+            contiguous_length
+        } else {
+            validation_height
+        };
+        if height < block_tip {
+            height
+        } else {
+            block_tip
+        }
+    };
+    if height <= last_exported || height <= 0 {
+        None
+    } else {
+        Some(height)
+    }
+}
+
+const _: () = {
+    assert!(matches!(
+        shutdown_checkpoint_height(395_993, 395_993, 200_000, 403_000, 0),
+        Some(395_993)
+    ));
+    assert!(shutdown_checkpoint_height(180_000, 179_000, 1, 180_000, 180_000).is_none());
+    assert!(matches!(
+        shutdown_checkpoint_height(180_000, 180_000, 1, 180_000, 180_000),
+        Some(180_000)
+    ));
+    assert!(shutdown_checkpoint_height(395_993, 395_993, 200_000, 200_000, 0).is_none());
+    assert!(matches!(
+        shutdown_checkpoint_height(49_716, 5_800, 0, 5_800, 0),
+        Some(5_800)
+    ));
+    assert!(shutdown_checkpoint_height(200_000, 200_000, 200_000, 403_000, 0).is_none());
+    assert!(aligned_checkpoint_height(395_993, 200_000, 200_000) == 200_000);
+};
+
+/// The shutdown snapshot is a heed scan. The segment files still omit the
+/// RAM-age coins. Validation clears `.dirty` before the checkpoint thread
+/// joins, and `contiguous_length == export_h` would then skip the re-seed and
+/// open that partial image. Set the flag again so the next open seeds from
+/// the snapshot.
+fn mark_engine_for_reseed_after_shutdown_snapshot(data_dir: Option<&std::path::Path>) {
+    let Some(data_dir) = data_dir else {
+        return;
+    };
+    let engine_path = crate::config::ibd::ibd_engine_path(Some(data_dir));
+    if engine_path.parent().is_some_and(|parent| !parent.is_dir()) {
+        warn!(
+            "[IBD_CKPT_SHUTDOWN] engine directory missing at {} — dirty flag not set",
+            engine_path.display()
+        );
+        return;
+    }
+    let dirty = crate::storage::ibd_engine::engine_dirty_flag_path(&engine_path);
+    match crate::node::reliability_decisions::mark_engine_dirty(&dirty) {
+        Ok(()) => info!("[IBD_CKPT_SHUTDOWN] engine dirty — next open re-seeds from the snapshot"),
+        Err(e) => warn!("[IBD_CKPT_SHUTDOWN] failed to mark engine dirty after snapshot: {e:#}"),
+    }
 }
 
 /// GC fence to store before validation appends a block above `last_exported`.
@@ -3212,6 +3445,19 @@ async fn run_ibd_download_worker(ctx: IbdWorkerCtx) -> anyhow::Result<()> {
                     break None;
                 }
             }
+            let next_needed_worker = assigner_clone.next_needed_height();
+            if should_download_worker_yield_to_local_replay(
+                ibd_local_gap_fill_enabled(),
+                !download::is_snapshot_sourced_peer(&peer_id),
+                assigner_clone.leftover_force_armed(),
+                next_needed_worker,
+                assigner_clone.wan_body_tip(),
+                assigner_clone.confirmed_body_height_at_start(),
+                local_block::is_disk_miss_height(next_needed_worker),
+            ) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
             let got = assigner_clone.get_work(
                 &peer_id,
                 max_ahead_live_clone.load(std::sync::atomic::Ordering::Relaxed),
@@ -3424,6 +3670,38 @@ async fn run_ibd_download_worker(ctx: IbdWorkerCtx) -> anyhow::Result<()> {
                         .parse::<std::net::SocketAddr>()
                         .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap()),
                 );
+                // The body-wait select did not run, so this peer never got a
+                // body request. CLOSE_WAIT still looks connected. Close the
+                // socket and redial. Do not call evict_ibd_peer: that writes
+                // the IP into ibd_evicted_ips for the rest of the session.
+                if let Some(net) = network_clone.clone()
+                    && let Ok(peer_sa) = peer_id.parse::<std::net::SocketAddr>()
+                {
+                    let _ = net
+                        .peer_tx()
+                        .send(crate::network::NetworkMessage::PeerDisconnected(
+                            crate::network::TransportAddr::Tcp(peer_sa),
+                        ));
+                    warn!(
+                        "[IBD] safety-net closed {peer_sa} for redial (not NODE_NETWORK_LIMITED)"
+                    );
+                    tokio::spawn(async move {
+                        // Reconnect bails while is_connected is still true.
+                        // handle_peer_disconnected clears that flag.
+                        for _ in 0..50 {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            if !net.is_peer_connected(peer_sa).await {
+                                crate::network::NetworkManager::spawn_outbound_reconnect_attempt(
+                                    net, peer_sa,
+                                );
+                                return;
+                            }
+                        }
+                        warn!(
+                            "[IBD] safety-net disconnect of {peer_sa} did not clear is_connected within 5s — redial skipped"
+                        );
+                    });
+                }
                 Err(anyhow::anyhow!(
                     "Chunk {start}-{end}: outer deadline {outer_secs}s"
                 ))
@@ -4454,11 +4732,20 @@ where
         // skips. Short A/B 2026-07-26: CLIFF_* dips to 10 BPS with
         // tip_taken=true+in_feeder=false — forced `true` blocked reload.
         // H7 (tip_taken⇒pipeline) regressed short wall 113→90 — reverted.
-        if tip_in_pipeline || synth_tip_taken {
-            let _ = try_inject_local_gap(reorder_buffer, val_h, dispatched, tip_in_pipeline);
-        }
+        // If feeder is empty while `next_needed` is already decoded in
+        // `reorder_buffer`, dispatch those ready blocks first instead of
+        // blocking the coordinator on a synchronous HDD fault for +90..+105.
+        let feeder_empty_with_ready_tip = IBD_FEEDER_BUFFER_BLOCKS.load(Ordering::Relaxed) == 0
+            && reorder_buffer.contains_key(&next_needed);
+        let pipeline_inject_loaded =
+            if !feeder_empty_with_ready_tip && (tip_in_pipeline || synth_tip_taken) {
+                try_inject_local_gap(reorder_buffer, val_h, dispatched, tip_in_pipeline)
+            } else {
+                false
+            };
 
         // Case C: missing from reorder and bridge — inject / drain / micro-requeue.
+        // Skipped when Case D already loaded a run. One disk read per pass.
         //
         // W20: when tip is `dispatched` it is in-flight on the prefetch/gap-fill
         // queue (W19 handoff). Live W19 soak: Case C under `bridge_waiting`
@@ -4472,7 +4759,10 @@ where
         // positive cleared dispatched + requeue_stall_gaps → ~0.2 BPS. Treat
         // bridge_next > next_needed as delivered unless leftover cursor-lie
         // (R-259: feeder empty, flight_tip=0, ≥248k — R-258 180k dump occupancy FAIL).
-        if !reorder_buffer.contains_key(&next_needed) && !in_bridge_pending {
+        if case_c_after_pipeline_inject(pipeline_inject_loaded)
+            && !reorder_buffer.contains_key(&next_needed)
+            && !in_bridge_pending
+        {
             let bnext = ready_bridge_for_coord
                 .as_ref()
                 .and_then(|b| b.next_expected());
@@ -5218,15 +5508,47 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
                             crate::storage::ibd_engine::set_next_checkpoint_target(
                                 last_exported.saturating_add(schedule_iv.max(0)),
                             );
-                            if crate::node::reliability_decisions::checkpoint_thread_should_stop(
-                                CHECKPOINT_EXPORT_STOP.load(Ordering::Acquire),
-                                checkpoint_export_thread_should_exit(
-                                    vh_now,
+                            let stop_requested =
+                                CHECKPOINT_EXPORT_STOP.load(Ordering::Acquire);
+                            let range_done = checkpoint_export_thread_should_exit(
+                                vh_now,
+                                cl,
+                                end_h_now,
+                                last_exported,
+                                schedule_iv,
+                            );
+                            let vh_i32 = i32::try_from(vh_now).unwrap_or(i32::MAX);
+                            let block_tip_i32 = i32::try_from(
+                                storage_ckpt
+                                    .chain()
+                                    .get_height()
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or(0),
+                            )
+                            .unwrap_or(i32::MAX);
+                            let defer_i32 = if resume_gap_replay {
+                                i32::try_from(gap_export_defer_until).unwrap_or(i32::MAX)
+                            } else {
+                                0
+                            };
+                            // One snapshot at the validated height, then join. The
+                            // aligned schedule is still on last_exported until the
+                            // next interval step (395993 / interval 200000).
+                            let shutdown_ckpt = if stop_requested && !range_done {
+                                shutdown_checkpoint_height(
                                     cl,
-                                    end_h_now,
+                                    vh_i32,
                                     last_exported,
-                                    schedule_iv,
-                                ),
+                                    block_tip_i32,
+                                    defer_i32,
+                                )
+                            } else {
+                                None
+                            };
+                            if crate::node::reliability_decisions::checkpoint_thread_should_stop(
+                                stop_requested && shutdown_ckpt.is_none(),
+                                range_done,
                             ) {
                                 info!(
                                     "[IBD_CKPT_EXIT] validation_h={} cl={} end_h={} last_exported={} interval={} — joining",
@@ -5253,7 +5575,10 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
                             if cl <= 0 {
                                 continue;
                             }
-                            if resume_gap_replay && gap_export_defer_until > 0 {
+                            if shutdown_ckpt.is_none()
+                                && resume_gap_replay
+                                && gap_export_defer_until > 0
+                            {
                                 if vh_now < gap_export_defer_until {
                                     continue;
                                 }
@@ -5266,12 +5591,22 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
                                     gap_defer_logged = false;
                                 }
                             }
-                            let ckpt = aligned_checkpoint_height(cl, last_exported, schedule_iv);
+                            let ckpt = if let Some(h) = shutdown_ckpt {
+                                h
+                            } else {
+                                aligned_checkpoint_height(cl, last_exported, schedule_iv)
+                            };
                             if ckpt <= last_exported || ckpt <= 0 {
+                                if shutdown_ckpt.is_some() {
+                                    break;
+                                }
                                 continue;
                             }
                             // Only export if the engine has fully processed the checkpoint height.
                             if cl < ckpt {
+                                if shutdown_ckpt.is_some() {
+                                    break;
+                                }
                                 continue;
                             }
                             // Also require validation to have reached `ckpt`. `contiguous_length`
@@ -5279,6 +5614,9 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
                             // to export_h=0 (live 2026-07-14: CL=49716 while vh≈5800 → poisoned
                             // export at 40000 with 5581 UTXOs).
                             if !checkpoint_export_validation_caught_up(ckpt, vh_now) {
+                                if shutdown_ckpt.is_some() {
+                                    break;
+                                }
                                 continue;
                             }
                             // Never scan/export past durable block tip — labeling a higher-height
@@ -5286,6 +5624,15 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
                             let block_tip =
                                 storage_ckpt.chain().get_height().ok().flatten().unwrap_or(0) as i32;
                             if ckpt > block_tip {
+                                if (vh_now as i64) >= i64::from(end_h_now) && end_h_now > 0 {
+                                    warn!(
+                                        "[IBD_CKPT_TIP_WAIT] ckpt={} > durable block_tip={} (vh={} cl={} last_exported={}) — waiting for chain_info tip",
+                                        ckpt, block_tip, vh_now, cl, last_exported
+                                    );
+                                }
+                                if shutdown_ckpt.is_some() {
+                                    break;
+                                }
                                 continue;
                             }
                             // W75: defer during local-inject / catch-up bursts (WAN tip crawl
@@ -5294,7 +5641,8 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
                             // dest-bf…bl 10k grid released at 180000 when it dipped.
                             // LAG_EXEMPT must also skip W75 burst defer — genesis 300+ BPS
                             // would otherwise silent-continue forever in front of the gate.
-                            if checkpoint_export_defer_for_burst_bps(validation_bps)
+                            if shutdown_ckpt.is_none()
+                                && checkpoint_export_defer_for_burst_bps(validation_bps)
                                 && !checkpoint_lag_exempt(
                                     vh_now as i32,
                                     last_exported,
@@ -5303,11 +5651,13 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
                             {
                                 continue;
                             }
-                            if !export_start_gate_allows_at(
-                                vh_now as i32,
-                                last_exported,
-                                schedule_iv,
-                            ) {
+                            if shutdown_ckpt.is_none()
+                                && !export_start_gate_allows_at(
+                                    vh_now as i32,
+                                    last_exported,
+                                    schedule_iv,
+                                )
+                            {
                                 continue;
                             }
                             let active_slot =
@@ -5323,6 +5673,9 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
                                         "IBD checkpoint: failed to open {}: {e:#}",
                                         ckpt_tree_name
                                     );
+                                    if shutdown_ckpt.is_some() {
+                                        break;
+                                    }
                                     continue;
                                 }
                             };
@@ -5332,13 +5685,21 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
                             // labelled below it would be incomplete. Wait for an aligned height
                             // at or above the high-water instead.
                             let fence_hw = crate::storage::ibd_engine::gc_fence_high_water();
-                            if ckpt < fence_hw {
+                            if ckpt < fence_hw && shutdown_ckpt.is_none() {
                                 info!(
                                     "[IBD_CKPT_FENCE_WAIT] ckpt={} < gc_fence_high_water={} \
                                      (last_exported={} interval={} cl={}) — waiting for the next aligned height",
                                     ckpt, fence_hw, last_exported, schedule_iv, cl
                                 );
                                 continue;
+                            }
+                            if let Some(h) = shutdown_ckpt {
+                                info!(
+                                    "[IBD_CKPT_SHUTDOWN] stop before the next aligned checkpoint \
+                                     — writing snapshot at {} (validation_h={} cl={} last_exported={} \
+                                     fence_hw={})",
+                                    h, vh_now, cl, last_exported, fence_hw
+                                );
                             }
                             // W176: tip CAP sees export-active so holey pipes wait through
                             // disk contention instead of mute-rotating every 8s. R-352: set
@@ -5423,6 +5784,13 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
                                         );
                                         crate::storage::ibd_engine::set_gc_fence(last_exported);
                                         refuse_streak = refuse_streak.saturating_add(1);
+                                        if shutdown_ckpt.is_some() {
+                                            info!(
+                                                "[IBD_CKPT_SHUTDOWN] persist refused at {ckpt} \
+                                                 — joining without another attempt"
+                                            );
+                                            break;
+                                        }
                                         if crate::storage::ibd_autorepair::checkpoint_refuse_hard_stop(
                                             refuse_streak,
                                         ) {
@@ -5526,6 +5894,15 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
                                         break;
                                     }
                                 }
+                            }
+                            if shutdown_ckpt.is_some() {
+                                info!(
+                                    "[IBD_CKPT_EXIT] shutdown snapshot attempted at {} \
+                                     last_exported={} — joining",
+                                    shutdown_ckpt.unwrap_or(ckpt),
+                                    last_exported
+                                );
+                                break;
                             }
                         }
                     })
@@ -5675,6 +6052,7 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
             if let Some(h) = periodic_checkpoint_handle.take() {
                 let _ = h.join();
             }
+            mark_engine_for_reseed_after_shutdown_snapshot(storage.data_dir().as_deref());
             join_download_handles_after_grace(download_handles).await;
             return Err(e);
         }
@@ -5687,6 +6065,7 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
             if let Some(h) = periodic_checkpoint_handle.take() {
                 let _ = h.join();
             }
+            mark_engine_for_reseed_after_shutdown_snapshot(storage.data_dir().as_deref());
             join_download_handles_after_grace(download_handles).await;
             return Err(anyhow::anyhow!("Validation thread panicked: {panic:?}"));
         }
@@ -5702,6 +6081,7 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
         if let Some(h) = periodic_checkpoint_handle.take() {
             let _ = h.join();
         }
+        mark_engine_for_reseed_after_shutdown_snapshot(storage.data_dir().as_deref());
         join_download_handles_after_grace(download_handles).await;
         return Err(anyhow::anyhow!(
             "Parallel IBD ended early: validated through height {validated_through} but need {effective_end_final}"
@@ -5711,6 +6091,15 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
         let _ = h.await;
     }
     ibd_pipeline_shutdown();
+    // Catch durable `chain_info` tip up to `validated_through` *before* joining the
+    // checkpoint export thread: if a late deferred flush wrote an older block height or
+    // skip-path lagged, the export thread would otherwise spin on `ckpt > block_tip`
+    // forever in `[IBD_CKPT_HOLD]` while main blocks on `join()`.
+    if let Err(e) = storage.sync_chain_info_to_height(validated_through) {
+        warn!(
+            "[IBD_TIP_SYNC] pre-join sync_chain_info_to_height({validated_through}) failed: {e:#}"
+        );
+    }
     // Checkpoint thread exits when last committed export is within one interval of
     // end_h (see `checkpoint_export_thread_should_exit`). Do **not** rely on Arc drop
     // / cl==0 — that path only `continue`s and cannot terminate the loop.
@@ -6068,6 +6457,11 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
             }
         };
         let next = validation_height.saturating_add(1);
+        if injected {
+            local_block::clear_disk_miss_if_height(next);
+        } else {
+            local_block::note_disk_miss_height(next);
+        }
         let live = assigner_for_coord.wan_body_tip();
         if should_pull_wan_body_tip_on_inject(ibd_local_gap_fill_enabled(), injected, live, next) {
             let pulled = pull_wan_body_tip_for_hole(live, next);
@@ -6077,6 +6471,19 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     live, pulled, next
                 );
                 assigner_for_coord.set_wan_body_tip(pulled);
+            }
+        }
+        if synthetic_wan::body_tip_override().is_none() {
+            let live_now = assigner_for_coord.wan_body_tip();
+            let (disk_start, disk_through) = local_block::disk_loaded_span();
+            if let Some(through) =
+                local_block::connected_disk_tip(live_now, disk_start, disk_through)
+            {
+                info!(
+                    "[IBD_DISK_TIP] live_body_tip {} → {} (contiguous disk load)",
+                    live_now, through
+                );
+                assigner_for_coord.set_wan_body_tip(through);
             }
         }
         injected
@@ -6610,6 +7017,21 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                         live_body_tip_for_coord = written;
                         assigner_for_coord.set_wan_body_tip(written);
                     }
+                }
+                // Coordinator inserts only. A disconnected range must not become the tip.
+                let live_now = assigner_for_coord.wan_body_tip();
+                let (disk_start, disk_through) = local_block::disk_loaded_span();
+                if let Some(through) =
+                    local_block::connected_disk_tip(live_now, disk_start, disk_through)
+                {
+                    info!(
+                        "[IBD_DISK_TIP] live_body_tip {} → {} (contiguous disk load)",
+                        live_now, through
+                    );
+                    live_body_tip_for_coord = through;
+                    assigner_for_coord.set_wan_body_tip(through);
+                } else if live_now != live_body_tip_for_coord {
+                    live_body_tip_for_coord = live_now;
                 }
                 if synthetic_wan::bulk_local_disk_stream()
                     && ready_refresh_t0.elapsed() >= Duration::from_millis(200)
@@ -7253,184 +7675,6 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
             validation_height_for_coord: &validation_height_for_coord,
         });
 
-        // W17: periodic tip-crawl diagnostics (WAN catchup). Surfaces bridge holes,
-        // tip covering, feeder starvation — the ~1 BPS signature from 2026-07-10 soak.
-        {
-            let next_needed = validation_height_for_coord
-                .load(Ordering::Relaxed)
-                .saturating_add(1);
-            let wan_tip_crawl = next_needed > live_body_tip_for_coord;
-            tip_stage::mark_needed(next_needed);
-            if wan_tip_crawl {
-                // B-7: default 5s hid holes shorter than the sample.
-                // Dest can set BLVM_IBD_CRAWL_LOG_MS=1000.
-                let crawl_every = Duration::from_millis(latch_env!(u64, {
-                    std::env::var("BLVM_IBD_CRAWL_LOG_MS")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(5000)
-                        .clamp(200, 10_000)
-                }));
-                let should_log = tip_crawl_logged_at
-                    .map(|t| t.elapsed() >= crawl_every)
-                    .unwrap_or(true);
-                if should_log {
-                    tip_crawl_logged_at = Some(std::time::Instant::now());
-                    let feeder_len = IBD_FEEDER_BUFFER_BLOCKS.load(Ordering::Relaxed);
-                    let max_ahead_now = max_ahead_live.load(Ordering::Relaxed);
-                    let (covering, flight_ranges, busy_peers) =
-                        assigner_for_coord.tip_flight_diag();
-                    IBD_TIP_COVERING.store(covering, Ordering::Relaxed);
-                    IBD_TIP_IN_FLIGHT_RANGES.store(flight_ranges, Ordering::Relaxed);
-                    let (healthy, _raw, _) = assigner_for_coord.tip_flight_diag_healthy();
-                    let tip_in_reorder = reorder_buffer.contains_key(&next_needed);
-                    IBD_TIP_IN_REORDER.store(tip_in_reorder, Ordering::Relaxed);
-                    let tip_in_feeder = {
-                        let g = feeder_state_for_coord.0.lock();
-                        g.0.get(next_needed).is_some()
-                    };
-                    let gap_missing = !tip_in_reorder && !tip_in_feeder;
-                    let contig_runway = reorder_contig_runway(&reorder_buffer, next_needed);
-                    let ahead_buffered = reorder_ahead_buffered(&reorder_buffer, next_needed);
-                    let first_ahead = reorder_first_ahead(&reorder_buffer, next_needed);
-                    let (bridge_next, bridge_len, bridge_min, bridge_max, holes) =
-                        ready_bridge_for_coord
-                            .as_ref()
-                            .map(|b| b.pending_diag())
-                            .unwrap_or((None, 0, None, None, 0));
-                    assigner_for_coord.set_window_hole_until(absent_span_until(
-                        next_needed,
-                        first_ahead,
-                        bridge_min,
-                    ));
-                    let runway_mode = tip_runway_mode(
-                        tip_in_reorder,
-                        contig_runway,
-                        ahead_buffered,
-                        holes as u64,
-                        tip_in_feeder,
-                    );
-                    IBD_EMPTY_TIP.store(runway_mode == "EMPTY_TIP", Ordering::Relaxed);
-                    let sticky = assigner_for_coord
-                        .preferred_tip_owner()
-                        .unwrap_or_else(|| "-".to_string());
-                    let sticky_bps = if sticky != "-" {
-                        assigner_for_coord.wan_tip_stream_bps(&sticky)
-                    } else {
-                        0.0
-                    };
-                    let grown = if sticky != "-" {
-                        assigner_for_coord.tip_hole_depth_for(&sticky)
-                    } else {
-                        0
-                    };
-                    let gd_ewma = tip_stage::getdata_body_ewma_ms();
-                    let ahead_busy = busy_peers.saturating_sub(covering);
-                    let (flight_tip, flight_ahead, flight_other) =
-                        assigner_for_coord.tip_flight_split();
-                    let (body_ia_avg, body_ia_n) = tip_stage::take_body_ia_window();
-                    let pipe_w = tip_stage::take_pipe_w();
-                    let (duty_ms, duty_ia, duty_ia_n, duty8, duty32) =
-                        tip_stage::last_duty_window();
-                    let est_bytes = download::download_est_block_bytes();
-                    let export_running = IBD_CHECKPOINT_EXPORT_ACTIVE.load(Ordering::Relaxed);
-                    let (win_recv_mb, win_mbps, sticky_recv_mbps, top_recv, top_recv_mbps) = {
-                        let now = std::time::Instant::now();
-                        let dt = now
-                            .saturating_duration_since(crawl_recv_at)
-                            .as_secs_f64()
-                            .max(0.001);
-                        let b = download::download_bytes_total();
-                        crawl_recv_at = now;
-                        let delta = b.saturating_sub(crawl_recv_bytes);
-                        crawl_recv_bytes = b;
-                        let mb = delta as f64 / (1024.0 * 1024.0);
-                        let (sticky_recv_mbps, top_recv, top_recv_mbps) =
-                            download::download_peer_recv_window(&sticky, &mut crawl_peer_bytes, dt);
-                        (mb, mb * 8.0 / dt, sticky_recv_mbps, top_recv, top_recv_mbps)
-                    };
-                    let tip_gd_ms = tip_stage::last_getdata_body_ms();
-                    warn!(
-                        "[IBD_TIP_CRAWL] next_needed={} body_tip={} applied={} gap_missing={} reorder={} feeder={} max_ahead={} | bridge_next={:?} bridge_pending={} bridge_min={:?} bridge_max={:?} holes={} | tip_healthy={} tip_covering={} in_flight_ranges={} busy_peers={} ahead_busy={} flight_tip={} flight_ahead={} flight_other={} pipe_w={:.1} ready={} | sticky={} sticky_bps={:.1} grown={} gd_ewma_ms={:?} gd_ewma_n={} c1u={} tip_gd_ms={} | body_ia_avg_ms={} body_ia_n={} est_block_bytes={} win_recv_mb={:.2} win_mbps={:.1} sticky_recv_mbps={:.1} top_recv={} top_recv_mbps={:.1} export_running={} | duty_ms={} duty8={:.1}% duty32={:.1}% duty_ia_ms={} duty_ia_n={}",
-                        next_needed,
-                        live_body_tip_for_coord,
-                        validation_height_for_coord.load(Ordering::Relaxed),
-                        gap_missing,
-                        reorder_buffer.len(),
-                        feeder_len,
-                        max_ahead_now,
-                        bridge_next,
-                        bridge_len,
-                        bridge_min,
-                        bridge_max,
-                        holes,
-                        healthy,
-                        covering,
-                        flight_ranges,
-                        busy_peers,
-                        ahead_busy,
-                        flight_tip,
-                        flight_ahead,
-                        flight_other,
-                        pipe_w,
-                        assigner_for_coord.ibd_ready_peer_count(),
-                        sticky,
-                        sticky_bps,
-                        grown,
-                        gd_ewma.map(|(ms, _)| ms),
-                        gd_ewma.map(|(_, n)| n).unwrap_or(0),
-                        download::tip_hole_gd_slow(),
-                        tip_gd_ms,
-                        body_ia_avg,
-                        body_ia_n,
-                        est_bytes,
-                        win_recv_mb,
-                        win_mbps,
-                        sticky_recv_mbps,
-                        top_recv,
-                        top_recv_mbps,
-                        export_running as u8,
-                        duty_ms,
-                        duty8,
-                        duty32,
-                        duty_ia,
-                        duty_ia_n
-                    );
-                    // R-336: window assigner fill/seat gauge (only while it owns get_work).
-                    if let Some(g) = assigner_for_coord.window_gauge() {
-                        warn!("{}", g);
-                    }
-                    // C1f: first-class runway binder — holes=0 is NOT "filled runway".
-                    warn!(
-                        "[IBD_TIP_RUNWAY] mode={} tip={} tip_in_reorder={} contig_runway={} ahead_buffered={} first_ahead={:?} feeder={} reorder={} holes={} covering={} ready={} busy={}",
-                        runway_mode,
-                        next_needed,
-                        tip_in_reorder,
-                        contig_runway,
-                        ahead_buffered,
-                        first_ahead,
-                        feeder_len,
-                        reorder_buffer.len(),
-                        holes,
-                        covering,
-                        assigner_for_coord.ibd_ready_peer_count(),
-                        busy_peers
-                    );
-                    assigner_for_coord.note_tip_progress(next_needed);
-                }
-                let should_a6m = a6m_check_at
-                    .map(|t| t.elapsed() >= Duration::from_secs(30))
-                    .unwrap_or(true);
-                // P2: tip trials on every crawl tick (finish ≤TRIAL_SECS); A6m stays ~30s.
-                assigner_for_coord.maybe_run_tip_trial(next_needed);
-                if should_a6m {
-                    a6m_check_at = Some(std::time::Instant::now());
-                    assigner_for_coord
-                        .maybe_rotate_slow_sticky_a6m(next_needed, peer_scorer_for_coord.as_ref());
-                }
-            }
-        }
-
         // Out-of-order dispatch: drain ALL blocks in the reorder_buffer to prefetch
         // workers, regardless of whether they are contiguous from next_prefetch_height.
         // The OrderedReadyBridge enforces ascending delivery to the feeder, so it is safe
@@ -7509,13 +7753,21 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
             let mut reorder_emitted = 0usize;
             let val_h_dispatch = validation_height_for_coord.load(Ordering::Relaxed);
             let next_needed_dispatch = val_h_dispatch.saturating_add(1);
+            if handoff_skips_when_bridge_busy(
+                ready_bridge_for_coord
+                    .as_ref()
+                    .is_some_and(|b| b.bridge_inner_busy()),
+            ) {
+                feeder_miss::note_coord_loop();
+                continue;
+            }
             // Resume20: 2820664–2820780 completed at 23:01:49 and were marked
             // delivered. By 23:05 the bodies were gone and first_ahead was ~50
             // above the tip, but stall unmark cleared one height because
             // window_hole_until was the previous sample. The next get_work
             // started at 2820772. Clear that absent span before a bridge-cap
             // continue skips the gap-poll reissue.
-            {
+            let tip_in_pipeline_dispatch = {
                 let first_ahead = reorder_first_ahead(&reorder_buffer, next_needed_dispatch);
                 let bridge_min = ready_bridge_for_coord
                     .as_ref()
@@ -7546,7 +7798,8 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 ) {
                     assigner_for_coord.window_reissue_absent(next_needed_dispatch, until);
                 }
-            }
+                in_feeder || in_bridge
+            };
             // Repair bridge hole before dispatch so tip in pending can flush.
             if let Some(ref bridge) = ready_bridge_for_coord {
                 if bridge.repair_missing_cursor_hole(next_needed_dispatch) {
@@ -7619,21 +7872,31 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     }
                 });
             }
+            let seq_local_band = local_block::gap_inject_lookahead_pub();
             for h in dispatch_heights_buf.drain(..) {
                 // Sequential: never try_emit-dump the whole reorder while tip is
-                // missing (10s/loop cliff). Absolute tip-only also tip-crawled
-                // (~9 h/min) — allow a small contiguous band when tip is present.
+                // genuinely missing from reorder, feeder, and bridge (10s/loop cliff).
+                // Once tip is already in the feeder/bridge (or present in reorder),
+                // keep streaming ahead blocks continuously so the feeder stays topped
+                // up instead of draining to 0 every 33 blocks.
                 if sequential {
-                    let tip = next_needed_dispatch;
-                    let tip_missing = gap_missing_dispatch;
-                    const SEQ_REORDER_BAND: u64 = 32;
-                    if tip_missing && h != tip {
-                        feeder_miss::SEQ_SKIP_TIP_MISSING.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    if !tip_missing && h > tip.saturating_add(SEQ_REORDER_BAND) {
-                        feeder_miss::SEQ_SKIP_BAND.fetch_add(1, Ordering::Relaxed);
-                        continue;
+                    match sequential_dispatch_decision(
+                        h,
+                        next_needed_dispatch,
+                        !gap_missing_dispatch,
+                        tip_in_pipeline_dispatch,
+                        wan_tip_crawl_dispatch,
+                        seq_local_band,
+                    ) {
+                        SequentialDispatchDecision::Allow => {}
+                        SequentialDispatchDecision::SkipTipMissing => {
+                            feeder_miss::SEQ_SKIP_TIP_MISSING.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        SequentialDispatchDecision::SkipBand => {
+                            feeder_miss::SEQ_SKIP_BAND.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                     }
                 }
                 if !bridge_cursor_dispatch_allowed(h, next_needed_dispatch, cursor_now)
@@ -7711,6 +7974,198 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     reorder_contig_runway(&reorder_buffer, next_needed_dispatch),
                 );
                 feeder_miss::note_coord_loop();
+            }
+
+            // W17: periodic tip-crawl diagnostics (WAN catchup). Surfaces bridge holes,
+            // tip covering, feeder starvation — the ~1 BPS signature from 2026-07-10 soak.
+            {
+                let next_needed = validation_height_for_coord
+                    .load(Ordering::Relaxed)
+                    .saturating_add(1);
+                let wan_tip_crawl = next_needed > live_body_tip_for_coord;
+                tip_stage::mark_needed(next_needed);
+                let crawl_busy = crawl_sample_blocks_dispatch(
+                    assigner_for_coord.crawl_locks_busy()
+                        || feeder_state_for_coord.0.try_lock().is_none()
+                        || ready_bridge_for_coord
+                            .as_ref()
+                            .is_some_and(|b| b.diag_lock_busy())
+                        || download::download_diag_lock_busy(),
+                );
+                if wan_tip_crawl && !crawl_busy {
+                    // B-7: default 5s hid holes shorter than the sample.
+                    // Dest can set BLVM_IBD_CRAWL_LOG_MS=1000.
+                    let crawl_every = Duration::from_millis(latch_env!(u64, {
+                        std::env::var("BLVM_IBD_CRAWL_LOG_MS")
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(5000)
+                            .clamp(200, 10_000)
+                    }));
+                    let should_log = tip_crawl_logged_at
+                        .map(|t| t.elapsed() >= crawl_every)
+                        .unwrap_or(true);
+                    if should_log {
+                        tip_crawl_logged_at = Some(std::time::Instant::now());
+                        let feeder_len = IBD_FEEDER_BUFFER_BLOCKS.load(Ordering::Relaxed);
+                        let max_ahead_now = max_ahead_live.load(Ordering::Relaxed);
+                        let (covering, flight_ranges, busy_peers) =
+                            assigner_for_coord.tip_flight_diag();
+                        IBD_TIP_COVERING.store(covering, Ordering::Relaxed);
+                        IBD_TIP_IN_FLIGHT_RANGES.store(flight_ranges, Ordering::Relaxed);
+                        let (healthy, _raw, _) = assigner_for_coord.tip_flight_diag_healthy();
+                        let tip_in_reorder = reorder_buffer.contains_key(&next_needed);
+                        IBD_TIP_IN_REORDER.store(tip_in_reorder, Ordering::Relaxed);
+                        let tip_in_feeder = {
+                            let g = feeder_state_for_coord.0.lock();
+                            g.0.get(next_needed).is_some()
+                        };
+                        let gap_missing = !tip_in_reorder && !tip_in_feeder;
+                        let contig_runway = reorder_contig_runway(&reorder_buffer, next_needed);
+                        let ahead_buffered = reorder_ahead_buffered(&reorder_buffer, next_needed);
+                        let first_ahead = reorder_first_ahead(&reorder_buffer, next_needed);
+                        let (bridge_next, bridge_len, bridge_min, bridge_max, holes) =
+                            ready_bridge_for_coord
+                                .as_ref()
+                                .map(|b| b.pending_diag())
+                                .unwrap_or((None, 0, None, None, 0));
+                        assigner_for_coord.set_window_hole_until(absent_span_until(
+                            next_needed,
+                            first_ahead,
+                            bridge_min,
+                        ));
+                        let runway_mode = tip_runway_mode(
+                            tip_in_reorder,
+                            contig_runway,
+                            ahead_buffered,
+                            holes as u64,
+                            tip_in_feeder,
+                        );
+                        IBD_EMPTY_TIP.store(runway_mode == "EMPTY_TIP", Ordering::Relaxed);
+                        let sticky = assigner_for_coord
+                            .preferred_tip_owner()
+                            .unwrap_or_else(|| "-".to_string());
+                        let sticky_bps = if sticky != "-" {
+                            assigner_for_coord.wan_tip_stream_bps(&sticky)
+                        } else {
+                            0.0
+                        };
+                        let grown = if sticky != "-" {
+                            assigner_for_coord.tip_hole_depth_for(&sticky)
+                        } else {
+                            0
+                        };
+                        let gd_ewma = tip_stage::getdata_body_ewma_ms();
+                        let ahead_busy = busy_peers.saturating_sub(covering);
+                        let (flight_tip, flight_ahead, flight_other) =
+                            assigner_for_coord.tip_flight_split();
+                        let (body_ia_avg, body_ia_n) = tip_stage::take_body_ia_window();
+                        let pipe_w = tip_stage::take_pipe_w();
+                        let (duty_ms, duty_ia, duty_ia_n, duty8, duty32) =
+                            tip_stage::last_duty_window();
+                        let est_bytes = download::download_est_block_bytes();
+                        let export_running = IBD_CHECKPOINT_EXPORT_ACTIVE.load(Ordering::Relaxed);
+                        let (win_recv_mb, win_mbps, sticky_recv_mbps, top_recv, top_recv_mbps) = {
+                            let now = std::time::Instant::now();
+                            let dt = now
+                                .saturating_duration_since(crawl_recv_at)
+                                .as_secs_f64()
+                                .max(0.001);
+                            let b = download::download_bytes_total();
+                            crawl_recv_at = now;
+                            let delta = b.saturating_sub(crawl_recv_bytes);
+                            crawl_recv_bytes = b;
+                            let mb = delta as f64 / (1024.0 * 1024.0);
+                            let (sticky_recv_mbps, top_recv, top_recv_mbps) =
+                                download::download_peer_recv_window(
+                                    &sticky,
+                                    &mut crawl_peer_bytes,
+                                    dt,
+                                );
+                            (mb, mb * 8.0 / dt, sticky_recv_mbps, top_recv, top_recv_mbps)
+                        };
+                        let tip_gd_ms = tip_stage::last_getdata_body_ms();
+                        warn!(
+                            "[IBD_TIP_CRAWL] next_needed={} body_tip={} applied={} gap_missing={} reorder={} feeder={} max_ahead={} | bridge_next={:?} bridge_pending={} bridge_min={:?} bridge_max={:?} holes={} | tip_healthy={} tip_covering={} in_flight_ranges={} busy_peers={} ahead_busy={} flight_tip={} flight_ahead={} flight_other={} pipe_w={:.1} ready={} | sticky={} sticky_bps={:.1} grown={} gd_ewma_ms={:?} gd_ewma_n={} c1u={} tip_gd_ms={} | body_ia_avg_ms={} body_ia_n={} est_block_bytes={} win_recv_mb={:.2} win_mbps={:.1} sticky_recv_mbps={:.1} top_recv={} top_recv_mbps={:.1} export_running={} | duty_ms={} duty8={:.1}% duty32={:.1}% duty_ia_ms={} duty_ia_n={}",
+                            next_needed,
+                            live_body_tip_for_coord,
+                            validation_height_for_coord.load(Ordering::Relaxed),
+                            gap_missing,
+                            reorder_buffer.len(),
+                            feeder_len,
+                            max_ahead_now,
+                            bridge_next,
+                            bridge_len,
+                            bridge_min,
+                            bridge_max,
+                            holes,
+                            healthy,
+                            covering,
+                            flight_ranges,
+                            busy_peers,
+                            ahead_busy,
+                            flight_tip,
+                            flight_ahead,
+                            flight_other,
+                            pipe_w,
+                            assigner_for_coord.ibd_ready_peer_count(),
+                            sticky,
+                            sticky_bps,
+                            grown,
+                            gd_ewma.map(|(ms, _)| ms),
+                            gd_ewma.map(|(_, n)| n).unwrap_or(0),
+                            download::tip_hole_gd_slow(),
+                            tip_gd_ms,
+                            body_ia_avg,
+                            body_ia_n,
+                            est_bytes,
+                            win_recv_mb,
+                            win_mbps,
+                            sticky_recv_mbps,
+                            top_recv,
+                            top_recv_mbps,
+                            export_running as u8,
+                            duty_ms,
+                            duty8,
+                            duty32,
+                            duty_ia,
+                            duty_ia_n
+                        );
+                        // R-336: window assigner fill/seat gauge (only while it owns get_work).
+                        if let Some(g) = assigner_for_coord.window_gauge() {
+                            warn!("{}", g);
+                        }
+                        // C1f: first-class runway binder — holes=0 is NOT "filled runway".
+                        warn!(
+                            "[IBD_TIP_RUNWAY] mode={} tip={} tip_in_reorder={} contig_runway={} ahead_buffered={} first_ahead={:?} feeder={} reorder={} holes={} covering={} ready={} busy={}",
+                            runway_mode,
+                            next_needed,
+                            tip_in_reorder,
+                            contig_runway,
+                            ahead_buffered,
+                            first_ahead,
+                            feeder_len,
+                            reorder_buffer.len(),
+                            holes,
+                            covering,
+                            assigner_for_coord.ibd_ready_peer_count(),
+                            busy_peers
+                        );
+                        assigner_for_coord.note_tip_progress(next_needed);
+                    }
+                    let should_a6m = a6m_check_at
+                        .map(|t| t.elapsed() >= Duration::from_secs(30))
+                        .unwrap_or(true);
+                    // P2: tip trials on every crawl tick (finish ≤TRIAL_SECS); A6m stays ~30s.
+                    assigner_for_coord.maybe_run_tip_trial(next_needed);
+                    if should_a6m {
+                        a6m_check_at = Some(std::time::Instant::now());
+                        assigner_for_coord.maybe_rotate_slow_sticky_a6m(
+                            next_needed,
+                            peer_scorer_for_coord.as_ref(),
+                        );
+                    }
+                }
             }
             if synthetic_wan::bulk_local_disk_stream()
                 && reorder_dispatch_t0.elapsed() >= Duration::from_millis(500)
@@ -7990,12 +8445,24 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 default_gap_poll_ms(next_needed_for_poll, confirmed_body_height_for_coord)
             })
             .clamp(1, 5_000);
-        // Synth bulk: never park on the 90s single-peer stall recv. When tip sits in
-        // reorder with a non-empty feeder, gap_poll=false and tip_handoff_urgent=false
-        // → old path waited coord_stall (90s) while Case C could not run; live cliff
-        // showed ~10s INJECT cadence (channel refill / TIP_RESERVE) instead.
-        let recv_wait = if gap_poll || tip_handoff_urgent || synthetic_wan::bulk_local_disk_stream()
+        // Synth bulk & local replay: never park on the 30–90s stall recv. When tip sits
+        // in reorder/feeder during local replay (`next_needed <= wan_body_tip`),
+        // `block_rx` is quiet while `gap_poll=false` and `tip_handoff_urgent=false` —
+        // parking for `coord_stall_effective_secs` starved feeder to 0 and forced
+        // single-threaded `[IBD_STALL_STORE]` (`inflight = 1.0`).
+        let local_replay_active = ibd_local_gap_fill_enabled()
+            && local_replay_within_active_horizon(
+                next_needed_for_poll,
+                assigner_for_coord.wan_body_tip(),
+                confirmed_body_height_for_coord,
+                local_block::is_disk_miss_height(next_needed_for_poll),
+            );
+        let feeder_blocks_now = IBD_FEEDER_BUFFER_BLOCKS.load(Ordering::Relaxed);
+        let recv_wait = if let Some(ms) =
+            local_replay_recv_wait_ms(local_replay_active, feeder_blocks_now, gap_poll_ms)
         {
+            Duration::from_millis(ms)
+        } else if gap_poll || tip_handoff_urgent || synthetic_wan::bulk_local_disk_stream() {
             Duration::from_millis(gap_poll_ms)
         } else {
             Duration::from_secs(coord_stall_effective_secs)
@@ -8064,7 +8531,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 }
                 n
             }
-            Err(_) if gap_poll || tip_handoff_urgent => {
+            Err(_) if gap_poll || tip_handoff_urgent || local_replay_active => {
                 if synthetic_wan::bulk_local_disk_stream()
                     && recv_started.elapsed() >= Duration::from_millis(500)
                 {
@@ -8737,7 +9204,6 @@ impl ParallelIBD {
                 let mut wait = std::time::Duration::from_secs(10).min(every);
                 loop {
                     tokio::time::sleep(wait).await;
-                    wait = every;
                     if !PARALLEL_IBD_SESSION_ACTIVE.load(Ordering::Acquire)
                         || IBD_SHUTDOWN_REQUESTED.load(Ordering::Relaxed)
                         || PARALLEL_IBD_SESSION_ID.load(Ordering::Acquire) != session_id
@@ -8745,6 +9211,11 @@ impl ParallelIBD {
                         break;
                     }
                     let have = net_clone.get_connected_peer_addresses().await.len();
+                    wait = if have < 24 {
+                        std::time::Duration::from_secs(10).min(every)
+                    } else {
+                        every
+                    };
                     if have >= target {
                         continue;
                     }
@@ -8760,6 +9231,9 @@ impl ParallelIBD {
                     }
                 }
             });
+        }
+        if let Some(ref net) = network {
+            net.set_ibd_tx_relay_suppressed(true);
         }
         let _ibd_session_guard = ParallelIbdSessionGuard {
             network: network.clone(),
@@ -9660,6 +10134,9 @@ impl ParallelIBD {
                     engine_path.display()
                 );
             }
+            if !db.commit_mode() {
+                db.warm_view_files_with_rss_budget(mem_guard.rss_budget_mb);
+            }
             Some(Arc::new(db))
         };
 
@@ -10044,7 +10521,7 @@ impl ParallelIBD {
             // R-342 200–250k 40.2 BPS at 20 ms poll (R-341 418.7). The limit must sit above
             // anything admission allows; the admit window is the memory governor.
             if wan_multi_peer {
-                let ram_cap_blocks = (total_ram_mb / 40).clamp(64, 2000) as usize;
+                let ram_cap_blocks = (total_ram_mb / 32).clamp(64, 4096) as usize;
                 let (_admit, raised) =
                     bound_bulk_windows(limit, wan_bulk_admit_window() as usize, ram_cap_blocks);
                 limit = raised;
@@ -10133,6 +10610,13 @@ impl ParallelIBD {
             contiguous_local_tip,
         ));
         assigner.set_wan_body_tip(live_body_tip_for_coord);
+        if synthetic_wan::body_tip_override().is_none()
+            && start_height > 0
+            && contiguous_local_tip >= start_height
+        {
+            #[cfg(not(test))]
+            local_block::seed_disk_loaded_span(start_height, contiguous_local_tip);
+        }
         if live_body_tip_for_coord > 0 {
             if synthetic_wan::body_tip_override().is_some() {
                 info!(
@@ -10412,6 +10896,7 @@ impl ParallelIBD {
         match result {
             ValidationResult::Valid => {
                 let hash = blockstore.get_block_hash(block);
+                blockstore.cache_canonical_header_at_height(height, hash, &block.header);
                 let mtp = recent_headers
                     .filter(|headers| !headers.is_empty())
                     .map(blvm_protocol::bip113::get_median_time_past)
@@ -11145,10 +11630,14 @@ impl ParallelIBD {
 
         // Chain metadata: parallel IBD bypasses `run_loop`, so `update_tip` must run here
         // or `get_height()` / restarts see `chain_info` missing despite full block index.
-        // pending is sorted by height; last entry is the tip.
+        // Never rewind `chain_info` backwards when flushing an older deferred block batch
+        // after `[IBD_TIP_SKIP]` has already advanced the tip (live 2026-12-04: flushing
+        // deferred blocks ending at 961641 overwrote tip 978774 and deadlocked `[IBD_CKPT_HOLD]`).
         if let Some(storage) = _storage {
+            let current_tip = storage.chain().get_height().ok().flatten().unwrap_or(0);
             if let Some(tip_hash) = tip_hash_for_update
                 && let Some((block, _, tip_height, _)) = pending.last()
+                && should_advance_tip_on_flush(current_tip, *tip_height)
             {
                 storage.ensure_parent_chainwork(&block.header, *tip_height)?;
                 storage

@@ -81,6 +81,41 @@ fn default_gap_poll_ms_fast_under_or_past_confirmed_bodies() {
     );
 }
 
+#[test]
+fn sequential_dispatch_allows_continuous_local_replay_when_tip_in_pipeline() {
+    // Tip already in feeder/bridge must NOT freeze ahead reorder blocks until feeder hits 0.
+    assert_eq!(
+        sequential_dispatch_decision(234_336, 234_303, false, true, false, 128),
+        SequentialDispatchDecision::Allow,
+    );
+    assert_eq!(
+        sequential_dispatch_decision(234_431, 234_303, false, true, false, 128),
+        SequentialDispatchDecision::Allow,
+    );
+    assert_eq!(
+        sequential_dispatch_decision(234_432, 234_303, false, true, false, 128),
+        SequentialDispatchDecision::SkipBand,
+    );
+    // WAN tip crawl stays capped at 32 even when tip is in pipeline.
+    assert_eq!(
+        sequential_dispatch_decision(234_336, 234_303, false, true, true, 128),
+        SequentialDispatchDecision::SkipBand,
+    );
+    assert_eq!(
+        sequential_dispatch_decision(234_335, 234_303, false, true, true, 128),
+        SequentialDispatchDecision::Allow,
+    );
+    // Genuinely missing tip (absent from reorder AND feeder AND bridge) still blocks ahead heights.
+    assert_eq!(
+        sequential_dispatch_decision(234_304, 234_303, false, false, false, 128),
+        SequentialDispatchDecision::SkipTipMissing,
+    );
+    assert_eq!(
+        sequential_dispatch_decision(234_303, 234_303, false, false, false, 128),
+        SequentialDispatchDecision::Allow,
+    );
+}
+
 #[serial_test::serial(ibd)]
 #[test]
 fn hole_under_sparse_confirmed_does_not_hide_wan_gap() {
@@ -115,6 +150,37 @@ fn hole_under_sparse_confirmed_does_not_hide_wan_gap() {
     );
     assert!(!should_pull_wan_body_tip_on_inject(
         true, true, 70735, 70713
+    ));
+    assert_eq!(local_replay_recv_wait_ms(false, 0, 50), None);
+    assert_eq!(local_replay_recv_wait_ms(true, 16, 50), Some(5));
+    assert_eq!(local_replay_recv_wait_ms(true, 64, 50), Some(50));
+    assert_eq!(local_replay_recv_wait_ms(true, 0, 2), Some(2));
+    // Single-reader local replay yield gate
+    assert!(!should_download_worker_yield_to_local_replay(
+        true, true, false, 1, 0, 0, false
+    ));
+    assert!(!should_download_worker_yield_to_local_replay(
+        true, false, false, 200_100, 200_513, 403_653, false
+    ));
+    assert!(!should_download_worker_yield_to_local_replay(
+        true, true, true, 200_100, 200_513, 403_653, false
+    ));
+    assert!(should_download_worker_yield_to_local_replay(
+        true, true, false, 200_513, 200_513, 403_653, false
+    ));
+    // Mid-batch 1-block lag past wan_body_tip stays yielded while below confirmed boundary
+    assert!(should_download_worker_yield_to_local_replay(
+        true, true, false, 200_529, 200_528, 403_653, false
+    ));
+    // Confirmed disk miss at next_needed immediately releases download workers
+    assert!(!should_download_worker_yield_to_local_replay(
+        true, true, false, 200_529, 200_528, 403_653, true
+    ));
+    assert!(should_download_worker_yield_to_local_replay(
+        true, true, false, 403_589, 403_653, 403_653, false
+    ));
+    assert!(!should_download_worker_yield_to_local_replay(
+        true, true, false, 403_590, 403_653, 403_653, false
     ));
     assert!(leftover_hole_needs_getdata(true, 70713, 70735, 0));
     assert!(
@@ -1193,9 +1259,72 @@ fn w175_restored_midchain_export_wall_counts_expensive() {
 fn aligned_checkpoint_height_steps_from_last_exported() {
     // Live soak: export_h=880000, 80k global alignment missed 931k; relative 960 iv catches up.
     assert_eq!(aligned_checkpoint_height(931_000, 880_000, 80_000), 880_000);
+    // 2026-12-01 true-WAN stop: 195993 blocks into a 200000 interval is still
+    // the previous export. Shutdown writes 395993 instead of joining there.
+    assert_eq!(
+        aligned_checkpoint_height(395_993, 200_000, 200_000),
+        200_000
+    );
     assert_eq!(aligned_checkpoint_height(931_000, 880_000, 960), 930_880);
     assert_eq!(aligned_checkpoint_height(880_960, 880_000, 960), 880_960);
     assert_eq!(aligned_checkpoint_height(880_959, 880_000, 960), 880_000);
+}
+
+#[test]
+fn shutdown_checkpoint_writes_the_validated_height() {
+    assert_eq!(
+        shutdown_checkpoint_height(395_993, 395_993, 200_000, 403_000, 0),
+        Some(395_993)
+    );
+    // Gap replay skips block writes. A snapshot there does not match the tip.
+    assert_eq!(
+        shutdown_checkpoint_height(180_000, 179_000, 1, 180_000, 180_000),
+        None
+    );
+    assert_eq!(
+        shutdown_checkpoint_height(180_000, 180_000, 1, 180_000, 180_000),
+        Some(180_000)
+    );
+    // Chain tip still at the last export: do not label a height the chain lacks.
+    assert_eq!(
+        shutdown_checkpoint_height(395_993, 395_993, 200_000, 200_000, 0),
+        None
+    );
+    // Stale contiguous_length ahead of validation: label the validated height.
+    assert_eq!(
+        shutdown_checkpoint_height(49_716, 5_800, 0, 5_800, 0),
+        Some(5_800)
+    );
+    assert_eq!(
+        shutdown_checkpoint_height(200_000, 200_000, 200_000, 403_000, 0),
+        None
+    );
+}
+
+#[serial_test::serial(ibd)]
+#[test]
+fn shutdown_snapshot_marks_the_engine_dirty_so_the_next_open_reseeds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("mainnet");
+    std::fs::create_dir_all(data.join("ibd_engine")).expect("engine dir");
+    // SAFETY: serial(ibd) keeps this env change off other tests; restored before exit.
+    let previous = std::env::var("BLVM_IBD_ENGINE_PATH").ok();
+    unsafe {
+        std::env::remove_var("BLVM_IBD_ENGINE_PATH");
+    }
+    mark_engine_for_reseed_after_shutdown_snapshot(Some(&data));
+    let engine = crate::config::ibd::ibd_engine_path(Some(&data));
+    let dirty = crate::storage::ibd_engine::engine_dirty_flag_path(&engine);
+    assert!(
+        dirty.is_file(),
+        "shutdown snapshot must leave .dirty so the next open re-seeds"
+    );
+    unsafe {
+        match previous {
+            Some(value) => std::env::set_var("BLVM_IBD_ENGINE_PATH", value),
+            None => std::env::remove_var("BLVM_IBD_ENGINE_PATH"),
+        }
+    }
 }
 
 #[test]
@@ -3836,6 +3965,42 @@ fn a_missing_peer_semaphore_is_reported_before_prefetch() {
 }
 
 #[test]
+fn handoff_does_not_wait_when_the_bridge_is_busy() {
+    assert!(
+        handoff_skips_when_bridge_busy(true),
+        "a busy bridge must not sit in front of fast-forward"
+    );
+    assert!(
+        !handoff_skips_when_bridge_busy(false),
+        "a free bridge still fast-forwards"
+    );
+}
+
+#[test]
+fn crawl_sample_does_not_block_dispatch_when_a_lock_is_busy() {
+    assert!(
+        crawl_sample_blocks_dispatch(true),
+        "a busy crawl lock must not sit in front of fast-forward"
+    );
+    assert!(
+        !crawl_sample_blocks_dispatch(false),
+        "a free sample still runs"
+    );
+}
+
+#[test]
+fn case_c_does_not_start_a_second_disk_read_in_the_same_pass() {
+    assert!(
+        !case_c_after_pipeline_inject(true),
+        "a pipeline run already loaded; dispatch it before another read"
+    );
+    assert!(
+        case_c_after_pipeline_inject(false),
+        "no pipeline read this pass, so the tip inject still runs"
+    );
+}
+
+#[test]
 fn bridge_pending_max_cannot_exceed_the_reorder_limit() {
     use super::clamped_bridge_pending_max;
     assert_eq!(clamped_bridge_pending_max(Some("1000000"), 256), 256);
@@ -3867,4 +4032,13 @@ fn absent_tip_dispatch_reissue_skips_blocks_in_pipeline_or_channel() {
     assert!(!should_reissue_absent_tip_dispatch(
         false, false, false, false, false
     ));
+}
+
+#[test]
+fn deferred_flush_never_rewinds_chain_tip_backwards() {
+    use super::should_advance_tip_on_flush;
+    assert!(should_advance_tip_on_flush(0, 1));
+    assert!(should_advance_tip_on_flush(961_641, 978_774));
+    assert!(!should_advance_tip_on_flush(978_774, 978_774));
+    assert!(!should_advance_tip_on_flush(978_774, 961_641));
 }

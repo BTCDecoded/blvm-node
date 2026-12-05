@@ -103,6 +103,9 @@ enum CompactScope {
     FanInYoung,
     /// Every cold seg (checkpoint last pass / 1→1 tee). Writes output.
     AllCold,
+    /// Every seg (hot-pinned + cold) during checkpoint export: merges, GCs spent pairs,
+    /// tees live Adds, writes compacted 20M chunks, and re-caches up to view RAM budget.
+    AllSegments,
     /// dest-bc 144G: k-way GC merge for the piggyback sink, **no** combined write.
     /// AllCold of leftover 20M chunks after mega drain is still ENOSPC (67G extra).
     TeeScan,
@@ -218,6 +221,9 @@ pub struct DiskIndex {
     /// `i32::MIN` = no fan-in yet. Used with [`Self::fanin_photocopy_skip`] so a
     /// stuck fence cannot schedule an 8→8 rewrite of at-cap chunks.
     last_fanin_gc_fence: AtomicI32,
+    /// Anonymous-RAM budget (`BLVM_IBD_VIEW_RAM_MB` slice) for keeping on-disk
+    /// segment bodies resident in `hot_body` across `kswapd0` reclaim and fresh spills.
+    view_ram_budget_bytes: AtomicUsize,
 }
 
 /// RAII: holds `spill_write_busy` for the duration of a segment file write.
@@ -330,6 +336,7 @@ impl DiskIndex {
                 spill_write_busy: AtomicBool::new(false),
                 last_checkpoint_compact_fence: AtomicI32::new(-1),
                 last_fanin_gc_fence: AtomicI32::new(i32::MIN),
+                view_ram_budget_bytes: AtomicUsize::new(0),
             },
             max_height,
         ))
@@ -398,23 +405,31 @@ impl DiskIndex {
     /// Call **before** publishing `seg` into `self.segments` (trim clears pins already
     /// in the list; the new pin must not be visible yet).
     fn maybe_hot_pin_segment_before_publish(&self, seg: &DiskSegment) {
-        if seg.has_hot_body() || !super::disk_segment::hot_pin_eligible(seg.entry_count) {
+        if seg.has_hot_body() {
+            return;
+        }
+        let hot_pin = super::disk_segment::hot_pin_eligible(seg.entry_count);
+        let view_ram = !hot_pin && self.reserve_view_ram_for_new(seg.body_bytes());
+        if !hot_pin && !view_ram {
             return;
         }
         let t0 = std::time::Instant::now();
         match seg.load_all_entries() {
             Ok(entries) => {
-                self.trim_hot_pins_for_new(super::disk_segment::hot_pin_max_segs());
+                if hot_pin {
+                    self.trim_hot_pins_for_new(super::disk_segment::hot_pin_max_segs());
+                }
                 seg.attach_hot_pin(entries);
                 tracing::info!(
-                    "DiskIndex: seed HotPin loaded entries={} in {:.1}s",
+                    "DiskIndex: seed {} loaded entries={} in {:.1}s",
+                    if hot_pin { "HotPin" } else { "view-RAM" },
                     seg.entry_count,
                     t0.elapsed().as_secs_f64()
                 );
             }
             Err(e) => {
                 tracing::warn!(
-                    "DiskIndex: seed HotPin load failed (entries={}): {e:#} — staying on pread",
+                    "DiskIndex: seed HotPin/view-RAM load failed (entries={}): {e:#} — staying on pread",
                     seg.entry_count
                 );
             }
@@ -479,20 +494,24 @@ impl DiskIndex {
         let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
         let entry_count = run.entries.len();
         let height_range = run.height_range;
-        let pin = super::disk_segment::hot_pin_eligible(entry_count);
+        let hot_pin = super::disk_segment::hot_pin_eligible(entry_count);
+        let view_ram_pin =
+            !hot_pin && self.reserve_view_ram_for_new(entry_count.saturating_mul(OutputKV::SIZE));
+        let pin = hot_pin || view_ram_pin;
         let entries = std::mem::take(&mut run.entries);
         let seg = DiskSegment::write_owned(&self.seg_dir, idx, height_range, entries, pin)?;
         let write_ms = t0.elapsed().as_millis() as u64;
         tracing::info!(
-            "DiskIndex: evicted segment {} — {} entries, heights {}–{} (write_ms={} hot_pin={})",
+            "DiskIndex: evicted segment {} — {} entries, heights {}–{} (write_ms={} hot_pin={} view_ram={})",
             idx,
             entry_count,
             height_range.0,
             height_range.1,
             write_ms,
             pin,
+            view_ram_pin,
         );
-        if pin {
+        if hot_pin {
             self.trim_hot_pins_for_new(super::disk_segment::hot_pin_max_segs());
         }
         {
@@ -528,24 +547,28 @@ impl DiskIndex {
             };
             let entry_count = chunk.len();
             let height_range = height_range_of_entries(&chunk).unwrap_or(parent_hr);
-            let pin = super::disk_segment::hot_pin_eligible(entry_count);
+            let hot_pin = super::disk_segment::hot_pin_eligible(entry_count);
+            let view_ram_pin = !hot_pin
+                && self.reserve_view_ram_for_new(entry_count.saturating_mul(OutputKV::SIZE));
+            let pin = hot_pin || view_ram_pin;
             let t0 = std::time::Instant::now();
             let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
             let seg = DiskSegment::write_owned(&self.seg_dir, idx, height_range, chunk, pin)?;
             let write_ms = t0.elapsed().as_millis() as u64;
             tracing::info!(
                 "DiskIndex: evicted segment {} — {} entries, heights {}–{} \
-                 (write_ms={} hot_pin={} split={}/{})",
+                 (write_ms={} hot_pin={} view_ram={} split={}/{})",
                 idx,
                 entry_count,
                 height_range.0,
                 height_range.1,
                 write_ms,
                 pin,
+                view_ram_pin,
                 part,
                 parts,
             );
-            if pin {
+            if hot_pin {
                 self.trim_hot_pins_for_new(super::disk_segment::hot_pin_max_segs());
             }
             {
@@ -581,7 +604,10 @@ impl DiskIndex {
             .spawn(move || {
                 let t0 = std::time::Instant::now();
                 let idx = disk.next_idx.fetch_add(1, Ordering::Relaxed);
-                let pin = super::disk_segment::hot_pin_eligible(entry_count);
+                let hot_pin = super::disk_segment::hot_pin_eligible(entry_count);
+                let view_ram_pin = !hot_pin
+                    && disk.reserve_view_ram_for_new(entry_count.saturating_mul(OutputKV::SIZE));
+                let pin = hot_pin || view_ram_pin;
                 let write_res = DiskSegment::write_from_slice(
                     &disk.seg_dir,
                     idx,
@@ -593,7 +619,7 @@ impl DiskIndex {
                         let seg = Arc::new(seg);
                         // Publish segment BEFORE dropping pending — otherwise queries see a
                         // gap (HP-M3 MISSING_UTXO @ first async spill, h=349546).
-                        if pin {
+                        if hot_pin {
                             disk.trim_hot_pins_for_new(super::disk_segment::hot_pin_max_segs());
                         }
                         {
@@ -715,6 +741,129 @@ impl DiskIndex {
         }
     }
 
+    /// Load on-disk segment bodies into anonymous RAM (`hot_body`) while they fit
+    /// within `budget_bytes`. Protects cold view lookups from Linux clean page-cache
+    /// eviction (`kswapd0`). Returns `(files_cached, bytes_cached)`.
+    /// Make room inside `view_ram_budget_bytes` for a newly evicted segment of
+    /// `new_bytes`, dropping oldest `hot_body` segments FIFO so the newest (hottest)
+    /// evicted segments stay in anonymous RAM without exceeding budget.
+    pub(super) fn reserve_view_ram_for_new(&self, new_bytes: usize) -> bool {
+        self.reserve_view_ram_for_segment(new_bytes, None)
+    }
+
+    /// True when the process is under memory pressure or lacks anonymous-RSS headroom
+    /// for an optional `new_bytes` view-RAM allocation.
+    fn view_ram_headroom_allows(new_bytes: usize, evicted_bytes: usize) -> bool {
+        let pressure = crate::node::parallel_ibd::memory::ibd_pressure_level_snapshot() as u8;
+        if pressure >= 1 {
+            return false;
+        }
+        let live_limit_mb = crate::node::parallel_ibd::memory::live_rss_limit_mb_snapshot();
+        if live_limit_mb == 0 {
+            return true;
+        }
+        let (anon_mb, swap_mb) = crate::node::parallel_ibd::memory::read_proc_anon_and_swap_mb();
+        let net_add_bytes = new_bytes.saturating_sub(evicted_bytes);
+        let net_add_mb = (net_add_bytes as u64).div_ceil(1024 * 1024);
+        let headroom_limit_mb = live_limit_mb.saturating_mul(82) / 100;
+        anon_mb.saturating_add(swap_mb).saturating_add(net_add_mb) <= headroom_limit_mb
+    }
+
+    fn reserve_view_ram_for_segment(
+        &self,
+        new_bytes: usize,
+        skip_ptr: Option<*const DiskSegment>,
+    ) -> bool {
+        let budget = self.view_ram_budget_bytes.load(Ordering::Relaxed);
+        if budget == 0 || new_bytes == 0 || new_bytes > budget {
+            return false;
+        }
+        // Never fight MemoryGuard by installing optional view-RAM bodies under
+        // Elevated/Critical/Emergency pressure.
+        if crate::node::parallel_ibd::memory::ibd_pressure_level_snapshot() as u8 >= 1 {
+            return false;
+        }
+        let snapshot = Arc::clone(&*self.segments.read());
+        let mut pinned_bytes: usize = snapshot
+            .iter()
+            .filter(|s| s.has_hot_body() && skip_ptr != Some(Arc::as_ptr(s)))
+            .map(|s| s.body_bytes())
+            .sum();
+        let mut evicted_bytes: usize = 0;
+        if pinned_bytes.saturating_add(new_bytes) > budget {
+            // Pass 1: evict pinned segments starting from index 1 so the oldest
+            // base/compacted segment (index 0) stays hot while keeping cold
+            // segments in a single contiguous run [1..k].
+            for seg in snapshot.iter().skip(1) {
+                if !seg.has_hot_body() || skip_ptr == Some(Arc::as_ptr(seg)) {
+                    continue;
+                }
+                let sz = seg.body_bytes();
+                seg.clear_hot_body();
+                pinned_bytes = pinned_bytes.saturating_sub(sz);
+                evicted_bytes = evicted_bytes.saturating_add(sz);
+                if pinned_bytes.saturating_add(new_bytes) <= budget {
+                    break;
+                }
+            }
+        }
+        if pinned_bytes.saturating_add(new_bytes) > budget {
+            // Pass 2: fallback — evict index 0 too if needed to stay within budget.
+            if let Some(first) = snapshot.first()
+                && first.has_hot_body()
+                && skip_ptr != Some(Arc::as_ptr(first))
+            {
+                let sz = first.body_bytes();
+                first.clear_hot_body();
+                pinned_bytes = pinned_bytes.saturating_sub(sz);
+                evicted_bytes = evicted_bytes.saturating_add(sz);
+            }
+        }
+        pinned_bytes.saturating_add(new_bytes) <= budget
+            && Self::view_ram_headroom_allows(new_bytes, evicted_bytes)
+    }
+
+    pub fn cache_segments_in_ram(&self, budget_bytes: usize) -> (u32, u64) {
+        self.view_ram_budget_bytes
+            .store(budget_bytes, Ordering::Relaxed);
+        if budget_bytes == 0 {
+            return (0, 0);
+        }
+        let snapshot = Arc::clone(&*self.segments.read());
+        let mut files = 0u32;
+        let mut used = 0usize;
+        for seg in snapshot.iter() {
+            if seg.entry_count == 0 {
+                continue;
+            }
+            let sz = seg.body_bytes();
+            if seg.has_hot_body() {
+                used = used.saturating_add(sz);
+                continue;
+            }
+            if used.saturating_add(sz) > budget_bytes {
+                continue;
+            }
+            if !Self::view_ram_headroom_allows(sz, 0) {
+                break;
+            }
+            match seg.load_all_entries() {
+                Ok(entries) => {
+                    seg.attach_hot_pin(entries);
+                    files += 1;
+                    used = used.saturating_add(sz);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "DiskIndex: RAM cache load failed path={}: {e:#}",
+                        seg.path.display()
+                    );
+                }
+            }
+        }
+        (files, used as u64)
+    }
+
     /// Drop all HotPin bodies (Critical/Emergency pressure). Segments stay on disk.
     pub fn clear_all_hot_pins(&self) {
         let snapshot = Arc::clone(&*self.segments.read());
@@ -727,15 +876,10 @@ impl DiskIndex {
     /// Confirm re-score after first fair-Q miss wall 183.9≺185 (view gate passed).
     pub fn clear_hot_pins_keep_seed(&self) {
         let snapshot = Arc::clone(&*self.segments.read());
-        let mut kept_seed = false;
-        for seg in snapshot.iter() {
-            if !seg.has_hot_body() {
-                continue;
-            }
-            if !kept_seed {
-                kept_seed = true;
-                continue;
-            }
+        // Keep only index 0 (the true seed/oldest base) if it is hot; never leave
+        // a middle segment pinned between cold segments (which would break
+        // contiguous cold compaction ordering).
+        for seg in snapshot.iter().skip(1) {
             seg.clear_hot_body();
         }
     }
@@ -818,6 +962,37 @@ impl DiskIndex {
         fan_in.div_ceil(2).max(2)
     }
 
+    /// Minimum cold segments for mid-band compaction.
+    ///
+    /// When `view_ram_budget_bytes > 0`, compact as soon as 2 cold segments exist
+    /// so ~65%-dead uncompacted spills are GC'd promptly and the compact output
+    /// fits back into view RAM before 3–4 cold segments pile up on rotational disk.
+    /// Without a view-RAM budget, preserves `stall_split_min_compactable(fan_in)` (HP-M4).
+    fn midband_min_compactable(&self, fan_in: usize) -> usize {
+        if self.view_ram_budget_bytes.load(Ordering::Relaxed) > 0 {
+            2
+        } else {
+            Self::stall_split_min_compactable(fan_in)
+        }
+    }
+
+    /// `(count, total_entries)` of the first contiguous run of cold segments.
+    /// Matches the slice `CompactScope::AllCold` / `FanIn` actually merges.
+    fn contiguous_cold_stats(&self) -> (usize, usize) {
+        let r = self.segments.read();
+        let mut count = 0usize;
+        let mut entries = 0usize;
+        for seg in r
+            .iter()
+            .skip_while(|s| s.has_hot_body())
+            .take_while(|s| !s.has_hot_body())
+        {
+            count += 1;
+            entries = entries.saturating_add(seg.entry_count);
+        }
+        (count, entries)
+    }
+
     /// Oldest cold (non-HotPin) segment larger than `max` — dest-bc 7-mega stall.
     fn oldest_oversized_cold(&self, max: usize) -> Option<Arc<DiskSegment>> {
         self.segments
@@ -837,8 +1012,9 @@ impl DiskIndex {
         let fan_in = disk_fan_in_from_env();
         let len = self.compactable_count();
         let oversize = self.has_oversized_cold();
-        // HP-M4: 1–3 stay. Mid-band [stall_min, fan_in) is R-268 358k (5 segs).
-        if !oversize && len < Self::stall_split_min_compactable(fan_in) {
+        let min_midband = self.midband_min_compactable(fan_in);
+        // HP-M4: 1–3 stay when view_ram_budget==0; with view_ram_budget>0 compact at >=2 cold.
+        if !oversize && len < min_midband {
             return;
         }
         let now = SystemTime::now()
@@ -847,7 +1023,7 @@ impl DiskIndex {
             .as_secs();
         let last = LAST_COMPACT_FINISH.load(Ordering::Relaxed);
         if !oversize
-            && len >= Self::stall_split_min_compactable(fan_in)
+            && len >= min_midband
             && len < fan_in * 2
             && now.saturating_sub(last) < COMPACT_MIN_INTERVAL_SECS
         {
@@ -1034,8 +1210,16 @@ impl DiskIndex {
                     let any_hot = r.iter().any(|s| s.has_hot_body());
                     let cold: Vec<_> = r.iter().filter(|s| !s.has_hot_body()).collect();
                     let cold_entries = cold.iter().map(|s| s.entry_count).sum::<usize>();
+                    let total_entries: usize = r.iter().map(|s| s.entry_count).sum();
                     if !any_hot && checkpoint_allcold_write_ok(cold.len(), cold_entries, fan, max) {
                         (CompactScope::AllCold, None)
+                    } else if any_hot
+                        && (checkpoint_allcold_write_ok(r.len(), total_entries, fan, max)
+                            || (r.len() >= 12
+                                && max >= 1_000_000
+                                && total_entries <= max.saturating_mul(30)))
+                    {
+                        (CompactScope::AllSegments, None)
                     } else {
                         // Clone while the compact lock is still held. Background
                         // compact may unlink these files after we release it.
@@ -1058,7 +1242,7 @@ impl DiskIndex {
             match on_live {
                 Some(cb) => self.do_compact_impl(checkpoint_height, cb, fanin_ms, last, preset),
                 None => {
-                    if matches!(last, CompactScope::AllCold) {
+                    if matches!(last, CompactScope::AllCold | CompactScope::AllSegments) {
                         let _ = self.do_compact_impl(-1, |_| Ok(()), fanin_ms, last, None)?;
                     }
                     tracing::info!(
@@ -1090,8 +1274,9 @@ impl DiskIndex {
         let fan_in = disk_fan_in_from_env();
         let len = self.compactable_count();
         let oversize = self.has_oversized_cold();
-        // HP-M4: 1–3 stay. Mid-band [stall_min, fan_in) is R-268 358k (5 segs).
-        if !oversize && len < Self::stall_split_min_compactable(fan_in) {
+        let min_midband = self.midband_min_compactable(fan_in);
+        // HP-M4: 1–3 stay when view_ram_budget==0; with view_ram_budget>0 compact at >=2 cold.
+        if !oversize && len < min_midband {
             return Ok(());
         }
         let now = SystemTime::now()
@@ -1100,7 +1285,7 @@ impl DiskIndex {
             .as_secs();
         let last = LAST_COMPACT_FINISH.load(Ordering::Relaxed);
         if !oversize
-            && len >= Self::stall_split_min_compactable(fan_in)
+            && len >= min_midband
             && len < fan_in * 2
             && now.saturating_sub(last) < COMPACT_MIN_INTERVAL_SECS
         {
@@ -1242,9 +1427,13 @@ impl DiskIndex {
         // dest-bc checkpoint compact had already collapsed to 1–2. HP-M4 1–3 stay.
         // Do not chain after a mega stall-pair drain (middle tinies must remain).
         if stall_alls == 0 {
-            let len = self.compactable_count();
-            let min = Self::stall_split_min_compactable(fan_in);
-            if len >= min && len < fan_in {
+            let (len, contig_entries) = self.contiguous_cold_stats();
+            let min = self.midband_min_compactable(fan_in);
+            // Skip count-neutral 2-seg mid-band merges when the 2 cold segments already
+            // exceed `max` (20M cap) and would split right back into 2 files (live 310k–328k
+            // churn: [20M, 3.5M] → [20M, 2.3M] burned 106s for 5% GC). Wait for >=3 segs.
+            let two_seg_over_cap = len == 2 && max > 0 && contig_entries > max;
+            if len >= min && len < fan_in && !two_seg_over_cap {
                 if let Some(skip) = self.fanin_photocopy_skip(len, max) {
                     tracing::info!(
                         "[IBD_FANIN_PHOTOCOPY_SKIP] n_in={} entries={} cap={} out_chunks={} \
@@ -1392,20 +1581,30 @@ impl DiskIndex {
         } else {
             let r = self.segments.read();
             let fan = disk_fan_in_from_env();
+            // First contiguous run of cold segments: never compact across an
+            // intervening hot segment, because inserting the merged output at
+            // `insert_pos` would move newer Deletes ahead of the skipped segment's Adds.
+            let contiguous_cold: Vec<Arc<DiskSegment>> = r
+                .iter()
+                .skip_while(|s| s.has_hot_body())
+                .take_while(|s| !s.has_hot_body())
+                .cloned()
+                .collect();
             let cold: Vec<Arc<DiskSegment>> =
                 r.iter().filter(|s| !s.has_hot_body()).cloned().collect();
             match scope {
-                CompactScope::AllCold => cold,
+                CompactScope::AllCold => contiguous_cold,
+                CompactScope::AllSegments => r.iter().cloned().collect(),
                 // Include HotPin segments. Their UTXOs are not in the memory
                 // overlay. stream() reads the file; the pin stays for lookups.
                 CompactScope::TeeScan => r.iter().cloned().collect(),
                 CompactScope::FanIn | CompactScope::FanInYoung => {
-                    if cold.len() < fan {
+                    if contiguous_cold.len() < fan {
                         Vec::new()
                     } else if matches!(scope, CompactScope::FanInYoung) {
-                        cold[cold.len() - fan..].to_vec()
+                        contiguous_cold[contiguous_cold.len() - fan..].to_vec()
                     } else {
-                        cold[..fan].to_vec()
+                        contiguous_cold[..fan].to_vec()
                     }
                 }
                 CompactScope::OldestAndNewest => {
@@ -1420,7 +1619,15 @@ impl DiskIndex {
                 }
             }
         };
-        if to_compact.is_empty() {
+        // Never photocopy a single cold segment (`20M -> 20M, GC'd 0` burned 98.5s live
+        // at 322k when a hot segment split the cold run into a lone leading cold segment).
+        // `TeeScan` (checkpoint export) is the only scope allowed on 1 segment.
+        let min_inputs = if tee_only || checkpoint_height >= 0 {
+            1
+        } else {
+            2
+        };
+        if to_compact.len() < min_inputs {
             return Ok(0);
         }
 
@@ -1741,6 +1948,7 @@ impl DiskIndex {
 
         // Atomically swap old segments for the new merged chunk(s).
         let t_swap = std::time::Instant::now();
+        let published_segs = new_segs.clone();
         {
             let mut w = self.segments.write();
             let segs = Arc::make_mut(&mut *w);
@@ -1756,13 +1964,51 @@ impl DiskIndex {
             }
         }
 
-        // Delete old segment files.
+        // Delete old segment files and drop `to_compact` before caching new
+        // compacted bodies in view RAM so old handles/buffers are released first.
         for seg in &to_compact {
             if let Err(e) = std::fs::remove_file(&seg.path) {
                 tracing::warn!(
                     "DiskIndex: could not remove old segment {:?}: {e}",
                     seg.path
                 );
+            }
+        }
+        drop(to_compact);
+
+        let view_budget = self.view_ram_budget_bytes.load(Ordering::Relaxed);
+        let mut batch_cached_bytes = 0usize;
+        for seg in &published_segs {
+            if seg.entry_count == 0 || seg.has_hot_body() {
+                continue;
+            }
+            let seg_bytes = seg.body_bytes();
+            // Stop once this compaction batch has already filled the view-RAM budget
+            // instead of evicting segments we just loaded milliseconds ago.
+            if view_budget == 0 || batch_cached_bytes.saturating_add(seg_bytes) > view_budget {
+                break;
+            }
+            if !self.reserve_view_ram_for_segment(seg_bytes, Some(Arc::as_ptr(seg))) {
+                break;
+            }
+            let t_load = std::time::Instant::now();
+            match seg.load_all_entries() {
+                Ok(entries) => {
+                    seg.attach_hot_pin(entries);
+                    batch_cached_bytes = batch_cached_bytes.saturating_add(seg_bytes);
+                    tracing::info!(
+                        "DiskIndex: compacted segment cached in view RAM (entries={}, mb={:.1}, load_ms={})",
+                        seg.entry_count,
+                        seg_bytes as f64 / (1024.0 * 1024.0),
+                        t_load.elapsed().as_millis(),
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "DiskIndex: compacted segment view-RAM load failed (entries={}): {e:#} — staying on pread",
+                        seg.entry_count,
+                    );
+                }
             }
         }
         let swap_ms = t_swap.elapsed().as_millis() as u64;
