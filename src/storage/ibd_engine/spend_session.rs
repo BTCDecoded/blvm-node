@@ -77,9 +77,11 @@ pub struct PartialSpendSession {
     pub pin: Pin,
     /// Sorted external input keys (keys from blocks prior to this one).
     pub external_keys: Vec<OutputKey>,
-    /// Intra-block input `(key, table OutputId)` pairs (funded by earlier non-coinbase txs
-    /// in the same block and omitted from the persistent UTXO index).
-    pub intra_block_ids: Vec<(OutputKey, OutputId)>,
+    /// Intra-block input keys (funded by earlier non-coinbase txs in the same block).
+    ///
+    /// The table `OutputId`s for those keys are stashed on `db` for `complete`.
+    /// The public field stays `Vec<OutputKey>` so existing struct literals keep compiling.
+    pub intra_block_keys: Vec<OutputKey>,
     /// Block height (used for `before` filtering in query and for local-spend lookup).
     pub height: i32,
     /// Reference to the engine (needed for Phase 2 query+fetch).
@@ -126,10 +128,11 @@ impl PartialSpendSession {
     /// 2. Workers use `before=height` which filters out concurrent same-height additions.
     /// 3. The table's fetch path is lock-safe (one mutex per fetch call; no per-record lock).
     pub fn complete(self) -> anyhow::Result<SpendSession> {
+        let stashed = self.db.take_intra_block_ids(self.height);
         let PartialSpendSession {
             pin,
             external_keys,
-            intra_block_ids,
+            intra_block_keys,
             height,
             db,
         } = self;
@@ -212,8 +215,12 @@ impl PartialSpendSession {
             })
         })?;
 
-        // Step 4: resolve intra-block outputs directly from engine tail by OutputId.
-        let local_spends = resolve_intra_block_ids(&db, intra_block_ids)?;
+        // Step 4: in-crate appends stashed `(key, OutputId)` pairs. A struct literal
+        // built outside this crate has only `intra_block_keys` and uses the query path.
+        let local_spends = match stashed {
+            Some(pairs) => resolve_intra_block_ids(&db, pairs)?,
+            None => resolve_intra_block(&db, intra_block_keys, height)?,
+        };
 
         // Pin only protects query+fetch from merging away this height's Add entries.
         // Drop before returning so validation / result queue do not stall age-0 merges.
@@ -253,12 +260,13 @@ impl SpendSession {
         tx_ids: &[[u8; 32]],
         height: i32,
     ) -> anyhow::Result<PartialSpendSession> {
-        let (pin, external_keys, intra_block_ids) =
-            db.append_and_classify(block, tx_ids, height)?;
+        let (pin, external_keys, intra_pairs) = db.append_and_classify(block, tx_ids, height)?;
+        let intra_block_keys: Vec<OutputKey> = intra_pairs.iter().map(|(key, _)| *key).collect();
+        db.stash_intra_block_ids(height, intra_pairs);
         Ok(PartialSpendSession {
             pin,
             external_keys,
-            intra_block_ids,
+            intra_block_keys,
             height,
             db,
         })
@@ -322,6 +330,46 @@ impl SpendSession {
 }
 
 // ─── Intra-block batch resolver ──────────────────────────────────────────────
+
+/// Resolve `intra_block_keys` when no id stash is present (external struct literals).
+fn resolve_intra_block(
+    db: &UtxoDatabase,
+    mut keys: Vec<OutputKey>,
+    height: i32,
+) -> anyhow::Result<FxHashMap<OutputKey, OutputDetail>> {
+    if keys.is_empty() {
+        return Ok(FxHashMap::default());
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let mut ids = vec![OutputId::MAX; keys.len()];
+    db.query(&keys, &mut ids, height + 1);
+    let mut fetch_pairs: Vec<(usize, OutputId)> = ids
+        .iter()
+        .enumerate()
+        .filter(|&(_, id)| *id != OutputId::MAX && *id != OUTPUT_ID_DELETED)
+        .map(|(i, id)| (i, *id))
+        .collect();
+    fetch_pairs.sort_unstable_by_key(|&(_, id)| IdCodec::decode(id).0);
+    let mut raw: Vec<OutputDetail> = Vec::new();
+    FETCH_IDS_SCRATCH.with(|cell| {
+        let mut fetch_ids = cell.borrow_mut();
+        fetch_ids.clear();
+        fetch_ids.reserve(fetch_pairs.len());
+        fetch_ids.extend(fetch_pairs.iter().map(|&(_, id)| id));
+        raw.reserve(fetch_ids.len());
+        db.fetch(&fetch_ids, &mut raw)?;
+        Ok::<(), anyhow::Error>(())
+    })?;
+    let mut map = FxHashMap::with_capacity_and_hasher(fetch_pairs.len(), Default::default());
+    let mut raw_iter = raw.into_iter();
+    for &(key_idx, _) in fetch_pairs.iter() {
+        if let Some(detail) = raw_iter.next() {
+            map.insert(keys[key_idx], detail);
+        }
+    }
+    Ok(map)
+}
 
 /// Resolve intra-block `(key, OutputId)` pairs directly from the engine tail via one batch fetch.
 ///

@@ -26,6 +26,7 @@ use super::types::{
 };
 use blvm_protocol::{Block, transaction::is_coinbase};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,6 +54,9 @@ pub struct UtxoDatabase {
     /// True when this directory's coin tip is a commit file.
     commit_mode: AtomicBool,
     pending: Mutex<Vec<CommitPending>>,
+    /// Intra-block `(key, OutputId)` pairs for a height whose `PartialSpendSession`
+    /// is still open. Not a field on that public struct: adding one is a semver break.
+    intra_block_ids: Mutex<HashMap<i32, Vec<(OutputKey, OutputId)>>>,
 }
 
 impl UtxoDatabase {
@@ -77,6 +81,20 @@ impl UtxoDatabase {
     /// Hard OOM-backstop / `[RSS_HARD_GATE]` cache shed: drops `ram_prefix`, `ram_tail`,
     /// **all** `DiskSegment` `hot_body` pins (including seed seg 0), and floors live
     /// index eviction age to `K_MUTABLE_AGES`.
+    pub(crate) fn stash_intra_block_ids(&self, height: i32, ids: Vec<(OutputKey, OutputId)>) {
+        self.intra_block_ids
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(height, ids);
+    }
+
+    pub(crate) fn take_intra_block_ids(&self, height: i32) -> Option<Vec<(OutputKey, OutputId)>> {
+        self.intra_block_ids
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&height)
+    }
+
     pub fn shed_all_optional_caches(&self) {
         self.table.clear_ram_prefix();
         self.index.shed_all_optional_caches();
@@ -296,6 +314,7 @@ impl UtxoDatabase {
             avail_mb,
             commit_mode: AtomicBool::new(commit_mode),
             pending: Mutex::new(Vec::new()),
+            intra_block_ids: Mutex::new(HashMap::new()),
         })
     }
 
