@@ -16680,3 +16680,56 @@ fn idle_fast_peer_hedges_aged_tip_next_needed_before_1s_floor() {
     );
     ChunkAssigner::window_test_force(false);
 }
+
+#[serial_test::serial(ibd)]
+#[test]
+fn idle_fast_peer_hedges_deep_out_of_order_straggler_hole() {
+    ChunkAssigner::window_test_force(true);
+    let peers = ["p0", "p1", "p2", "p3"];
+    let assigner = wan_tip_assigner(210_000, 209_900, 300_000, &peers);
+    // Cover the entire 256-block forward runway [210_001..=210_260] so forward prefetch is
+    // not starved; front [210_001..=210_079] is fresh (< 250ms) with 2 covers on next_needed
+    // (210_001), while straggler peer p0 holds [210_080..=210_095] for 4_500ms and a
+    // strictly higher block (210_120) has already landed in `window_done`.
+    let fresh = std::time::Instant::now() - std::time::Duration::from_millis(50);
+    let stale = std::time::Instant::now() - std::time::Duration::from_millis(4_500);
+    {
+        let mut inflight = assigner.in_flight_per_peer.lock().unwrap();
+        let mut started = assigner.window_started.lock().unwrap();
+        inflight
+            .entry("p2".to_string())
+            .or_default()
+            .push((210_001, 210_079));
+        started.insert(("p2".to_string(), 210_001, 210_079), fresh);
+        inflight
+            .entry("p3".to_string())
+            .or_default()
+            .push((210_001, 210_001));
+        started.insert(("p3".to_string(), 210_001, 210_001), fresh);
+        inflight
+            .entry("p0".to_string())
+            .or_default()
+            .push((210_080, 210_095));
+        started.insert(("p0".to_string(), 210_080, 210_095), stale);
+        inflight
+            .entry("p2".to_string())
+            .or_default()
+            .push((210_096, 210_260));
+        started.insert(("p2".to_string(), 210_096, 210_260), fresh);
+        assigner
+            .window_done
+            .lock()
+            .unwrap()
+            .insert(210_120, std::time::Instant::now());
+    }
+
+    let hedge = assigner.get_work("p1", 128).expect(
+        "idle fast peer must proactively hedge deep OOO straggler hole once +256 runway is covered",
+    );
+    assert_eq!(
+        hedge,
+        (210_080, 210_080),
+        "must hedge lowest out-of-order straggler hole before next_needed stalls on it"
+    );
+    ChunkAssigner::window_test_force(false);
+}

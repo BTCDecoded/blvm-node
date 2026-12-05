@@ -1096,39 +1096,109 @@ impl ChunkAssigner {
             break;
         }
 
-        // Proactive near-tip hole hedge: once the immediate 32-block front runway is covered
-        // (either window full or the next uncovered block is >32 ahead), let an idle fast
-        // peer (`mine == 0`) hedge the lowest still-missing single-holder height inside
-        // `[next_needed ..= next_needed + 32]` (including `next_needed` itself, which otherwise
-        // waits the 1s integer floor in `window_front_dup_ok`) BEFORE sending it out to chase
-        // far-ahead blocks (+33..+256).
+        // Proactive near-tip + out-of-order straggler hole hedge:
+        // Tier 1 (`next_needed ..= next_needed + 32`): ms-resolution hedge (`250 ms`, `150 ms`
+        // when tip-blocking) plus a 3rd cover when both existing covers on `next_needed..=+8`
+        // have aged past `1_000 ms`. Fast peers with `mine <= 1` may rescue a tip-blocking
+        // `next_needed` even if no peer is completely idle.
+        // Tier 2 (`next_needed + 33 ..= next_needed + 256`): out-of-order straggler holes —
+        // heights where at least one strictly higher block has ALREADY landed in `window_done`
+        // and the single holder is `>= 4_000 ms` old, ONLY once the 256-block forward runway
+        // itself is already covered (`free_span` past `+256` or window full). Gating on both
+        // `+256` runway coverage and `4_000 ms` age prevents normal 1–3s WAN chunks from
+        // triggering redundant 1-block hedges that starve forward prefetching (`gd_slow`).
         const NEAR_TIP_HEDGE_SPAN: u64 = 32;
-        let near_tip_hedge_age_ms: u128 = std::env::var("BLVM_IBD_NEAR_TIP_HEDGE_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u128>().ok())
-            .unwrap_or(250)
-            .clamp(50, 5_000);
+        const OOO_HEDGE_SPAN: u64 = 256;
+        const THIRD_COVER_NEAR_SPAN: u64 = 8;
+        const THIRD_COVER_MIN_AGE_MS: u128 = 1_000;
+        let near_tip_hedge_age_ms: u128 = {
+            #[cfg(not(test))]
+            {
+                static CACHED: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+                *CACHED.get_or_init(|| {
+                    std::env::var("BLVM_IBD_NEAR_TIP_HEDGE_MS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u128>().ok())
+                        .unwrap_or(250)
+                        .clamp(50, 5_000)
+                })
+            }
+            #[cfg(test)]
+            {
+                std::env::var("BLVM_IBD_NEAR_TIP_HEDGE_MS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u128>().ok())
+                    .unwrap_or(250)
+                    .clamp(50, 5_000)
+            }
+        };
+        let ooo_hedge_age_ms: u128 = {
+            #[cfg(not(test))]
+            {
+                static CACHED: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+                *CACHED.get_or_init(|| {
+                    std::env::var("BLVM_IBD_OOO_HEDGE_MS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u128>().ok())
+                        .unwrap_or(4_000)
+                        .clamp(500, 15_000)
+                })
+            }
+            #[cfg(test)]
+            {
+                std::env::var("BLVM_IBD_OOO_HEDGE_MS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u128>().ok())
+                    .unwrap_or(4_000)
+                    .clamp(500, 15_000)
+            }
+        };
         let tip_urgent_age_ms: u128 = (near_tip_hedge_age_ms * 3 / 5).max(100);
         let front_runway_covered = match free_span {
             None => true,
             Some((start, _)) => start > next_needed.saturating_add(NEAR_TIP_HEDGE_SPAN),
         };
-        if front_runway_covered && !slow && !cooled && mine == 0 {
-            let hedge_hi = next_needed
+        let ooo_runway_covered = match free_span {
+            None => true,
+            Some((start, _)) => start > next_needed.saturating_add(OOO_HEDGE_SPAN),
+        };
+        if front_runway_covered && !slow && !cooled && mine <= 1 {
+            let near_hi = next_needed
                 .saturating_add(NEAR_TIP_HEDGE_SPAN)
                 .min(window_hi);
+            let ooo_hi = next_needed.saturating_add(OOO_HEDGE_SPAN).min(window_hi);
             let done = self.window_done.lock().unwrap();
             let started = self.window_started.lock().unwrap();
             let tip_blocking_ready = self.window_tip_uncovered.load(Ordering::Relaxed)
                 || done.contains_key(&next_needed.saturating_add(1));
+            // Highest delivered block inside the window: any missing height strictly below
+            // `max_done_in_window` is a proven out-of-order hole left by a slower peer.
+            let max_done_in_window = done.range(next_needed..=window_hi).next_back().map(|(&h, _)| h);
+            let scan_hi = if mine == 0 {
+                if ooo_runway_covered && max_done_in_window.is_some() {
+                    ooo_hi
+                } else {
+                    near_hi
+                }
+            } else {
+                // `mine == 1`: only rescue an urgent tip-blocking `next_needed`.
+                next_needed
+            };
             let mut candidate: Option<(u64, u128)> = None;
-            for hh in next_needed..=hedge_hi {
+            for hh in next_needed..=scan_hi {
                 if done.contains_key(&hh) || failed_by_me(hh) {
                     continue;
                 }
+                let is_ooo_tier = hh > near_hi;
+                if is_ooo_tier
+                    && max_done_in_window.is_none_or(|md| hh >= md)
+                {
+                    break;
+                }
                 let mut covers = 0usize;
                 let mut held_by_me = false;
-                let mut age_ms = 0u128;
+                let mut max_age_ms = 0u128;
+                let mut min_age_ms = u128::MAX;
                 for (p, ranges) in guard.iter() {
                     for &(s, e) in ranges {
                         if s <= hh && hh <= e {
@@ -1136,19 +1206,47 @@ impl ChunkAssigner {
                             if p == peer_id {
                                 held_by_me = true;
                             }
-                            if let Some(t0) = started.get(&(p.clone(), s, e)) {
-                                age_ms = age_ms.max(now.saturating_duration_since(*t0).as_millis());
-                            }
+                            let a = started
+                                .get(&(p.clone(), s, e))
+                                .map(|t0| now.saturating_duration_since(*t0).as_millis())
+                                .unwrap_or(0);
+                            max_age_ms = max_age_ms.max(a);
+                            min_age_ms = min_age_ms.min(a);
                         }
                     }
                 }
-                let min_age = if hh == next_needed && tip_blocking_ready {
-                    tip_urgent_age_ms
-                } else {
-                    near_tip_hedge_age_ms
-                };
-                if covers == 1 && !held_by_me && age_ms >= min_age {
-                    candidate = Some((hh, age_ms));
+                if held_by_me || covers == 0 {
+                    continue;
+                }
+                if mine == 1 {
+                    if hh == next_needed
+                        && tip_blocking_ready
+                        && covers == 1
+                        && max_age_ms >= tip_urgent_age_ms
+                    {
+                        candidate = Some((hh, max_age_ms));
+                        break;
+                    }
+                    continue;
+                }
+                if covers == 1 {
+                    let min_age = if is_ooo_tier {
+                        ooo_hedge_age_ms
+                    } else if hh == next_needed && tip_blocking_ready {
+                        tip_urgent_age_ms
+                    } else {
+                        near_tip_hedge_age_ms
+                    };
+                    if max_age_ms >= min_age {
+                        candidate = Some((hh, max_age_ms));
+                        break;
+                    }
+                } else if covers == 2
+                    && hh <= next_needed.saturating_add(THIRD_COVER_NEAR_SPAN)
+                    && min_age_ms != u128::MAX
+                    && min_age_ms >= THIRD_COVER_MIN_AGE_MS
+                {
+                    candidate = Some((hh, min_age_ms));
                     break;
                 }
             }

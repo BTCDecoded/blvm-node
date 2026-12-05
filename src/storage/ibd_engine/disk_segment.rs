@@ -115,25 +115,57 @@ pub(super) const HEADER_SIZE_USIZE: usize = HEADER_SIZE as usize;
 /// whole-segment WILLNEED after write (F3), which did not help tip BPS.
 /// Default-on-with-SEGMENT_WILLNEED REVERT S10 187.9 vs champ 197.9 (2026-07-31).
 fn bucket_willneed_from_env() -> bool {
-    matches!(
-        std::env::var("BLVM_IBD_DISK_BUCKET_WILLNEED")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("yes") | Some("on")
-    )
+    #[cfg(not(test))]
+    {
+        static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CACHED.get_or_init(|| {
+            matches!(
+                std::env::var("BLVM_IBD_DISK_BUCKET_WILLNEED")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim),
+                Some("1") | Some("true") | Some("yes") | Some("on")
+            )
+        })
+    }
+    #[cfg(test)]
+    {
+        matches!(
+            std::env::var("BLVM_IBD_DISK_BUCKET_WILLNEED")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1") | Some("true") | Some("yes") | Some("on")
+        )
+    }
 }
 
 /// Opt-in: `BLVM_IBD_DISK_PARALLEL_PREAD=1` → rayon-parallel `pread` of merged
 /// bucket ranges when there are ≥8 ranges (F5c volume-mode tip outliers).
 fn disk_parallel_pread_from_env() -> bool {
-    matches!(
-        std::env::var("BLVM_IBD_DISK_PARALLEL_PREAD")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("yes") | Some("on")
-    )
+    #[cfg(not(test))]
+    {
+        static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CACHED.get_or_init(|| {
+            matches!(
+                std::env::var("BLVM_IBD_DISK_PARALLEL_PREAD")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim),
+                Some("1") | Some("true") | Some("yes") | Some("on")
+            )
+        })
+    }
+    #[cfg(test)]
+    {
+        matches!(
+            std::env::var("BLVM_IBD_DISK_PARALLEL_PREAD")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1") | Some("true") | Some("yes") | Some("on")
+        )
+    }
 }
 
 const PARALLEL_PREAD_MIN_RANGES: usize = 8;
@@ -150,13 +182,29 @@ pub(crate) const DISK_PREAD_MAX_KB_DEFAULT: u64 = 0;
 /// Adjacent directory buckets are still coalesced until the merged entry span would
 /// exceed this many KiB; a single candidate's `[lo,hi)` is never shrunk.
 pub(crate) fn disk_pread_max_kb_from_env() -> u64 {
-    std::env::var("BLVM_IBD_DISK_PREAD_MAX_KB")
-        .ok()
-        .and_then(|s| {
-            let t = s.trim();
-            if t.is_empty() { None } else { t.parse().ok() }
+    #[cfg(not(test))]
+    {
+        static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *CACHED.get_or_init(|| {
+            std::env::var("BLVM_IBD_DISK_PREAD_MAX_KB")
+                .ok()
+                .and_then(|s| {
+                    let t = s.trim();
+                    if t.is_empty() { None } else { t.parse().ok() }
+                })
+                .unwrap_or(DISK_PREAD_MAX_KB_DEFAULT)
         })
-        .unwrap_or(DISK_PREAD_MAX_KB_DEFAULT)
+    }
+    #[cfg(test)]
+    {
+        std::env::var("BLVM_IBD_DISK_PREAD_MAX_KB")
+            .ok()
+            .and_then(|s| {
+                let t = s.trim();
+                if t.is_empty() { None } else { t.parse().ok() }
+            })
+            .unwrap_or(DISK_PREAD_MAX_KB_DEFAULT)
+    }
 }
 
 pub(crate) fn disk_pread_max_entries() -> usize {

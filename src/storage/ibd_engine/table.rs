@@ -786,10 +786,23 @@ impl Drop for UtxoTable {
 /// E3: max gap (bytes) between sorted flat-file reads to coalesce into one `pread`.
 /// `0` / unset = legacy per-entry io_uring (default). Set e.g. `16384` for export soaks.
 fn fetch_coalesce_gap_bytes() -> u64 {
-    std::env::var("BLVM_IBD_UTXO_FETCH_COALESCE_GAP")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0)
+    #[cfg(not(test))]
+    {
+        static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *CACHED.get_or_init(|| {
+            std::env::var("BLVM_IBD_UTXO_FETCH_COALESCE_GAP")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+        })
+    }
+    #[cfg(test)]
+    {
+        std::env::var("BLVM_IBD_UTXO_FETCH_COALESCE_GAP")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
 }
 
 /// E3b: io_uring submission queue depth for flat-table fetch.

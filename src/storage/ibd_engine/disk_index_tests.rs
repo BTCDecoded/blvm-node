@@ -2242,3 +2242,89 @@ fn background_cold_compaction_does_not_evict_newer_hot_view_ram() {
     super::super::set_gc_fence(i32::MAX);
     std::mem::forget(tmp);
 }
+
+#[serial_test::serial(ibd)]
+#[test]
+fn hot_pinned_run_compacts_gcs_spent_pairs_and_stays_hot() {
+    let _guard = hot_pin_env_lock();
+    unsafe {
+        std::env::remove_var("BLVM_IBD_HOT_PIN");
+        std::env::set_var("BLVM_IBD_DISK_FAN_IN", "3");
+        std::env::set_var("BLVM_IBD_COMPACT_MAX_ENTRIES", "100");
+    }
+    super::super::set_gc_fence(500);
+    LAST_COMPACT_FINISH.store(0, Ordering::Relaxed);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (disk, _) = DiskIndex::new_empty(tmp.path()).expect("DiskIndex");
+    let disk = Arc::new(disk);
+    // Budget fits all 3 initial hot segments (30 entries total).
+    disk.cache_segments_in_ram(30 * OutputKV::SIZE);
+
+    let mk_key = |i: u8| {
+        let mut k = [0u8; 36];
+        k[0] = 0xAA;
+        k[1] = i;
+        k
+    };
+    // Seg 0: Add keys 0..10 at height 100.
+    let mut e0 = Vec::new();
+    for i in 0..10u8 {
+        e0.push(OutputKV::new_add(mk_key(i), 100, u64::from(i) + 1));
+    }
+    // Seg 1: Delete keys 0..8 at height 200 (8 spent pairs below gc_fence=500!) + Add 10..12.
+    let mut e1 = Vec::new();
+    for i in 0..8u8 {
+        e1.push(OutputKV::new_delete(mk_key(i), 200));
+    }
+    for i in 10..12u8 {
+        e1.push(OutputKV::new_add(mk_key(i), 200, u64::from(i) + 1));
+    }
+    // Seg 2: Add keys 20..30 at height 300.
+    let mut e2 = Vec::new();
+    for i in 0..10u8 {
+        e2.push(OutputKV::new_add(
+            mk_key(i + 20),
+            300,
+            u64::from(i + 20) + 1,
+        ));
+    }
+    disk.push_run_no_compact(MemoryRun::build(e0)).unwrap();
+    disk.push_run_no_compact(MemoryRun::build(e1)).unwrap();
+    disk.push_run_no_compact(MemoryRun::build(e2)).unwrap();
+    assert_eq!(disk.segment_count(), 3);
+    assert!(
+        disk.segments.read().iter().all(|s| s.has_hot_body()),
+        "all 3 segments must start hot-pinned in view RAM"
+    );
+
+    // Compacting the 3 hot segments must merge them into 1 hot-pinned segment and GC
+    // all 8 spent Add+Delete pairs (30 entries -> 14 live Adds).
+    disk.compact_oldest_if_needed().unwrap();
+    let segs = disk.segments.read();
+    assert_eq!(segs.len(), 1, "3 hot segments must compact into 1");
+    assert!(
+        segs[0].has_hot_body(),
+        "compacted hot segment must stay hot-pinned in view RAM"
+    );
+    assert_eq!(
+        segs[0].entry_count, 14,
+        "8 spent Add+Delete pairs below gc_fence must be GC'd (30 - 16 = 14)"
+    );
+    drop(segs);
+
+    // Verify lookups still return exact live vs spent answers.
+    let keys = [mk_key(0), mk_key(8), mk_key(10), mk_key(25)];
+    let mut ids = [OutputId::MAX; 4];
+    disk.batch_query(&keys, &mut ids, 400);
+    assert_eq!(ids[0], OutputId::MAX, "spent key 0 must be absent");
+    assert_eq!(ids[1], 9, "unspent key 8 must resolve");
+    assert_eq!(ids[2], 11, "unspent key 10 must resolve");
+    assert_eq!(ids[3], 26, "unspent key 25 must resolve");
+
+    unsafe {
+        std::env::remove_var("BLVM_IBD_DISK_FAN_IN");
+        std::env::remove_var("BLVM_IBD_COMPACT_MAX_ENTRIES");
+    }
+    super::super::set_gc_fence(i32::MAX);
+    std::mem::forget(tmp);
+}
