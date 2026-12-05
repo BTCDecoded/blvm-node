@@ -7,7 +7,7 @@
 
 use crate::network::protocol::NetworkAddress;
 use crate::utils::current_timestamp;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 
 #[cfg(feature = "iroh")]
@@ -59,9 +59,6 @@ pub struct AddressEntry {
     pub services: u64,
     /// Number of times we've seen this address
     pub seen_count: u32,
-    /// True for untried entries returned by archive (`x1.`) DNS seeds so they are
-    /// tried ahead of unverified `Addr` gossip on fresh datadirs. Cleared once dialed.
-    pub(crate) archive_seed: bool,
 }
 
 impl AddressEntry {
@@ -74,7 +71,6 @@ impl AddressEntry {
             last_seen: now,
             services,
             seen_count: 1,
-            archive_seed: false,
         }
     }
 
@@ -110,6 +106,9 @@ pub struct AddressDatabase {
     expiration_seconds: u64,
     /// Mixes outbound and fresh-address order so a new advertisement is not preferred.
     outbound_mix: u64,
+    /// Untried archive (`x1.`) DNS seeds. Kept off `AddressEntry` so the public
+    /// struct literal stays stable. Cleared once the socket is dialed.
+    archive_seeds: HashSet<SocketAddr>,
 }
 
 impl AddressDatabase {
@@ -125,6 +124,7 @@ impl AddressDatabase {
             table: super::address_table::AddressTable::new(),
             expiration_seconds: 24 * 60 * 60, // 24 hours default
             outbound_mix: fresh_mix_key(),
+            archive_seeds: HashSet::new(),
         }
     }
 
@@ -140,6 +140,7 @@ impl AddressDatabase {
             table: super::address_table::AddressTable::new(),
             expiration_seconds,
             outbound_mix: fresh_mix_key(),
+            archive_seeds: HashSet::new(),
         }
     }
 
@@ -218,8 +219,8 @@ impl AddressDatabase {
     /// Add an address returned by an archive (`x1.`) DNS seed.
     ///
     /// Archive DNS seeds pre-filter for reachable full-history (`NODE_NETWORK`) nodes.
-    /// Marking `NODE_NETWORK` and `archive_seed` keeps them from being buried behind
-    /// unverified `Addr` gossip in `select_outbound` on a fresh datadir.
+    /// Marking `NODE_NETWORK` and recording the socket in `archive_seeds` keeps them
+    /// from being buried behind unverified `Addr` gossip in `select_outbound`.
     pub fn add_address_from_archive_dns_seed(&mut self, mut addr: NetworkAddress) {
         use blvm_protocol::service_flags::standard::{NODE_NETWORK, NODE_NETWORK_LIMITED};
         addr.services = (addr.services & !NODE_NETWORK_LIMITED) | NODE_NETWORK;
@@ -228,17 +229,16 @@ impl AddressDatabase {
             Some(entry) => {
                 entry.update_seen();
                 entry.services = (entry.services & !NODE_NETWORK_LIMITED) | NODE_NETWORK;
-                entry.archive_seed = true;
             }
             None => {
                 if self.total_count() >= self.max_addresses {
                     self.evict_oldest_unified();
                 }
-                let mut entry = AddressEntry::new(addr, NODE_NETWORK);
-                entry.archive_seed = true;
-                self.addresses.insert(socket_addr, entry);
+                self.addresses
+                    .insert(socket_addr, AddressEntry::new(addr, NODE_NETWORK));
             }
         }
+        self.archive_seeds.insert(socket_addr);
         self.place_socket_new(socket_addr);
     }
 
@@ -348,7 +348,7 @@ impl AddressDatabase {
                 continue;
             };
             let row = (entry.last_seen, entry.addr.clone());
-            if entry.archive_seed && (entry.services & NODE_NETWORK) != 0 {
+            if self.archive_seeds.contains(&socket) && (entry.services & NODE_NETWORK) != 0 {
                 seeded.push(row);
             } else if entry.services == 0 {
                 unknown.push(row);
@@ -377,9 +377,7 @@ impl AddressDatabase {
 
     pub fn promote_tried(&mut self, addr: SocketAddr) {
         let now = current_timestamp();
-        if let Some(entry) = self.addresses.get_mut(&addr) {
-            entry.archive_seed = false;
-        }
+        self.archive_seeds.remove(&addr);
         self.table.note_attempt(addr, true);
         let terrible = self.terrible_sockets(now);
         self.table
@@ -388,9 +386,7 @@ impl AddressDatabase {
     }
 
     pub fn note_dial_failure(&mut self, addr: SocketAddr) {
-        if let Some(entry) = self.addresses.get_mut(&addr) {
-            entry.archive_seed = false;
-        }
+        self.archive_seeds.remove(&addr);
         self.table.note_attempt(addr, false);
     }
 
@@ -792,10 +788,10 @@ mod tests {
             0
         );
 
-        // Once dialed (and failed), archive_seed priority is cleared.
+        // Once dialed (and failed), archive priority is cleared.
         let seed_sock = db.network_addr_to_socket(&seed);
         db.note_dial_failure(seed_sock);
-        assert!(!db.addresses.get(&seed_sock).unwrap().archive_seed);
+        assert!(!db.archive_seeds.contains(&seed_sock));
     }
 
     #[test]
