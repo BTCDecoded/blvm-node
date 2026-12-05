@@ -16610,3 +16610,37 @@ fn idle_fast_peer_hedges_aged_near_tip_hole_when_window_is_covered() {
     assert_eq!(next_hedge, (210_003, 210_003));
     ChunkAssigner::window_test_force(false);
 }
+
+#[serial_test::serial(ibd)]
+#[test]
+fn idle_fast_peer_hedges_aged_near_tip_hole_before_chasing_past_32() {
+    ChunkAssigner::window_test_force(true);
+    let peers = ["p0", "p1", "p2"];
+    // Window extends well past +32 (up to +128), so free_span exists at +33..+128.
+    let assigner = wan_tip_assigner(210_000, 209_900, 300_000, &peers);
+    // Cover [210_001..=210_033] (immediate 32-block front runway) on p0, plus a 2nd cover on
+    // next_needed (210_001) on p2 so front_covers == 2, while 210_002..=210_033 have 1 aged cover.
+    let old = std::time::Instant::now() - std::time::Duration::from_millis(800);
+    {
+        let mut inflight = assigner.in_flight_per_peer.lock().unwrap();
+        let mut started = assigner.window_started.lock().unwrap();
+        inflight
+            .entry("p0".to_string())
+            .or_default()
+            .push((210_001, 210_033));
+        started.insert(("p0".to_string(), 210_001, 210_033), old);
+        inflight
+            .entry("p2".to_string())
+            .or_default()
+            .push((210_001, 210_001));
+        started.insert(("p2".to_string(), 210_001, 210_001), old);
+    }
+
+    // Even though 210_034+ is uncovered (inside the old 256 gate), idle fast peer p1
+    // must hedge the aged near-tip hole at 210_002 instead of chasing far-ahead blocks.
+    let hedge = assigner
+        .get_work("p1", 128)
+        .expect("idle fast peer must hedge aged near-tip hole once +32 runway is covered");
+    assert_eq!(hedge, (210_002, 210_002));
+    ChunkAssigner::window_test_force(false);
+}

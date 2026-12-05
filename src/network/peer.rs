@@ -99,13 +99,24 @@ fn next_peer_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-async fn reserve_raw_frame(len: usize) -> bool {
-    use crate::network::parse_offload::{PEER_RX_BYTE_CAP, try_reserve_peer_rx};
-    if len > PEER_RX_BYTE_CAP {
+#[inline]
+fn reserve_raw_frame_attempts(ibd_active: bool, is_block: bool) -> usize {
+    // During IBD, checksum-verified 1.5–4.0 MB block bursts across 96 peers should apply
+    // TCP backpressure (up to 15s) rather than disconnecting fast peers after 2s and
+    // creating tip holes. Non-block frames and steady-state peers keep the strict 2s cap.
+    if ibd_active && is_block { 300 } else { 40 }
+}
+
+async fn reserve_raw_frame(len: usize, is_block: bool) -> bool {
+    use crate::network::parse_offload::{active_peer_rx_byte_cap, try_reserve_peer_rx_with_cap};
+    let ibd_active = crate::node::parallel_ibd::PARALLEL_IBD_SESSION_ACTIVE.load(Ordering::Acquire);
+    let cap = active_peer_rx_byte_cap();
+    if len > cap {
         return false;
     }
-    for _ in 0..40 {
-        if try_reserve_peer_rx(len) {
+    let attempts = reserve_raw_frame_attempts(ibd_active, is_block);
+    for _ in 0..attempts {
+        if try_reserve_peer_rx_with_cap(len, active_peer_rx_byte_cap()) {
             return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -313,7 +324,12 @@ impl Peer {
                                 message_tx_clone.send(checksum_disconnect(&transport_addr_clone));
                             break;
                         }
-                        if !reserve_raw_frame(data.len()).await {
+                        if !reserve_raw_frame(
+                            data.len(),
+                            crate::network::parse_offload::is_block_frame(&data),
+                        )
+                        .await
+                        {
                             warn!(
                                 "Peer {:?} filled the receive queue ({} bytes), disconnecting",
                                 transport_addr_clone,
@@ -502,7 +518,12 @@ impl Peer {
                     match read_v2_frame(&mut reader, recv, max_message_length).await {
                         Ok(Some(data)) => {
                             let peer = raw_peer_identity(&transport_addr_clone);
-                            if !reserve_raw_frame(data.len()).await {
+                            if !reserve_raw_frame(
+                                data.len(),
+                                crate::network::parse_offload::is_block_frame(&data),
+                            )
+                            .await
+                            {
                                 warn!(
                                     "Peer {:?} filled the receive queue ({} bytes), disconnecting",
                                     transport_addr_clone,
@@ -606,7 +627,12 @@ impl Peer {
                 data.extend_from_slice(&payload);
 
                 let peer = raw_peer_identity(&transport_addr_clone);
-                if !reserve_raw_frame(data.len()).await {
+                if !reserve_raw_frame(
+                    data.len(),
+                    crate::network::parse_offload::is_block_frame(&data),
+                )
+                .await
+                {
                     warn!(
                         "Peer {:?} filled the receive queue ({} bytes), disconnecting",
                         transport_addr_clone,
@@ -1126,6 +1152,14 @@ mod shutdown_tests {
             .unwrap()
             .unwrap();
         assert_eq!(read, 0);
+    }
+
+    #[test]
+    fn reserve_raw_frame_gives_ibd_block_frames_backpressure_headroom() {
+        assert_eq!(super::reserve_raw_frame_attempts(false, false), 40);
+        assert_eq!(super::reserve_raw_frame_attempts(false, true), 40);
+        assert_eq!(super::reserve_raw_frame_attempts(true, false), 40);
+        assert_eq!(super::reserve_raw_frame_attempts(true, true), 300);
     }
 }
 
