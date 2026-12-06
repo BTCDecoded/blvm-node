@@ -345,6 +345,18 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             "[IBD_PRUNE] incremental window={incremental_prune_window} horizon={startup_horizon} — skip body flush and GAP_PERSIST below horizon"
         );
     }
+    let ibd_undo_window = super::local_block::ibd_undo_horizon_window();
+    let startup_undo_floor = super::local_block::ibd_undo_floor(
+        super::live_header_tip(),
+        effective_end_height(),
+        ibd_undo_window,
+    );
+    super::local_block::publish_ibd_undo_floor(startup_undo_floor);
+    if let Some(w) = ibd_undo_window {
+        info!(
+            "[IBD_UNDO_HORIZON] window={w} floor={startup_undo_floor} (skip historical undo persistence below floor; set BLVM_IBD_UNDO_HORIZON=all to persist all)"
+        );
+    }
 
     super::ms_breakdown::arm();
     info!(
@@ -1254,25 +1266,34 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                                 .map(|g| g.2 as u64 / 1024)
                                 .unwrap_or(feeder_n as u64 * 400)
                         };
-                        // Read actual RSS from /proc/self/smaps_rollup for ground truth.
-                        let (rss_total_mb, anon_mb, file_mb) = std::fs::read_to_string("/proc/self/smaps_rollup")
-                            .ok()
-                            .map(|s| {
-                                let rss = s.lines().find(|l| l.starts_with("Rss:"))
-                                    .and_then(|l| l.split_whitespace().nth(1))
-                                    .and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) / 1024;
-                                let anon = s.lines().find(|l| l.starts_with("Anonymous:"))
-                                    .and_then(|l| l.split_whitespace().nth(1))
-                                    .and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) / 1024;
-                                let file = s.lines().find(|l| l.starts_with("Private_Clean:"))
-                                    .and_then(|l| l.split_whitespace().nth(1))
-                                    .and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) / 1024;
-                                (rss, anon, file)
-                            })
-                            .unwrap_or((0, 0, 0));
-                        let smaps_report = parse_smaps_report(
-                            &std::fs::read_to_string("/proc/self/smaps").unwrap_or_default(),
+                        // Read O(1) process memory & thread counters from /proc/self/status
+                        // (~50 µs, zero kernel `mmap_lock`). Previously reading `/proc/self/smaps_rollup`
+                        // + `/proc/self/smaps` walked tens of thousands of VMAs under `mmap_read_lock`,
+                        // stalling all validation & network threads for multiple seconds per report.
+                        // Opt in to full `/proc/self/smaps` top-region breakdown with
+                        // `BLVM_IBD_MEM_REPORT_SMAPS=1`.
+                        let status_report = parse_proc_status_report(
+                            &std::fs::read_to_string("/proc/self/status").unwrap_or_default(),
                         );
+                        let (rss_total_mb, anon_mb, file_mb, vm_swap_mb, os_threads) = (
+                            status_report.rss_total_mb,
+                            status_report.anon_mb,
+                            status_report.file_mb,
+                            status_report.vm_swap_mb,
+                            status_report.os_threads,
+                        );
+                        let smaps_report = if mem_report_smaps_enabled() {
+                            parse_smaps_report(
+                                &std::fs::read_to_string("/proc/self/smaps").unwrap_or_default(),
+                            )
+                        } else {
+                            SmapsReport {
+                                mi_virtual_mb: 0,
+                                mi_rss_mb: 0,
+                                top_anon: "disabled(set BLVM_IBD_MEM_REPORT_SMAPS=1)".to_string(),
+                                mi_region_count: 0,
+                            }
+                        };
                         let mi_virtual_mb = smaps_report.mi_virtual_mb;
                         let mi_rss_mb = smaps_report.mi_rss_mb;
                         let top_anon = smaps_report.top_anon;
@@ -1324,24 +1345,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         let engine_total_mb = engine_index_mb + engine_compacter_mb + engine_tail_mb;
                         let accounted_total_mb = accounted_mb + engine_total_mb;
 
-                        // Process VmSwap — how much of our anonymous memory the kernel has pushed to swap.
-                        // anon_mb = in-RAM anonymous; vm_swap_mb = same memory paged out.
-                        // total_anon = anon_mb + vm_swap_mb is the real committed anonymous footprint.
-                        let vm_swap_mb = {
-                            use std::io::BufRead;
-                            let mut swap_kb = 0u64;
-                            if let Ok(f) = std::fs::File::open("/proc/self/status") {
-                                for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
-                                    if line.starts_with("VmSwap:") {
-                                        swap_kb = line.split_whitespace().nth(1)
-                                            .and_then(|v| v.parse::<u64>().ok())
-                                            .unwrap_or(0);
-                                        break;
-                                    }
-                                }
-                            }
-                            swap_kb / 1024
-                        };
+                        // Process VmSwap & Threads already parsed from the single /proc/self/status pass above.
                         let total_anon_mb = anon_mb + vm_swap_mb;
 
                         // Format per-age detail string: "a0:2r/4MB a1:3r/18MB a2:7r/201MB a3:8r/2301MB"
@@ -1349,22 +1353,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             .map(|(i, (n_runs, mb))| format!("a{i}:{n_runs}r/{mb}MB"))
                             .collect::<Vec<_>>().join(" ");
                         let disk_detail_str = format!("disk:{}segs/{}MB", disk_detail.0, disk_detail.1);
-
-                        // Number of OS threads in the current process (from /proc/self/status Threads:).
-                        let os_threads = {
-                            use std::io::BufRead;
-                            let mut n = 0u64;
-                            if let Ok(f) = std::fs::File::open("/proc/self/status") {
-                                for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
-                                    if line.starts_with("Threads:") {
-                                        n = line.split_whitespace().nth(1)
-                                            .and_then(|v| v.parse().ok()).unwrap_or(0);
-                                        break;
-                                    }
-                                }
-                            }
-                            n
-                        };
                         // Count Rayon global thread pool size. Each Rayon thread has its own
                         // mimalloc heap; at num_cpus (35) threads each holding ~60-100 MB of
                         // freed page cache, Rayon contributes ~2-3.5 GB UNEXPLAINED_ANON.
@@ -3405,27 +3393,42 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         "[ARC_BLOCK_SC] h={next_height} strong_count={sc} skip={skip_storage} already_persisted={already_persisted}"
                     );
                 }
+                let undo_floor = super::local_block::ibd_undo_floor(
+                    super::live_header_tip(),
+                    effective_end_height(),
+                    ibd_undo_window,
+                );
+                super::local_block::publish_ibd_undo_floor(undo_floor);
+                let persist_undo =
+                    super::local_block::should_persist_ibd_undo(next_height, undo_floor);
                 if !skip_storage && !already_persisted {
                     pending_storage_bytes =
                         pending_storage_bytes.saturating_add(feeder_est_bytes as u64);
+                    let undo_for_flush = if persist_undo {
+                        undo_log_opt
+                            .take()
+                            .unwrap_or_else(blvm_consensus::reorganization::BlockUndoLog::new)
+                    } else {
+                        // Leave undo_log_opt for `ibd-drop` off the coordinator thread.
+                        blvm_consensus::reorganization::BlockUndoLog::new()
+                    };
                     pending_blocks.push((
                         block_arc,
                         Arc::clone(&witnesses_storage),
                         next_height,
-                        undo_log_opt
-                            .take()
-                            .unwrap_or_else(blvm_consensus::reorganization::BlockUndoLog::new),
+                        undo_for_flush,
                     ));
                     pending_blocks_count_atomic.store(pending_blocks.len(), Ordering::Relaxed);
                     pending_blocks_bytes_atomic
                         .store(pending_storage_bytes as usize, Ordering::Relaxed);
                 } else {
                     // The body was stored before this connect, so the flush that writes
-                    // undo never runs. Keep the undo this connect just built or a reorg
-                    // cannot disconnect the block (live: missing undo for 157910).
-                    // Below the prune horizon there is no body, so nothing can use the undo.
+                    // undo never runs. Keep the undo this connect just built within the
+                    // reorg/undo horizon so a tip reorg can disconnect the block.
+                    // Below the prune horizon or undo floor, skip historical undo writes.
                     #[cfg(feature = "production")]
                     if already_persisted
+                        && persist_undo
                         && next_height > verified_skip_undo_floor
                         && !super::local_block::height_below_prune_horizon(
                             next_height,
@@ -4254,6 +4257,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     skip_undo_flusher.close_and_join(&mut pending_skip_undos)?;
     #[cfg(not(feature = "production"))]
     let _ = &mut pending_skip_undos;
+    super::local_block::publish_ibd_undo_floor(0);
     // Signal append thread (if any), then validation workers, then the retire thread.
     info!("IBD shutdown: signaling engine append / validation workers");
     // Close append queue + join before dropping valjob_tx so in-flight appends can enqueue.
@@ -4462,6 +4466,52 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ProcStatusReport {
+    rss_total_mb: u64,
+    anon_mb: u64,
+    file_mb: u64,
+    vm_swap_mb: u64,
+    os_threads: u64,
+}
+
+fn parse_proc_status_report(text: &str) -> ProcStatusReport {
+    let mut out = ProcStatusReport::default();
+    let parse_val = |line: &str| {
+        line.split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    for line in text.lines() {
+        if line.starts_with("VmRSS:") {
+            out.rss_total_mb = parse_val(line) / 1024;
+        } else if line.starts_with("RssAnon:") {
+            out.anon_mb = parse_val(line) / 1024;
+        } else if line.starts_with("RssFile:") {
+            out.file_mb = parse_val(line) / 1024;
+        } else if line.starts_with("VmSwap:") {
+            out.vm_swap_mb = parse_val(line) / 1024;
+        } else if line.starts_with("Threads:") {
+            out.os_threads = parse_val(line);
+        }
+    }
+    if out.anon_mb == 0 && out.rss_total_mb > 0 {
+        out.anon_mb = out.rss_total_mb.saturating_sub(out.file_mb);
+    }
+    out
+}
+
+fn mem_report_smaps_enabled() -> bool {
+    matches!(
+        std::env::var("BLVM_IBD_MEM_REPORT_SMAPS")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("on")
+    )
+}
+
 struct SmapsReport {
     mi_virtual_mb: u64,
     mi_rss_mb: u64,
@@ -4568,6 +4618,24 @@ Rss:               4096 kB
         assert_eq!(report.mi_virtual_mb, 1);
         assert_eq!(report.mi_rss_mb, 200);
         assert!(report.top_anon.contains("[anon:mimalloc]"));
+    }
+
+    #[test]
+    fn proc_status_report_parses_rss_anon_file_swap_and_threads() {
+        let text = "\
+Name:\tblvm
+Threads:\t111
+VmRSS:\t17373936 kB
+RssAnon:\t17213796 kB
+RssFile:\t   95548 kB
+VmSwap:\t   10240 kB
+";
+        let report = super::parse_proc_status_report(text);
+        assert_eq!(report.rss_total_mb, 17373936 / 1024);
+        assert_eq!(report.anon_mb, 17213796 / 1024);
+        assert_eq!(report.file_mb, 95548 / 1024);
+        assert_eq!(report.vm_swap_mb, 10);
+        assert_eq!(report.os_threads, 111);
     }
 }
 

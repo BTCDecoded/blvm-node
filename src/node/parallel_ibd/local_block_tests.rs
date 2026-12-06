@@ -1923,3 +1923,40 @@ fn persist_lane_commit_mark_verifies_hash_and_is_taken_once() {
     note_block_persisted_by_lane(0, hash_a);
     assert!(!take_block_persisted_by_lane(0, &hash_a));
 }
+
+#[test]
+fn ibd_undo_horizon_defaults_and_overrides() {
+    assert_eq!(
+        parse_ibd_undo_horizon_env(None),
+        Some(DEFAULT_IBD_UNDO_HORIZON)
+    );
+    assert_eq!(
+        parse_ibd_undo_horizon_env(Some("")),
+        Some(DEFAULT_IBD_UNDO_HORIZON)
+    );
+    assert_eq!(parse_ibd_undo_horizon_env(Some("all")), None);
+    assert_eq!(parse_ibd_undo_horizon_env(Some("0")), None);
+    assert_eq!(parse_ibd_undo_horizon_env(Some("off")), None);
+    // Clamped up to STARTUP_VERIFY_DEPTH so startup verification always has undo near tip.
+    assert_eq!(
+        parse_ibd_undo_horizon_env(Some("2")),
+        Some(crate::node::startup_verify::STARTUP_VERIFY_DEPTH)
+    );
+    assert_eq!(parse_ibd_undo_horizon_env(Some("4032")), Some(4032));
+
+    // Short chains / unit tests (tip <= horizon) always have floor == 0 (all heights persist).
+    assert_eq!(ibd_undo_floor(500, 500, Some(2016)), 0);
+    assert!(should_persist_ibd_undo(1, 0));
+
+    // Mainnet IBD skips historical undo below tip - 2016 while preserving full reorg window.
+    let floor = ibd_undo_floor(978_000, 978_000, Some(2016));
+    assert_eq!(floor, 975_984);
+    assert!(!should_persist_ibd_undo(680_000, floor));
+    assert!(!should_persist_ibd_undo(975_983, floor));
+    assert!(should_persist_ibd_undo(975_984, floor));
+    assert!(should_persist_ibd_undo(978_000, floor));
+
+    // Explicit `all` (`None`) persists from height 1.
+    assert_eq!(ibd_undo_floor(978_000, 978_000, None), 0);
+    assert!(should_persist_ibd_undo(1, 0));
+}
