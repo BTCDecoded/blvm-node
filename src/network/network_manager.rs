@@ -124,6 +124,8 @@ fn protocol_message_type(msg: &ProtocolMessage) -> &'static str {
         ProtocolMessage::BlockTxn(_) => cmd::BLOCKTXN,
         ProtocolMessage::GetUTXOSet(_) => cmd::GETUTXOSET,
         ProtocolMessage::UTXOSet(_) => cmd::UTXOSET,
+        ProtocolMessage::GetUtxoTipCheck(_) => cmd::GETUTXOTIP,
+        ProtocolMessage::UtxoTipCheck(_) => cmd::UTXOTIP,
         ProtocolMessage::GetUTXOProof(_) => cmd::GETUTXOPROOF,
         ProtocolMessage::UTXOProof(_) => cmd::UTXOPROOF,
         ProtocolMessage::GetFilteredBlock(_) => cmd::GETFILTEREDBLOCK,

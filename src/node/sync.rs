@@ -1230,6 +1230,15 @@ pub fn compare_snapshot_with_replay(
     false
 }
 
+/// A tip cross-check disagreed with one reachable peer. Stop serving the snapshot.
+#[cfg(feature = "utxo-commitments")]
+pub fn note_tip_cross_check_mismatch() {
+    tracing::error!(
+        "UTXO tip cross-check disagreed with a peer; stopping wallet and RPC serving of snapshot state"
+    );
+    UTXO_COMMITMENT_SERVING.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Start a UTXO commitment sync when `[utxo_commitments]` is present and the mode is not genesis.
 ///
 /// Called from `Node::start` after components are up. Peer attestation is not a proof.
@@ -1463,6 +1472,15 @@ mod tests {
         assert!(compare_snapshot_with_replay(&[1, 2], &[1, 2], &root, &root));
         assert!(utxo_commitment_serving_allowed());
         assert!(!compare_snapshot_with_replay(&[1, 2], &[3], &root, &root));
+        assert!(!utxo_commitment_serving_allowed());
+        UTXO_COMMITMENT_SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "utxo-commitments")]
+    #[test]
+    fn tip_cross_check_mismatch_stops_serving() {
+        UTXO_COMMITMENT_SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
+        note_tip_cross_check_mismatch();
         assert!(!utxo_commitment_serving_allowed());
         UTXO_COMMITMENT_SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
     }

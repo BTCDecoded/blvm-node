@@ -1191,6 +1191,13 @@ impl NetworkManager {
                 return Ok(());
             }
             #[cfg(feature = "utxo-commitments")]
+            ProtocolMessage::GetUtxoTipCheck(_) | ProtocolMessage::UtxoTipCheck(_) => {
+                tracing::warn!(
+                    "UTXO tip cross-check message from {peer_addr} is not answered by this build"
+                );
+                return Ok(());
+            }
+            #[cfg(feature = "utxo-commitments")]
             ProtocolMessage::FilteredBlock(_) => {
                 let _ = self
                     .peer_tx()
