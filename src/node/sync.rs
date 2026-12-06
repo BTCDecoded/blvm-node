@@ -1201,6 +1201,35 @@ pub async fn run_utxo_commitments_initial_sync(
     Ok(commitment)
 }
 
+/// Wallet and RPC serving stay on until a background replay or a tip cross-check disagrees.
+#[cfg(feature = "utxo-commitments")]
+static UTXO_COMMITMENT_SERVING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(feature = "utxo-commitments")]
+pub fn utxo_commitment_serving_allowed() -> bool {
+    UTXO_COMMITMENT_SERVING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Compare the snapshot MuHash and Merkle root with the state a genesis replay
+/// produced at the snapshot height. A mismatch stops wallet and RPC serving.
+#[cfg(feature = "utxo-commitments")]
+pub fn compare_snapshot_with_replay(
+    snapshot_muhash: &[u8],
+    replay_muhash: &[u8],
+    snapshot_root: &[u8; 32],
+    replay_root: &[u8; 32],
+) -> bool {
+    if snapshot_muhash == replay_muhash && snapshot_root == replay_root {
+        return true;
+    }
+    tracing::error!(
+        "UTXO snapshot does not match genesis replay; stopping wallet and RPC serving of that state"
+    );
+    UTXO_COMMITMENT_SERVING.store(false, std::sync::atomic::Ordering::Relaxed);
+    false
+}
+
 /// Start a UTXO commitment sync when `[utxo_commitments]` is present and the mode is not genesis.
 ///
 /// Called from `Node::start` after components are up. Peer attestation is not a proof.
@@ -1425,5 +1454,16 @@ mod tests {
             FORK_BODY_HOLD_LIMIT,
             "taking the held blocks has to free their slots"
         );
+    }
+
+    #[cfg(feature = "utxo-commitments")]
+    #[test]
+    fn snapshot_replay_mismatch_stops_serving() {
+        let root = [9u8; 32];
+        assert!(compare_snapshot_with_replay(&[1, 2], &[1, 2], &root, &root));
+        assert!(utxo_commitment_serving_allowed());
+        assert!(!compare_snapshot_with_replay(&[1, 2], &[3], &root, &root));
+        assert!(!utxo_commitment_serving_allowed());
+        UTXO_COMMITMENT_SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
