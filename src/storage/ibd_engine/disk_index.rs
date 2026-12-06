@@ -1082,13 +1082,35 @@ impl DiskIndex {
         (r.len(), r.iter().map(|s| s.entry_count).sum())
     }
 
+    /// True when hot-pinned segments have consumed >= 75% of `view_ram_budget_bytes`.
+    /// Used to trigger oldest-base hot compaction BEFORE `reserve_view_ram_for_new`
+    /// has to FIFO-evict base segments to cold disk.
+    fn hot_view_ram_pressured(&self, segs: &[Arc<DiskSegment>]) -> bool {
+        let budget = self.view_ram_budget_bytes.load(Ordering::Relaxed);
+        if budget == 0 {
+            return false;
+        }
+        let pinned_bytes: usize = segs
+            .iter()
+            .filter(|s| s.has_hot_body())
+            .map(|s| s.body_bytes())
+            .sum();
+        pinned_bytes >= budget.saturating_mul(3) / 4
+    }
+
     /// Locate a contiguous run of `fan_in` hot-pinned segments (`[start..start+fan_in]`) to
     /// compact. To avoid write-amplification loops that re-copy full `cap`-sized base segments
     /// every ~60s after a 4-chunk split, skip leading near-full base segments (`>= 75%` of
-    /// `cap`) whenever fewer than `fan_in + full_base` hot segments exist, compacting young
-    /// uncompacted spills first; once enough segments accumulate (`>= fan_in + 4`), include
-    /// the oldest base segments so old spent Adds GC cleanly.
-    fn oldest_hot_run_start(segs: &[Arc<DiskSegment>], fan_in: usize, cap: usize) -> Option<usize> {
+    /// `cap`) whenever fewer than `fan_in + full_base` hot segments exist and view RAM is not
+    /// under budget pressure, compacting young uncompacted spills first; once enough segments
+    /// accumulate (`>= fan_in + 4`) OR view RAM hits 75% of budget (`budget_pressure`),
+    /// include the oldest base segments immediately so spent Adds GC before FIFO eviction.
+    fn oldest_hot_run_start(
+        segs: &[Arc<DiskSegment>],
+        fan_in: usize,
+        cap: usize,
+        budget_pressure: bool,
+    ) -> Option<usize> {
         if fan_in == 0 || segs.len() < fan_in {
             return None;
         }
@@ -1116,7 +1138,7 @@ impl DiskIndex {
                 .iter()
                 .take_while(|s| s.entry_count >= full_thresh)
                 .count();
-            if leading_full == 0 {
+            if leading_full == 0 || budget_pressure {
                 return Some(run_start);
             }
             let young_len = run_len - leading_full;
@@ -1142,7 +1164,8 @@ impl DiskIndex {
             return false;
         }
         let r = self.segments.read();
-        if Self::oldest_hot_run_start(&r, fan_in, max).is_none() {
+        let pressured = self.hot_view_ram_pressured(&r);
+        if Self::oldest_hot_run_start(&r, fan_in, max, pressured).is_none() {
             return false;
         }
         drop(r);
@@ -1157,7 +1180,8 @@ impl DiskIndex {
         let fence = super::memory_run::gc_fence_snapshot();
         let last = self.last_fanin_gc_fence.load(Ordering::Acquire);
         let r = self.segments.read();
-        let start = Self::oldest_hot_run_start(&r, fan_in, cap)?;
+        let pressured = self.hot_view_ram_pressured(&r);
+        let start = Self::oldest_hot_run_start(&r, fan_in, cap, pressured)?;
         let inputs = &r[start..start + fan_in];
         let n_in = inputs.len();
         let entries: usize = inputs.iter().map(|s| s.entry_count).sum();
@@ -1826,7 +1850,8 @@ impl DiskIndex {
                 }
                 CompactScope::OldestHotRun => {
                     let cap = compact_max_entries_from_env();
-                    if let Some(start) = Self::oldest_hot_run_start(&r, fan, cap) {
+                    let pressured = self.hot_view_ram_pressured(&r);
+                    if let Some(start) = Self::oldest_hot_run_start(&r, fan, cap, pressured) {
                         r[start..start + fan].to_vec()
                     } else {
                         Vec::new()
@@ -2244,6 +2269,39 @@ impl DiskIndex {
                         "DiskIndex: compacted segment view-RAM load failed (entries={}): {e:#} — staying on pread",
                         seg.entry_count,
                     );
+                }
+            }
+        }
+        // Opportunistically re-promote any existing cold segments (newest-first) if GC
+        // compaction freed view-RAM headroom, so transient spills never stay permanently cold.
+        if view_budget > 0 {
+            let current_segs = Arc::clone(&*self.segments.read());
+            for seg in current_segs.iter().rev() {
+                if seg.entry_count == 0 || seg.has_hot_body() {
+                    continue;
+                }
+                let seg_bytes = seg.body_bytes();
+                if !self.reserve_view_ram_without_evicting(seg_bytes, freed_hot_bytes) {
+                    continue;
+                }
+                let t_load = std::time::Instant::now();
+                match seg.load_all_entries() {
+                    Ok(entries) => {
+                        seg.attach_hot_pin(entries);
+                        freed_hot_bytes = freed_hot_bytes.saturating_sub(seg_bytes);
+                        tracing::info!(
+                            "DiskIndex: cold segment re-promoted to view RAM (entries={}, mb={:.1}, load_ms={})",
+                            seg.entry_count,
+                            seg_bytes as f64 / (1024.0 * 1024.0),
+                            t_load.elapsed().as_millis(),
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "DiskIndex: cold segment view-RAM re-promotion failed (entries={}): {e:#}",
+                            seg.entry_count,
+                        );
+                    }
                 }
             }
         }

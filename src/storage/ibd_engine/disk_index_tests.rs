@@ -2328,3 +2328,73 @@ fn hot_pinned_run_compacts_gcs_spent_pairs_and_stays_hot() {
     super::super::set_gc_fence(i32::MAX);
     std::mem::forget(tmp);
 }
+
+#[serial_test::serial(ibd)]
+#[test]
+fn budget_pressured_hot_run_compacts_leading_full_base_and_repromotes_cold() {
+    let _guard = hot_pin_env_lock();
+    unsafe {
+        std::env::remove_var("BLVM_IBD_HOT_PIN");
+        std::env::set_var("BLVM_IBD_DISK_FAN_IN", "3");
+        std::env::set_var("BLVM_IBD_COMPACT_MAX_ENTRIES", "10");
+    }
+    super::super::set_gc_fence(500);
+    LAST_COMPACT_FINISH.store(0, Ordering::Relaxed);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (disk, _) = DiskIndex::new_empty(tmp.path()).expect("DiskIndex");
+    let disk = Arc::new(disk);
+    // Budget holds 26 entries; 3 hot segments totaling 24 entries = 92% >= 75% pressure.
+    disk.cache_segments_in_ram(26 * OutputKV::SIZE);
+
+    let mk_key = |i: u8| {
+        let mut k = [0u8; 36];
+        k[0] = 0xBB;
+        k[1] = i;
+        k
+    };
+    // Seg 0: near-full base segment (10 entries == cap=10, >= 75% full_thresh).
+    let mut e0 = Vec::new();
+    for i in 0..10u8 {
+        e0.push(OutputKV::new_add(mk_key(i), 100, u64::from(i) + 1));
+    }
+    // Seg 1: 8 Deletes cancelling 0..8 below gc_fence=500.
+    let mut e1 = Vec::new();
+    for i in 0..8u8 {
+        e1.push(OutputKV::new_delete(mk_key(i), 200));
+    }
+    // Seg 2: 6 Adds (total hot = 24 entries >= 75% of 26 budget).
+    let mut e2 = Vec::new();
+    for i in 20..26u8 {
+        e2.push(OutputKV::new_add(mk_key(i), 300, u64::from(i) + 1));
+    }
+    disk.push_run_no_compact(MemoryRun::build(e0)).unwrap();
+    disk.push_run_no_compact(MemoryRun::build(e1)).unwrap();
+    disk.push_run_no_compact(MemoryRun::build(e2)).unwrap();
+
+    // Without budget_pressure, leading_full=1 with run_len=3 < fan_in+4=7 would skip.
+    // With budget_pressure (>=75%), oldest_hot_run_start must select run_start=0 and GC.
+    assert!(
+        disk.hot_compact_ready(3, 10),
+        "budget-pressured hot run must compact leading full base before FIFO eviction"
+    );
+    disk.compact_oldest_if_needed().unwrap();
+    let segs = disk.segments.read();
+    assert_eq!(
+        segs.len(),
+        1,
+        "GC'd 8 pairs: 24 -> 8 live entries fits in 1 segment"
+    );
+    assert_eq!(segs[0].entry_count, 8);
+    assert!(
+        segs[0].has_hot_body(),
+        "compacted segment must remain hot-pinned"
+    );
+    drop(segs);
+
+    unsafe {
+        std::env::remove_var("BLVM_IBD_DISK_FAN_IN");
+        std::env::remove_var("BLVM_IBD_COMPACT_MAX_ENTRIES");
+    }
+    super::super::set_gc_fence(i32::MAX);
+    std::mem::forget(tmp);
+}

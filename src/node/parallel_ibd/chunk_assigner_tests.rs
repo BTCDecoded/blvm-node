@@ -16733,3 +16733,41 @@ fn idle_fast_peer_hedges_deep_out_of_order_straggler_hole() {
     );
     ChunkAssigner::window_test_force(false);
 }
+
+#[serial_test::serial(ibd)]
+#[test]
+fn near_tip_hedge_scales_above_wan_gd_ewma_without_starving_forward_chunks() {
+    ChunkAssigner::window_test_force(true);
+    super::super::tip_stage::test_reset_getdata_body_ewma();
+    // Measured WAN delivery EWMA is 600ms -> adaptive near-tip threshold is 900ms (1.5x).
+    super::super::tip_stage::test_seed_getdata_body_ewma(600, 32);
+    let peers = ["p0", "p1", "p2"];
+    let assigner = wan_tip_assigner(210_000, 209_900, 300_000, &peers);
+    // Cover front +32 runway [210_001..=210_040] with 400ms age (above fixed 250ms,
+    // below 1.5x WAN EWMA = 900ms), and leave [210_041..] free for forward bulk work.
+    let age_400ms = std::time::Instant::now() - std::time::Duration::from_millis(400);
+    {
+        let mut inflight = assigner.in_flight_per_peer.lock().unwrap();
+        let mut started = assigner.window_started.lock().unwrap();
+        inflight
+            .entry("p0".to_string())
+            .or_default()
+            .push((210_001, 210_040));
+        started.insert(("p0".to_string(), 210_001, 210_040), age_400ms);
+    }
+
+    // Because next_needed is NOT tip-blocking (210_002 not done) and 400ms < 900ms,
+    // idle peer p1 must take forward bulk work (starting at 210_041) instead of spamming
+    // a redundant 1-block duplicate hedge on 210_001..=210_033.
+    let work = assigner
+        .get_work("p1", 128)
+        .expect("idle peer should get forward bulk chunk");
+    assert!(
+        work.0 >= 210_041,
+        "expected forward bulk work >= 210_041 when 400ms < 1.5x gd_ewma(600ms), got {:?}",
+        work
+    );
+
+    super::super::tip_stage::test_reset_getdata_body_ewma();
+    ChunkAssigner::window_test_force(false);
+}
