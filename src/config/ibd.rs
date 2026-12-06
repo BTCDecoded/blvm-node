@@ -356,11 +356,30 @@ pub fn ibd_engine_durability_config(config: Option<&IbdConfig>) -> IbdEngineDura
     d
 }
 
-/// Whether engine IBD folds per-block MuHash in workers (`BLVM_IBD_ENGINE_MUHASH=0` disables).
+/// Whether engine IBD folds per-block MuHash in workers.
+///
+/// Defaults to **off** because engine IBD's Phase 3 export (and periodic checkpoint
+/// exports) compute the exact `MuHash3072` directly over the live exported UTXO set
+/// and overwrite `ibd_utxo_muhash_running`, while crash-resume resets the running
+/// baseline to `export_muhash` anyway. Hashing every historical create+spend per
+/// block does ~16× more work than hashing the live UTXO set at export and adds
+/// 200-block `muhash_fold_through` barriers to `WallState::Drain`.
+///
+/// Set `BLVM_IBD_ENGINE_MUHASH=1` (or `BLVM_VERIFY_IBD_UTXO_MUHASH=1`) to enable.
 pub fn ibd_engine_muhash_enabled() -> bool {
     match std::env::var("BLVM_IBD_ENGINE_MUHASH") {
-        Ok(v) => !(v.trim() == "0" || v.eq_ignore_ascii_case("false")),
-        Err(_) => true,
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        ),
+        Err(_) => std::env::var("BLVM_VERIFY_IBD_UTXO_MUHASH")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                )
+            }),
     }
 }
 
@@ -872,6 +891,27 @@ mod ibd_engine_config_tests {
                 let d = ibd_engine_durability_config(None);
                 assert_eq!(d.checkpoint_interval, Some(200));
                 assert_eq!(d.muhash_persist_interval, 100);
+            });
+        });
+    }
+
+    #[serial_test::serial(ibd)]
+    #[test]
+    fn ibd_engine_muhash_defaults_off_and_honors_opt_in() {
+        with_env("BLVM_IBD_ENGINE_MUHASH", None, || {
+            with_env("BLVM_VERIFY_IBD_UTXO_MUHASH", None, || {
+                assert!(!ibd_engine_muhash_enabled());
+            });
+            with_env("BLVM_VERIFY_IBD_UTXO_MUHASH", Some("1"), || {
+                assert!(ibd_engine_muhash_enabled());
+            });
+        });
+        with_env("BLVM_IBD_ENGINE_MUHASH", Some("1"), || {
+            assert!(ibd_engine_muhash_enabled());
+        });
+        with_env("BLVM_IBD_ENGINE_MUHASH", Some("0"), || {
+            with_env("BLVM_VERIFY_IBD_UTXO_MUHASH", Some("1"), || {
+                assert!(!ibd_engine_muhash_enabled());
             });
         });
     }

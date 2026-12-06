@@ -4716,7 +4716,7 @@ where
                             next_needed, flushed, bridge_waiting, bnext
                         );
                     } else {
-                        info!(
+                        debug!(
                             "[IBD_TIP_HANDOFF] tip {} → bridge (flushed={}, bridge_next={:?})",
                             next_needed, flushed, bnext
                         );
@@ -7525,7 +7525,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                                 next_needed, flushed, bridge_waiting
                             );
                         } else {
-                            info!(
+                            debug!(
                                 "[IBD_TIP_HANDOFF] W34 tip {} → bridge (flushed={}, bridge_next={:?})",
                                 next_needed, flushed, bnext
                             );

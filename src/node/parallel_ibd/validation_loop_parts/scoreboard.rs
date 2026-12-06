@@ -768,9 +768,14 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     // Secondary concern: deep pipelines increase same-batch ADD/DELETE dedup on the same key;
     // keeping depth modest still reduces `in_flight_insertions` edge cases (see pack_flush_package).
     //
-    // Engine mode default 16 (not 32): each in-flight height pins age-0; with 1-height
-    // frozen runs, depth 32 made mergeable_prefix 0–1 and stalled the compacter.
-    let engine_default_depth = 16;
+    // Decouple pipeline_depth from n_validate_workers on >=16 GiB hosts (2x workers,
+    // clamped 32..=64) so a single slow view-build or heavy script block at the head of
+    // the in-order retire queue does not idle the other workers. Keep 16 on <16 GiB hosts.
+    let engine_default_depth = if MemoryGuard::total_gb_rounded(system_total_ram_mb) >= 16 {
+        n_validate_workers.saturating_mul(2).clamp(32, 64)
+    } else {
+        16
+    };
     let n_pipeline_depth: usize = crate::node::parallel_ibd::clamped_pipeline_depth(
         std::env::var("BLVM_IBD_PIPELINE_DEPTH")
             .ok()
@@ -3162,16 +3167,14 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             && next_height % dur.muhash_persist_interval == 0
         {
             let gap_replay = engine_gap_export_defer_until.is_some_and(|until| next_height < until);
-            if !gap_replay {
+            if !gap_replay && muhash_fold_active {
                 // R-359 barrier: the persisted running state must be exactly blocks ≤ h.
-                if muhash_fold_active
-                    && let Err(e) = muhash_fold_through(
-                        &mut muhash_folder,
-                        &muhash_rx,
-                        &ibd_muhash_accumulator,
-                        next_height,
-                    )
-                {
+                if let Err(e) = muhash_fold_through(
+                    &mut muhash_folder,
+                    &muhash_rx,
+                    &ibd_muhash_accumulator,
+                    next_height,
+                ) {
                     return match retire_thread_shutdown(&mut _retire_dispatcher, &retire_err) {
                         Ok(()) => Err(e),
                         Err(e2) => Err(e2),

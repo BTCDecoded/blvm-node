@@ -1849,6 +1849,22 @@ impl MemoryGuard {
         )
     }
 
+    /// Spare RAM available for IBD download/prefetch pipeline sizing.
+    ///
+    /// On ≤16 GiB hosts, caps effective available RAM to 40% of total.
+    /// Caps OS reserve at 8 GiB (matching `no_swap_cap`) so large hosts (e.g. 96 GiB)
+    /// with 20–30 GiB available alongside co-tenants do not subtract 22% of MemTotal
+    /// (~21 GiB) and collapse `max_ahead` / `prefetch_queue` to 1/4 of their tier cap.
+    pub(crate) fn spare_mb_for_pipeline(total_mb: u64, available_mb: u64) -> u64 {
+        let effective_avail = if total_mb <= Self::EXTENDED_SIXTEEN_CLASS_MB {
+            available_mb.min(total_mb * 40 / 100)
+        } else {
+            available_mb
+        };
+        let os_reserve_mb = (total_mb * 22 / 100).clamp(2816, 8192);
+        effective_avail.saturating_sub(os_reserve_mb).max(256)
+    }
+
     pub(crate) fn new() -> Self {
         Self::new_for_ibd(IbdTuningContext::default())
     }
@@ -1957,15 +1973,7 @@ impl MemoryGuard {
             (total_mb * 28 / 100).min(available_mb * 45 / 100).max(512)
         };
 
-        // Spare: how much room we have for pipeline depth. On <=16 GB, cap to 15%
-        // of total regardless of what MemAvailable says at boot.
-        let effective_avail = if total_mb <= Self::EXTENDED_SIXTEEN_CLASS_MB {
-            available_mb.min(total_mb * 40 / 100)
-        } else {
-            available_mb
-        };
-        let os_reserve_mb = (total_mb * 22 / 100).max(2816);
-        let spare_mb = effective_avail.saturating_sub(os_reserve_mb).max(256);
+        let spare_mb = Self::spare_mb_for_pipeline(total_mb, available_mb);
 
         // Workload class latch: determine the class once per process, then lock it in.
         // Each catch-up cycle calls new_for_ibd again; without the latch, transient dips in
@@ -3200,8 +3208,15 @@ impl MemoryGuard {
                         nominal
                     }
                 } else {
-                    // Larger hosts: allow up to 2x nominal freely.
-                    nominal.saturating_mul(2)
+                    // Larger hosts: allow up to 2x nominal freely, and recover up to
+                    // `tier_cap` whenever ample RAM (>=16 GiB) is available so a transient
+                    // boot-time MemAvailable dip never traps the download window.
+                    let base_ceil = nominal.saturating_mul(2);
+                    if snap.sys_avail_mb >= 16_384 {
+                        base_ceil.max(tier_cap)
+                    } else {
+                        base_ceil
+                    }
                 };
                 if cur < ceil {
                     // Small steps (16) to avoid sudden memory spikes from large blocks.
@@ -4177,5 +4192,24 @@ Rss:              262144 kB
         let (mdb_mb, ranges) = super::parse_smaps_data_mdb_rss_and_ranges(sample.as_bytes());
         assert_eq!(mdb_mb, 500, "must count only data.mdb RSS, ignoring seg_*.bin");
         assert_eq!(ranges, vec![(0x7f01_0000_0000, 0x7f02_0000_0000)]);
+    }
+
+    #[test]
+    fn large_host_capped_os_reserve_preserves_full_max_ahead_at_25gb_avail() {
+        // 94 GiB host with 25 GiB MemAvailable (e.g. tmpfs/IDE co-tenants):
+        // os_reserve_mb must cap at 8,192 MiB rather than 22% (20.7 GiB),
+        // keeping spare_mb = 16,764 MiB so max_ahead = (spare/8).min(2048) = 2048
+        // and prefetch_queue = (spare/10).min(2048) = 1676 (not 530 / 424).
+        let spare = MemoryGuard::spare_mb_for_pipeline(94_161, 24_956);
+        assert_eq!(spare, 24_956 - 8_192);
+        let tier_cap = MemoryGuard::tier_max_download_ahead_blocks(94_161);
+        let max_ahead = (spare / 8).clamp(64, 8192).min(tier_cap);
+        assert_eq!(max_ahead, 2048, "94 GiB host with 25 GiB avail must keep full 2048 window");
+        let prefetch_q = (spare / 10).clamp(16, 2048);
+        assert!(prefetch_q >= 1600, "prefetch_queue must stay deep, got {prefetch_q}");
+
+        // Smaller 16 GiB host still caps effective_avail to 40% and keeps 22% reserve (~3.5 GiB).
+        let spare_16g = MemoryGuard::spare_mb_for_pipeline(16_384, 12_000);
+        assert_eq!(spare_16g, (16_384 * 40 / 100) - (16_384 * 22 / 100));
     }
 }

@@ -1732,7 +1732,7 @@ pub fn coordinator_inject_local_gap(
     }
     super::feeder_miss::note_inject(newly_injected, height, tip_in_pipeline);
     if newly_injected > 1 {
-        info!(
+        debug!(
             "[IBD_INJECT_CHAIN] from {} chained {} height(s) (lookahead={}, stopped_at={})",
             height,
             newly_injected,

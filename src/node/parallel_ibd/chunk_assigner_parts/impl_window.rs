@@ -708,10 +708,19 @@ impl ChunkAssigner {
             // A slow peer at the byte cap used to return here, so the sole tip
             // holder stayed alone. Resume26: that holder was 287s old and the
             // next peer delivered the block in 772ms.
+            // Also allow fast peers at cap to rescue an actively blocking head-of-line
+            // tip hole at adaptive sub-second latency (300–600 ms) instead of waiting
+            // for the 1 s integer floor or an idle peer.
             if !cooled {
                 let floor = Self::window_dup_secs().max(1);
+                let gd_ewma_ms_cap: Option<u128> =
+                    super::tip_stage::getdata_body_ewma_ms().map(|(ms, _)| ms as u128);
+                let tip_cap_urgent_ms: u128 = gd_ewma_ms_cap
+                    .map(|e| (e / 2).clamp(300, 600))
+                    .unwrap_or(300);
                 let mut covers = 0usize;
                 let mut oldest = 0u64;
+                let mut oldest_ms = 0u128;
                 let mut holds = false;
                 {
                     let started = self.window_started.lock().unwrap();
@@ -723,20 +732,30 @@ impl ChunkAssigner {
                                     holds = true;
                                 }
                                 if let Some(t0) = started.get(&(p.clone(), s, e)) {
-                                    oldest =
-                                        oldest.max(now.saturating_duration_since(*t0).as_secs());
+                                    let d = now.saturating_duration_since(*t0);
+                                    oldest = oldest.max(d.as_secs());
+                                    oldest_ms = oldest_ms.max(d.as_millis());
                                 }
                             }
                         }
                     }
                 }
-                if !holds && covers == 1 && oldest >= floor {
-                    let front_done = {
+                if !holds && covers == 1 && (oldest >= floor || (!slow && oldest_ms >= tip_cap_urgent_ms)) {
+                    let (front_done, tip_done_ahead) = {
                         let done = self.window_done.lock().unwrap();
-                        done.contains_key(&next_needed)
-                            && self.window_done_covers_height(next_needed, next_needed)
+                        let done_ahead = done
+                            .range(next_needed.saturating_add(1)..=next_needed.saturating_add(16))
+                            .next()
+                            .is_some();
+                        (
+                            done.contains_key(&next_needed)
+                                && self.window_done_covers_height(next_needed, next_needed),
+                            done_ahead,
+                        )
                     };
-                    if !front_done {
+                    let tip_blocking =
+                        self.window_tip_uncovered.load(Ordering::Relaxed) || tip_done_ahead;
+                    if !front_done && (oldest >= floor || tip_blocking) {
                         Self::insert_in_flight(&mut guard, peer_id, next_needed, next_needed);
                         self.window_started
                             .lock()

@@ -16977,3 +16977,52 @@ fn blocking_tip_hole_rescues_subsecond_even_with_open_runway_and_multiblock_tile
     super::super::tip_stage::test_reset_getdata_body_ewma();
     ChunkAssigner::window_test_force(false);
 }
+
+#[serial_test::serial(ibd)]
+#[test]
+fn fast_at_cap_peer_rescues_blocking_tip_hole_subsecond() {
+    ChunkAssigner::window_test_force(true);
+    super::super::tip_stage::test_reset_getdata_body_ewma();
+    super::super::tip_stage::test_seed_getdata_body_ewma(700, 32); // tip_urgent_ms = 350ms
+    let peers = ["p0", "p1"];
+    let assigner = wan_tip_assigner(210_000, 209_900, 300_000, &peers);
+    let now = std::time::Instant::now();
+    {
+        let mut inflight = assigner.in_flight_per_peer.lock().unwrap();
+        let mut started = assigner.window_started.lock().unwrap();
+        // p0 holds the blocking tip tile [210_001..=210_004] for 400ms (> 350ms adaptive threshold,
+        // < 1s integer floor). p1 is fast and ALREADY AT CAP (2 tiles in flight ahead).
+        inflight
+            .entry("p0".to_string())
+            .or_default()
+            .push((210_001, 210_004));
+        started.insert(
+            ("p0".to_string(), 210_001, 210_004),
+            now - std::time::Duration::from_millis(400),
+        );
+        inflight
+            .entry("p1".to_string())
+            .or_default()
+            .push((210_006, 210_009));
+        inflight
+            .entry("p1".to_string())
+            .or_default()
+            .push((210_010, 210_013));
+        started.insert(("p1".to_string(), 210_006, 210_009), now);
+        started.insert(("p1".to_string(), 210_010, 210_013), now);
+        // 210_005 already done -> proves 210_001 is a head-of-line blocker.
+        assigner.window_done.lock().unwrap().insert(210_005, now);
+    }
+
+    let rescue = assigner
+        .get_work("p1", 128)
+        .expect("fast at-cap peer must rescue blocking tip hole sub-second via TIP_SECOND");
+    assert_eq!(
+        rescue,
+        (210_001, 210_001),
+        "fast at-cap peer must rescue next_needed at 400ms"
+    );
+
+    super::super::tip_stage::test_reset_getdata_body_ewma();
+    ChunkAssigner::window_test_force(false);
+}
