@@ -399,16 +399,20 @@ pub(crate) fn wan_live_body_tip(confirmed: u64, contiguous: u64) -> u64 {
 
 /// Default coordinator gap-poll interval (ms) when `BLVM_IBD_GAP_POLL_MS` is unset.
 ///
-/// Fast (50 ms ≈ 20 Hz) whenever a confirmed body watermark exists — both
-/// mid-chain resume **under** that watermark (local refill) and tip past it
-/// (true WAN catch-up). Slow (250 ms) only when the probe found no bodies
-/// (`confirmed == 0`), matching the cold-fixture path in `IBD_GAP_POLL.md`.
+/// Fast (50 ms ≈ 20 Hz) whenever a confirmed body watermark exists **or** genesis WAN
+/// sync has progressed past initial bootstrap (`next_needed > 64`). Slow (250 ms) only
+/// for cold height-1 fixtures (`confirmed == 0 && next_needed <= 64`).
 ///
 /// Live 2026-11-28 mainnet resume: `confirmed=384998`, `next_needed≈233k` took the
 /// old `wan_catchup`-only-50 branch’s else → FEEDER_MISS `timer_park` ~93%,
-/// `lat_avg_ms≈525`, ~50 BPS with `store=1`.
-pub(crate) fn default_gap_poll_ms(_next_needed: u64, confirmed_body_height: u64) -> u64 {
-    if confirmed_body_height > 0 { 50 } else { 250 }
+/// `lat_avg_ms≈525`, ~50 BPS with `store=1`. Live 2026-12-05 genesis WAN sync had
+/// `confirmed=0` for all 978k blocks, leaving `recv_wait_ms=250` on every gap poll.
+pub(crate) fn default_gap_poll_ms(next_needed: u64, confirmed_body_height: u64) -> u64 {
+    if confirmed_body_height > 0 || next_needed > 64 {
+        50
+    } else {
+        250
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
