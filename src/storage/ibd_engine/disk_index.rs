@@ -2603,14 +2603,39 @@ impl DiskIndex {
             let snapshot = Arc::clone(&*super::timed_segments_read(&self.segments));
 
             // Query newest-to-oldest: last segment first (most recent overflow data).
-            for seg in snapshot.iter().rev() {
+            // Hot segments resolve immediately in RAM (filtering out keys before cold I/O),
+            // while contiguous runs of >= 2 cold segments execute in ONE cross-segment
+            // `io_uring` batch instead of N sequential NVMe round-trips.
+            let rev_segs: Vec<&DiskSegment> = snapshot.iter().rev().map(Arc::as_ref).collect();
+            let mut i = 0usize;
+            while i < rev_segs.len() {
                 if !ids.contains(&OutputId::MAX) {
                     break;
                 }
-                if let Err(e) = seg.batch_lookup(keys, ids, 0, before) {
+                if rev_segs[i].is_cold_uring_eligible() {
+                    let start = i;
+                    while i < rev_segs.len() && rev_segs[i].is_cold_uring_eligible() {
+                        i += 1;
+                    }
+                    if i - start >= 2 {
+                        if let Err(e) = DiskSegment::batch_lookup_cold_multi(
+                            &rev_segs[start..i],
+                            keys,
+                            ids,
+                            0,
+                            before,
+                        ) {
+                            tracing::error!("DiskIndex: cross-segment read error: {}", e);
+                        }
+                        continue;
+                    }
+                    i = start;
+                }
+                if let Err(e) = rev_segs[i].batch_lookup(keys, ids, 0, before) {
                     tracing::error!("DiskIndex: segment read error: {}", e);
                     // Continue — partial results are better than none.
                 }
+                i += 1;
             }
         }
 

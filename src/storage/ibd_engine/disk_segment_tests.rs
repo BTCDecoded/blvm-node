@@ -440,24 +440,46 @@ fn r345_glued_fat_bucket_probes_each_candidate() {
 }
 
 #[cfg(all(unix, feature = "libc"))]
+#[serial_test::serial(ibd)]
 #[test]
-fn hot_body_mmap_zero_anon_and_lookup_roundtrip() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+fn hot_body_heap_default_and_opt_in_mmap_roundtrip() {
+    // Default (`BLVM_IBD_HOT_BODY_MMAP` unset) must use anonymous `HotBody::Heap`
+    // so `kswapd` file-cache reclaim cannot evict hot segments into serial QD=1 page faults.
+    unsafe {
+        std::env::remove_var("BLVM_IBD_HOT_BODY_MMAP");
+    }
+    let tmp_heap = tempfile::tempdir().expect("tempdir");
     let n = 4096usize;
-    let entries: Vec<OutputKV> = (0..n as u32)
-        .map(|i| {
-            let mut k = [0u8; 36];
-            k[..4].copy_from_slice(&i.to_be_bytes());
-            OutputKV::new_add(k, 100 + (i % 50) as i32, 10_000 + u64::from(i))
-        })
-        .collect();
-    let seg = DiskSegment::write_owned(tmp.path(), 0, (100, 149), entries, true)
-        .expect("write_owned pin");
+    let make_entries = || -> Vec<OutputKV> {
+        (0..n as u32)
+            .map(|i| {
+                let mut k = [0u8; 36];
+                k[..4].copy_from_slice(&i.to_be_bytes());
+                OutputKV::new_add(k, 100 + (i % 50) as i32, 10_000 + u64::from(i))
+            })
+            .collect()
+    };
+    let seg_heap = DiskSegment::write_owned(tmp_heap.path(), 0, (100, 149), make_entries(), true)
+        .expect("write_owned heap pin");
+    assert!(seg_heap.has_hot_body(), "pinned segment must have hot body");
+    assert!(
+        seg_heap.ram_bytes() >= seg_heap.body_bytes(),
+        "default heap hot body must count body_bytes in ram_bytes: ram={} body={}",
+        seg_heap.ram_bytes(),
+        seg_heap.body_bytes()
+    );
+
+    // Explicit `BLVM_IBD_HOT_BODY_MMAP=1` opts into zero-anon mmap hot body.
+    unsafe {
+        std::env::set_var("BLVM_IBD_HOT_BODY_MMAP", "1");
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let seg = DiskSegment::write_owned(tmp.path(), 0, (100, 149), make_entries(), true)
+        .expect("write_owned mmap pin");
     assert!(seg.has_hot_body(), "pinned segment must have hot body");
-    // Mmap-backed hot body reports 0 anon body bytes, so ram_bytes < body_bytes.
     assert!(
         seg.ram_bytes() < seg.body_bytes(),
-        "mmap hot body must not count body_bytes as RssAnon: ram={} body={}",
+        "opt-in mmap hot body must not count body_bytes as RssAnon: ram={} body={}",
         seg.ram_bytes(),
         seg.body_bytes()
     );
@@ -478,7 +500,6 @@ fn hot_body_mmap_zero_anon_and_lookup_roundtrip() {
 
     seg.clear_hot_body();
     assert!(!seg.has_hot_body());
-    // Re-attach from disk via mmap and verify lookups still succeed.
     seg.attach_hot_body_from_disk()
         .expect("attach_hot_body_from_disk");
     assert!(seg.has_hot_body());
@@ -486,5 +507,91 @@ fn hot_body_mmap_zero_anon_and_lookup_roundtrip() {
     seg.batch_lookup(&keys, &mut ids2, 0, 200)
         .expect("re-attached mmap lookup");
     assert_eq!(ids2, vec![10_000, 10_001, 11_337, 14_095]);
+    unsafe {
+        std::env::remove_var("BLVM_IBD_HOT_BODY_MMAP");
+    }
+    std::mem::forget(tmp_heap);
+    std::mem::forget(tmp);
+}
+
+#[test]
+fn cold_multi_segment_uring_matches_serial_newest_wins_and_tombstones() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let make_key = |i: u32| -> [u8; 36] {
+        let mut k = [0u8; 36];
+        k[..4].copy_from_slice(&i.to_be_bytes());
+        k[4..8].copy_from_slice(&(i.wrapping_mul(2654435761)).to_be_bytes());
+        k
+    };
+
+    // Older segment (heights 100..150): keys 0..500 as Adds.
+    let mut old_entries: Vec<OutputKV> = (0..500u32)
+        .map(|i| OutputKV::new_add(make_key(i), 100 + (i % 50) as i32, 10_000 + u64::from(i)))
+        .collect();
+    old_entries.sort_unstable();
+    let seg_old = DiskSegment::write_owned(tmp.path(), 0, (100, 149), old_entries, false)
+        .expect("write old seg");
+
+    // Middle segment (heights 150..200): keys 500..1000 as Adds + delete key 42.
+    let mut mid_entries: Vec<OutputKV> = (500..1000u32)
+        .map(|i| OutputKV::new_add(make_key(i), 150 + (i % 50) as i32, 20_000 + u64::from(i)))
+        .collect();
+    mid_entries.push(OutputKV::new_delete(make_key(42), 160));
+    mid_entries.sort_unstable();
+    let seg_mid = DiskSegment::write_owned(tmp.path(), 1, (150, 199), mid_entries, false)
+        .expect("write mid seg");
+
+    // Newest segment (heights 200..250): overwrite key 10 with newer Add, delete key 600,
+    // plus add keys 1000..1500.
+    let mut new_entries: Vec<OutputKV> = (1000..1500u32)
+        .map(|i| OutputKV::new_add(make_key(i), 200 + (i % 50) as i32, 30_000 + u64::from(i)))
+        .collect();
+    new_entries.push(OutputKV::new_add(make_key(10), 210, 99_999));
+    new_entries.push(OutputKV::new_delete(make_key(600), 220));
+    new_entries.sort_unstable();
+    let seg_new = DiskSegment::write_owned(tmp.path(), 2, (200, 249), new_entries, false)
+        .expect("write new seg");
+
+    assert!(seg_old.is_cold_uring_eligible());
+    assert!(seg_mid.is_cold_uring_eligible());
+    assert!(seg_new.is_cold_uring_eligible());
+
+    // Query keys spanning all 3 segments + overwrite + deletes + missing key.
+    let query_idx = [5u32, 10, 42, 499, 505, 600, 999, 1005, 1499, 9999];
+    let keys: Vec<[u8; 36]> = query_idx.iter().map(|&i| make_key(i)).collect();
+
+    // Serial newest-to-oldest ground truth.
+    let mut serial_ids = vec![OutputId::MAX; keys.len()];
+    for seg in [&seg_new, &seg_mid, &seg_old] {
+        seg.batch_lookup(&keys, &mut serial_ids, 0, 300)
+            .expect("serial lookup");
+    }
+
+    // Cross-segment batched io_uring lookup.
+    reset_disk_io_stats();
+    let mut multi_ids = vec![OutputId::MAX; keys.len()];
+    DiskSegment::batch_lookup_cold_multi(
+        &[&seg_new, &seg_mid, &seg_old],
+        &keys,
+        &mut multi_ids,
+        0,
+        300,
+    )
+    .expect("multi lookup");
+    let (_, _, _, cands, segs_touched) = take_disk_io_stats();
+
+    assert_eq!(multi_ids, serial_ids, "multi-seg must match serial bit-for-bit");
+    assert_eq!(multi_ids[0], 10_005); // old seg hit
+    assert_eq!(multi_ids[1], 99_999); // newest seg wins over old seg
+    assert_eq!(multi_ids[2], OUTPUT_ID_DELETED); // mid seg delete shadows old seg add
+    assert_eq!(multi_ids[3], 10_499); // old seg hit
+    assert_eq!(multi_ids[4], 20_505); // mid seg hit
+    assert_eq!(multi_ids[5], OUTPUT_ID_DELETED); // newest seg delete shadows mid seg add
+    assert_eq!(multi_ids[6], 20_999); // mid seg hit
+    assert_eq!(multi_ids[7], 31_005); // new seg hit
+    assert_eq!(multi_ids[8], 31_499); // new seg hit
+    assert_eq!(multi_ids[9], OutputId::MAX); // miss
+    assert!(segs_touched >= 3, "expected all 3 segments touched, got {segs_touched}");
+    assert!(cands >= 9, "expected >= 9 candidates, got {cands}");
     std::mem::forget(tmp);
 }

@@ -545,19 +545,23 @@ pub(super) fn hot_pin_eligible(entry_count: usize) -> bool {
 /// Whether `DiskSegment` hot bodies use zero-copy read-only file `mmap` (`HotBody::Mmap`)
 /// instead of anonymous `Vec<OutputKV>` heap copies (`HotBody::Heap`).
 ///
-/// Default **on** on Unix with `libc`: eliminates 10–14 GiB of double-buffered `RssAnon`
-/// (and post-compaction multi-second `load_all_entries()` copies) while running the exact
-/// same zero-syscall `batch_lookup_hot` path directly over Linux's OS page cache.
-/// Set `BLVM_IBD_HOT_BODY_MMAP=0` to force legacy anonymous heap copies.
+/// Default **off** (`HotBody::Heap`): live mainnet genesis testing at `h=450k–519k` showed
+/// Linux `kswapd` aggressively evicts clean file-backed `HotBody::Mmap` pages down to
+/// `1%–16%` residency under `data.mdb` + `utxo_table.bin` streaming write pressure, turning
+/// `batch_lookup_hot` into serial QD=1 major page faults (`158k majflt/s`, `eng_view_sum`
+/// `113–204 ms/blk` vs `11.7–15.2 ms/blk` with `HotBody::Heap` + batched `io_uring`).
+/// Anonymous `HotBody::Heap` stays 100% resident inside `view_ram_budget_bytes` (immune to
+/// file-cache reclaim), while overflow cold segments use cross-segment batched `io_uring`.
+/// Set `BLVM_IBD_HOT_BODY_MMAP=1` to opt into file-backed `HotBody::Mmap`.
 pub(super) fn hot_body_mmap_from_env() -> bool {
     #[cfg(all(unix, feature = "libc"))]
     {
-        !matches!(
+        matches!(
             std::env::var("BLVM_IBD_HOT_BODY_MMAP")
                 .ok()
                 .as_deref()
                 .map(str::trim),
-            Some("0") | Some("false") | Some("no") | Some("off")
+            Some("1") | Some("true") | Some("yes") | Some("on")
         )
     }
     #[cfg(not(all(unix, feature = "libc")))]
@@ -893,6 +897,13 @@ impl DiskSegment {
 
     pub(super) fn has_hot_body(&self) -> bool {
         self.hot_body.read().is_some()
+    }
+
+    /// True when this segment has neither an in-RAM hot body nor a full-file mmap, so
+    /// cold lookups can be merged with adjacent cold segments into one cross-segment
+    /// `io_uring` batch.
+    pub(super) fn is_cold_uring_eligible(&self) -> bool {
+        !self.has_hot_body() && self.mmap.is_none()
     }
 
     pub(super) fn body_bytes(&self) -> usize {
@@ -1746,6 +1757,256 @@ impl DiskSegment {
         })
     }
 
+    /// Batch lookup across a contiguous run of cold segments (`segs` in newest-to-oldest order)
+    /// using a single cross-segment `io_uring` batch so N cold segments execute in one
+    /// concurrent NVMe wave instead of N sequential round-trips.
+    ///
+    /// Preserves exact newest-to-oldest visibility (`OUTPUT_ID_DELETED`, `since`/`before`,
+    /// same-height add+delete cancellation, and R-342/R-345 fat-bucket probes).
+    pub(super) fn batch_lookup_cold_multi(
+        segs: &[&DiskSegment],
+        keys: &[[u8; 36]],
+        ids: &mut [OutputId],
+        since: i32,
+        before: i32,
+    ) -> anyhow::Result<()> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            for seg in segs {
+                if !ids.contains(&OutputId::MAX) {
+                    break;
+                }
+                seg.batch_lookup(keys, ids, since, before)?;
+            }
+            return Ok(());
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+
+            if segs.len() < 2 || disk_parallel_pread_from_env() {
+                for seg in segs {
+                    if !ids.contains(&OutputId::MAX) {
+                        break;
+                    }
+                    seg.batch_lookup(keys, ids, since, before)?;
+                }
+                return Ok(());
+            }
+
+            struct SegPlan {
+                seg_idx: usize,
+                candidates: Vec<Candidate>,
+                ranges: Vec<Range>,
+                probe_flags: Vec<bool>,
+                slab_slots: Vec<Option<(usize, usize)>>,
+            }
+
+            let max_entries = disk_pread_max_entries();
+            let probe_min = disk_probe_min_entries();
+            let willneed = bucket_willneed_from_env();
+
+            let mut plans: Vec<SegPlan> = Vec::with_capacity(segs.len());
+            let mut uring_spans: Vec<MultiUringSpan> = Vec::new();
+
+            // Phase 1 (pure RAM): collect bloom+directory candidates across all cold
+            // segments in the run and coalesce adjacent bucket spans per segment.
+            for (seg_idx, seg) in segs.iter().enumerate() {
+                if seg.height_range.1 < since || seg.height_range.0 >= before {
+                    continue;
+                }
+                let mut candidates: Vec<Candidate> = Vec::new();
+                for (idx, (key, id)) in keys.iter().zip(ids.iter()).enumerate() {
+                    if *id != OutputId::MAX {
+                        continue;
+                    }
+                    if let Some((min_k, max_k)) = &seg.key_range
+                        && (key < min_k || key > max_k)
+                    {
+                        continue;
+                    }
+                    if !seg.filter.may_contain(key) {
+                        continue;
+                    }
+                    let (lo, hi) = seg.directory.lookup_range(key);
+                    if lo >= hi || hi > seg.entry_count {
+                        continue;
+                    }
+                    candidates.push(Candidate {
+                        lo,
+                        hi,
+                        idx,
+                        key: *key,
+                    });
+                }
+                if candidates.is_empty() {
+                    continue;
+                }
+                ACC_DISK_SEGS.with(|c| c.set(c.get() + 1));
+                ACC_DISK_CANDS.with(|c| c.set(c.get() + candidates.len() as u64));
+
+                candidates.sort_unstable_by_key(|c| c.lo);
+
+                let mut ranges: Vec<Range> = Vec::new();
+                coalesce_sorted_spans(
+                    candidates.len(),
+                    |i| (candidates[i].lo, candidates[i].hi),
+                    max_entries,
+                    |read_lo, read_hi, span_ci, span_cj| {
+                        ranges.push(Range {
+                            lo: read_lo,
+                            hi: read_hi.min(seg.entry_count),
+                            ci: span_ci,
+                            cj: span_cj,
+                        });
+                    },
+                );
+                if willneed {
+                    for r in &ranges {
+                        let byte_offset = HEADER_SIZE + (r.lo * OutputKV::SIZE) as u64;
+                        let byte_count = (r.hi - r.lo) * OutputKV::SIZE;
+                        advise_willneed_range(&seg.file, byte_offset, byte_count);
+                    }
+                }
+
+                let plan_idx = plans.len();
+                let mut probe_flags = Vec::with_capacity(ranges.len());
+                let fd = seg.file.as_raw_fd();
+                for (ri, r) in ranges.iter().enumerate() {
+                    let k = r.cj - r.ci;
+                    let is_probe = r.hi - r.lo > probe_min
+                        && (k == 1 || probe_cheaper_than_span(k, r.hi - r.lo, PROBE_PAGE_ENTRIES));
+                    probe_flags.push(is_probe);
+                    if !is_probe && r.hi > r.lo {
+                        note_pread((r.hi - r.lo) * OutputKV::SIZE);
+                        uring_spans.push(MultiUringSpan {
+                            plan_idx,
+                            range_idx: ri,
+                            fd,
+                            lo: r.lo,
+                            hi: r.hi.min(seg.entry_count),
+                        });
+                    }
+                }
+                let slab_slots = vec![None; ranges.len()];
+                plans.push(SegPlan {
+                    seg_idx,
+                    candidates,
+                    ranges,
+                    probe_flags,
+                    slab_slots,
+                });
+            }
+
+            if plans.is_empty() {
+                return Ok(());
+            }
+
+            // Phase 2 (ONE concurrent io_uring wave across all segment fds) +
+            // Phase 3 (pure RAM resolve in exact newest-to-oldest order).
+            TLS_BUCKET.with(|bucket_cell| {
+                let mut bucket = bucket_cell.borrow_mut();
+                TLS_URING_SLAB.with(|slab_cell| -> anyhow::Result<()> {
+                    let mut slab = slab_cell.borrow_mut();
+                    if uring_spans.len() >= 2
+                        && let Ok(offsets) =
+                            uring_read_multi_buckets_into_slab(&uring_spans, &mut slab)
+                    {
+                        for (span, off_len) in uring_spans.iter().zip(offsets) {
+                            plans[span.plan_idx].slab_slots[span.range_idx] = Some(off_len);
+                        }
+                    }
+
+                    for plan in &plans {
+                        let seg = segs[plan.seg_idx];
+                        for (ri, r) in plan.ranges.iter().enumerate() {
+                            if plan.probe_flags[ri] {
+                                for c in &plan.candidates[r.ci..r.cj] {
+                                    if ids[c.idx] != OutputId::MAX {
+                                        continue;
+                                    }
+                                    let (clo, chi) = (c.lo.max(r.lo), c.hi.min(r.hi));
+                                    if clo >= chi {
+                                        continue;
+                                    }
+                                    let (nlo, nhi) = probe_narrow(
+                                        clo,
+                                        chi,
+                                        PROBE_PAGE_ENTRIES,
+                                        &c.key,
+                                        |a, b| {
+                                            seg.read_bucket_into(a, b, &mut bucket)?;
+                                            note_pread((b - a) * OutputKV::SIZE);
+                                            let first = bucket.first().map(|e| e.key);
+                                            let last = bucket.last().map(|e| e.key);
+                                            match (first, last) {
+                                                (Some(f), Some(l)) => Ok((f, l)),
+                                                _ => anyhow::bail!(
+                                                    "DiskSegment probe: empty page {a}..{b}"
+                                                ),
+                                            }
+                                        },
+                                    )?;
+                                    seg.read_bucket_into(nlo, nhi, &mut bucket)?;
+                                    note_pread((nhi - nlo) * OutputKV::SIZE);
+                                    resolve_key_in_slice(
+                                        &bucket, &c.key, c.idx, ids, since, before,
+                                    );
+                                }
+                                continue;
+                            }
+                            if let Some((slab_off, slab_len)) = plan.slab_slots[ri] {
+                                let entries = &slab[slab_off..slab_off + slab_len];
+                                for c in &plan.candidates[r.ci..r.cj] {
+                                    if ids[c.idx] != OutputId::MAX {
+                                        continue;
+                                    }
+                                    let sub_lo = c.lo.saturating_sub(r.lo);
+                                    let sub_hi = (c.hi.min(seg.entry_count)).saturating_sub(r.lo);
+                                    if sub_lo >= sub_hi || sub_lo >= entries.len() {
+                                        continue;
+                                    }
+                                    let slice = &entries[sub_lo..sub_hi.min(entries.len())];
+                                    resolve_key_in_slice(slice, &c.key, c.idx, ids, since, before);
+                                }
+                                continue;
+                            }
+                            // Fallback pread (single span across all segments or io_uring error):
+                            // skip I/O completely if a newer segment already resolved every candidate.
+                            if !plan.candidates[r.ci..r.cj]
+                                .iter()
+                                .any(|c| ids[c.idx] == OutputId::MAX)
+                            {
+                                continue;
+                            }
+                            seg.read_bucket_into(r.lo, r.hi, &mut bucket)?;
+                            for c in &plan.candidates[r.ci..r.cj] {
+                                if ids[c.idx] != OutputId::MAX {
+                                    continue;
+                                }
+                                let sub_lo = c.lo.saturating_sub(r.lo);
+                                let sub_hi = (c.hi.min(seg.entry_count)).saturating_sub(r.lo);
+                                if sub_lo >= sub_hi || sub_lo >= bucket.len() {
+                                    continue;
+                                }
+                                let slice = &bucket[sub_lo..sub_hi.min(bucket.len())];
+                                resolve_key_in_slice(slice, &c.key, c.idx, ids, since, before);
+                            }
+                        }
+                    }
+
+                    const MAX_RETAINED_SLAB_ENTRIES: usize = (4 * 1024 * 1024) / OutputKV::SIZE;
+                    if slab.capacity() > MAX_RETAINED_SLAB_ENTRIES {
+                        slab.clear();
+                        slab.shrink_to(MAX_RETAINED_SLAB_ENTRIES);
+                    }
+                    Ok(())
+                })
+            })
+        }
+    }
+
     /// Hot-pin path: bloom + directory, then binary search in pinned `OutputKV` body.
     fn batch_lookup_hot(
         &self,
@@ -1793,6 +2054,113 @@ thread_local! {
     static TLS_URING_SLAB: RefCell<Vec<OutputKV>> = const { RefCell::new(Vec::new()) };
 }
 
+#[cfg(target_os = "linux")]
+thread_local! {
+    static TLS_URING: RefCell<Option<io_uring::IoUring>> = const { RefCell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+struct MultiUringSpan {
+    plan_idx: usize,
+    range_idx: usize,
+    fd: std::os::unix::io::RawFd,
+    lo: usize,
+    hi: usize,
+}
+
+/// Submit bucket reads across multiple segment fds in one zero-copy `io_uring` batch
+/// directly into `slab`.
+#[cfg(target_os = "linux")]
+fn uring_read_multi_buckets_into_slab(
+    spans: &[MultiUringSpan],
+    slab: &mut Vec<OutputKV>,
+) -> anyhow::Result<Vec<(usize, usize)>> {
+    use io_uring::{IoUring, opcode, types};
+
+    if spans.len() < 2 {
+        anyhow::bail!("uring batch needs two buckets");
+    }
+    let mut layout: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    let mut total_entries = 0usize;
+    for s in spans {
+        if s.hi <= s.lo {
+            anyhow::bail!("empty bucket");
+        }
+        let count = s.hi - s.lo;
+        let byte_len = count.saturating_mul(OutputKV::SIZE);
+        if byte_len == 0 || byte_len > u32::MAX as usize {
+            anyhow::bail!("bucket length {byte_len}");
+        }
+        layout.push((total_entries, count));
+        total_entries = total_entries
+            .checked_add(count)
+            .ok_or_else(|| anyhow::anyhow!("uring slab entry overflow"))?;
+    }
+
+    slab.clear();
+    slab.reserve(total_entries);
+    let base_ptr = slab.as_mut_ptr();
+
+    let io_res = TLS_URING.with(|cell| -> anyhow::Result<()> {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(IoUring::new(256)?);
+        }
+        let ring = slot.as_mut().unwrap();
+        let mut i = 0usize;
+        while i < spans.len() {
+            let end = (i + 256).min(spans.len());
+            {
+                let mut sq = ring.submission();
+                for j in i..end {
+                    let s = &spans[j];
+                    let (slab_off, count) = layout[j];
+                    let byte_len = (count * OutputKV::SIZE) as u32;
+                    // Safety: `slab` has capacity >= `total_entries`, spans are disjoint
+                    // inside `[0..total_entries)`, every `s.fd` is backed by a live
+                    // `Arc<File>` borrowed for the duration of `batch_lookup_cold_multi`,
+                    // and `OutputKV` is `#[repr(C)]` POD.
+                    let ptr = unsafe { base_ptr.add(slab_off) as *mut u8 };
+                    let sqe = opcode::Read::new(types::Fd(s.fd), ptr, byte_len)
+                        .offset(HEADER_SIZE + (s.lo as u64) * (OutputKV::SIZE as u64))
+                        .build()
+                        .user_data(j as u64);
+                    unsafe {
+                        sq.push(&sqe)
+                            .map_err(|_| anyhow::anyhow!("io_uring sq full"))?;
+                    }
+                }
+            }
+            ring.submit_and_wait(end - i)?;
+            let mut bad = false;
+            for cqe in ring.completion() {
+                let j = cqe.user_data() as usize;
+                if j >= layout.len() || cqe.result() != (layout[j].1 * OutputKV::SIZE) as i32 {
+                    bad = true;
+                }
+            }
+            if bad {
+                anyhow::bail!("io_uring multi-seg bucket short read");
+            }
+            i = end;
+        }
+        Ok(())
+    });
+
+    match io_res {
+        Ok(()) => {
+            unsafe {
+                slab.set_len(total_entries);
+            }
+            Ok(layout)
+        }
+        Err(e) => {
+            slab.clear();
+            Err(e)
+        }
+    }
+}
+
 /// Submit every non-probe bucket in one zero-copy `io_uring` batch directly into `slab`.
 ///
 /// Returns `(slab_offset, entry_count)` per span. A short or failed read returns `Err`
@@ -1805,10 +2173,6 @@ fn uring_read_buckets_into_slab(
 ) -> anyhow::Result<Vec<(usize, usize)>> {
     use io_uring::{IoUring, opcode, types};
     use std::os::unix::io::AsRawFd;
-
-    thread_local! {
-        static RING: RefCell<Option<IoUring>> = const { RefCell::new(None) };
-    }
 
     if spans.len() < 2 {
         anyhow::bail!("uring batch needs two buckets");
@@ -1834,7 +2198,7 @@ fn uring_read_buckets_into_slab(
     slab.reserve(total_entries);
     let base_ptr = slab.as_mut_ptr();
 
-    let io_res = RING.with(|cell| -> anyhow::Result<()> {
+    let io_res = TLS_URING.with(|cell| -> anyhow::Result<()> {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
             *slot = Some(IoUring::new(256)?);

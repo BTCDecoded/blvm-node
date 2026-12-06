@@ -801,7 +801,7 @@ impl ChunkAssigner {
                 }
             }
         }
-        let front_done = {
+        let (front_done, tip_done_ahead) = {
             let mut done = self.window_done.lock().unwrap();
             // Drop delivered heights the validator has passed.
             while let Some((&h, _)) = done.iter().next() {
@@ -816,8 +816,15 @@ impl ChunkAssigner {
                     covered[idx(h)] = true;
                 }
             }
-            done.contains_key(&next_needed)
-                && self.window_done_covers_height(next_needed, next_needed)
+            let tip_done_ahead = done
+                .range(next_needed.saturating_add(1)..=next_needed.saturating_add(16))
+                .next()
+                .is_some();
+            (
+                done.contains_key(&next_needed)
+                    && self.window_done_covers_height(next_needed, next_needed),
+                tip_done_ahead,
+            )
         };
         // Drop issue stamps for ranges no longer in flight (chunk_fail with no peer).
         self.window_started
@@ -849,6 +856,16 @@ impl ChunkAssigner {
                 oldest_holder = Some((holder.clone(), *hold_end));
             }
         }
+        let tip_uncovered_now = self.window_tip_uncovered.load(Ordering::Relaxed);
+        let tip_blocking_front = tip_uncovered_now || tip_done_ahead;
+        let gd_ewma_ms_front: Option<u128> =
+            super::tip_stage::getdata_body_ewma_ms().map(|(ms, _)| ms as u128);
+        // Adaptive sub-second rescue threshold for an actively blocking head-of-line
+        // `next_needed` (never fires when `next_needed` is not blocking retirement).
+        let tip_front_urgent_ms: u128 = gd_ewma_ms_front
+            .map(|e| (e / 2).clamp(300, 600))
+            .unwrap_or(300);
+        let tip_third_urgent_ms: u128 = tip_front_urgent_ms.saturating_mul(3).max(1_500);
         let holds_front = front_holders.iter().any(|(p, _, _)| p == peer_id);
         if front_covers > 0 && !holds_front && !front_done {
             let stall = self.window_stall_dyn();
@@ -996,13 +1013,18 @@ impl ChunkAssigner {
                     }
                 }
             } else if !any_young
-                && Self::uncovered_tip_third_cover(
-                    self.window_tip_uncovered.load(Ordering::Relaxed),
+                && (Self::uncovered_tip_third_cover(
+                    tip_uncovered_now,
                     mine == 0,
                     front_covers,
                     oldest_age,
                     Self::window_dup_secs().max(3),
-                )
+                ) || (tip_uncovered_now
+                    && !slow
+                    && !cooled
+                    && mine == 0
+                    && front_covers == 2
+                    && oldest_age_ms >= tip_third_urgent_ms))
             {
                 Self::insert_in_flight(&mut guard, peer_id, next_needed, next_needed);
                 self.window_started
@@ -1022,8 +1044,16 @@ impl ChunkAssigner {
                 );
                 return Some((next_needed, next_needed));
             } else if front_covers < 2
-                && ((oldest_age_ms >= 500
-                    && Self::window_covered_front_dup_ok(mine == 0, covered.iter().all(|c| *c)))
+                && ((tip_blocking_front
+                    && !slow
+                    && !cooled
+                    && mine <= 1
+                    && oldest_age_ms >= tip_front_urgent_ms)
+                    || (oldest_age_ms >= 500
+                        && Self::window_covered_front_dup_ok(
+                            mine == 0,
+                            covered.iter().all(|c| *c),
+                        ))
                     || Self::window_front_dup_ok(
                         mine == 0,
                         slow,
@@ -1243,7 +1273,10 @@ impl ChunkAssigner {
             let done = self.window_done.lock().unwrap();
             let started = self.window_started.lock().unwrap();
             let tip_blocking_ready = self.window_tip_uncovered.load(Ordering::Relaxed)
-                || done.contains_key(&next_needed.saturating_add(1));
+                || done
+                    .range(next_needed.saturating_add(1)..=next_needed.saturating_add(16))
+                    .next()
+                    .is_some();
             // Highest delivered block inside the window: any missing height strictly below
             // `max_done_in_window` is a proven out-of-order hole left by a slower peer.
             let max_done_in_window = done.range(next_needed..=window_hi).next_back().map(|(&h, _)| h);

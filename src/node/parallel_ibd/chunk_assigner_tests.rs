@@ -16938,3 +16938,42 @@ fn stall_dup_duplicates_only_tip_and_tip_third_waits_for_second_cover() {
     super::super::tip_stage::test_reset_getdata_body_ewma();
     ChunkAssigner::window_test_force(false);
 }
+
+#[serial_test::serial(ibd)]
+#[test]
+fn blocking_tip_hole_rescues_subsecond_even_with_open_runway_and_multiblock_tile() {
+    ChunkAssigner::window_test_force(true);
+    super::super::tip_stage::test_reset_getdata_body_ewma();
+    super::super::tip_stage::test_seed_getdata_body_ewma(700, 32); // tip_front_urgent_ms = 350ms
+    let peers = ["p0", "p1"];
+    let assigner = wan_tip_assigner(210_000, 209_900, 300_000, &peers);
+    let now = std::time::Instant::now();
+    {
+        let mut inflight = assigner.in_flight_per_peer.lock().unwrap();
+        let mut started = assigner.window_started.lock().unwrap();
+        // p0 holds a 4-block front tile [210_001..=210_004] for 400ms (> 350ms adaptive threshold,
+        // < 1s integer dup floor), forward runway [210_005..] is OPEN, and 210_005 is already done
+        // (proving 210_001 is a head-of-line blocker even though 210_002 is inside p0's tile).
+        inflight
+            .entry("p0".to_string())
+            .or_default()
+            .push((210_001, 210_004));
+        started.insert(
+            ("p0".to_string(), 210_001, 210_004),
+            now - std::time::Duration::from_millis(400),
+        );
+        assigner.window_done.lock().unwrap().insert(210_005, now);
+    }
+
+    let rescue = assigner
+        .get_work("p1", 128)
+        .expect("idle fast peer must rescue blocking tip hole before 1s floor");
+    assert_eq!(
+        rescue,
+        (210_001, 210_001),
+        "must surgically rescue next_needed at 400ms even with open runway and 4-block tile"
+    );
+
+    super::super::tip_stage::test_reset_getdata_body_ewma();
+    ChunkAssigner::window_test_force(false);
+}
