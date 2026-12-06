@@ -402,18 +402,49 @@ impl ChunkAssigner {
         Self::window_tile_for_peer_rate(base_tile, ms, n, target_ms, Self::window_tile())
     }
 
-    /// R-338: stall threshold calibrated to observed tile latency: `max(WINDOW_STALL_SECS,
-    /// ceil(1.5 × EMA(tile ms)))`, capped at 30 s. Floor applies while no tile has completed.
+    /// Wave 9: roster-median per-block latency across peers with `>= 3` completions.
+    /// Returns 0 when fewer than 4 peers have been measured (small/bootstrap rosters
+    /// fall back to `window_blk_ms_ema`). Using the roster median instead of the
+    /// completion-weighted EMA prevents 2–6 ultra-fast peers from pulling the reference
+    /// down to 40–250 ms and falsely marking 80–85% of a healthy swarm as `slow` or
+    /// collapsing `stall_s` to 3 s on multi-megabyte tiles.
+    fn window_roster_median_blk_ms_locked(per: &HashMap<String, (u64, u32)>) -> u64 {
+        let mut samples: Vec<u64> = per
+            .values()
+            .filter_map(|&(ms, n)| (n >= 3).then_some(ms))
+            .collect();
+        if samples.len() < 4 {
+            return 0;
+        }
+        let mid = samples.len() / 2;
+        let (_, median, _) = samples.select_nth_unstable(mid);
+        *median
+    }
+
+    fn window_roster_median_blk_ms(&self) -> u64 {
+        let per = self.window_peer_blk_ms.lock().unwrap();
+        Self::window_roster_median_blk_ms_locked(&per)
+    }
+
+    /// R-338 + Wave 9: stall threshold calibrated to observed tile latency:
+    /// `max(WINDOW_STALL_SECS, ceil(1.5 × max(EMA(tile ms), roster_median_blk_ms × base_tile)))`,
+    /// capped at 30 s. Anchoring on the roster median tile time stops a handful of
+    /// ultra-fast peers from dragging `stall_s` down to 3 s on 2–4 MB tiles and
+    /// benching half of a healthy WAN swarm.
     #[inline(never)]
     fn window_stall_dyn(&self) -> u64 {
         let floor = Self::window_stall_secs();
         let ema_ms = self.window_tile_ms_ema.load(Ordering::Relaxed);
-        if ema_ms == 0 {
+        let median_tile_ms = self
+            .window_roster_median_blk_ms()
+            .saturating_mul(self.window_tile_dyn());
+        let eff_ms = ema_ms.max(median_tile_ms);
+        if eff_ms == 0 {
             return floor;
         }
         // R-340: 2.5× drifted stall_s to 6 s at 340k (dup age median 7 s vs 3 s in R-338);
         // 1.5× keeps the floor in charge until tiles genuinely slow down.
-        let calibrated = (ema_ms * 3 / 2).div_ceil(1000);
+        let calibrated = (eff_ms.saturating_mul(3) / 2).div_ceil(1000);
         calibrated.clamp(floor, 30)
     }
 
@@ -588,18 +619,20 @@ impl ChunkAssigner {
         })
     }
 
-    /// R-341: slow-peer predicate from per-peer vs roster per-block tile time.
-    /// R-340 340–370k: STALL_DUP age median 13 s with stall_s 3 — the front tile kept
-    /// landing on 0.5 MB/s peers because lowest-first hands it to whoever polls.
+    /// R-341 + Wave 9: slow-peer predicate from per-peer vs roster per-block tile time.
+    /// Uses `max(roster_median_blk_ms, window_blk_ms_ema)` once `>= 4` peers have been
+    /// measured so a handful of ultra-fast peers cannot label 80–85% of the swarm `slow`
+    /// and lock healthy peers out of the front reserve and surgical hole rescues.
     #[inline(never)]
     fn window_peer_is_slow(&self, peer_id: &str) -> bool {
         let global = self.window_blk_ms_ema.load(Ordering::Relaxed);
-        if global == 0 {
+        let per = self.window_peer_blk_ms.lock().unwrap();
+        let ref_ms = Self::window_roster_median_blk_ms_locked(&per).max(global);
+        if ref_ms == 0 {
             return false;
         }
-        let per = self.window_peer_blk_ms.lock().unwrap();
         match per.get(peer_id) {
-            Some(&(ms, n)) if n >= 3 => ms * 100 > global * Self::window_slow_pct(),
+            Some(&(ms, n)) if n >= 3 => ms * 100 > ref_ms * Self::window_slow_pct(),
             _ => false,
         }
     }
@@ -1025,17 +1058,18 @@ impl ChunkAssigner {
                             b.retain(|_, until| *until > now);
                             b.len()
                         };
-                        // R-345: release the front tile(s) and bench the holder off the window
-                        // (escalating 15 / 60 / 300 s), never more than half the roster.
-                        // R-343 (bench only slow) and R-344 (release + front cooldown) both
-                        // left non-delivering holders on the front: age medians 13–24 s vs
-                        // R-341's 4–7 s with bench-all.
-                        let bench = benched_now < ready / 2;
+                        // R-345 + Wave 9: release the front tile(s) and bench the holder off the
+                        // window (escalating 15 / 60 / 300 s), capped at 25% of the roster
+                        // (`ready / 4`) so at least 75% of the swarm remains active downloading
+                        // runway. Overflow offenders get a short 15 s front-only cooldown so
+                        // they stay off `next_needed` while still pulling bulk tiles ahead.
+                        let bench = benched_now < ready / 4;
                         let bench_secs = if bench {
                             self.window_note_offense(holder, now)
                         } else {
                             0
                         };
+                        let overflow_cool_secs = Self::window_front_cool_secs().max(15);
                         let released = guard.remove(holder).map(|v| v.len()).unwrap_or(0);
                         self.window_started
                             .lock()
@@ -1046,10 +1080,10 @@ impl ChunkAssigner {
                                 .lock()
                                 .unwrap()
                                 .insert(holder.clone(), now + Duration::from_secs(bench_secs));
-                        } else if Self::window_front_cool_secs() > 0 {
+                        } else {
                             self.window_front_cool.lock().unwrap().insert(
                                 holder.clone(),
-                                now + Duration::from_secs(Self::window_front_cool_secs()),
+                                now + Duration::from_secs(overflow_cool_secs),
                             );
                         }
                         self.window_strikes.lock().unwrap().remove(holder);
@@ -1064,7 +1098,7 @@ impl ChunkAssigner {
                             if bench {
                                 format!("benched {bench_secs}s")
                             } else {
-                                format!("front cooldown {}s", Self::window_front_cool_secs())
+                                format!("front cooldown {overflow_cool_secs}s")
                             },
                             benched_now + usize::from(bench),
                             ready
@@ -1773,11 +1807,10 @@ impl ChunkAssigner {
         let slow = {
             let g = self.window_blk_ms_ema.load(Ordering::Relaxed);
             let pct = Self::window_slow_pct();
-            self.window_peer_blk_ms
-                .lock()
-                .unwrap()
-                .values()
-                .filter(|&&(ms, n)| g > 0 && n >= 3 && ms * 100 > g * pct)
+            let per = self.window_peer_blk_ms.lock().unwrap();
+            let ref_ms = Self::window_roster_median_blk_ms_locked(&per).max(g);
+            per.values()
+                .filter(|&&(ms, n)| ref_ms > 0 && n >= 3 && ms * 100 > ref_ms * pct)
                 .count()
         };
         Some(format!(

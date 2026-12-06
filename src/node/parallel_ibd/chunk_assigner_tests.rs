@@ -17083,3 +17083,99 @@ fn fast_peer_with_one_tile_proactively_hedges_proven_behind_frontier_hole() {
     super::super::tip_stage::test_reset_getdata_body_ewma();
     ChunkAssigner::window_test_force(false);
 }
+
+#[serial_test::serial(ibd)]
+#[test]
+fn wave9_roster_median_prevents_fast_peer_ema_from_marking_swarm_slow_or_crushing_stall_s() {
+    ChunkAssigner::window_test_force(true);
+    let peers: Vec<String> = (0..9).map(|i| format!("p{i}")).collect();
+    let refs: Vec<&str> = peers.iter().map(String::as_str).collect();
+    let assigner = wan_tip_assigner(210_000, 209_900, 300_000, &refs);
+    // Simulate completion-weighted EMA dragged down by 2 ultra-fast peers while the
+    // healthy WAN majority runs at 700–900 ms/block.
+    assigner.window_blk_ms_ema.store(100, Ordering::Relaxed);
+    assigner.window_tile_ms_ema.store(400, Ordering::Relaxed);
+    {
+        let mut per = assigner.window_peer_blk_ms.lock().unwrap();
+        per.insert("p0".into(), (50, 20));
+        per.insert("p1".into(), (60, 20));
+        per.insert("p2".into(), (700, 5));
+        per.insert("p3".into(), (750, 5));
+        per.insert("p4".into(), (800, 5));
+        per.insert("p5".into(), (820, 5));
+        per.insert("p6".into(), (850, 5));
+        per.insert("p7".into(), (900, 5));
+        per.insert("p8".into(), (2_500, 5)); // genuine >2x median laggard
+    }
+    // Healthy WAN peers (700–900 ms vs 800 ms median) must NOT be labeled slow!
+    for p in ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"] {
+        assert!(
+            !assigner.window_peer_is_slow(p),
+            "{p} must not be marked slow relative to 800ms roster median"
+        );
+    }
+    assert!(
+        assigner.window_peer_is_slow("p8"),
+        "genuine 2500ms/blk laggard (>2x median) must still be marked slow"
+    );
+    // base_tile at 700KB ≈ 4 blocks → median_tile_ms = 800 * 4 = 3200ms → 1.5x = 4800ms → stall_s = 5s.
+    let stall_s = assigner.window_stall_dyn();
+    assert!(
+        stall_s >= 5,
+        "stall_s must reflect roster median tile time (>=5s), got {stall_s}s"
+    );
+    ChunkAssigner::window_test_force(false);
+}
+
+#[serial_test::serial(ibd)]
+#[test]
+fn wave9_bench_cap_keeps_75pct_of_swarm_active_and_front_cools_overflow() {
+    ChunkAssigner::window_test_force(true);
+    let peers: Vec<String> = (0..8).map(|i| format!("p{i}")).collect();
+    let refs: Vec<&str> = peers.iter().map(String::as_str).collect();
+    let assigner = wan_tip_assigner(210_000, 209_900, 300_000, &refs);
+    {
+        let mut ready = assigner.ibd_ready_peers.lock().unwrap();
+        for p in &peers {
+            ready.insert(p.clone());
+        }
+    }
+    // 2 of 8 already benched == ready / 4 cap.
+    let now = Instant::now();
+    {
+        let mut b = assigner.window_bench.lock().unwrap();
+        b.insert("p6".into(), now + Duration::from_secs(60));
+        b.insert("p7".into(), now + Duration::from_secs(60));
+    }
+    let front = assigner.get_work("p0", 1024).expect("p0 takes front");
+    assert_eq!(front, window_tile_span(0));
+    let old = now - Duration::from_secs(8);
+    for v in assigner.window_started.lock().unwrap().values_mut() {
+        *v = old;
+    }
+    assigner
+        .window_strikes
+        .lock()
+        .unwrap()
+        .insert("p0".into(), (1, now - Duration::from_secs(4)));
+    // p1 triggers second strike on p0: p0's front tile is released, p0 is NOT benched
+    // (25% cap reached), and p0 gets front-cooled so it still downloads bulk tiles ahead.
+    let taken = assigner.get_work("p1", 1024).expect("p1 takes released front");
+    assert_eq!(taken, window_tile_span(0));
+    assert!(
+        !assigner.window_bench.lock().unwrap().contains_key("p0"),
+        "overflow strike-out beyond ready/4 cap must not bench peer off entire window"
+    );
+    assert!(
+        assigner.window_front_cool.lock().unwrap().contains_key("p0"),
+        "overflow strike-out must apply front-only cooldown"
+    );
+    let bulk = assigner
+        .get_work("p0", 1024)
+        .expect("front-cooled overflow peer must still download bulk tiles ahead");
+    assert!(
+        bulk.0 >= 210_001 + 256,
+        "front-cooled peer must be placed past the 256 front reserve, got {bulk:?}"
+    );
+    ChunkAssigner::window_test_force(false);
+}
