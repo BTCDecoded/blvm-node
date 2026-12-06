@@ -166,10 +166,13 @@ pub(crate) fn run_feeder_thread(
                 break;
             }
             let buffer_was_empty = guard.0.is_empty();
-            guard
+            if let Some(old) = guard
                 .0
-                .insert(h, (b, w, keys, u, tx_ids, spec_adds, est_bytes));
-            guard.2 += est_bytes;
+                .insert(h, (b, w, keys, u, tx_ids, spec_adds, est_bytes))
+            {
+                guard.2 = guard.2.saturating_sub(old.6);
+            }
+            guard.2 = guard.2.saturating_add(est_bytes);
             // W26: keep TIP_CRAWL / gap_in_pipeline metrics honest — channel-path inserts
             // previously left IBD_FEEDER_BUFFER_BLOCKS stale at 0 while the buffer held tip.
             crate::node::parallel_ibd::IBD_FEEDER_BUFFER_BLOCKS
@@ -196,6 +199,197 @@ pub(crate) fn run_feeder_thread(
         guard.1 = true; // channel_closed
         feeder_state.1.notify_all();
     })
+}
+
+/// Whether the direct blockstore read-ahead feeder is enabled.
+///
+/// Default **on**: streams contiguous `store=1` blocks straight from `blockstore` into
+/// `FeederState` using parallel Rayon decode, bypassing the single-threaded coordinator
+/// `LOCAL_GAP → reorder → bridge → ready_rx` round-trip and its 50 ms `timer_park`.
+/// Opt out with `BLVM_IBD_STORE_AHEAD_FEEDER=0`.
+pub(crate) fn store_ahead_feeder_enabled() -> bool {
+    !matches!(
+        std::env::var("BLVM_IBD_STORE_AHEAD_FEEDER").as_deref(),
+        Ok("0") | Ok("false") | Ok("FALSE") | Ok("off") | Ok("no")
+    )
+}
+
+/// Parameters for [`run_store_ahead_feeder_thread`].
+pub(crate) struct StoreAheadFeederConfig {
+    pub blockstore: Arc<crate::storage::blockstore::BlockStore>,
+    pub protocol_version: blvm_protocol::ProtocolVersion,
+    pub confirmed_body_height_at_start: u64,
+    pub validation_height: Arc<std::sync::atomic::AtomicU64>,
+    pub effective_end_live: Arc<std::sync::atomic::AtomicU64>,
+    pub feeder_state: FeederState,
+    pub feeder_buffer_limit: usize,
+    pub feeder_buffer_bytes_limit: usize,
+    pub shutdown: Arc<AtomicBool>,
+}
+
+/// Spawn a dedicated thread that streams contiguous already-persisted (`store=1`) blocks
+/// from `blockstore` straight into `feeder_state` whenever validation is consuming faster
+/// than the coordinator's `LOCAL_GAP` path can keep `feeder_state` topped up.
+pub(crate) fn run_store_ahead_feeder_thread(
+    cfg: StoreAheadFeederConfig,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("ibd-store-ahead".to_string())
+        .spawn(move || {
+            const BATCH_BLOCKS: usize = 32;
+            let target_blocks = (cfg.feeder_buffer_limit / 2)
+                .clamp(32, 192)
+                .min(cfg.feeder_buffer_limit.max(1));
+            let target_bytes = (cfg.feeder_buffer_bytes_limit / 4)
+                .saturating_mul(3)
+                .max(16 * 1024 * 1024);
+            let mut idle_ms: u64 = 1;
+            let mut last_val_h: u64 = u64::MAX;
+
+            loop {
+                if cfg.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                let val_h = cfg.validation_height.load(Ordering::Acquire);
+                let end_h = cfg.effective_end_live.load(Ordering::Relaxed);
+                let wait_tip = crate::node::parallel_ibd::IBD_FEEDER_WAIT_TIP
+                    .load(Ordering::Relaxed);
+                let start_h = val_h.saturating_add(1).max(wait_tip);
+
+                if val_h != last_val_h {
+                    last_val_h = val_h;
+                    idle_ms = 1;
+                }
+
+                if start_h > end_h {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+
+                #[cfg(target_os = "linux")]
+                let effective_target = if super::memory::ibd_pressure_is_emergency() {
+                    target_blocks.min(8)
+                } else {
+                    target_blocks
+                };
+                #[cfg(not(target_os = "linux"))]
+                let effective_target = target_blocks;
+
+                // Snapshot feeder occupancy & existing heights in the target window under
+                // a brief lock; never hold `feeder_state` across LMDB reads or Rayon decode.
+                let (channel_closed, need_blocks, existing) = {
+                    let guard = cfg.feeder_state.0.lock();
+                    if guard.1 {
+                        (true, 0usize, Vec::new())
+                    } else if guard.0.len() >= effective_target || guard.2 >= target_bytes {
+                        (false, 0usize, Vec::new())
+                    } else {
+                        let room = effective_target
+                            .saturating_sub(guard.0.len())
+                            .min(BATCH_BLOCKS);
+                        let mut present = Vec::with_capacity(room * 2);
+                        let scan_end = start_h
+                            .saturating_add((room as u64).saturating_mul(4).min(256))
+                            .min(end_h.saturating_add(1));
+                        for h in start_h..scan_end {
+                            if guard.0.get(h).is_some() {
+                                present.push(h);
+                            }
+                        }
+                        (false, room, present)
+                    }
+                };
+                if channel_closed {
+                    break;
+                }
+                if need_blocks == 0 {
+                    std::thread::sleep(Duration::from_millis(idle_ms));
+                    idle_ms = (idle_ms.saturating_mul(2)).min(8);
+                    continue;
+                }
+
+                let loaded = match super::local_block::load_contiguous_store_batch(
+                    cfg.blockstore.as_ref(),
+                    start_h,
+                    end_h,
+                    need_blocks,
+                    cfg.confirmed_body_height_at_start,
+                    cfg.protocol_version,
+                    |h| existing.binary_search(&h).is_ok(),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::debug!(
+                            "[IBD_STORE_AHEAD] load error at h={}: {}",
+                            start_h,
+                            e
+                        );
+                        std::thread::sleep(Duration::from_millis(16));
+                        continue;
+                    }
+                };
+
+                if loaded.is_empty() {
+                    std::thread::sleep(Duration::from_millis(idle_ms));
+                    idle_ms = (idle_ms.saturating_mul(2)).min(16);
+                    continue;
+                }
+
+                idle_ms = 1;
+                let cur_val_h = cfg.validation_height.load(Ordering::Acquire);
+                let mut inserted = 0usize;
+                let mut should_notify = false;
+                {
+                    let mut guard = cfg.feeder_state.0.lock();
+                    if guard.1 {
+                        break;
+                    }
+                    let buffer_was_empty = guard.0.is_empty();
+                    let cur_wait_tip = crate::node::parallel_ibd::IBD_FEEDER_WAIT_TIP
+                        .load(Ordering::Relaxed);
+                    for (h, arc_b, arc_w) in loaded {
+                        if h <= cur_val_h || guard.0.get(h).is_some() {
+                            continue;
+                        }
+                        if guard.0.len() >= cfg.feeder_buffer_limit {
+                            break;
+                        }
+                        let est_bytes = estimate_block_bytes(arc_b.as_ref(), arc_w.as_ref());
+                        if !guard.0.is_empty()
+                            && guard.2.saturating_add(est_bytes) > cfg.feeder_buffer_bytes_limit
+                        {
+                            break;
+                        }
+                        guard.0.insert(
+                            h,
+                            (
+                                arc_b,
+                                arc_w,
+                                Vec::new(),
+                                super::prefetch::engine_empty_prefetch_arc(),
+                                Vec::new(),
+                                super::prefetch::engine_empty_spec_adds(),
+                                est_bytes,
+                            ),
+                        );
+                        guard.2 = guard.2.saturating_add(est_bytes);
+                        crate::node::parallel_ibd::tip_stage::mark_feeder(h);
+                        inserted += 1;
+                        if buffer_was_empty || h == cur_wait_tip || cur_wait_tip == 0 {
+                            should_notify = true;
+                        }
+                    }
+                    if inserted > 0 {
+                        crate::node::parallel_ibd::IBD_FEEDER_BUFFER_BLOCKS
+                            .store(guard.0.len(), Ordering::Relaxed);
+                    }
+                }
+                if should_notify {
+                    cfg.feeder_state.1.notify_all();
+                }
+            }
+        })
+        .expect("spawn ibd-store-ahead thread")
 }
 
 #[cfg(test)]
@@ -279,5 +473,73 @@ mod tests {
         unsafe {
             std::env::remove_var("BLVM_IBD_FEEDER_SHARDS");
         }
+    }
+
+    #[test]
+    fn store_ahead_feeder_populates_feeder_state_and_exits_cleanly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = crate::storage::database::create_database(
+            dir.path(),
+            crate::storage::database::default_backend(),
+            None,
+        )
+        .unwrap();
+        let blockstore = Arc::new(crate::storage::blockstore::BlockStore::new(Arc::from(db)).unwrap());
+        let mk = |ts| Block {
+            header: BlockHeader {
+                version: 4,
+                timestamp: ts,
+                ..Default::default()
+            },
+            transactions: vec![blvm_protocol::Transaction {
+                version: 1,
+                inputs: blvm_protocol::tx_inputs![],
+                outputs: blvm_protocol::tx_outputs![blvm_protocol::TransactionOutput {
+                    value: 50_0000_0000,
+                    script_pubkey: vec![0x51],
+                }],
+                lock_time: 0,
+            }]
+            .into(),
+        };
+        for h in 10u64..=14 {
+            let b = mk(1_700_000_000 + h);
+            let hash = blockstore.get_block_hash(&b);
+            blockstore.store_height(h, &hash).unwrap();
+            blockstore.store_block_with_witness(&b, &[], h).unwrap();
+        }
+        let feeder_state = new_feeder_state();
+        let val_h = Arc::new(std::sync::atomic::AtomicU64::new(9));
+        let end_h = Arc::new(std::sync::atomic::AtomicU64::new(20));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let handle = run_store_ahead_feeder_thread(StoreAheadFeederConfig {
+            blockstore: Arc::clone(&blockstore),
+            protocol_version: blvm_protocol::ProtocolVersion::BitcoinV1,
+            confirmed_body_height_at_start: 0,
+            validation_height: Arc::clone(&val_h),
+            effective_end_live: Arc::clone(&end_h),
+            feeder_state: Arc::clone(&feeder_state),
+            feeder_buffer_limit: 64,
+            feeder_buffer_bytes_limit: 64 * 1024 * 1024,
+            shutdown: Arc::clone(&shutdown),
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let len = feeder_state.0.lock().0.len();
+            if len >= 5 || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let guard = feeder_state.0.lock();
+            for h in 10u64..=14 {
+                assert!(guard.0.get(h).is_some(), "expected height {h} loaded by store-ahead");
+            }
+            assert!(guard.2 > 0, "estimated bytes must be tracked");
+        }
+        shutdown.store(true, Ordering::Release);
+        feeder_state.1.notify_all();
+        handle.join().expect("store-ahead thread exited cleanly");
     }
 }

@@ -1743,6 +1743,106 @@ pub fn coordinator_inject_local_gap(
     Ok(any_success)
 }
 
+/// Load a contiguous run of up to `max_count` blocks starting at `start_height` directly
+/// from `blockstore` (skipping heights where `already_have(h)` returns `true`), decoding
+/// the batch in parallel across Rayon workers.
+///
+/// Stops at the first eligible height that is absent from `blockstore` so callers never
+/// skip over a missing WAN gap or fill the feeder with unreachable out-of-order blocks.
+pub(crate) fn load_contiguous_store_batch<F>(
+    blockstore: &BlockStore,
+    start_height: u64,
+    max_height: u64,
+    max_count: usize,
+    confirmed_body_height_at_start: u64,
+    protocol_version: ProtocolVersion,
+    mut already_have: F,
+) -> Result<Vec<(u64, SharedBlock, SharedWitnesses)>>
+where
+    F: FnMut(u64) -> bool,
+{
+    if max_count == 0 || start_height == 0 || start_height > max_height {
+        return Ok(Vec::new());
+    }
+    if !ibd_local_gap_fill_enabled() {
+        return Ok(Vec::new());
+    }
+    let scan_cap = (max_count as u64).saturating_mul(4).min(512);
+    let mut missing: Vec<u64> = Vec::with_capacity(max_count);
+    let mut scan_lo: Option<u64> = None;
+    let mut scan_hi = start_height;
+    let mut h = start_height;
+    let end_scan = start_height.saturating_add(scan_cap).min(max_height.saturating_add(1));
+    while h < end_scan && missing.len() < max_count {
+        if already_have(h) {
+            h = h.saturating_add(1);
+            continue;
+        }
+        if !height_eligible_for_local_gap_fill(h, confirmed_body_height_at_start) {
+            break;
+        }
+        if scan_lo.is_none() {
+            scan_lo = Some(h);
+        }
+        scan_hi = h.saturating_add(1);
+        missing.push(h);
+        h = h.saturating_add(1);
+    }
+    let Some(lo) = scan_lo else {
+        return Ok(Vec::new());
+    };
+    let Some(gap_rows) = blockstore.read_gap_rows(lo, scan_hi)? else {
+        return Ok(Vec::new());
+    };
+
+    // Only decode the contiguous prefix actually present in `gap_rows.bodies`.
+    let mut present: Vec<u64> = Vec::with_capacity(missing.len());
+    for &mh in &missing {
+        if gap_rows.bodies.contains_key(&mh) && gap_rows.hashes.contains_key(&mh) {
+            present.push(mh);
+        } else {
+            break;
+        }
+    }
+    if present.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let decoded: Vec<(u64, Result<(Block, Vec<Vec<Witness>>), LocalBlockMiss>)> =
+        if present.len() >= 4 {
+            use rayon::prelude::*;
+            let res: Result<Vec<_>> = present
+                .par_iter()
+                .map(|&mh| {
+                    let dec = decode_from_gap_rows(blockstore, &gap_rows, mh, protocol_version)?;
+                    Ok((mh, dec))
+                })
+                .collect();
+            res?
+        } else {
+            let mut out = Vec::with_capacity(present.len());
+            for &mh in &present {
+                let dec = decode_from_gap_rows(blockstore, &gap_rows, mh, protocol_version)?;
+                out.push((mh, dec));
+            }
+            out
+        };
+
+    let mut out = Vec::with_capacity(decoded.len());
+    for (mh, accepted) in decoded {
+        match finish_disk_load(accepted, mh)? {
+            Ok((block, witnesses)) => {
+                ARC_BLOCK_CREATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(not(test))]
+                note_disk_loaded_height(mh);
+                out.push((mh, Arc::new(block), Arc::new(witnesses)));
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 #[path = "local_block_tests.rs"]
 mod tests;

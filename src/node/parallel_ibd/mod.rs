@@ -5272,6 +5272,31 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
         feeder_buffer_bytes_limit,
         Arc::clone(&feeder_shutdown),
     );
+    let mut store_ahead_handle = if utxo_engine.is_some()
+        && local_block::ibd_local_gap_fill_enabled()
+        && feeder::store_ahead_feeder_enabled()
+    {
+        info!(
+            "[IBD_STORE_AHEAD] enabled (feeder_limit={}, feeder_bytes_mb={})",
+            feeder_buffer_limit,
+            feeder_buffer_bytes_limit / (1024 * 1024)
+        );
+        Some(feeder::run_store_ahead_feeder_thread(
+            feeder::StoreAheadFeederConfig {
+                blockstore: Arc::clone(&blockstore),
+                protocol_version: protocol.get_protocol_version(),
+                confirmed_body_height_at_start,
+                validation_height: Arc::clone(&validation_height),
+                effective_end_live: Arc::clone(&effective_end_live),
+                feeder_state: Arc::clone(&feeder_state),
+                feeder_buffer_limit,
+                feeder_buffer_bytes_limit,
+                shutdown: Arc::clone(&feeder_shutdown),
+            },
+        ))
+    } else {
+        None
+    };
 
     // Validation worker thread: reads shared buffer, waits on Condvar when empty.
     let storage_clone = Arc::clone(storage);
@@ -6112,6 +6137,9 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
         feeder_shutdown.store(true, std::sync::atomic::Ordering::Release);
         feeder_state.1.notify_all();
         let _ = feeder_handle.join();
+        if let Some(h) = store_ahead_handle.take() {
+            let _ = h.join();
+        }
         // Join all prefetch workers now that their input channels are closed (senders dropped
         // above). Workers detect channel closure and exit; joining here ensures the
         // Arc<IbdUtxoStore> → Arc<heed3::Env> chain is fully released before this function

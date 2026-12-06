@@ -578,7 +578,7 @@ unsafe impl Sync for SegMmap {}
 
 impl SegMmap {
     #[cfg(all(unix, feature = "libc"))]
-    fn map_file(file: &File, len: usize) -> Option<Arc<Self>> {
+    fn map_file_with_advice(file: &File, len: usize, advice: libc::c_int) -> Option<Arc<Self>> {
         if len == 0 {
             return None;
         }
@@ -600,10 +600,8 @@ impl SegMmap {
             );
             return None;
         }
-        // Directory bucket lookups are random 4 KiB probes; disable sequential readahead
-        // amplification so cold page faults only pull the touched pages.
         unsafe {
-            libc::madvise(ptr, len, libc::MADV_RANDOM);
+            libc::madvise(ptr, len, advice);
         }
         Some(Arc::new(Self {
             ptr: ptr as *mut u8,
@@ -611,9 +609,44 @@ impl SegMmap {
         }))
     }
 
+    #[cfg(all(unix, feature = "libc"))]
+    fn map_file(file: &File, len: usize) -> Option<Arc<Self>> {
+        // Directory bucket lookups are random 4 KiB probes; disable sequential readahead
+        // amplification so cold page faults only pull the touched pages.
+        Self::map_file_with_advice(file, len, libc::MADV_RANDOM)
+    }
+
+    #[cfg(all(unix, feature = "libc"))]
+    fn map_file_sequential(file: &File, len: usize) -> Option<Arc<Self>> {
+        Self::map_file_with_advice(file, len, libc::MADV_SEQUENTIAL)
+    }
+
     #[cfg(not(all(unix, feature = "libc")))]
     fn map_file(_file: &File, _len: usize) -> Option<Arc<Self>> {
         None
+    }
+
+    #[cfg(not(all(unix, feature = "libc")))]
+    fn map_file_sequential(_file: &File, _len: usize) -> Option<Arc<Self>> {
+        None
+    }
+
+    fn advise_random(&self) {
+        #[cfg(all(unix, feature = "libc"))]
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::madvise(self.ptr as *mut libc::c_void, self.len, libc::MADV_RANDOM);
+            }
+        }
+    }
+
+    fn advise_willneed(&self) {
+        #[cfg(all(unix, feature = "libc"))]
+        if !self.ptr.is_null() && self.len > 0 && self.len <= 2 * 1024 * 1024 * 1024 {
+            unsafe {
+                libc::madvise(self.ptr as *mut libc::c_void, self.len, libc::MADV_WILLNEED);
+            }
+        }
     }
 
     #[inline]
@@ -659,6 +692,13 @@ impl Drop for SegMmap {
             }
         }
     }
+}
+
+fn hot_body_willneed_from_env() -> bool {
+    !matches!(
+        std::env::var("BLVM_IBD_HOT_BODY_WILLNEED").as_deref(),
+        Ok("0") | Ok("false") | Ok("FALSE") | Ok("off") | Ok("no")
+    )
 }
 
 /// Backing store for a hot `DiskSegment` body.
@@ -721,6 +761,9 @@ pub struct DiskSegment {
     file: Arc<File>,
     /// Optional file-backed mmap of header+entries (`BLVM_IBD_DISK_MMAP=1`).
     mmap: Option<Arc<SegMmap>>,
+    /// Warm `SegMmap` retained from `write_from_iter` Pass 2 so immediate promotion
+    /// via `attach_hot_body_from_disk` reuses populated PTEs without affecting cold `pread`s.
+    warm_mmap: parking_lot::Mutex<Option<Arc<SegMmap>>>,
     /// F10 / view-RAM: optional hot body for zero-syscall `batch_lookup_hot`.
     /// Backed by zero-copy file `mmap` by default (`HotBody::Mmap`), or anonymous
     /// `Vec<OutputKV>` (`HotBody::Heap`) when `BLVM_IBD_HOT_BODY_MMAP=0`.
@@ -799,6 +842,9 @@ impl DiskSegment {
                 None
             };
             if let Some(m) = mapped {
+                if hot_body_willneed_from_env() {
+                    m.advise_willneed();
+                }
                 drop(entries);
                 tracing::info!(
                     "DiskSegment: hot-body mmap install entries={} (~{} MiB, anon=0 MiB)",
@@ -828,11 +874,15 @@ impl DiskSegment {
             directory,
             file: Arc::new(file),
             mmap,
+            warm_mmap: parking_lot::Mutex::new(None),
             hot_body: parking_lot::RwLock::new(hot_body),
         })
     }
 
     pub(super) fn clear_hot_body(&self) {
+        if let Some(warm) = self.warm_mmap.lock().take() {
+            warm.advise_dontneed();
+        }
         if let Some(old) = self.hot_body.write().take() {
             if let HotBody::Mmap(ref m) = old {
                 m.advise_dontneed();
@@ -873,11 +923,18 @@ impl DiskSegment {
         }
         if hot_body_mmap_from_env() {
             let map_len = HEADER_SIZE as usize + self.entry_count.saturating_mul(OutputKV::SIZE);
-            if let Some(m) = self
-                .mmap
-                .clone()
+            let warm = self.warm_mmap.lock().take();
+            let reused = warm.is_some() || self.mmap.is_some();
+            if let Some(m) = warm
+                .or_else(|| self.mmap.clone())
                 .or_else(|| SegMmap::map_file(&self.file, map_len))
             {
+                // Freshly mapped segments (e.g. reopened/re-promoted from cold disk) get
+                // background MADV_WILLNEED so lookups do not take 100k/s major faults.
+                // Segments whose mapping came straight from Pass 2 already have warm PTEs.
+                if !reused && hot_body_willneed_from_env() {
+                    m.advise_willneed();
+                }
                 *self.hot_body.write() = Some(HotBody::Mmap(m));
                 return Ok(());
             }
@@ -969,6 +1026,7 @@ impl DiskSegment {
             directory,
             file: Arc::new(file),
             mmap,
+            warm_mmap: parking_lot::Mutex::new(None),
             hot_body: parking_lot::RwLock::new(None),
         })
     }
@@ -1041,6 +1099,7 @@ impl DiskSegment {
             directory,
             file,
             mmap,
+            warm_mmap: parking_lot::Mutex::new(None),
             hot_body: parking_lot::RwLock::new(None),
         })
     }
@@ -1347,20 +1406,23 @@ impl DiskSegment {
         ACC_WRITE_PASS1_MS.with(|c| c.set(t_pass1.elapsed().as_millis() as u64));
 
         // ── Pass 2: directory + bloom sized to actual n (not caller capacity) ─
-        // Map `tmp_path` directly when available so Pass 2 builds `Directory` and
-        // parallel `BloomFilter` zero-copy straight from OS page cache (no SegmentReader
-        // pread/alloc loop).
+        // Map `tmp_path` sequentially so Pass 2 builds `Directory` and parallel
+        // `BloomFilter` zero-copy straight from OS page cache, then flip to
+        // `MADV_RANDOM` and retain the already-populated `SegMmap` across rename
+        // (POSIX inodes keep valid PTEs across `rename`) so `attach_hot_body_from_disk`
+        // reuses warm PTEs with zero cold page-fault rebuild.
         let t_dir = std::time::Instant::now();
-        let (directory, filter) = {
+        let (directory, filter, pass2_mmap) = {
             let file = OpenOptions::new().read(true).open(&tmp_path)?;
             let map_len = HEADER_SIZE as usize + (entry_count as usize).saturating_mul(OutputKV::SIZE);
             if entry_count > 0
-                && let Some(mapped) = SegMmap::map_file(&file, map_len)
+                && let Some(mapped) = SegMmap::map_file_sequential(&file, map_len)
             {
                 let entries = mapped.entries_slice(entry_count as usize);
                 let dir = Directory::build(entries);
                 let flt = BloomFilter::build(entries);
-                (dir, flt)
+                mapped.advise_random();
+                (dir, flt, Some(mapped))
             } else {
                 let mut reader = SegmentReader {
                     file: Arc::new(file),
@@ -1369,7 +1431,12 @@ impl DiskSegment {
                     file_offset: HEADER_SIZE,
                     file_end: HEADER_SIZE + entry_count * OutputKV::SIZE as u64,
                 };
-                Directory::build_streaming_with_bloom(&mut reader, entry_count as usize, key_range)?
+                let (dir, flt) = Directory::build_streaming_with_bloom(
+                    &mut reader,
+                    entry_count as usize,
+                    key_range,
+                )?;
+                (dir, flt, None)
             }
         };
         ACC_WRITE_DIR_MS.with(|c| c.set(t_dir.elapsed().as_millis() as u64));
@@ -1380,6 +1447,11 @@ impl DiskSegment {
         let file = OpenOptions::new().read(true).open(&final_path)?;
         maybe_warm_segment_pages(&file, entry_count as usize);
         let mmap = maybe_mmap_segment(&file, entry_count as usize);
+        let warm_mmap = if hot_body_mmap_from_env() {
+            pass2_mmap
+        } else {
+            None
+        };
         Ok(Self {
             path: final_path,
             height_range: (min_height, max_height),
@@ -1389,6 +1461,7 @@ impl DiskSegment {
             directory,
             file: Arc::new(file),
             mmap,
+            warm_mmap: parking_lot::Mutex::new(warm_mmap),
             hot_body: parking_lot::RwLock::new(None),
         })
     }

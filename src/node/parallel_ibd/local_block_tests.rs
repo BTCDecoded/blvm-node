@@ -1775,7 +1775,7 @@ fn inject_loads_a_pipeline_run_then_stops() {
         }]
         .into(),
     };
-    for h in 500u64..=520 {
+    for h in 500u64..=568 {
         let block = mk(1_600_000_000 + h);
         let hash = blockstore.get_block_hash(&block);
         blockstore.store_height(h, &hash).unwrap();
@@ -1799,11 +1799,11 @@ fn inject_loads_a_pipeline_run_then_stops() {
         )
         .unwrap()
     );
-    for h in 500..=515 {
+    for h in 500..=563 {
         assert!(reorder_buffer.contains_key(&h), "pipeline run includes {h}");
     }
     assert!(
-        !reorder_buffer.contains_key(&516),
+        !reorder_buffer.contains_key(&564),
         "the next body waits so dispatch can run before another read"
     );
     assert!(
@@ -1821,7 +1821,7 @@ fn inject_loads_a_pipeline_run_then_stops() {
         )
         .unwrap()
     );
-    for h in 516..=520 {
+    for h in 564..=568 {
         assert!(
             reorder_buffer.contains_key(&h),
             "second call continues at {h}"
@@ -1959,4 +1959,47 @@ fn ibd_undo_horizon_defaults_and_overrides() {
     // Explicit `all` (`None`) persists from height 1.
     assert_eq!(ibd_undo_floor(978_000, 978_000, None), 0);
     assert!(should_persist_ibd_undo(1, 0));
+}
+
+#[test]
+fn load_contiguous_store_batch_streams_prefix_and_stops_at_gap() {
+    let blockstore = temp_blockstore();
+    let mk = |ts| Block {
+        header: BlockHeader {
+            version: 4,
+            timestamp: ts,
+            ..Default::default()
+        },
+        transactions: vec![Transaction {
+            version: 1,
+            inputs: blvm_protocol::tx_inputs![],
+            outputs: blvm_protocol::tx_outputs![TransactionOutput {
+                value: 50_0000_0000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+        }]
+        .into(),
+    };
+    // Store heights 100, 101, 102 and leave 103 missing, plus 104 present after the gap.
+    for h in [100u64, 101, 102, 104] {
+        let b = mk(1_600_000_000 + h);
+        let hash = blockstore.get_block_hash(&b);
+        blockstore.store_height(h, &hash).unwrap();
+        blockstore.store_block_with_witness(&b, &[], h).unwrap();
+    }
+
+    // Height 100 already in feeder; expect 101 and 102 loaded and stop at missing 103 (no 104).
+    let loaded = load_contiguous_store_batch(
+        &blockstore,
+        100,
+        200,
+        16,
+        0,
+        ProtocolVersion::BitcoinV1,
+        |h| h == 100,
+    )
+    .expect("load_contiguous_store_batch");
+    let heights: Vec<u64> = loaded.iter().map(|(h, _, _)| *h).collect();
+    assert_eq!(heights, vec![101, 102]);
 }

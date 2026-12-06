@@ -1079,77 +1079,100 @@ const MDB_KEEP_TAIL_MADVISE_MIN_INTERVAL_MS: u64 = 60_000;
 /// Live 2026-07-15 10:50: `MADVISE_KEEP_TAIL` count=0 — default threshold **12 GiB**
 /// skipped while process `file_backed=8495MB`, and default keep_tail **24 GiB** would
 /// no-op on an 8.5 GiB mapping (`len <= keep`). Defaults: threshold **4 GiB**, keep **4 GiB**.
+/// Parse `/proc/self/smaps` text and return `(data_mdb_rss_mb, ranges)` for `data.mdb`
+/// mappings only, ignoring hot `DiskSegment` (`seg_*.bin`) and `utxo_table.bin` mmaps.
+#[cfg(any(all(target_os = "linux", feature = "libc"), test))]
+pub(crate) fn parse_smaps_data_mdb_rss_and_ranges<R: std::io::BufRead>(
+    reader: R,
+) -> (u64, Vec<(usize, usize)>) {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut rss_kb: u64 = 0;
+    let mut in_data_mdb = false;
+    for line in reader.lines().map_while(Result::ok) {
+        // VMA header lines start with hex address range `start-end perms ...`.
+        if let Some(first_tok) = line.split_whitespace().next()
+            && first_tok.contains('-')
+            && first_tok
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b'-')
+        {
+            in_data_mdb = line.contains("data.mdb");
+            if in_data_mdb {
+                let mut parts = first_tok.splitn(2, '-');
+                if let (Some(s), Some(e)) = (parts.next(), parts.next())
+                    && let (Ok(start), Ok(end)) =
+                        (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
+                    && end > start
+                {
+                    ranges.push((start, end));
+                }
+            }
+        } else if in_data_mdb
+            && let Some(rest) = line.strip_prefix("Rss:")
+            && let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+        {
+            rss_kb = rss_kb.saturating_add(kb);
+        }
+    }
+    (rss_kb / 1024, ranges)
+}
+
 #[cfg(all(target_os = "linux", feature = "libc"))]
 pub(crate) fn maybe_madvise_data_mdb_keep_tail(file_backed_mb: u64, reason: &str) -> bool {
     let threshold_mb: u64 = std::env::var("BLVM_IBD_MDB_FILE_RSS_MADVISE_MB")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(4 * 1024);
+    // Fast path: `data.mdb` resident RSS can never exceed total process `file_backed_mb`.
     if file_backed_mb < threshold_mb {
         return false;
     }
     let now_ms = crate::utils::time::current_timestamp_millis();
-    loop {
-        let prev = LAST_MDB_KEEP_TAIL_MADVISE_MS.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(prev) < MDB_KEEP_TAIL_MADVISE_MIN_INTERVAL_MS {
-            return false;
-        }
-        if LAST_MDB_KEEP_TAIL_MADVISE_MS
-            .compare_exchange_weak(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        {
-            break;
-        }
+    let prev = LAST_MDB_KEEP_TAIL_MADVISE_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < MDB_KEEP_TAIL_MADVISE_MIN_INTERVAL_MS {
+        return false;
+    }
+    // Measure `data.mdb`'s OWN resident RSS so file-backed `HotBody::Mmap` segments
+    // (`seg_*.bin`, 5–15+ GiB) never trigger false `MADV_DONTNEED` evictions of `data.mdb`.
+    let Ok(smaps) = std::fs::File::open("/proc/self/smaps") else {
+        return false;
+    };
+    let (data_mdb_rss_mb, ranges) =
+        parse_smaps_data_mdb_rss_and_ranges(std::io::BufReader::new(smaps));
+    if ranges.is_empty() || data_mdb_rss_mb < threshold_mb {
+        return false;
     }
     let keep_gb: u64 = std::env::var("BLVM_IBD_MDB_KEEP_TAIL_GB")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(4);
     let keep_bytes = (keep_gb.max(1) as usize).saturating_mul(1024 * 1024 * 1024);
-    // Live 2026-07-15 ~h670k: VMA is the **whole file** (~451 GiB). Advising len−keep
-    // (≈447 GiB) every MEM_REPORT caused UTXO fault storms (~11 blk/s). Cap DONTNEED to
-    // excess file RSS and a per-cycle max (default **8 GiB**).
-    // Live 2026-07-16: skipping huge VMAs entirely (`skipped_huge_vma=1`) left
-    // file_backed growing to **45 GiB** → MemoryHigh thrash (high≈15k) → WAN ~8 blk/s.
-    // Always include the huge VMA; budget caps how much prefix we drop.
     let keep_mb = keep_gb.saturating_mul(1024);
     let cycle_cap_gb: usize = std::env::var("BLVM_IBD_MDB_MADVISE_MAX_GB")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(8)
         .clamp(1, 64);
-    let max_advise_bytes = (file_backed_mb.saturating_sub(keep_mb) as usize)
+    let max_advise_bytes = (data_mdb_rss_mb.saturating_sub(keep_mb) as usize)
         .saturating_mul(1024 * 1024)
         .min(cycle_cap_gb.saturating_mul(1024 * 1024 * 1024));
     if max_advise_bytes == 0 {
         return false;
     }
-    let Ok(maps) = std::fs::File::open("/proc/self/maps") else {
-        return false;
-    };
-    use std::io::BufRead;
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for line in std::io::BufReader::new(maps).lines().map_while(Result::ok) {
-        if !line.contains("data.mdb") {
-            continue;
+    loop {
+        let cur = LAST_MDB_KEEP_TAIL_MADVISE_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(cur) < MDB_KEEP_TAIL_MADVISE_MIN_INTERVAL_MS {
+            return false;
         }
-        let Some(range) = line.split_whitespace().next() else {
-            continue;
-        };
-        let mut parts = range.splitn(2, '-');
-        let (Some(s), Some(e)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let (Ok(start), Ok(end)) = (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
-        else {
-            continue;
-        };
-        if end > start {
-            ranges.push((start, end));
+        if LAST_MDB_KEEP_TAIL_MADVISE_MS
+            .compare_exchange_weak(cur, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            break;
         }
-    }
-    if ranges.is_empty() {
-        return false;
     }
     let rss_before = {
         std::fs::read_to_string("/proc/self/status")
@@ -1163,6 +1186,9 @@ pub(crate) fn maybe_madvise_data_mdb_keep_tail(file_backed_mb: u64, reason: &str
             .unwrap_or(0)
             / 1024
     };
+    // Preserve the first 2 MiB of `data.mdb` (LMDB meta pages & upper B-tree internal
+    // nodes) so prefix DONTNEED never forces meta/root re-faults on every lookup.
+    const META_PROTECT_BYTES: usize = 2 * 1024 * 1024;
     let mut advised_bytes: u64 = 0;
     let mut ranges_touched = 0usize;
     let mut budget = max_advise_bytes;
@@ -1171,12 +1197,13 @@ pub(crate) fn maybe_madvise_data_mdb_keep_tail(file_backed_mb: u64, reason: &str
             break;
         }
         let len = end.saturating_sub(start);
-        if len <= keep_bytes {
+        if len <= keep_bytes.saturating_add(META_PROTECT_BYTES) {
             continue;
         }
-        let drop_len = (len - keep_bytes).min(budget);
+        let drop_start = start.saturating_add(META_PROTECT_BYTES);
+        let drop_len = (len - keep_bytes - META_PROTECT_BYTES).min(budget);
         unsafe {
-            libc::madvise(start as *mut libc::c_void, drop_len, libc::MADV_DONTNEED);
+            libc::madvise(drop_start as *mut libc::c_void, drop_len, libc::MADV_DONTNEED);
         }
         advised_bytes += drop_len as u64;
         budget = budget.saturating_sub(drop_len);
@@ -1195,9 +1222,9 @@ pub(crate) fn maybe_madvise_data_mdb_keep_tail(file_backed_mb: u64, reason: &str
             / 1024
     };
     tracing::info!(
-        "[MADVISE_KEEP_TAIL] reason={reason} file_backed_mb={file_backed_mb} \
-         threshold_mb={threshold_mb} keep_gb={keep_gb} cycle_cap_gb={cycle_cap_gb} \
-         ranges={ranges_touched} advised_gb={:.1} rss {}MB → {}MB",
+        "[MADVISE_KEEP_TAIL] reason={reason} data_mdb_rss_mb={data_mdb_rss_mb} \
+         file_backed_mb={file_backed_mb} threshold_mb={threshold_mb} keep_gb={keep_gb} \
+         cycle_cap_gb={cycle_cap_gb} ranges={ranges_touched} advised_gb={:.1} rss {}MB → {}MB",
         advised_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         rss_before,
         rss_after
@@ -4132,5 +4159,23 @@ mod memory_tier_tests {
         assert_eq!(parse_cgroup_limit_mb("9223372036854771712\n"), None);
         assert_eq!(parse_cgroup_limit_mb("4294967296\n"), Some(4096));
         assert_eq!(parse_cgroup_limit_mb("536870912"), Some(512));
+    }
+
+    #[test]
+    fn parse_smaps_isolates_data_mdb_rss_from_hot_segments() {
+        let sample = "\
+7f0000000000-7f0040000000 r--p 00000000 08:01 123 /home/josh/blvm-mainnet/ibd_engine/utxo_table.bin.segs/seg_000017.bin
+Size:            1048576 kB
+Rss:              900000 kB
+7f0100000000-7f0200000000 rw-s 00000000 08:01 456 /home/josh/blvm-mainnet/heed3/data.mdb
+Size:            4194304 kB
+Rss:              512000 kB
+7f0300000000-7f0310000000 r--p 00000000 08:01 789 /home/josh/blvm-mainnet/ibd_engine/utxo_table.bin
+Size:             262144 kB
+Rss:              262144 kB
+";
+        let (mdb_mb, ranges) = super::parse_smaps_data_mdb_rss_and_ranges(sample.as_bytes());
+        assert_eq!(mdb_mb, 500, "must count only data.mdb RSS, ignoring seg_*.bin");
+        assert_eq!(ranges, vec![(0x7f01_0000_0000, 0x7f02_0000_0000)]);
     }
 }
