@@ -1101,14 +1101,17 @@ impl ChunkAssigner {
         // when tip-blocking) plus a 3rd cover when both existing covers on `next_needed..=+8`
         // have aged past `1_000 ms`. Fast peers with `mine <= 1` may rescue a tip-blocking
         // `next_needed` even if no peer is completely idle.
-        // Tier 2 (`next_needed + 33 ..= next_needed + 256`): out-of-order straggler holes —
+        // Tier 2 (`next_needed + 33 ..= next_needed + 512`): out-of-order straggler holes —
         // heights where at least one strictly higher block has ALREADY landed in `window_done`
-        // and the single holder is `>= 4_000 ms` old, ONLY once the 256-block forward runway
-        // itself is already covered (`free_span` past `+256` or window full). Gating on both
-        // `+256` runway coverage and `4_000 ms` age prevents normal 1–3s WAN chunks from
-        // triggering redundant 1-block hedges that starve forward prefetching (`gd_slow`).
+        // and the single holder is `>= 2_000 ms` old (scaled with WAN EWMA up to `3_500 ms`),
+        // ONLY once the 512-block forward runway itself is already covered (`free_span` past
+        // `+512` or window full). Live 400k–620k telemetry showed 95.9% of tip-hole stall time
+        // came from slow-peer tiles assigned 2–8s earlier (`63.1%` in the 2–5s band); hedging
+        // up to 4 contiguous blocks of the same stalled tile clears the whole tile in one RTT
+        // instead of stalling validation 4 separate times.
         const NEAR_TIP_HEDGE_SPAN: u64 = 32;
-        const OOO_HEDGE_SPAN: u64 = 256;
+        const OOO_HEDGE_SPAN: u64 = 512;
+        const MAX_HEDGE_TILE_SPAN: u64 = 4;
         const THIRD_COVER_NEAR_SPAN: u64 = 8;
         const THIRD_COVER_MIN_AGE_MS: u128 = 1_000;
         let (base_near_tip_ms, near_tip_env_override): (u128, bool) = {
@@ -1146,7 +1149,7 @@ impl ChunkAssigner {
                         .and_then(|v| v.trim().parse::<u128>().ok())
                     {
                         Some(ms) => (ms.clamp(500, 15_000), true),
-                        None => (4_000, false),
+                        None => (2_000, false),
                     }
                 })
             }
@@ -1157,7 +1160,7 @@ impl ChunkAssigner {
                     .and_then(|v| v.trim().parse::<u128>().ok())
                 {
                     Some(ms) => (ms.clamp(500, 15_000), true),
-                    None => (4_000, false),
+                    None => (2_000, false),
                 }
             }
         };
@@ -1182,7 +1185,7 @@ impl ChunkAssigner {
         } else if let Some(ewma) = gd_ewma_ms {
             base_ooo_ms
                 .max(ewma.saturating_mul(2))
-                .clamp(base_ooo_ms, 15_000)
+                .clamp(base_ooo_ms, 3_500)
         } else {
             base_ooo_ms
         };
@@ -1226,27 +1229,31 @@ impl ChunkAssigner {
                 // `mine == 1`: only rescue an urgent tip-blocking `next_needed`.
                 next_needed
             };
-            let mut candidate: Option<(u64, u128)> = None;
+            let mut candidate: Option<(u64, u64, u128)> = None;
             for hh in next_needed..=scan_hi {
                 if done.contains_key(&hh) || failed_by_me(hh) {
                     continue;
                 }
                 let is_ooo_tier = hh > near_hi;
-                if is_ooo_tier
-                    && max_done_in_window.is_none_or(|md| hh >= md)
-                {
+                if is_ooo_tier && max_done_in_window.is_none_or(|md| hh >= md) {
                     break;
                 }
                 let mut covers = 0usize;
                 let mut held_by_me = false;
                 let mut max_age_ms = 0u128;
                 let mut min_age_ms = u128::MAX;
+                let mut single_holder_end: Option<u64> = None;
                 for (p, ranges) in guard.iter() {
                     for &(s, e) in ranges {
                         if s <= hh && hh <= e {
                             covers += 1;
                             if p == peer_id {
                                 held_by_me = true;
+                            }
+                            if covers == 1 {
+                                single_holder_end = Some(e);
+                            } else {
+                                single_holder_end = None;
                             }
                             let a = started
                                 .get(&(p.clone(), s, e))
@@ -1266,7 +1273,7 @@ impl ChunkAssigner {
                         && covers == 1
                         && max_age_ms >= tip_urgent_age_ms
                     {
-                        candidate = Some((hh, max_age_ms));
+                        candidate = Some((hh, hh, max_age_ms));
                         break;
                     }
                     continue;
@@ -1280,7 +1287,40 @@ impl ChunkAssigner {
                         near_tip_hedge_age_ms
                     };
                     if max_age_ms >= min_age {
-                        candidate = Some((hh, max_age_ms));
+                        // Extend across contiguous undelivered heights in the same stalled tile
+                        // (up to MAX_HEDGE_TILE_SPAN = 4) so one fast-peer RTT clears the whole
+                        // straggler tile instead of stalling validation block-by-block.
+                        let mut hedge_end = hh;
+                        if let Some(holder_e) = single_holder_end {
+                            let max_span_end = holder_e
+                                .min(hh.saturating_add(tile.min(MAX_HEDGE_TILE_SPAN) - 1))
+                                .min(scan_hi);
+                            for h2 in (hh + 1)..=max_span_end {
+                                if done.contains_key(&h2) || failed_by_me(h2) {
+                                    break;
+                                }
+                                if h2 > near_hi && max_done_in_window.is_none_or(|md| h2 >= md) {
+                                    break;
+                                }
+                                let mut h2_covers = 0usize;
+                                let mut h2_by_me = false;
+                                for (p, ranges) in guard.iter() {
+                                    for &(s, e) in ranges {
+                                        if s <= h2 && h2 <= e {
+                                            h2_covers += 1;
+                                            if p == peer_id {
+                                                h2_by_me = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if h2_by_me || h2_covers != 1 {
+                                    break;
+                                }
+                                hedge_end = h2;
+                            }
+                        }
+                        candidate = Some((hh, hedge_end, max_age_ms));
                         break;
                     }
                 } else if covers == 2
@@ -1288,32 +1328,33 @@ impl ChunkAssigner {
                     && min_age_ms != u128::MAX
                     && min_age_ms >= third_cover_min_age_ms
                 {
-                    candidate = Some((hh, min_age_ms));
+                    candidate = Some((hh, hh, min_age_ms));
                     break;
                 }
             }
             drop(started);
             drop(done);
-            if let Some((hh, age_ms)) = candidate {
-                Self::insert_in_flight(&mut guard, peer_id, hh, hh);
+            if let Some((hh_start, hh_end, age_ms)) = candidate {
+                Self::insert_in_flight(&mut guard, peer_id, hh_start, hh_end);
                 self.window_started
                     .lock()
                     .unwrap()
-                    .insert((peer_id.to_string(), hh, hh), now);
-                if hh == next_needed {
-                    self.note_tip_cover_claim(peer_id, hh, hh);
+                    .insert((peer_id.to_string(), hh_start, hh_end), now);
+                if hh_start <= next_needed && next_needed <= hh_end {
+                    self.note_tip_cover_claim(peer_id, hh_start, hh_end);
                 }
                 crate::node::parallel_ibd::ms_breakdown::note_peers_inflight(
                     guard.values().filter(|v| !v.is_empty()).count(),
                 );
                 tracing::debug!(
-                    "[IBD_NEAR_TIP_HEDGE] tip={} hedge={} age_ms={} dup_to={}",
+                    "[IBD_NEAR_TIP_HEDGE] tip={} hedge={}-{} age_ms={} dup_to={}",
                     next_needed,
-                    hh,
+                    hh_start,
+                    hh_end,
                     age_ms,
                     peer_id
                 );
-                return Some((hh, hh));
+                return Some((hh_start, hh_end));
             }
         }
 

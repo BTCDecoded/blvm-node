@@ -75,9 +75,14 @@ fn default_gap_poll_ms_fast_under_or_past_confirmed_bodies() {
     assert_eq!(default_gap_poll_ms(384_998, 384_998), 50);
     assert_eq!(default_gap_poll_ms(400_000, 384_998), 50);
     assert_eq!(
+        default_gap_poll_ms(595_000, 0),
+        50,
+        "genesis WAN sync past bootstrap must use fast 50 ms gap poll"
+    );
+    assert_eq!(
         default_gap_poll_ms(1, 0),
         250,
-        "no body watermark → keep cold 250 ms park"
+        "no body watermark at cold start → keep cold 250 ms park"
     );
 }
 
