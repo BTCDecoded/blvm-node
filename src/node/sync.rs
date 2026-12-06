@@ -1173,7 +1173,7 @@ impl BlockProvider for MockBlockProvider {
 /// `ConsensusConfig::default()`.
 #[cfg(feature = "utxo-commitments")]
 pub async fn run_utxo_commitments_initial_sync(
-    network_manager: std::sync::Arc<tokio::sync::RwLock<crate::network::NetworkManager>>,
+    network_manager: std::sync::Arc<crate::network::NetworkManager>,
     headers: &[blvm_protocol::BlockHeader],
     peers: Vec<(std::net::IpAddr, String)>,
     config: &blvm_protocol::utxo_commitments::config::UtxoCommitmentsConfig,
@@ -1199,6 +1199,62 @@ pub async fn run_utxo_commitments_initial_sync(
         .await?;
 
     Ok(commitment)
+}
+
+/// Start a UTXO commitment sync when `[utxo_commitments]` is present and the mode is not genesis.
+///
+/// Called from `Node::start` after components are up. Peer attestation is not a proof.
+#[cfg(feature = "utxo-commitments")]
+pub fn spawn_utxo_commitment_sync(
+    config: blvm_protocol::utxo_commitments::config::UtxoCommitmentsConfig,
+    network_manager: std::sync::Arc<crate::network::NetworkManager>,
+    storage: std::sync::Arc<crate::storage::Storage>,
+    network: blvm_consensus::types::Network,
+) {
+    use blvm_protocol::utxo_commitments::config::SyncMode;
+
+    if config.sync_mode == SyncMode::Genesis {
+        tracing::info!("UTXO commitment sync mode is genesis; not requesting a peer commitment");
+        return;
+    }
+    tokio::spawn(async move {
+        let height = storage.chain().get_height().ok().flatten().unwrap_or(0);
+        let blocks = storage.blocks();
+        let mut headers = Vec::new();
+        for h in 0..=height {
+            match blocks.get_header_at_height(h) {
+                Ok(Some(header)) => headers.push(header),
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::error!("UTXO commitment sync stopped loading headers at {h}: {e}");
+                    return;
+                }
+            }
+        }
+        let peers = network_manager
+            .peer_states()
+            .read()
+            .await
+            .keys()
+            .map(|addr| (addr.ip(), format!("tcp:{addr}")))
+            .collect::<Vec<_>>();
+        match run_utxo_commitments_initial_sync(
+            network_manager,
+            &headers,
+            peers,
+            &config,
+            network,
+        )
+        .await
+        {
+            Ok(commitment) => tracing::info!(
+                "UTXO commitment peer sync returned height {} count {}",
+                commitment.block_height,
+                commitment.utxo_count
+            ),
+            Err(e) => tracing::error!("UTXO commitment peer sync failed: {e}"),
+        }
+    });
 }
 
 #[cfg(test)]

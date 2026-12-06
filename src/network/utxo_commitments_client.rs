@@ -38,13 +38,13 @@ use tokio::sync::RwLock;
 /// Automatically uses the appropriate transport based on peer connection type.
 #[cfg(feature = "utxo-commitments")]
 pub struct UtxoCommitmentsClient {
-    network_manager: Arc<RwLock<NetworkManager>>,
+    network_manager: Arc<NetworkManager>,
 }
 
 /// Async body for [`UtxoCommitmentsClient::get_peer_ids`] (sync trait method).
 #[cfg(feature = "utxo-commitments")]
-async fn collect_utxo_peer_tcp_ids(nm: Arc<RwLock<NetworkManager>>) -> Vec<String> {
-    let network = nm.read().await;
+async fn collect_utxo_peer_tcp_ids(nm: Arc<NetworkManager>) -> Vec<String> {
+    let network = nm;
     let mut peer_addrs: Vec<String> = network
         .peer_states()
         .read()
@@ -246,7 +246,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
             // Store TransportAddr mapping if Iroh - drop RwLock before Mutex lock
             if let Some(transport_addr) = transport_addr_opt {
                 let socket_to_transport = {
-                    let network = network_manager.read().await;
+                    let network = network_manager.clone();
                     // Clone the Arc to avoid holding RwLock while locking Mutex
                     Arc::clone(network.socket_to_transport())
                 };
@@ -260,7 +260,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
             // Check if peer supports UTXO commitments before sending request
             // Get peer_states Arc first, then drop RwLock before Mutex lock
             let peer_states_arc = {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 Arc::clone(network.peer_states())
             };
 
@@ -292,7 +292,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
 
             // Register pending request before sending - need to get network manager again
             let (request_id, response_rx) = {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network.register_request(peer_addr)
             }; // RwLock guard dropped here before async wait
 
@@ -307,7 +307,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
 
             // Send message to peer via NetworkManager
             {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network.send_to_peer(peer_addr, wire_format).await
                     .map_err(|e| blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
                         format!("Failed to send GetUTXOSet to peer {peer_addr}: {e}")
@@ -316,7 +316,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
 
             // Await response with timeout (from config)
             let timeout_seconds = {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network
                     .request_timeout_config()
                     .utxo_commitment_request_timeout_seconds
@@ -358,7 +358,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
                     // Timeout - cleanup request - drop RwLock before Mutex lock
                     {
                         let pending_requests_arc = {
-                            let network = network_manager.read().await;
+                            let network = network_manager.clone();
                             Arc::clone(network.pending_requests())
                         };
                         let mut pending = pending_requests_arc.lock().await;
@@ -460,7 +460,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
             // Store TransportAddr mapping if Iroh - drop RwLock before Mutex lock
             if let Some(transport_addr) = transport_addr_opt {
                 let socket_to_transport = {
-                    let network = network_manager.read().await;
+                    let network = network_manager.clone();
                     Arc::clone(network.socket_to_transport())
                 };
                 socket_to_transport
@@ -470,7 +470,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
             }
 
             // Register pending request before sending
-            let network = network_manager.read().await;
+            let network = network_manager.clone();
             let (request_id, response_rx) = network.register_request(peer_addr);
             drop(network); // Release read lock before async wait
 
@@ -496,7 +496,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
 
             // Send message to peer via NetworkManager
             {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network.send_to_peer(peer_addr, wire_format).await
                     .map_err(|e| blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
                         format!("Failed to send GetFilteredBlock to peer {peer_addr}: {e}")
@@ -505,7 +505,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
 
             // Await response with timeout (from config)
             let timeout_seconds = {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network
                     .request_timeout_config()
                     .utxo_commitment_request_timeout_seconds
@@ -582,7 +582,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
                     // Timeout - cleanup request - drop RwLock before Mutex lock
                     {
                         let pending_requests_arc = {
-                            let network = network_manager.read().await;
+                            let network = network_manager.clone();
                             Arc::clone(network.pending_requests())
                         };
                         let mut pending = pending_requests_arc.lock().await;
@@ -627,7 +627,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
 
             if let Some(transport_addr) = transport_addr_opt {
                 let socket_to_transport = {
-                    let network = network_manager.read().await;
+                    let network = network_manager.clone();
                     Arc::clone(network.socket_to_transport())
                 };
                 socket_to_transport
@@ -638,7 +638,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
 
             // Register block request before sending GetData
             let block_rx = {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network.register_block_request(peer_addr, block_hash)
             };
 
@@ -657,7 +657,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
                 ))?;
 
             {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network.send_to_peer(peer_addr, wire_format).await
                     .map_err(|e| blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
                         format!("Failed to send GetData to peer {peer_addr}: {e}")
@@ -666,7 +666,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
 
             // Await block response with timeout
             let timeout_seconds = {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network
                     .request_timeout_config()
                     .utxo_commitment_request_timeout_seconds
@@ -691,7 +691,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
                 _ = tokio::time::sleep(tokio::time::Duration::from_secs(timeout_seconds)) => {
                     // Timeout - cleanup request
                     {
-                        let network = network_manager.read().await;
+                        let network = network_manager.clone();
                         let mut pending = network.pending_block_requests().lock().await;
                         pending.remove(&(peer_addr.ip(), block_hash));
                     }
@@ -805,7 +805,7 @@ impl UtxoCommitmentsClient {
 
             // Register pending request
             let (request_id, response_rx) = {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network.register_request(peer_addr)
             };
 
@@ -823,7 +823,7 @@ impl UtxoCommitmentsClient {
                 .map_err(|e| anyhow::anyhow!("Failed to serialize GetUTXOProof: {e}"))?;
 
             {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network
                     .send_to_peer(peer_addr, wire_format)
                     .await
@@ -834,7 +834,7 @@ impl UtxoCommitmentsClient {
 
             // Await response
             let timeout_seconds = {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network
                     .request_timeout_config()
                     .utxo_commitment_request_timeout_seconds
@@ -864,7 +864,7 @@ impl UtxoCommitmentsClient {
                     // Cleanup on timeout
                     {
                         let pending_requests_arc = {
-                            let network = network_manager.read().await;
+                            let network = network_manager.clone();
                             Arc::clone(network.pending_requests())
                         };
                         let mut pending = pending_requests_arc.lock().await;
