@@ -17118,12 +17118,13 @@ fn wave9_roster_median_prevents_fast_peer_ema_from_marking_swarm_slow_or_crushin
         assigner.window_peer_is_slow("p8"),
         "genuine 2500ms/blk laggard (>2x median) must still be marked slow"
     );
-    // base_tile at 700KB ≈ 4 blocks → median_tile_ms = 800 * 4 = 3200ms → 1.5x = 4800ms → stall_s = 5s.
+    // Wave 10: even under heavy link congestion (tile_ms_ema = 10s), stall_s stays
+    // bounded at <= 8s and dup_s at <= 4s so stalled holders cannot freeze next_needed.
+    assigner.window_tile_ms_ema.store(10_000, Ordering::Relaxed);
     let stall_s = assigner.window_stall_dyn();
-    assert!(
-        stall_s >= 5,
-        "stall_s must reflect roster median tile time (>=5s), got {stall_s}s"
-    );
+    assert_eq!(stall_s, 8, "stall_s must cap at 8s, got {stall_s}s");
+    let dup_s = ChunkAssigner::window_dup_after(1, 10_000, stall_s);
+    assert_eq!(dup_s, 4, "dup_s must cap at 4s, got {dup_s}s");
     ChunkAssigner::window_test_force(false);
 }
 

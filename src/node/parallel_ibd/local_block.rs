@@ -1604,11 +1604,19 @@ pub fn coordinator_inject_local_gap(
     let mut prefetch_lo: Option<u64> = None;
     let mut prefetch_hi = height;
     let mut projected_len = reorder_buffer.len();
+    let mut evictable_far_ahead: usize = reorder_buffer
+        .range(height.saturating_add(NEW_LOADS_PER_CALL).saturating_add(1)..)
+        .count();
     let mut scheduled_loads = 0u64;
     for i in 0..lookahead {
         let h = height + i;
         if !reorder_buffer.contains_key(&h) && projected_len >= reorder_limit {
-            break;
+            if i < NEW_LOADS_PER_CALL && evictable_far_ahead > 0 {
+                evictable_far_ahead -= 1;
+                projected_len = projected_len.saturating_sub(1);
+            } else {
+                break;
+            }
         }
         let reload_if_dispatched = i == 0 && !tip_in_pipeline;
         let skip = reorder_buffer.contains_key(&h)
@@ -1667,10 +1675,21 @@ pub fn coordinator_inject_local_gap(
     for i in 0..lookahead {
         let h = height + i;
         let had_in_reorder = reorder_buffer.contains_key(&h);
-        // F72: the reorder cap is the memory bound. A height already in the buffer
-        // can still be stepped over so a chain can pass it. A new height stops.
+        // F72 + Wave 10: the reorder cap is the memory bound. A height already in the buffer
+        // can still be stepped over so a chain can pass it. When the tip window (`i < 64`)
+        // is already persisted on local disk while `reorder_buffer` is full of far-ahead
+        // blocks (`hi > h + 64`), evict the highest-height ahead block so `next_needed..+64`
+        // loads immediately without exceeding `reorder_limit`.
         if !had_in_reorder && reorder_buffer.len() >= reorder_limit {
-            break;
+            if i < NEW_LOADS_PER_CALL
+                && reorder_buffer
+                    .last_key_value()
+                    .is_some_and(|(&hi, _)| hi > h.saturating_add(NEW_LOADS_PER_CALL))
+            {
+                reorder_buffer.pop_last();
+            } else {
+                break;
+            }
         }
         // Tip only: reload when not confirmed in-pipeline. Lookahead heights keep skip-on-dispatched.
         let reload_if_dispatched = i == 0 && !tip_in_pipeline;

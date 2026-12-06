@@ -421,44 +421,38 @@ impl ChunkAssigner {
         *median
     }
 
-    fn window_roster_median_blk_ms(&self) -> u64 {
-        let per = self.window_peer_blk_ms.lock().unwrap();
-        Self::window_roster_median_blk_ms_locked(&per)
-    }
-
-    /// R-338 + Wave 9: stall threshold calibrated to observed tile latency:
-    /// `max(WINDOW_STALL_SECS, ceil(1.5 × max(EMA(tile ms), roster_median_blk_ms × base_tile)))`,
-    /// capped at 30 s. Anchoring on the roster median tile time stops a handful of
-    /// ultra-fast peers from dragging `stall_s` down to 3 s on 2–4 MB tiles and
-    /// benching half of a healthy WAN swarm.
+    /// R-338 + Wave 10: stall threshold calibrated to observed tile latency:
+    /// `max(WINDOW_STALL_SECS, ceil(1.5 × EMA(tile ms)))`, capped at `max(floor, 8)` s.
+    /// Wave 9 proved that anchoring `stall_s` on `median_blk_ms * base_tile` let link
+    /// saturation inflate `stall_s` to 18–25 s and `dup_s` to 10–13 s, letting single
+    /// stalled front holders block validation for 18+ s. Keeping `stall_s` in `[floor, 8]`
+    /// and `dup_s` in `[dup_floor, 4]` bounds head-of-line stalls while `ready / 4` bench
+    /// cap + roster-median `window_peer_is_slow` keep >=75% of the swarm active.
     #[inline(never)]
     fn window_stall_dyn(&self) -> u64 {
         let floor = Self::window_stall_secs();
+        let cap = floor.max(8);
         let ema_ms = self.window_tile_ms_ema.load(Ordering::Relaxed);
-        let median_tile_ms = self
-            .window_roster_median_blk_ms()
-            .saturating_mul(self.window_tile_dyn());
-        let eff_ms = ema_ms.max(median_tile_ms);
-        if eff_ms == 0 {
+        if ema_ms == 0 {
             return floor;
         }
-        // R-340: 2.5× drifted stall_s to 6 s at 340k (dup age median 7 s vs 3 s in R-338);
-        // 1.5× keeps the floor in charge until tiles genuinely slow down.
-        let calibrated = (eff_ms.saturating_mul(3) / 2).div_ceil(1000);
-        calibrated.clamp(floor, 30)
+        let calibrated = (ema_ms.saturating_mul(3) / 2).div_ceil(1000);
+        calibrated.clamp(floor, cap)
     }
 
-    /// R-356: age at which the front holder gets a duplicate: `round(1.5 × EMA(tile ms))`
-    /// clamped to `[WINDOW_DUP_SECS, stall]`. Never later than the strike threshold, so the
-    /// dup always precedes (or coincides with) the bench decision.
+    /// R-356 + Wave 10: age at which the front holder gets a duplicate:
+    /// `round(1.5 × EMA(tile ms))` clamped to `[WINDOW_DUP_SECS, min(stall, max(dup_floor, 4))]`.
+    /// Never later than the strike threshold and capped at 4 s (unless `dup_floor > 4`) so
+    /// link congestion cannot delay tip-hole duplication to 10–13 s.
     #[inline(never)]
     pub(crate) fn window_dup_after(dup_floor: u64, tile_ms_ema: u64, stall: u64) -> u64 {
         let floor = dup_floor.min(stall);
+        let cap = stall.min(dup_floor.max(4));
         if tile_ms_ema == 0 {
             return floor;
         }
         let calibrated = (tile_ms_ema * 3 / 2 + 500) / 1000;
-        calibrated.clamp(floor, stall)
+        calibrated.clamp(floor, cap)
     }
 
     #[inline(never)]
@@ -663,11 +657,21 @@ impl ChunkAssigner {
     /// Window-path `get_work`. Caller has already handled shutdown / blacklist.
     pub(crate) fn window_get_work(&self, peer_id: &str, max_ahead: u64) -> Option<(u64, u64)> {
         let next_needed = self.next_needed_height();
-        let deep_ahead = if max_ahead >= 1024 {
+        let mut deep_ahead = if max_ahead >= 1024 {
             crate::node::parallel_ibd::deep_stage_ahead_cap()
         } else {
             0
         };
+        // Wave 10: pause far-ahead deep-stage expansion (> +max_ahead) when `next_needed`
+        // is missing from `window_done` AND we already have >= 1024 pre-buffered blocks
+        // ahead. Prevents 80+ peers from saturating the WAN downlink with blocks 5,000+
+        // heights in the future while `next_needed` is actively stalled on a tip hole.
+        if deep_ahead > 0 {
+            let done = self.window_done.lock().unwrap();
+            if done.len() >= 1024 && !done.contains_key(&next_needed) {
+                deep_ahead = 0;
+            }
+        }
         let mut window_hi =
             next_needed.saturating_add(max_ahead.max(Self::window_tile()).max(deep_ahead));
         // Never past the stored headers or the IBD end height.

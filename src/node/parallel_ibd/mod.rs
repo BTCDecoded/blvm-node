@@ -8548,7 +8548,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
             && ibd_local_gap_fill_enabled()
             && !local_block::is_disk_miss_height(next_needed_poll)
             && (gap_poll || IBD_FEEDER_BUFFER_BLOCKS.load(Ordering::Relaxed) < 64)
-            && reorder_buffer.len() < dynamic_buffer_limit
+            && (gap_poll || reorder_buffer.len() < dynamic_buffer_limit)
         {
             if gap_poll && !tip_in_feeder_poll {
                 dispatched.remove(&next_needed_poll);
