@@ -1737,7 +1737,7 @@ jobs:
             echo "::error::Could not push ${RELEASE_BRANCH}."
             exit 1
           fi
-          sed 's/^          //' <<'PY' | python3 -
+          python3 - <<'PY'
           import json, os, sys, time, urllib.error, urllib.request
 
           token = os.environ["REPO_ACCESS_TOKEN"]
