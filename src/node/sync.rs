@@ -1184,7 +1184,7 @@ pub async fn run_utxo_commitments_initial_sync(
     use blvm_protocol::utxo_commitments::peer_consensus::{AsnTable, PeerInfo};
 
     let asn_table = match &config.asn_map_path {
-        Some(path) => AsnTable::load(path)?,
+        Some(path) => AsnTable::load(path).map_err(anyhow::Error::msg)?,
         None => AsnTable::default(),
     };
     let peers = peers

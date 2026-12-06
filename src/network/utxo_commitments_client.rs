@@ -29,8 +29,6 @@ use blvm_protocol::utxo_commitments::network_integration::{
 };
 #[cfg(feature = "utxo-commitments")]
 use std::sync::Arc;
-#[cfg(feature = "utxo-commitments")]
-use tokio::sync::RwLock;
 
 /// Network client implementation for UTXO commitments
 ///
@@ -131,7 +129,7 @@ pub(crate) fn parse_utxo_commitment_peer_id(
 #[cfg(feature = "utxo-commitments")]
 impl UtxoCommitmentsClient {
     /// Create a new UTXO commitments client
-    pub fn new(network_manager: Arc<RwLock<NetworkManager>>) -> Self {
+    pub fn new(network_manager: Arc<NetworkManager>) -> Self {
         Self { network_manager }
     }
 

@@ -8,8 +8,6 @@ use blvm_node::network::utxo_commitments_client::UtxoCommitmentsClient;
 use blvm_protocol::utxo_commitments::UtxoCommitmentsNetworkClient;
 #[cfg(feature = "utxo-commitments")]
 use std::sync::Arc;
-#[cfg(feature = "utxo-commitments")]
-use tokio::sync::RwLock;
 
 #[cfg(feature = "utxo-commitments")]
 #[test]
@@ -29,7 +27,7 @@ async fn test_utxo_commitments_client_creation() {
 
     let network_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let network_manager = NetworkManager::new(network_addr);
-    let network_manager_arc = Arc::new(RwLock::new(network_manager));
+    let network_manager_arc = Arc::new(network_manager);
 
     // Create UTXO commitments client
     let _client = UtxoCommitmentsClient::new(network_manager_arc);
@@ -70,7 +68,7 @@ async fn test_utxo_commitments_client_get_peer_ids() {
 
     let network_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let network_manager = NetworkManager::new(network_addr);
-    let network_manager_arc = Arc::new(RwLock::new(network_manager));
+    let network_manager_arc = Arc::new(network_manager);
 
     let client = UtxoCommitmentsClient::new(network_manager_arc);
 
