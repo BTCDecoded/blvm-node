@@ -8494,7 +8494,8 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
             assigner_for_coord.set_tip_bridge_holes(holes);
             missing
         };
-        let next_needed_poll = validation_height_for_coord.load(Ordering::Relaxed) + 1;
+        let val_h_poll = validation_height_for_coord.load(Ordering::Relaxed);
+        let next_needed_poll = val_h_poll.saturating_add(1);
         // Tip is "in pipeline" only when the body is actually present for handoff:
         // bridge cursor AT tip **and** tip in pending, or **tip key** in feeder.
         // W75 (live 344348): `bridge_next==tip` with `pending=0` is a *hole*, not
@@ -8510,6 +8511,48 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
             let g = feeder_state_for_coord.0.lock();
             g.0.get(next_needed_poll).is_some()
         };
+        // Deep disk-backed staging: blocks downloaded beyond `wan_bulk_admit_window()` were
+        // persisted directly to `blockstore` via `persist_lane` and skipped `block_rx`.
+        // When validation catches up to them (or feeder/reorder needs refilling), load a
+        // batch straight from `blockstore` (OS page cache, parallel Rayon decode) BEFORE
+        // calling `window_reissue_absent` or parking in `block_rx.recv(50ms)`.
+        if deep_stage_ahead_cap() > 0
+            && ibd_local_gap_fill_enabled()
+            && !local_block::is_disk_miss_height(next_needed_poll)
+            && (gap_poll || IBD_FEEDER_BUFFER_BLOCKS.load(Ordering::Relaxed) < 64)
+            && reorder_buffer.len() < dynamic_buffer_limit
+        {
+            if gap_poll && !tip_in_feeder_poll {
+                dispatched.remove(&next_needed_poll);
+            }
+            let before_reorder = reorder_buffer.len();
+            if try_inject_local_gap(
+                &mut reorder_buffer,
+                val_h_poll,
+                &dispatched,
+                tip_in_feeder_poll,
+            ) && reorder_buffer.len() > before_reorder
+            {
+                while let Ok((h, block, witnesses)) = block_rx.try_recv() {
+                    total_received += 1;
+                    let nn = validation_height_for_coord.load(Ordering::Relaxed) + 1;
+                    if dispatched.contains(&h) {
+                        dispatched.remove(&h);
+                    }
+                    let _ = insert_reorder_gap_aware(
+                        &mut reorder_buffer,
+                        h,
+                        block,
+                        witnesses,
+                        nn,
+                        dynamic_buffer_limit,
+                        admit_window,
+                        bridge_pending_max,
+                    );
+                }
+                continue;
+            }
+        }
         // Resume17: a delivered mark with no body blocks get_work until the
         // 5s unmark, and that unmark only ran when an ahead chunk's 10s
         // deadline called stall requeue. Re-issue as soon as the gap poll
