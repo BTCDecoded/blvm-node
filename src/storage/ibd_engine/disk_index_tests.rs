@@ -2398,3 +2398,113 @@ fn budget_pressured_hot_run_compacts_leading_full_base_and_repromotes_cold() {
     super::super::set_gc_fence(i32::MAX);
     std::mem::forget(tmp);
 }
+
+/// Regression test for live h=814k DiskIndex compaction starvation:
+/// When an intervening hot-pinned segment splits cold segments into
+/// `[COLD_0..1 (at cap, photocopy-skipped), HOT_2, COLD_3..6 (4 small spills)]`,
+/// `compact_oldest_if_needed` MUST compact the trailing cold run `[COLD_3..6]`
+/// instead of returning a 0ms no-op on the leading 2-segment cold run.
+#[serial_test::serial(ibd)]
+#[test]
+fn orphaned_cold_run_behind_hot_segment_compacts_instead_of_stalling() {
+    let _guard = hot_pin_env_lock();
+    unsafe {
+        std::env::remove_var("BLVM_IBD_HOT_PIN");
+        std::env::remove_var("BLVM_IBD_ASYNC_DISK_SPILL");
+        std::env::set_var("BLVM_IBD_DISK_FAN_IN", "4");
+        std::env::set_var("BLVM_IBD_COMPACT_MAX_ENTRIES", "10");
+    }
+    super::super::set_gc_fence(5);
+    TEST_COMPACT_WRITE_CALLS.store(0, Ordering::Relaxed);
+    LAST_COMPACT_FINISH.store(0, Ordering::Relaxed);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (disk, _) = DiskIndex::new_empty(tmp.path()).expect("DiskIndex");
+    let disk = Arc::new(disk);
+
+    // Leading cold run: 2 at-cap segments (10 entries each, above fence=5 -> photocopy skip).
+    for s in 0..2u8 {
+        spill_n_adds_at(
+            &disk,
+            s * 10 + 1,
+            10,
+            100 + i32::from(s),
+            1000 + u64::from(s) * 10,
+        );
+    }
+    // Intervening hot-pinned segment in the middle.
+    spill_n_adds_at(&disk, 40, 2, 110, 2000);
+    {
+        let r = disk.segments.read();
+        let mid = &r[2];
+        let entries = mid.load_all_entries().expect("load mid");
+        mid.attach_hot_pin(entries);
+    }
+    // Trailing cold run: 4 small spills (2 entries each -> 8 entries <= cap=10 -> 1 segment).
+    for s in 0..4u8 {
+        spill_n_adds_at(
+            &disk,
+            60 + s * 4,
+            2,
+            120 + i32::from(s),
+            3000 + u64::from(s) * 4,
+        );
+    }
+    assert_eq!(disk.segment_count(), 7);
+
+    let (lead_ptrs, hot_ptr) = {
+        let r = disk.segments.read();
+        (
+            vec![Arc::as_ptr(&r[0]) as usize, Arc::as_ptr(&r[1]) as usize],
+            Arc::as_ptr(&r[2]) as usize,
+        )
+    };
+
+    disk.compact_oldest_if_needed()
+        .expect("trailing cold run must compact");
+    assert!(
+        TEST_COMPACT_WRITE_CALLS.load(Ordering::Relaxed) >= 1,
+        "trailing cold run behind hot segment must execute compaction"
+    );
+    assert_eq!(
+        disk.segment_count(),
+        4,
+        "expected [2 leading cold, 1 hot, 1 merged trailing cold], got {}",
+        disk.segment_count()
+    );
+    {
+        let r = disk.segments.read();
+        assert_eq!(Arc::as_ptr(&r[0]) as usize, lead_ptrs[0]);
+        assert_eq!(Arc::as_ptr(&r[1]) as usize, lead_ptrs[1]);
+        assert_eq!(Arc::as_ptr(&r[2]) as usize, hot_ptr);
+        assert!(
+            r[2].has_hot_body(),
+            "intervening hot segment must stay intact"
+        );
+        assert_eq!(
+            r[3].entry_count, 8,
+            "4×2 trailing cold spills merged to 1×8"
+        );
+    }
+
+    // Verify all keys from all 3 regions still resolve accurately.
+    let mut keys = Vec::new();
+    for &b in &[1u8, 11, 40, 60, 64, 68, 72] {
+        let mut k = [0u8; 36];
+        k[0] = b;
+        keys.push(k);
+    }
+    let mut ids = vec![OutputId::MAX; keys.len()];
+    disk.batch_query(&keys, &mut ids, i32::MAX);
+    assert!(
+        ids.iter().all(|&id| id != OutputId::MAX),
+        "all keys across leading, hot, and compacted trailing runs must resolve: {ids:?}"
+    );
+
+    unsafe {
+        std::env::remove_var("BLVM_IBD_DISK_FAN_IN");
+        std::env::remove_var("BLVM_IBD_COMPACT_MAX_ENTRIES");
+    }
+    super::super::set_gc_fence(i32::MAX);
+    std::mem::forget(tmp);
+}

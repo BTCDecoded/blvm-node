@@ -522,6 +522,33 @@ impl BloomFilter {
     #[inline]
     pub fn may_contain(&self, key: &[u8; 36]) -> bool {
         let (block_idx, word_bits) = Self::hash_key(key, self.num_blocks);
+        self.may_contain_prehashed(block_idx, word_bits)
+    }
+
+    /// Precompute `(block_idx, word_bits)` and issue a non-faulting L1 prefetch for the
+    /// single 64-byte blocked-bloom cache line (`8 × u64`) so batch lookups overlap DRAM
+    /// latency across many keys.
+    #[inline]
+    pub(crate) fn prehash_and_prefetch(&self, key: &[u8; 36]) -> (usize, u64) {
+        let (block_idx, word_bits) = Self::hash_key(key, self.num_blocks);
+        #[cfg(target_arch = "x86_64")]
+        {
+            let base = block_idx * BLOOM_WORDS_PER_BLOCK;
+            if base < self.data.len() {
+                // SAFETY: `base < self.data.len()`, and `_mm_prefetch` is a pure
+                // architectural cache hint that never dereferences or faults.
+                unsafe {
+                    let ptr = self.data.as_ptr().add(base) as *const i8;
+                    std::arch::x86_64::_mm_prefetch(ptr, std::arch::x86_64::_MM_HINT_T0);
+                }
+            }
+        }
+        (block_idx, word_bits)
+    }
+
+    /// Evaluate the 7 probes against a cache line already hashed by [`Self::prehash_and_prefetch`].
+    #[inline]
+    pub(crate) fn may_contain_prehashed(&self, block_idx: usize, word_bits: u64) -> bool {
         let base = block_idx * BLOOM_WORDS_PER_BLOCK;
         for probe in 0..7usize {
             let bit = ((word_bits >> (probe * 9)) & 0x1FF) as usize;
@@ -851,6 +878,9 @@ impl MemoryRun {
     /// Serial batch lookup visiting ONLY indices currently in `unresolved`, shrinking
     /// `unresolved` in-place as keys resolve. Avoids rescanning already-resolved keys
     /// across older runs and eliminates `ids.contains(&OutputId::MAX)` scans.
+    ///
+    /// For frozen runs with `> 16` unresolved keys, pipelines blocked-bloom hashing and
+    /// cache-line prefetches 16 keys ahead so random DRAM misses overlap in flight.
     #[inline]
     pub fn batch_lookup_indexed(
         &self,
@@ -864,14 +894,83 @@ impl MemoryRun {
         if unresolved.is_empty() || self.height_range.1 < since || self.height_range.0 >= before {
             return;
         }
-        unresolved.retain(|&idx| {
-            if let Some(found) = self.lookup_key(&keys[idx], since, before) {
-                ids[idx] = found;
-                false
-            } else {
-                true
+        const PREFETCH_DIST: usize = 16;
+        if self.is_mutable || unresolved.len() <= PREFETCH_DIST {
+            unresolved.retain(|&idx| {
+                if let Some(found) = self.lookup_key(&keys[idx], since, before) {
+                    ids[idx] = found;
+                    false
+                } else {
+                    true
+                }
+            });
+            return;
+        }
+
+        let n = unresolved.len();
+        let mut ring = [(0usize, 0u64); PREFETCH_DIST];
+        for (slot, &idx) in ring.iter_mut().zip(unresolved.iter().take(PREFETCH_DIST)) {
+            *slot = self.filter.prehash_and_prefetch(&keys[idx]);
+        }
+
+        let mut write = 0usize;
+        for read in 0..n {
+            let idx = unresolved[read];
+            let (block_idx, word_bits) = ring[read & (PREFETCH_DIST - 1)];
+            let pf = read + PREFETCH_DIST;
+            if pf < n {
+                ring[pf & (PREFETCH_DIST - 1)] =
+                    self.filter.prehash_and_prefetch(&keys[unresolved[pf]]);
             }
-        });
+            let key = &keys[idx];
+            if self.filter.may_contain_prehashed(block_idx, word_bits) {
+                let (lo, hi) = self.directory.lookup_range(key);
+                if lo < hi
+                    && let Some(found) = Self::scan_slice(&self.entries[lo..hi], key, since, before)
+                {
+                    ids[idx] = found;
+                    continue;
+                }
+            }
+            unresolved[write] = idx;
+            write += 1;
+        }
+        unresolved.truncate(write);
+    }
+
+    #[inline]
+    fn scan_slice(slice: &[OutputKV], key: &[u8; 36], since: i32, before: i32) -> Option<OutputId> {
+        let pos = slice.partition_point(|e| e.key < *key);
+        let mut result: Option<OutputId> = None;
+        let mut i = pos;
+        while i < slice.len() {
+            let e = &slice[i];
+            if e.key != *key {
+                break;
+            }
+            if e.height < since || e.height >= before {
+                i += 1;
+                continue;
+            }
+            if e.is_add() {
+                let next = slice.get(i + 1);
+                if let Some(n) = next
+                    && n.key == *key
+                    && n.height == e.height
+                    && n.is_delete()
+                {
+                    i += 2;
+                    continue;
+                }
+                result = Some(e.id);
+                break;
+            } else if e.is_delete() {
+                result = Some(OUTPUT_ID_DELETED);
+                break;
+            }
+            i += 1;
+        }
+        result
     }
 
     /// K-way merge of multiple `MemoryRun`s into one frozen run.
@@ -1545,5 +1644,44 @@ mod tests {
         assert_eq!(run.batch_scratch.capacity(), 0);
         assert_eq!(run.merge_scratch.capacity(), 0);
         assert_eq!(run.lookup_key(&make_key(10), 0, i32::MAX), Some(10));
+    }
+
+    #[test]
+    fn test_batch_lookup_indexed_prefetch_matches_lookup_key() {
+        let mut entries = Vec::new();
+        for i in 0u32..120 {
+            let mut k = [0u8; 36];
+            k[0..4].copy_from_slice(&i.to_be_bytes());
+            entries.push(OutputKV::new_add(k, 100, u64::from(i) + 1));
+            if i % 7 == 0 {
+                entries.push(OutputKV::new_delete(k, 200));
+            }
+        }
+        let run = MemoryRun::build(entries);
+        assert!(!run.is_mutable);
+
+        // Query 160 keys (> PREFETCH_DIST=16): mix of live Adds, spent Deletes, and absent keys.
+        let keys: Vec<[u8; 36]> = (0u32..160)
+            .map(|i| {
+                let mut k = [0u8; 36];
+                k[0..4].copy_from_slice(&i.to_be_bytes());
+                k
+            })
+            .collect();
+        let mut ids = vec![OutputId::MAX; keys.len()];
+        let mut unresolved: Vec<usize> = (0..keys.len()).collect();
+        run.batch_lookup_indexed(&keys, &mut ids, &mut unresolved, 0, i32::MAX);
+
+        let mut expected_unresolved = Vec::new();
+        for (i, k) in keys.iter().enumerate() {
+            match run.lookup_key(k, 0, i32::MAX) {
+                Some(id) => assert_eq!(ids[i], id, "mismatch at key {i}"),
+                None => {
+                    assert_eq!(ids[i], OutputId::MAX, "absent key {i} must stay MAX");
+                    expected_unresolved.push(i);
+                }
+            }
+        }
+        assert_eq!(unresolved, expected_unresolved);
     }
 }

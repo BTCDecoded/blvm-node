@@ -44,8 +44,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const K_DISK_FAN_IN: usize = 8;
 
 /// Minimum seconds between background compactions when segment count is below `2 × fan_in`.
-/// Reduces validation BPS dips from CPU-heavy 500M+ entry merges during gap replay.
-const COMPACT_MIN_INTERVAL_SECS: u64 = 45;
+/// Reduced from 45s → 15s so late-height eviction bursts compact promptly instead of piling
+/// up to ~15 segments; photocopy-skip already prevents count-neutral rewrites.
+const COMPACT_MIN_INTERVAL_SECS: u64 = 15;
 
 fn disk_fan_in_from_env() -> usize {
     #[cfg(not(test))]
@@ -1051,6 +1052,168 @@ impl DiskIndex {
         }
     }
 
+    /// Maximal contiguous `[start..end)` ranges of cold (non-hot-pinned) segments.
+    /// Never spans across an intervening hot segment so replacing `[start..end)` at
+    /// `insert_pos = start` preserves newest-to-oldest visibility order across all runs.
+    fn contiguous_cold_runs(segs: &[Arc<DiskSegment>]) -> Vec<(usize, usize)> {
+        let mut runs = Vec::new();
+        let mut i = 0usize;
+        while i < segs.len() {
+            while i < segs.len() && segs[i].has_hot_body() {
+                i += 1;
+            }
+            let start = i;
+            while i < segs.len() && !segs[i].has_hot_body() {
+                i += 1;
+            }
+            if i > start {
+                runs.push((start, i));
+            }
+        }
+        runs
+    }
+
+    /// Photocopy-skip predicate evaluated on an exact contiguous slice of cold segments.
+    fn slice_photocopy_skip(
+        inputs: &[Arc<DiskSegment>],
+        cap: usize,
+        fence: i32,
+        last_fence: i32,
+    ) -> Option<FaninPhotocopySkip> {
+        if cap == 0 || inputs.is_empty() {
+            return None;
+        }
+        let n_in = inputs.len();
+        let entries: usize = inputs.iter().map(|s| s.entry_count).sum();
+        let min_h = inputs
+            .iter()
+            .map(|s| s.height_range().0)
+            .min()
+            .unwrap_or(i32::MIN);
+        let out_chunks = entries.div_ceil(cap);
+        if out_chunks < n_in {
+            return None;
+        }
+        let fence_stuck = last_fence != i32::MIN && fence == last_fence;
+        let journal_above_fence = min_h > fence;
+        if !fence_stuck && !journal_above_fence {
+            return None;
+        }
+        Some(FaninPhotocopySkip {
+            n_in,
+            entries,
+            cap,
+            out_chunks,
+            fence,
+            last_fence,
+            min_h,
+        })
+    }
+
+    /// Select the first non-photocopy-skipped contiguous `fan_in`-segment cold slice across
+    /// **all** contiguous cold runs (never orphaned behind a hot-pinned segment).
+    ///
+    /// Returns `Ok((slice, is_young))` when a compactable slice exists, or `Err(first_skip)`
+    /// when every `>= fan_in` cold run is photocopy-skipped (or `Err(None)` if no cold run
+    /// reaches `fan_in`).
+    fn select_cold_fanin_slice(
+        &self,
+        fan_in: usize,
+        cap: usize,
+    ) -> Result<(Vec<Arc<DiskSegment>>, bool), Option<FaninPhotocopySkip>> {
+        if fan_in == 0 {
+            return Err(None);
+        }
+        let fence = super::memory_run::gc_fence_snapshot();
+        let last = self.last_fanin_gc_fence.load(Ordering::Acquire);
+        let r = self.segments.read();
+        let mut first_skip: Option<FaninPhotocopySkip> = None;
+
+        for (start, end) in Self::contiguous_cold_runs(&r) {
+            let run = &r[start..end];
+            if run.len() < fan_in {
+                continue;
+            }
+            let oldest = &run[..fan_in];
+            if let Some(skip) = Self::slice_photocopy_skip(oldest, cap, fence, last) {
+                if first_skip.is_none() {
+                    first_skip = Some(skip);
+                }
+                // R-366: oldest `fan_in` stays on disk. Compact a young `fan_in` window
+                // behind leading at-cap base segments (or whenever >= 2*fan_in exist)
+                // without rewriting the at-cap prefix.
+                let leading_at_cap = if cap > 0 {
+                    run.iter().take_while(|s| s.entry_count >= cap).count()
+                } else {
+                    0
+                };
+                let young_window = if run.len() >= fan_in.saturating_mul(2) {
+                    Some(&run[run.len() - fan_in..])
+                } else if run.len().saturating_sub(leading_at_cap) >= fan_in {
+                    Some(&run[leading_at_cap..leading_at_cap + fan_in])
+                } else {
+                    None
+                };
+                if let Some(young) = young_window
+                    && Self::slice_photocopy_skip(young, cap, fence, last).is_none()
+                {
+                    return Ok((young.to_vec(), true));
+                }
+            } else {
+                return Ok((oldest.to_vec(), false));
+            }
+        }
+        Err(first_skip)
+    }
+
+    /// Select the first compactable contiguous mid-band cold slice (`min <= len < fan_in`)
+    /// across **all** contiguous cold runs, including a young non-full tail behind leading
+    /// at-cap segments in a photocopy-skipped run.
+    fn select_cold_midband_slice(
+        &self,
+        min: usize,
+        fan_in: usize,
+        cap: usize,
+    ) -> Result<Vec<Arc<DiskSegment>>, Option<FaninPhotocopySkip>> {
+        if min == 0 || fan_in <= min {
+            return Err(None);
+        }
+        let fence = super::memory_run::gc_fence_snapshot();
+        let last = self.last_fanin_gc_fence.load(Ordering::Acquire);
+        let r = self.segments.read();
+        let mut first_skip: Option<FaninPhotocopySkip> = None;
+
+        for (start, end) in Self::contiguous_cold_runs(&r) {
+            let run = &r[start..end];
+            let candidate = if run.len() >= min && run.len() < fan_in {
+                run
+            } else if run.len() >= fan_in && cap > 0 {
+                let leading_at_cap = run.iter().take_while(|s| s.entry_count >= cap).count();
+                let tail = &run[leading_at_cap..];
+                if tail.len() >= min && tail.len() < fan_in {
+                    tail
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            let entries: usize = candidate.iter().map(|s| s.entry_count).sum();
+            let two_seg_over_cap = candidate.len() == 2 && cap > 0 && entries > cap;
+            if two_seg_over_cap {
+                continue;
+            }
+            if let Some(skip) = Self::slice_photocopy_skip(candidate, cap, fence, last) {
+                if first_skip.is_none() {
+                    first_skip = Some(skip);
+                }
+                continue;
+            }
+            return Ok(candidate.to_vec());
+        }
+        Err(first_skip)
+    }
+
     /// `(count, total_entries)` of the first contiguous run of cold segments.
     /// Matches the slice `CompactScope::AllCold` / `FanIn` actually merges.
     fn contiguous_cold_stats(&self) -> (usize, usize) {
@@ -1569,73 +1732,63 @@ impl DiskIndex {
                 continue;
             }
             if self.compactable_count() >= fan_in {
-                if let Some(skip) = self.fanin_photocopy_skip(fan_in, max) {
-                    tracing::info!(
-                        "[IBD_FANIN_PHOTOCOPY_SKIP] n_in={} entries={} cap={} out_chunks={} \
-                         fence={} last_fanin_fence={} min_h={} — count-neutral without GC, not running",
-                        skip.n_in,
-                        skip.entries,
-                        skip.cap,
-                        skip.out_chunks,
-                        skip.fence,
-                        skip.last_fence,
-                        skip.min_h,
-                    );
-                    // R-366: oldest 8 stays on disk. Compact the youngest fan_in
-                    // when at least two windows exist and that slice is not also
-                    // count-neutral.
-                    let cold_n = self.compactable_count();
-                    if cold_n >= fan_in.saturating_mul(2) {
-                        if let Some(yskip) = self.fanin_photocopy_skip_window(fan_in, max, true) {
-                            tracing::info!(
-                                "[IBD_FANIN_PHOTOCOPY_SKIP] n_in={} entries={} cap={} out_chunks={} \
-                                 fence={} last_fanin_fence={} min_h={} — count-neutral without GC, not running",
-                                yskip.n_in,
-                                yskip.entries,
-                                yskip.cap,
-                                yskip.out_chunks,
-                                yskip.fence,
-                                yskip.last_fence,
-                                yskip.min_h,
-                            );
-                            break;
-                        }
-                        let (n_in, entries, out_chunks) = self
-                            .fanin_window_chunk_stat(fan_in, max, true)
-                            .expect("young window exists when cold >= 2*fan_in");
-                        tracing::info!(
-                            "[IBD_FANIN_YOUNG] n_in={} entries={} out_chunks={} segs_before={}",
-                            n_in,
-                            entries,
-                            out_chunks,
-                            cold_n,
-                        );
+                match self.select_cold_fanin_slice(fan_in, max) {
+                    Ok((slice, is_young)) => {
                         let (n0, e0) = self.cold_len_and_entries();
-                        self.do_compact_impl(-1, |_| Ok(()), 0, CompactScope::FanInYoung, None)?;
+                        if is_young {
+                            let n_in = slice.len();
+                            let entries: usize = slice.iter().map(|s| s.entry_count).sum();
+                            let out_chunks = if max == 0 {
+                                n_in
+                            } else {
+                                entries.div_ceil(max)
+                            };
+                            tracing::info!(
+                                "[IBD_FANIN_YOUNG] n_in={} entries={} out_chunks={} segs_before={}",
+                                n_in,
+                                entries,
+                                out_chunks,
+                                n0,
+                            );
+                        }
+                        let scope = if is_young {
+                            CompactScope::FanInYoung
+                        } else {
+                            CompactScope::FanIn
+                        };
+                        self.do_compact_impl(-1, |_| Ok(()), 0, scope, Some(slice))?;
                         self.last_fanin_gc_fence
                             .store(super::memory_run::gc_fence_snapshot(), Ordering::Release);
                         passes += 1;
                         let (n1, e1) = self.cold_len_and_entries();
+                        // 8×20M with no GC: n and entries unchanged — dest-bc 7.4 must not
+                        // rewrite that 32 times (32 × 160M × 56B). Pre-check should have
+                        // skipped; this is the last line of defense.
                         if n1 >= n0 && e1 >= e0 {
                             break;
                         }
                         continue;
                     }
-                    break;
+                    Err(Some(skip)) => {
+                        tracing::info!(
+                            "[IBD_FANIN_PHOTOCOPY_SKIP] n_in={} entries={} cap={} out_chunks={} \
+                             fence={} last_fanin_fence={} min_h={} — count-neutral without GC, not running",
+                            skip.n_in,
+                            skip.entries,
+                            skip.cap,
+                            skip.out_chunks,
+                            skip.fence,
+                            skip.last_fence,
+                            skip.min_h,
+                        );
+                        break;
+                    }
+                    Err(None) => {
+                        // Cold segments are split across hot-pinned runs so no single contiguous
+                        // cold run reaches `fan_in`; fall through to mid-band compaction.
+                        break;
+                    }
                 }
-                let (n0, e0) = self.cold_len_and_entries();
-                self.do_compact_plain()?;
-                self.last_fanin_gc_fence
-                    .store(super::memory_run::gc_fence_snapshot(), Ordering::Release);
-                passes += 1;
-                let (n1, e1) = self.cold_len_and_entries();
-                // 8×20M with no GC: n and entries unchanged — dest-bc 7.4 must not
-                // rewrite that 32 times (32 × 160M × 56B). Pre-check should have
-                // skipped; this is the last line of defense.
-                if n1 >= n0 && e1 >= e0 {
-                    break;
-                }
-                continue;
             }
             break;
         }
@@ -1643,35 +1796,46 @@ impl DiskIndex {
         // dest-bc checkpoint compact had already collapsed to 1–2. HP-M4 1–3 stay.
         // Do not chain after a mega stall-pair drain (middle tinies must remain).
         if stall_alls == 0 {
-            let (len, contig_entries) = self.contiguous_cold_stats();
             let min = self.midband_min_compactable(fan_in);
-            // Skip count-neutral 2-seg mid-band merges when the 2 cold segments already
-            // exceed `max` (20M cap) and would split right back into 2 files (live 310k–328k
-            // churn: [20M, 3.5M] → [20M, 2.3M] burned 106s for 5% GC). Wait for >=3 segs.
-            let two_seg_over_cap = len == 2 && max > 0 && contig_entries > max;
-            if len >= min && len < fan_in && !two_seg_over_cap {
-                if let Some(skip) = self.fanin_photocopy_skip(len, max) {
-                    tracing::info!(
-                        "[IBD_FANIN_PHOTOCOPY_SKIP] n_in={} entries={} cap={} out_chunks={} \
-                         fence={} last_fanin_fence={} min_h={} — mid-band count-neutral without GC, not running",
-                        skip.n_in,
-                        skip.entries,
-                        skip.cap,
-                        skip.out_chunks,
-                        skip.fence,
-                        skip.last_fence,
-                        skip.min_h,
-                    );
-                } else {
-                    tracing::info!(
-                        "DiskIndex: mid-band compact n={} (below fan_in={}, dest-bc 358k 2-seg shape)",
-                        len,
-                        fan_in,
-                    );
-                    self.do_compact_impl(-1, |_| Ok(()), 0, CompactScope::AllCold, None)?;
-                    self.last_fanin_gc_fence
-                        .store(super::memory_run::gc_fence_snapshot(), Ordering::Release);
-                    passes += 1;
+            for _ in 0..8 {
+                match self.select_cold_midband_slice(min, fan_in, max) {
+                    Ok(slice) => {
+                        let (n0, e0) = self.cold_len_and_entries();
+                        tracing::info!(
+                            "DiskIndex: mid-band compact n={} (below fan_in={}, dest-bc 358k 2-seg shape)",
+                            slice.len(),
+                            fan_in,
+                        );
+                        self.do_compact_impl(
+                            -1,
+                            |_| Ok(()),
+                            0,
+                            CompactScope::AllCold,
+                            Some(slice),
+                        )?;
+                        self.last_fanin_gc_fence
+                            .store(super::memory_run::gc_fence_snapshot(), Ordering::Release);
+                        passes += 1;
+                        let (n1, e1) = self.cold_len_and_entries();
+                        if n1 >= n0 && e1 >= e0 {
+                            break;
+                        }
+                    }
+                    Err(Some(skip)) => {
+                        tracing::info!(
+                            "[IBD_FANIN_PHOTOCOPY_SKIP] n_in={} entries={} cap={} out_chunks={} \
+                             fence={} last_fanin_fence={} min_h={} — mid-band count-neutral without GC, not running",
+                            skip.n_in,
+                            skip.entries,
+                            skip.cap,
+                            skip.out_chunks,
+                            skip.fence,
+                            skip.last_fence,
+                            skip.min_h,
+                        );
+                        break;
+                    }
+                    Err(None) => break,
                 }
             }
         }
