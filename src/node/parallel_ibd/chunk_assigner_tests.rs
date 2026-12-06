@@ -17026,3 +17026,60 @@ fn fast_at_cap_peer_rescues_blocking_tip_hole_subsecond() {
     super::super::tip_stage::test_reset_getdata_body_ewma();
     ChunkAssigner::window_test_force(false);
 }
+
+#[serial_test::serial(ibd)]
+#[test]
+fn fast_peer_with_one_tile_proactively_hedges_proven_behind_frontier_hole() {
+    ChunkAssigner::window_test_force(true);
+    super::super::tip_stage::test_reset_getdata_body_ewma();
+    // 900ms WAN EWMA -> proven_near_hole_age_ms = 1350ms (well below 2500ms OOO floor).
+    super::super::tip_stage::test_seed_getdata_body_ewma(900, 32);
+    let peers = ["p0", "p1", "p2"];
+    let assigner = wan_tip_assigner(210_000, 209_900, 300_000, &peers);
+    let now = std::time::Instant::now();
+    {
+        let mut inflight = assigner.in_flight_per_peer.lock().unwrap();
+        let mut started = assigner.window_started.lock().unwrap();
+        let mut done = assigner.window_done.lock().unwrap();
+        // Front runway (+1..+60) is covered; p0 holds a slow 1.5s tile at [210_040..=210_043],
+        // while 210_080 is already done (proving 210_040 is a behind-frontier hole!).
+        // p1 is a fast peer already holding 1 tile ahead (`mine == 1`).
+        inflight
+            .entry("p2".to_string())
+            .or_default()
+            .push((210_001, 210_039));
+        started.insert(
+            ("p2".to_string(), 210_001, 210_039),
+            now - std::time::Duration::from_millis(100),
+        );
+        inflight
+            .entry("p0".to_string())
+            .or_default()
+            .push((210_040, 210_043));
+        started.insert(
+            ("p0".to_string(), 210_040, 210_043),
+            now - std::time::Duration::from_millis(1_500),
+        );
+        inflight
+            .entry("p1".to_string())
+            .or_default()
+            .push((210_044, 210_060));
+        started.insert(
+            ("p1".to_string(), 210_044, 210_060),
+            now - std::time::Duration::from_millis(100),
+        );
+        done.insert(210_080, now);
+    }
+
+    let hedge = assigner
+        .get_work("p1", 1024)
+        .expect("fast mine==1 peer must proactively hedge proven behind-frontier hole");
+    assert_eq!(
+        hedge,
+        (210_040, 210_040),
+        "must surgically hedge proven behind-frontier hole 210_040 before next_needed stalls on it"
+    );
+
+    super::super::tip_stage::test_reset_getdata_body_ewma();
+    ChunkAssigner::window_test_force(false);
+}

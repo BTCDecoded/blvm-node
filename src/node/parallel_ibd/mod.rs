@@ -11099,11 +11099,11 @@ impl ParallelIBD {
         context.ibd_block_outputs = ibd_block_outputs;
         context.sequence_prev_mtp = Some(blockstore.sequence_prev_mtp_lookup());
         context.difficulty_ancestor = Some(blockstore.difficulty_ancestor_lookup());
-        let owned_utxo = if ibd_utxo_lookup.is_some() {
-            UtxoSet::default()
-        } else {
-            std::mem::take(utxo_set)
-        };
+        // Always preserve `utxo_set`: on the `SpendSessionLookup` fast path, callers
+        // populate `utxo_set` solely with the block's spent coinbase prevouts (typically
+        // 0–2 entries via `session_fill_coinbase_utxos`) so BIP30 coinbase-spend
+        // decrements work without filling every non-coinbase input into a HashMap.
+        let owned_utxo = std::mem::take(utxo_set);
         let pin_height = blvm_consensus::block::get_assume_valid_height();
         let hash_at_pin = blockstore.get_hash_by_height(pin_height).ok().flatten();
         let assume_valid_pin_connected = crate::config::assume_valid_pin_connected(hash_at_pin);

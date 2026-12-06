@@ -774,6 +774,72 @@ impl ChunkAssigner {
                         return Some((next_needed, next_needed));
                     }
                 }
+                // Wave 8: when a fast peer is at cap with `mine == 1`, allow at most ONE
+                // surgical single-block rescue for a proven behind-frontier hole
+                // (`hh < max_done_in_window`) inside `next_needed+1..=+128` BEFORE
+                // `next_needed` slams into it and drains all validation workers to 0.
+                if !slow && mine == 1 {
+                    let proven_near_hi = next_needed.saturating_add(128).min(window_hi);
+                    let proven_hole_age_ms: u128 = gd_ewma_ms_cap
+                        .map(|e| e.saturating_mul(3).saturating_div(2).clamp(900, 4_500))
+                        .unwrap_or(900);
+                    let done = self.window_done.lock().unwrap();
+                    let max_done = done.range(next_needed..=window_hi).next_back().map(|(&h, _)| h);
+                    if let Some(md) = max_done {
+                        let scan_hi = proven_near_hi.min(md.saturating_sub(1));
+                        if scan_hi > next_needed {
+                            let started = self.window_started.lock().unwrap();
+                            let mut found: Option<(u64, u128)> = None;
+                            for hh in next_needed.saturating_add(1)..=scan_hi {
+                                if done.contains_key(&hh) {
+                                    continue;
+                                }
+                                let mut c = 0usize;
+                                let mut held_by_me = false;
+                                let mut age_ms = 0u128;
+                                for (p, ranges) in guard.iter() {
+                                    for &(s, e) in ranges {
+                                        if s <= hh && hh <= e {
+                                            c += 1;
+                                            if p == peer_id {
+                                                held_by_me = true;
+                                            }
+                                            if let Some(t0) = started.get(&(p.clone(), s, e)) {
+                                                age_ms = age_ms.max(
+                                                    now.saturating_duration_since(*t0).as_millis(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                if !held_by_me && c == 1 && age_ms >= proven_hole_age_ms {
+                                    found = Some((hh, age_ms));
+                                    break;
+                                }
+                            }
+                            drop(started);
+                            drop(done);
+                            if let Some((hh, age_ms)) = found {
+                                Self::insert_in_flight(&mut guard, peer_id, hh, hh);
+                                self.window_started
+                                    .lock()
+                                    .unwrap()
+                                    .insert((peer_id.to_string(), hh, hh), now);
+                                crate::node::parallel_ibd::ms_breakdown::note_peers_inflight(
+                                    guard.values().filter(|v| !v.is_empty()).count(),
+                                );
+                                tracing::debug!(
+                                    "[IBD_PROVEN_HOLE_HEDGE] tip={} hole={} age_ms={} dup_to={} (mine=1)",
+                                    next_needed,
+                                    hh,
+                                    age_ms,
+                                    peer_id
+                                );
+                                return Some((hh, hh));
+                            }
+                        }
+                    }
+                }
             }
             return None;
         }
@@ -1190,7 +1256,8 @@ impl ChunkAssigner {
         const FRONT_RUNWAY_GATE: u64 = 32;
         const OOO_RUNWAY_GATE: u64 = 128;
         const NEAR_TIP_HEDGE_SPAN: u64 = 64;
-        const OOO_HEDGE_SPAN: u64 = 512;
+        const PROVEN_HOLE_NEAR_SPAN: u64 = 128;
+        const OOO_HEDGE_SPAN: u64 = 1024;
         const THIRD_COVER_NEAR_SPAN: u64 = 0;
         const THIRD_COVER_MIN_AGE_MS: u128 = 3_000;
         let (base_near_tip_ms, near_tip_env_override): (u128, bool) = {
@@ -1257,6 +1324,18 @@ impl ChunkAssigner {
         } else {
             base_near_tip_ms
         };
+        // Proven behind-frontier holes (`hh < max_done_in_window`) inside `+1..=+128` are
+        // imminent head-of-line stalls (validation traverses 128 blocks in ~0.3–0.5s).
+        // Scale at 1.5x EWMA (floor 900ms, cap 4500ms) so live ~500–1000ms WAN hedges them
+        // at 900–1500ms before validation slams into them, while saturated 2500ms WAN stays
+        // at 3750ms and avoids spurious duplicate traffic.
+        let proven_near_hole_age_ms: u128 = if near_tip_env_override {
+            base_near_tip_ms
+        } else if let Some(ewma) = gd_ewma_ms {
+            ewma.saturating_mul(3).saturating_div(2).clamp(900, 4_500)
+        } else {
+            near_tip_hedge_age_ms.max(900)
+        };
         let ooo_hedge_age_ms: u128 = if ooo_env_override {
             base_ooo_ms
         } else if let Some(ewma) = gd_ewma_ms {
@@ -1288,6 +1367,9 @@ impl ChunkAssigner {
             let near_hi = next_needed
                 .saturating_add(NEAR_TIP_HEDGE_SPAN)
                 .min(window_hi);
+            let proven_near_hi = next_needed
+                .saturating_add(PROVEN_HOLE_NEAR_SPAN)
+                .min(window_hi);
             let ooo_hi = next_needed.saturating_add(OOO_HEDGE_SPAN).min(window_hi);
             let done = self.window_done.lock().unwrap();
             let started = self.window_started.lock().unwrap();
@@ -1305,8 +1387,12 @@ impl ChunkAssigner {
                 } else {
                     near_hi
                 }
+            } else if max_done_in_window.is_some() {
+                // Fast `mine == 1` peers (still below tile cap) proactively rescue both an
+                // urgent blocking `next_needed` AND proven behind-frontier holes inside +128
+                // before `next_needed` slams into them and drains all validation workers.
+                proven_near_hi
             } else {
-                // `mine == 1`: only rescue an urgent tip-blocking `next_needed`.
                 next_needed
             };
             let mut candidate: Option<(u64, u64, u128)> = None;
@@ -1314,8 +1400,12 @@ impl ChunkAssigner {
                 if done.contains_key(&hh) || failed_by_me(hh) {
                     continue;
                 }
+                let is_proven_hole = max_done_in_window.is_some_and(|md| hh < md);
                 let is_ooo_tier = hh > near_hi;
-                if is_ooo_tier && max_done_in_window.is_none_or(|md| hh >= md) {
+                if is_ooo_tier && !is_proven_hole {
+                    break;
+                }
+                if mine == 1 && hh > next_needed && !is_proven_hole {
                     break;
                 }
                 let mut covers = 0usize;
@@ -1348,21 +1438,32 @@ impl ChunkAssigner {
                     continue;
                 }
                 if mine == 1 {
-                    if hh == next_needed
-                        && tip_blocking_ready
-                        && covers == 1
-                        && max_age_ms >= tip_urgent_age_ms
-                    {
-                        candidate = Some((hh, hh, max_age_ms));
-                        break;
+                    if covers == 1 {
+                        let min_age = if hh == next_needed && tip_blocking_ready {
+                            tip_urgent_age_ms
+                        } else if hh > next_needed && is_proven_hole {
+                            proven_near_hole_age_ms
+                        } else {
+                            continue;
+                        };
+                        if max_age_ms >= min_age {
+                            candidate = Some((hh, hh, max_age_ms));
+                            break;
+                        }
                     }
                     continue;
                 }
                 if covers == 1 {
-                    let min_age = if is_ooo_tier {
-                        ooo_hedge_age_ms
-                    } else if hh == next_needed && tip_blocking_ready {
+                    let min_age = if hh == next_needed && tip_blocking_ready {
                         tip_urgent_age_ms
+                    } else if is_proven_hole && hh <= proven_near_hi {
+                        if hh <= near_hi {
+                            proven_near_hole_age_ms.min(near_tip_hedge_age_ms)
+                        } else {
+                            proven_near_hole_age_ms
+                        }
+                    } else if is_ooo_tier {
+                        ooo_hedge_age_ms
                     } else {
                         near_tip_hedge_age_ms
                     };

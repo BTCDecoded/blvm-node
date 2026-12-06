@@ -917,6 +917,15 @@ impl UtxoIndex {
         pin
     }
 
+    /// Zero-clone append for dense blocks whose frozen `MemoryRun` (with prebuilt
+    /// `Directory` and `BloomFilter`) was constructed off the serial append thread.
+    pub fn append_prebuilt_frozen(&self, run: Arc<super::memory_run::MemoryRun>, height: i32) -> Pin {
+        let pin = self.ages[0].pin_height(height);
+        self.ages[0].append_prebuilt_frozen(run);
+        self.finish_append(height);
+        pin
+    }
+
     fn finish_append(&self, height: i32) {
         self.contiguous_length.fetch_max(height, Ordering::Relaxed);
 

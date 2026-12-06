@@ -730,6 +730,37 @@ impl MemoryRun {
         }
     }
 
+    /// Build a frozen `MemoryRun` from pre-sorted single-height entries whose
+    /// `Directory` and `BloomFilter` were already built off the serial append thread
+    /// (both structures depend only on `kv.key` and sort order, never on `kv.id`).
+    pub fn build_presorted_with_accel(
+        entries: Vec<OutputKV>,
+        height: i32,
+        directory: Directory,
+        filter: BloomFilter,
+    ) -> Self {
+        debug_assert!(
+            entries.windows(2).all(|w| w[0] <= w[1]),
+            "build_presorted_with_accel: entries must be sorted"
+        );
+        let height_range = if entries.is_empty() {
+            (i32::MAX, i32::MIN)
+        } else {
+            (height, height)
+        };
+        MEMORY_RUN_LIVE.fetch_add(1, Ordering::Relaxed);
+        MEMORY_RUN_TOTAL.fetch_add(1, Ordering::Relaxed);
+        Self {
+            entries,
+            batch_scratch: Vec::new(),
+            merge_scratch: Vec::new(),
+            height_range,
+            directory,
+            filter,
+            is_mutable: false,
+        }
+    }
+
     /// Build an empty mutable run for the tip age (block-by-block append target).
     pub fn new_mutable() -> Self {
         MEMORY_RUN_LIVE.fetch_add(1, Ordering::Relaxed);

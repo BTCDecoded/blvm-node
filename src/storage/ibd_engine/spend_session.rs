@@ -499,12 +499,19 @@ pub fn session_lookup_matches_fill(session: &SpendSession) -> bool {
     true
 }
 
-/// Opt-in zero-copy Lookup path (default off — W2-1 resume incident).
+/// Zero-copy [`SpendSessionLookup`] path (default **on**; opt-out `BLVM_IBD_SPEND_LOOKUP=0`).
+///
+/// Paired with `session_fill_coinbase_utxos` (preserving spent coinbase prevouts in `utxo_set`
+/// for BIP30) and `undo_log_from_overlay` reading spent coins from `ibd_utxo_lookup`, this avoids
+/// building a per-block `UtxoSet` HashMap and cloning thousands of `Arc<UTXO>`s per block.
 #[cfg(feature = "production")]
 pub fn spend_session_lookup_enabled() -> bool {
-    matches!(
-        std::env::var("BLVM_IBD_SPEND_LOOKUP").as_deref(),
-        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
+    !matches!(
+        std::env::var("BLVM_IBD_SPEND_LOOKUP")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
     )
 }
 
@@ -753,5 +760,26 @@ mod tests {
         assert_eq!(set.len(), 1);
         let op = output_key_to_outpoint(&coinbase_key);
         assert!(set.get(&op).unwrap().is_coinbase);
+    }
+
+    #[cfg(feature = "production")]
+    #[serial_test::serial(ibd)]
+    #[test]
+    fn spend_session_lookup_defaults_on_and_honors_opt_out() {
+        let prev = std::env::var("BLVM_IBD_SPEND_LOOKUP").ok();
+        unsafe {
+            std::env::remove_var("BLVM_IBD_SPEND_LOOKUP");
+        }
+        assert!(spend_session_lookup_enabled());
+        unsafe {
+            std::env::set_var("BLVM_IBD_SPEND_LOOKUP", "0");
+        }
+        assert!(!spend_session_lookup_enabled());
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("BLVM_IBD_SPEND_LOOKUP", v),
+                None => std::env::remove_var("BLVM_IBD_SPEND_LOOKUP"),
+            }
+        }
     }
 }

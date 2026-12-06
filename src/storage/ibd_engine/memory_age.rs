@@ -655,6 +655,40 @@ impl MemoryAge {
         self.maybe_notify_compacter();
     }
 
+    /// Push an already-built `MemoryRun` directly into this mutable tip age.
+    ///
+    /// Used for dense blocks (`>= DIRECT_FROZEN_MIN_ENTRIES`) whose `Directory` and
+    /// `BloomFilter` were already built in parallel on `ibd-engine-prep` threads.
+    /// Avoids cloning + re-merging a 35k mutable run and avoids running `freeze()`
+    /// synchronously on the serial `ibd-engine-append` thread.
+    pub fn append_prebuilt_frozen(&self, run: Arc<MemoryRun>) {
+        debug_assert!(!run.is_mutable, "append_prebuilt_frozen: run must be frozen");
+        self.try_merge_dispatch_staging();
+        // If a smaller preceding mutable tip exists, freeze it once so all runs remain
+        // strictly ordered by height and immutable before pushing `run`.
+        let needs_freeze = self
+            .runs
+            .read()
+            .last()
+            .map(|r| r.is_mutable)
+            .unwrap_or(false);
+        if needs_freeze {
+            self.freeze_tip();
+        }
+        {
+            let mut w = self.runs.write();
+            if Arc::strong_count(&*w) == 1 {
+                Arc::get_mut(&mut *w).expect("strong_count==1").push(run);
+            } else {
+                let mut new_runs = (**w).clone();
+                new_runs.push(run);
+                *w = Arc::new(new_runs);
+            }
+        }
+        self.bump_index_epoch();
+        self.maybe_notify_compacter();
+    }
+
     /// Push an already-built `MemoryRun` into this (frozen) age.
     ///
     /// Used by the compacter to deliver a merged run without rebuilding it. The run must
@@ -840,6 +874,16 @@ impl MemoryAge {
         fan_in: usize,
         spill_early: usize,
     ) -> Option<usize> {
+        Self::merge_take_count_for(run_count, mergeable, fan_in, spill_early, false)
+    }
+
+    fn merge_take_count_for(
+        run_count: usize,
+        mergeable: usize,
+        fan_in: usize,
+        spill_early: usize,
+        is_mutable: bool,
+    ) -> Option<usize> {
         if mergeable == 0 {
             return None;
         }
@@ -847,8 +891,14 @@ impl MemoryAge {
         if spill_early > 0 && mergeable >= spill_early {
             return Some(mergeable.min(spill_early).min(fan_in));
         }
-        // Heavy backlog: prefer small, frequent merges over one giant 8-way disk write.
-        if run_count >= fan_in.saturating_mul(2) && mergeable >= Self::MIN_PARTIAL_MERGE {
+        // Heavy backlog on older / spill tiers: prefer small, frequent merges over one
+        // giant 8-way multi-GB disk write. On the mutable tip age (age 0), runs are small
+        // in-memory blocks (often 1-block prebuilt frozen runs under pipeline_depth=56), so
+        // taking a full `fan_in` batch keeps age-0 run count compact in a single fast merge.
+        if !is_mutable
+            && run_count >= fan_in.saturating_mul(2)
+            && mergeable >= Self::MIN_PARTIAL_MERGE
+        {
             return Some(mergeable.min(2).min(fan_in));
         }
         if mergeable >= fan_in {
@@ -870,7 +920,15 @@ impl MemoryAge {
         let run_count = guard.len();
         let mergeable = Self::mergeable_prefix_len(&guard, min_pin);
         let spill_early = self.spill_early_take.load(Ordering::Relaxed);
-        if Self::merge_take_count(run_count, mergeable, self.merge_fan_in, spill_early).is_some() {
+        if Self::merge_take_count_for(
+            run_count,
+            mergeable,
+            self.merge_fan_in,
+            spill_early,
+            self.is_mutable,
+        )
+        .is_some()
+        {
             return true;
         }
         if log_blocked && run_count >= self.merge_fan_in {
@@ -927,9 +985,13 @@ impl MemoryAge {
         let run_count = guard.len();
         let mergeable = Self::mergeable_prefix_len(&guard, min_pin);
         let spill_early = self.spill_early_take.load(Ordering::Relaxed);
-        let Some(take_n) =
-            Self::merge_take_count(run_count, mergeable, self.merge_fan_in, spill_early)
-        else {
+        let Some(take_n) = Self::merge_take_count_for(
+            run_count,
+            mergeable,
+            self.merge_fan_in,
+            spill_early,
+            self.is_mutable,
+        ) else {
             drop(guard);
             self.is_merging.store(false, Ordering::Release);
             return None;
@@ -1045,9 +1107,36 @@ mod tests {
         // 16 runs, all mergeable, fan_in=8 → take 2 (not 8) so spill-tier drains faster.
         assert_eq!(MemoryAge::merge_take_count(16, 16, 8, 0), Some(2));
         assert_eq!(MemoryAge::merge_take_count(16, 1, 8, 0), Some(1));
+        // Mutable age-0 (small in-memory runs under deep pipeline) takes full fan-in
+        // instead of 2-way micro-merges when >= fan_in runs are mergeable.
+        assert_eq!(
+            MemoryAge::merge_take_count_for(32, 8, 8, 0, true),
+            Some(8)
+        );
         // Not yet 2× fan_in: full fan-in when mergeable.
         assert_eq!(MemoryAge::merge_take_count(8, 8, 8, 0), Some(8));
         assert_eq!(MemoryAge::merge_take_count(10, 8, 8, 0), Some(8));
+    }
+
+    #[test]
+    fn append_prebuilt_frozen_preserves_lookup_and_freezes_prior_mutable_tip() {
+        let age = MemoryAge::new(true, 8);
+        let k1 = make_key(1);
+        let k2 = make_key(2);
+        age.append_presorted(vec![OutputKV::new_add(k1, 10, 100)], 10);
+        let mut entries = vec![OutputKV::new_add(k2, 11, 200)];
+        entries.sort_unstable();
+        let dir = super::super::memory_run::Directory::build(&entries);
+        let filter = super::super::memory_run::BloomFilter::build(&entries);
+        let frozen = Arc::new(MemoryRun::build_presorted_with_accel(entries, 11, dir, filter));
+        age.append_prebuilt_frozen(frozen);
+
+        assert_eq!(age.run_count(), 2);
+        let runs = age.snapshot_runs();
+        assert!(!runs[0].is_mutable, "prior mutable tip must be frozen");
+        assert!(!runs[1].is_mutable, "prebuilt run must be frozen");
+        assert_eq!(age.lookup_key(&k1, 0, i32::MAX), Some(100));
+        assert_eq!(age.lookup_key(&k2, 0, i32::MAX), Some(200));
     }
 
     #[test]

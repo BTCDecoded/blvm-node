@@ -68,7 +68,13 @@ pub struct PreparedAppend {
     entries: Vec<OutputKV>,
     external_keys: Vec<OutputKey>,
     intra_block_rel_ids: Vec<(OutputKey, OutputId)>,
+    prebuilt_accel: Option<(super::memory_run::Directory, super::memory_run::BloomFilter)>,
 }
+
+/// Minimum sorted `OutputKV` entries in a single block to prebuild `Directory` + `BloomFilter`
+/// in parallel on `ibd-engine-prep` threads and append directly as a frozen `MemoryRun`.
+/// Small early blocks (`< 4096`) continue batching into `MemoryAge[0]`'s mutable tip run.
+const DIRECT_FROZEN_MIN_ENTRIES: usize = 4_096;
 
 impl UtxoDatabase {
     /// Open or create the database at `table_path`.
@@ -437,12 +443,26 @@ impl UtxoDatabase {
         // sorting from the serial `ibd-engine-append` thread and `MemoryAge[0]` write lock.
         entries.sort_unstable();
 
+        // For dense blocks (>= 4096 entries, typical at h>=300k), also build `Directory`
+        // and `BloomFilter` in parallel here — both depend only on `kv.key` and sort order,
+        // never on `kv.id`. `commit_prepared_append` then pushes a frozen `MemoryRun` in O(1)
+        // without cloning/merging a 35k mutable run or running `freeze()` serially.
+        let prebuilt_accel = if entries.len() >= DIRECT_FROZEN_MIN_ENTRIES {
+            Some((
+                super::memory_run::Directory::build(&entries),
+                super::memory_run::BloomFilter::build(&entries),
+            ))
+        } else {
+            None
+        };
+
         PreparedAppend {
             height,
             local_buf,
             entries,
             external_keys,
             intra_block_rel_ids,
+            prebuilt_accel,
         }
     }
 
@@ -484,7 +504,17 @@ impl UtxoDatabase {
                     wal_after,
                 });
         }
-        let pin = self.index.append_presorted(prepared.entries, height);
+        let pin = if let Some((directory, filter)) = prepared.prebuilt_accel {
+            let run = Arc::new(super::memory_run::MemoryRun::build_presorted_with_accel(
+                prepared.entries,
+                height,
+                directory,
+                filter,
+            ));
+            self.index.append_prebuilt_frozen(run, height)
+        } else {
+            self.index.append_presorted(prepared.entries, height)
+        };
         self.persist_contiguous_length();
         Ok((pin, prepared.external_keys, prepared.intra_block_rel_ids))
     }
