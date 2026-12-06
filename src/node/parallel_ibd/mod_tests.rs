@@ -1276,6 +1276,21 @@ fn aligned_checkpoint_height_steps_from_last_exported() {
 }
 
 #[test]
+fn pre_tip_checkpoint_target_triggers_before_phase3() {
+    // Mainnet 979k IBD with 200k interval: after 800k export, schedule one pre-tip
+    // checkpoint at 964k so Phase 3 only flushes ~15k blocks instead of ~179k.
+    assert_eq!(
+        pre_tip_checkpoint_target(979_000, 800_000, 200_000),
+        Some(964_000)
+    );
+    // Once exported near tip (within 25k), do not trigger again.
+    assert_eq!(pre_tip_checkpoint_target(979_000, 964_000, 200_000), None);
+    // Small ranges or small intervals use the normal aligned schedule.
+    assert_eq!(pre_tip_checkpoint_target(20_000, 0, 200_000), None);
+    assert_eq!(pre_tip_checkpoint_target(979_000, 800_000, 10_000), None);
+}
+
+#[test]
 fn shutdown_checkpoint_writes_the_validated_height() {
     assert_eq!(
         shutdown_checkpoint_height(395_993, 395_993, 200_000, 403_000, 0),

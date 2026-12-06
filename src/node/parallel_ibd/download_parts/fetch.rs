@@ -2720,6 +2720,24 @@ pub(crate) async fn download_chunk(
             }
             let tip_need = tip_need_from(validation_height.as_ref());
             if let Some(need) = tip_need
+                && super::deep_stage_ahead_cap() > 0
+                && crate::node::parallel_ibd::persist_lane::enabled()
+                && network_body_heights.contains(&next_to_send)
+                && next_to_send > need.saturating_add(super::wan_bulk_admit_window())
+            {
+                // Already persisted to blockstore via `persist_lane` (or inline fallback)
+                // beyond the RAM reorder window. Drop the RAM body immediately so the
+                // tile completes and keeps the NIC saturated without bloating reorder RAM
+                // or triggering `IBD_GAP_ADMIT_DROP`; coordinator / store-apply will read
+                // it back from OS page cache when validation reaches `next_to_send`.
+                let _ = received_take(&mut received, next_to_send);
+                streamed_block_count += 1;
+                next_to_send += 1;
+                last_gap_at = std::time::Instant::now();
+                gap_soft_retries = 0;
+                continue;
+            }
+            if let Some(need) = tip_need
                 && next_to_send > need.saturating_add(super::local_body_ahead_cap())
             {
                 // Keep leftover cheese in `received` for GAP_STREAM when tip arrives
@@ -2859,6 +2877,17 @@ pub(crate) async fn download_chunk(
         }
         if let Some(ref tx) = block_tx {
             let tip_need = tip_need_from(validation_height.as_ref());
+            if let Some(need) = tip_need
+                && super::deep_stage_ahead_cap() > 0
+                && crate::node::parallel_ibd::persist_lane::enabled()
+                && network_body_heights.contains(&next_to_send)
+                && next_to_send > need.saturating_add(super::wan_bulk_admit_window())
+            {
+                drop((block, block_witnesses));
+                streamed_block_count += 1;
+                next_to_send += 1;
+                continue;
+            }
             if await_block_tx_tip_reserve(tx, next_to_send, tip_need, tip_enter.as_ref()).await {
                 warn!(
                     "[IBD_LEFTOVER_DRAIN_ABORT] leftover-force broke exit reserve wait at {}",

@@ -905,6 +905,19 @@ impl UtxoIndex {
     pub fn append(&self, entries: Vec<OutputKV>, height: i32) -> Pin {
         let pin = self.ages[0].pin_height(height);
         self.ages[0].append(entries, height);
+        self.finish_append(height);
+        pin
+    }
+
+    /// Fast-path append for entries already sorted in parallel by `prepare_append`.
+    pub fn append_presorted(&self, entries: Vec<OutputKV>, height: i32) -> Pin {
+        let pin = self.ages[0].pin_height(height);
+        self.ages[0].append_presorted(entries, height);
+        self.finish_append(height);
+        pin
+    }
+
+    fn finish_append(&self, height: i32) {
         self.contiguous_length.fetch_max(height, Ordering::Relaxed);
 
         // Enqueue merge-ready ages through the spill tier (eviction_age-1), not only
@@ -921,7 +934,6 @@ impl UtxoIndex {
                 self.compacter.enqueue(i);
             }
         }
-        pin
     }
 
     /// Load on-disk segment bodies into anonymous RAM up to `budget_bytes`.

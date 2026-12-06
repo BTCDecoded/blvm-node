@@ -1300,19 +1300,30 @@ impl DiskIndex {
             if run_len < fan_in {
                 continue;
             }
-            // Count the leading prefix of disjoint, near-full base chunks (e.g. a 20M-entry
-            // key-range split from an earlier compaction). A segment whose key range overlaps
+            // Count the leading prefix of disjoint base chunks (e.g. a 20M-entry key-range
+            // split from an earlier compaction, including its final `< full_thresh` tail
+            // chunk when strictly higher in key range). A segment whose key range overlaps
             // the previous chunk's max_key belongs to a newer era (carrying Deletes against
             // those base chunks) even if it is itself near-full.
             let mut leading_full = 0usize;
             let mut prev_max_key: Option<[u8; 36]> = None;
             for seg in &segs[run_start..i] {
-                if seg.entry_count < full_thresh {
+                let strictly_disjoint = match (prev_max_key, seg.key_range()) {
+                    (Some(prev_max), Some((min_k, _))) => min_k > prev_max,
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                };
+                if !strictly_disjoint {
                     break;
                 }
-                if let (Some(prev_max), Some((min_k, _))) = (prev_max_key, seg.key_range())
-                    && min_k <= prev_max
-                {
+                if seg.entry_count < full_thresh {
+                    if leading_full == 0 {
+                        break;
+                    }
+                    // Final tail chunk of a key-split base compaction (`min_k > prev_max`).
+                    // Include it in the base prefix so `young_len` does not treat it as a
+                    // young spill, then stop so subsequent small spills are not absorbed.
+                    leading_full += 1;
                     break;
                 }
                 prev_max_key = seg.key_range().map(|(_, max_k)| max_k);
@@ -1396,12 +1407,20 @@ impl DiskIndex {
             .min()
             .unwrap_or(i32::MIN);
         let out_chunks = entries.div_ceil(cap);
-        if out_chunks < n_in {
-            return None;
-        }
         let fence_stuck = last != i32::MIN && fence == last;
         let journal_above_fence = min_h > fence;
         if !fence_stuck && !journal_above_fence {
+            return None;
+        }
+        // When no GC is possible (fence unchanged or all entries above fence), allow
+        // consolidating small spills (`out_chunks * 2 <= n_in` or `< 3 * cap` total entries)
+        // or forced consolidation under RAM pressure, but skip 40s 100M-entry rewrites
+        // that merely repack 8 large chunks into 6 chunks with `GC'd 0`.
+        if out_chunks < n_in
+            && (pressured
+                || entries < cap.saturating_mul(3)
+                || out_chunks.saturating_mul(2) <= n_in)
+        {
             return None;
         }
         Some(FaninPhotocopySkip {

@@ -2946,13 +2946,29 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             in_flight.len() >= pipeline_depth_live,
         );
         // Blocking wait until we have the result for the front-of-queue entry.
+        // When the dispatch pipeline has spare slots (`in_flight.len() < pipeline_depth_live`),
+        // wake every 2ms to check if `next_validation_height` arrived in `feeder` so we can
+        // keep all validation workers saturated instead of idling behind a slow head block.
         const VALRES_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+        const VALRES_DISPATCH_POLL: std::time::Duration = std::time::Duration::from_millis(2);
         const VALRES_STUCK_LIMIT: std::time::Duration = std::time::Duration::from_secs(600); // 10 min
         let mut valres_wait_start = std::time::Instant::now();
+        let mut last_stall_warn = std::time::Instant::now();
+        let mut break_to_dispatch = false;
         while !pending_results.contains_key(&next_process_h) {
-            match valres_rx.recv_timeout(VALRES_POLL_INTERVAL) {
+            let can_dispatch_more = !shutdown_now
+                && in_flight.len() < pipeline_depth_live
+                && next_validation_height <= effective_end_height()
+                && staged_count.load(Ordering::Relaxed) < staged_dispatch_cap;
+            let poll = if can_dispatch_more {
+                VALRES_DISPATCH_POLL
+            } else {
+                VALRES_POLL_INTERVAL
+            };
+            match valres_rx.recv_timeout(poll) {
                 Ok(vres) => {
                     valres_wait_start = std::time::Instant::now(); // reset on progress
+                    last_stall_warn = valres_wait_start;
                     if let Some(set) = spec_adds.remove(&vres.height) {
                         let freed = (set.len() as u64).saturating_mul(64);
                         spec_adds_bytes.fetch_sub(
@@ -2963,23 +2979,37 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     pending_results.insert(vres.height, vres);
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    let stuck_secs = valres_wait_start.elapsed().as_secs();
-                    warn!(
-                        "[IBD_VALRES_STALL] No validation result for h={} in {}s \
-                         (in_flight={}, pending_results={}, workers may be stuck or block was never dispatched)",
-                        next_process_h,
-                        stuck_secs,
-                        in_flight.len(),
-                        pending_results.len(),
-                    );
-                    if valres_wait_start.elapsed() >= VALRES_STUCK_LIMIT {
-                        return match retire_thread_shutdown(&mut _retire_dispatcher, &retire_err) {
-                            Ok(()) => Err(anyhow::anyhow!(
-                                "IBD validation stuck: no result for h={next_process_h} after {stuck_secs}s — \
-                                 worker may have panicked or block was never delivered to feeder",
-                            )),
-                            Err(e) => Err(e),
-                        };
+                    if can_dispatch_more
+                        && feeder_state
+                            .0
+                            .lock()
+                            .0
+                            .get(next_validation_height)
+                            .is_some()
+                    {
+                        break_to_dispatch = true;
+                        break;
+                    }
+                    if last_stall_warn.elapsed() >= VALRES_POLL_INTERVAL {
+                        last_stall_warn = std::time::Instant::now();
+                        let stuck_secs = valres_wait_start.elapsed().as_secs();
+                        warn!(
+                            "[IBD_VALRES_STALL] No validation result for h={} in {}s \
+                             (in_flight={}, pending_results={}, workers may be stuck or block was never dispatched)",
+                            next_process_h,
+                            stuck_secs,
+                            in_flight.len(),
+                            pending_results.len(),
+                        );
+                        if valres_wait_start.elapsed() >= VALRES_STUCK_LIMIT {
+                            return match retire_thread_shutdown(&mut _retire_dispatcher, &retire_err) {
+                                Ok(()) => Err(anyhow::anyhow!(
+                                    "IBD validation stuck: no result for h={next_process_h} after {stuck_secs}s — \
+                                     worker may have panicked or block was never delivered to feeder",
+                                )),
+                                Err(e) => Err(e),
+                            };
+                        }
                     }
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
@@ -2991,6 +3021,9 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     };
                 }
             }
+        }
+        if break_to_dispatch {
+            continue;
         }
 
         // Head result is available — end CollectWait here. Extract/BIP30/muhash below used to

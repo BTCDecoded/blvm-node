@@ -629,7 +629,13 @@ impl ChunkAssigner {
     /// Window-path `get_work`. Caller has already handled shutdown / blacklist.
     pub(crate) fn window_get_work(&self, peer_id: &str, max_ahead: u64) -> Option<(u64, u64)> {
         let next_needed = self.next_needed_height();
-        let mut window_hi = next_needed.saturating_add(max_ahead.max(Self::window_tile()));
+        let deep_ahead = if max_ahead >= 1024 {
+            crate::node::parallel_ibd::deep_stage_ahead_cap()
+        } else {
+            0
+        };
+        let mut window_hi =
+            next_needed.saturating_add(max_ahead.max(Self::window_tile()).max(deep_ahead));
         // Never past the stored headers or the IBD end height.
         let header_tip = self.header_tip();
         if header_tip > 0 {
@@ -723,22 +729,29 @@ impl ChunkAssigner {
                     }
                 }
                 if !holds && covers == 1 && oldest >= floor {
-                    Self::insert_in_flight(&mut guard, peer_id, next_needed, next_needed);
-                    self.window_started
-                        .lock()
-                        .unwrap()
-                        .insert((peer_id.to_string(), next_needed, next_needed), now);
-                    self.note_tip_cover_claim(peer_id, next_needed, next_needed);
-                    crate::node::parallel_ibd::ms_breakdown::note_peers_inflight(
-                        guard.values().filter(|v| !v.is_empty()).count(),
-                    );
-                    tracing::warn!(
-                        "[IBD_TIP_SECOND] tip={} age_s={} dup_to={} — one block, holder kept, taker was at cap",
-                        next_needed,
-                        oldest,
-                        peer_id
-                    );
-                    return Some((next_needed, next_needed));
+                    let front_done = {
+                        let done = self.window_done.lock().unwrap();
+                        done.contains_key(&next_needed)
+                            && self.window_done_covers_height(next_needed, next_needed)
+                    };
+                    if !front_done {
+                        Self::insert_in_flight(&mut guard, peer_id, next_needed, next_needed);
+                        self.window_started
+                            .lock()
+                            .unwrap()
+                            .insert((peer_id.to_string(), next_needed, next_needed), now);
+                        self.note_tip_cover_claim(peer_id, next_needed, next_needed);
+                        crate::node::parallel_ibd::ms_breakdown::note_peers_inflight(
+                            guard.values().filter(|v| !v.is_empty()).count(),
+                        );
+                        tracing::warn!(
+                            "[IBD_TIP_SECOND] tip={} age_s={} dup_to={} — one block, holder kept, taker was at cap",
+                            next_needed,
+                            oldest,
+                            peer_id
+                        );
+                        return Some((next_needed, next_needed));
+                    }
                 }
             }
             return None;
@@ -786,7 +799,7 @@ impl ChunkAssigner {
                 }
             }
         }
-        {
+        let front_done = {
             let mut done = self.window_done.lock().unwrap();
             // Drop delivered heights the validator has passed.
             while let Some((&h, _)) = done.iter().next() {
@@ -801,6 +814,8 @@ impl ChunkAssigner {
                     covered[idx(h)] = true;
                 }
             }
+            done.contains_key(&next_needed)
+                && self.window_done_covers_height(next_needed, next_needed)
         };
         // Drop issue stamps for ranges no longer in flight (chunk_fail with no peer).
         self.window_started
@@ -833,7 +848,7 @@ impl ChunkAssigner {
             }
         }
         let holds_front = front_holders.iter().any(|(p, _, _)| p == peer_id);
-        if front_covers > 0 && !holds_front {
+        if front_covers > 0 && !holds_front && !front_done {
             let stall = self.window_stall_dyn();
             // R-356: dup fires at `dup_after` (≤ stall); strikes/bench stay on `stall`.
             let dup_after = self.window_dup_dyn(stall);
@@ -1658,5 +1673,51 @@ mod slow_walk_tests {
     #[test]
     fn long_window_keeps_the_reserve() {
         assert_eq!(slow_peer_walk_from(1_000, 256, 3_047), 1_256);
+    }
+
+    #[test]
+    fn front_done_suppresses_stall_dup_spin() {
+        use super::{ChunkAssigner, WINDOW_TEST_FORCE};
+        use std::time::{Duration, Instant};
+
+        let _guard = WINDOW_TEST_FORCE.with(|f| {
+            let prev = f.replace(true);
+            struct Reset(bool);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    WINDOW_TEST_FORCE.with(|f| f.set(self.0));
+                }
+            }
+            Reset(prev)
+        });
+
+        let val_h = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(999));
+        let a = ChunkAssigner::new(
+            vec![(1000, 10_000)],
+            vec!["peer-a".to_string(), "peer-b".to_string()],
+            val_h,
+            1000,
+            true,
+        );
+        a.set_header_tip(10_000);
+        // Peer A holds 1000..=1015 for 60s (past dup/stall thresholds).
+        {
+            let mut g = a.in_flight_per_peer.lock().unwrap();
+            ChunkAssigner::insert_in_flight(&mut g, "peer-a", 1000, 1015);
+        }
+        a.window_started.lock().unwrap().insert(
+            ("peer-a".to_string(), 1000, 1015),
+            Instant::now() - Duration::from_secs(60),
+        );
+        // Peer B already completed 1000 (recorded in window_done).
+        a.window_note_complete("peer-b", 1000, 1000, 1);
+
+        // Peer B asking for work must NOT get a STALL_DUP for 1000 while 1000 is already
+        // in window_done; it should advance past the covered range instead.
+        let got = a.window_get_work("peer-b", 256);
+        assert!(
+            got.is_some_and(|(s, _)| s > 1000),
+            "peer-b must not re-issue STALL_DUP on already-done tip 1000, got {got:?}"
+        );
     }
 }

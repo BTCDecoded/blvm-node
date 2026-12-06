@@ -343,6 +343,39 @@ impl MemoryAge {
         self.maybe_notify_compacter();
     }
 
+    /// Fast-path append for entries already sorted for a single `height` (e.g. from
+    /// parallel `UtxoDatabase::prepare_append`). Avoids re-sorting on the serial
+    /// `ibd-engine-append` thread and shrinks the `runs.write()` critical section.
+    pub fn append_presorted(&self, entries: Vec<OutputKV>, height: i32) {
+        debug_assert!(!entries.is_empty());
+        debug_assert!(self.is_mutable, "use push_frozen_run for frozen ages");
+        debug_assert!(
+            entries.windows(2).all(|w| w[0] <= w[1]),
+            "append_presorted: entries must be sorted"
+        );
+
+        match self.try_append_in_place_presorted(&entries, height) {
+            Ok(()) => {
+                self.try_merge_dispatch_staging();
+                self.maybe_notify_compacter();
+            }
+            Err(miss) => {
+                // If staging is empty (normal case), run the lock-free slow path directly
+                // on the already-sorted `entries` so we never re-sort them.
+                let staging_empty = self.dispatch_staging.lock().is_empty();
+                if staging_empty {
+                    self.append_slow_path_presorted(entries, height, miss);
+                    self.maybe_notify_compacter();
+                } else {
+                    self.dispatch_staging.lock().extend(entries);
+                    self.bump_index_epoch();
+                    self.try_merge_dispatch_staging();
+                    self.maybe_notify_compacter();
+                }
+            }
+        }
+    }
+
     fn notify_threshold(&self) -> usize {
         let early = self.spill_early_take.load(Ordering::Relaxed);
         if early > 0 {
@@ -386,6 +419,35 @@ impl MemoryAge {
         }
         let run = Arc::get_mut(last).expect("strong_count==1");
         run.append_and_rebuild(entries);
+        drop(w);
+        self.bump_index_epoch();
+        #[cfg(test)]
+        let _diag = append_diag_lock().lock();
+        APPEND_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn try_append_in_place_presorted(
+        &self,
+        sorted_entries: &[OutputKV],
+        height: i32,
+    ) -> Result<(), InPlaceMiss> {
+        let mut w = self.runs.write();
+        if Arc::strong_count(&*w) != 1 {
+            return Err(InPlaceMiss::Contention);
+        }
+        let runs = Arc::get_mut(&mut *w).expect("strong_count==1");
+        let Some(last) = runs.last_mut() else {
+            return Err(InPlaceMiss::Structural);
+        };
+        if !last.is_mutable || last.len() + sorted_entries.len() > Self::mutable_run_max_entries() {
+            return Err(InPlaceMiss::Structural);
+        }
+        if Arc::strong_count(last) != 1 {
+            return Err(InPlaceMiss::Contention);
+        }
+        let run = Arc::get_mut(last).expect("strong_count==1");
+        run.append_and_rebuild_presorted(sorted_entries, height);
         drop(w);
         self.bump_index_epoch();
         #[cfg(test)]
@@ -517,6 +579,76 @@ impl MemoryAge {
                 }
             }
             let _ = current_len;
+            *w = Arc::new(new_runs);
+        }
+        self.bump_index_epoch();
+        self.maybe_notify_compacter();
+    }
+
+    fn append_slow_path_presorted(&self, entries: Vec<OutputKV>, height: i32, miss: InPlaceMiss) {
+        #[cfg(test)]
+        let _diag = append_diag_lock().lock();
+        APPEND_SLOW_PATH.fetch_add(1, Ordering::Relaxed);
+        if miss == InPlaceMiss::Contention {
+            APPEND_SLOW_CONTENTION.fetch_add(1, Ordering::Relaxed);
+        }
+        let tip_snapshot: Option<Arc<MemoryRun>> = {
+            let r = self.runs.read();
+            r.last().cloned()
+        };
+
+        enum NewState {
+            Replace(Arc<MemoryRun>),
+            FreezeAndNew {
+                frozen: Arc<MemoryRun>,
+                new_tip: Arc<MemoryRun>,
+            },
+        }
+
+        let new_state = match tip_snapshot {
+            Some(ref last)
+                if last.is_mutable
+                    && last.len() + entries.len() <= Self::mutable_run_max_entries() =>
+            {
+                let mut run = (**last).clone();
+                run.append_and_rebuild_presorted(&entries, height);
+                NewState::Replace(Arc::new(run))
+            }
+            Some(ref last) if last.is_mutable => {
+                let mut frozen = (**last).clone();
+                frozen.freeze();
+                let new_run = MemoryRun::new_mutable_from_presorted(entries, height);
+                NewState::FreezeAndNew {
+                    frozen: Arc::new(frozen),
+                    new_tip: Arc::new(new_run),
+                }
+            }
+            _ => {
+                let new_run = MemoryRun::new_mutable_from_presorted(entries, height);
+                NewState::Replace(Arc::new(new_run))
+            }
+        };
+
+        {
+            let mut w = self.runs.write();
+            let mut new_runs: Vec<Arc<MemoryRun>> = (**w).clone();
+            match new_state {
+                NewState::Replace(new_tip) => {
+                    if new_runs.last().map(|r| r.is_mutable).unwrap_or(false) {
+                        *new_runs.last_mut().unwrap() = new_tip;
+                    } else {
+                        new_runs.push(new_tip);
+                    }
+                }
+                NewState::FreezeAndNew { frozen, new_tip } => {
+                    if new_runs.last().map(|r| r.is_mutable).unwrap_or(false) {
+                        *new_runs.last_mut().unwrap() = frozen;
+                    } else {
+                        new_runs.push(frozen);
+                    }
+                    new_runs.push(new_tip);
+                }
+            }
             *w = Arc::new(new_runs);
         }
         self.bump_index_epoch();
@@ -1103,5 +1235,44 @@ mod tests {
             APPEND_WINDOW_MIN_SAMPLES,
         );
         assert_eq!(memory_age_throttle_slow_pct(), 100);
+    }
+
+    #[test]
+    fn append_presorted_matches_in_place_and_slow_path() {
+        let _diag = lock_append_diagnostics_for_test();
+        let age = MemoryAge::new(true, 8);
+        let mut batch1 = vec![
+            OutputKV::new_add(make_key(30), 10, 300),
+            OutputKV::new_add(make_key(10), 10, 100),
+            OutputKV::new_add(make_key(20), 10, 200),
+        ];
+        batch1.sort_unstable();
+        age.append_presorted(batch1, 10);
+
+        let mut batch2 = vec![
+            OutputKV::new_add(make_key(25), 11, 250),
+            OutputKV::new_delete(make_key(10), 11),
+        ];
+        batch2.sort_unstable();
+        // Force slow-path contention with a live snapshot, then release for in-place.
+        let _held = age.snapshot_runs();
+        age.append_presorted(batch2, 11);
+        drop(_held);
+
+        let mut batch3 = vec![OutputKV::new_add(make_key(5), 12, 50)];
+        batch3.sort_unstable();
+        age.append_presorted(batch3, 12);
+
+        assert_eq!(age.lookup_key(&make_key(10), 0, 11), Some(100));
+        assert_eq!(
+            age.lookup_key(&make_key(10), 0, 12),
+            Some(super::super::types::OUTPUT_ID_DELETED)
+        );
+        assert_eq!(age.lookup_key(&make_key(25), 0, 13), Some(250));
+        assert_eq!(age.lookup_key(&make_key(5), 0, 13), Some(50));
+        let runs = age.snapshot_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].height_range(), (10, 12));
+        assert!(runs[0].entries.windows(2).all(|w| w[0] <= w[1]));
     }
 }

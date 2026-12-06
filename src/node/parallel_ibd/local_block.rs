@@ -1596,7 +1596,7 @@ pub fn coordinator_inject_local_gap(
     // Copying the whole lookahead (128) before return left the feeder empty for
     // the copy (live chain gap median 2.3s). One height per call made the
     // validation thread do the per-key read instead.
-    const NEW_LOADS_PER_CALL: u64 = 16;
+    const NEW_LOADS_PER_CALL: u64 = 32;
     // Cursor only heights this pass will actually load. Already queued or dispatched
     // heights are stepped over without a disk read; including them would re-fault
     // a full lookahead on every coordinator loop once the reorder buffer is full.

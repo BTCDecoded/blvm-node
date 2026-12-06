@@ -740,6 +740,54 @@ impl MemoryRun {
         entries_bytes + self.filter.mem_bytes() + self.directory.mem_bytes()
     }
 
+    /// Build a mutable run initialized from entries that are already sorted.
+    pub fn new_mutable_from_presorted(entries: Vec<OutputKV>, height: i32) -> Self {
+        debug_assert!(
+            entries.windows(2).all(|w| w[0] <= w[1]),
+            "new_mutable_from_presorted: entries must be sorted"
+        );
+        let height_range = if entries.is_empty() {
+            (i32::MAX, i32::MIN)
+        } else {
+            (height, height)
+        };
+        MEMORY_RUN_LIVE.fetch_add(1, Ordering::Relaxed);
+        MEMORY_RUN_TOTAL.fetch_add(1, Ordering::Relaxed);
+        Self {
+            entries,
+            batch_scratch: Vec::new(),
+            merge_scratch: Vec::new(),
+            height_range,
+            directory: Directory::build(&[]),
+            filter: BloomFilter::build(&[]),
+            is_mutable: true,
+        }
+    }
+
+    /// Append already-sorted entries for a single height into the mutable tip run.
+    ///
+    /// Skips both `batch_scratch` copy and `sort_unstable()`, and updates `height_range`
+    /// in O(1) instead of re-scanning `self.entries`.
+    pub fn append_and_rebuild_presorted(&mut self, sorted_entries: &[OutputKV], height: i32) {
+        debug_assert!(self.is_mutable, "cannot append to frozen run");
+        debug_assert!(
+            sorted_entries.windows(2).all(|w| w[0] <= w[1]),
+            "append_and_rebuild_presorted: entries must be sorted"
+        );
+        if sorted_entries.is_empty() {
+            return;
+        }
+        if self.entries.is_empty() {
+            self.entries.extend_from_slice(sorted_entries);
+        } else {
+            merge_presorted_output_kvs(&mut self.entries, &mut self.merge_scratch, sorted_entries);
+        }
+        self.height_range = (
+            self.height_range.0.min(height),
+            self.height_range.1.max(height),
+        );
+    }
+
     /// Append entries (for the mutable tip run only). Sorts in place and rebuilds acceleration structures.
     ///
     /// Called from `MemoryAge::append` while holding the write lock.
@@ -1184,6 +1232,41 @@ fn merge_sorted_output_kvs(
     }
     if j < batch_scratch.len() {
         merge_scratch.extend_from_slice(&batch_scratch[j..]);
+    }
+    std::mem::swap(base, merge_scratch);
+}
+
+/// Merge already-sorted `sorted_new` into sorted `base` without copying into `batch_scratch`
+/// or sorting `sorted_new`.
+fn merge_presorted_output_kvs(
+    base: &mut Vec<OutputKV>,
+    merge_scratch: &mut Vec<OutputKV>,
+    sorted_new: &[OutputKV],
+) {
+    if sorted_new.is_empty() {
+        return;
+    }
+    if base.is_empty() {
+        base.extend_from_slice(sorted_new);
+        return;
+    }
+    merge_scratch.clear();
+    merge_scratch.reserve(base.len() + sorted_new.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < base.len() && j < sorted_new.len() {
+        if base[i] <= sorted_new[j] {
+            merge_scratch.push(base[i]);
+            i += 1;
+        } else {
+            merge_scratch.push(sorted_new[j]);
+            j += 1;
+        }
+    }
+    if i < base.len() {
+        merge_scratch.extend_from_slice(&base[i..]);
+    }
+    if j < sorted_new.len() {
+        merge_scratch.extend_from_slice(&sorted_new[j..]);
     }
     std::mem::swap(base, merge_scratch);
 }

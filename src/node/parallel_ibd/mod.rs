@@ -1785,6 +1785,42 @@ pub(crate) fn wan_bulk_ahead_cap() -> u64 {
     }
 }
 
+/// Deep disk-backed download staging horizon beyond `next_needed`.
+///
+/// Download workers already persist every WAN block to `blockstore` via `persist_lane`.
+/// Allowing the window assigner to assign up to `deep_stage_ahead_cap()` heights ahead
+/// while dropping `> next_needed + wan_bulk_admit_window()` bodies from RAM right after
+/// persist keeps the 1 Gbps NIC saturated through tip holes, heavy blocks, and early
+/// CPU-bound bands without growing `reorder_buffer` RAM. When validation catches up,
+/// `coordinator_inject_local_gap` / `leftover_stall_try_load` reads the staged blocks
+/// straight from the OS page cache.
+///
+/// Env `BLVM_IBD_DEEP_STAGE_AHEAD` (`0` disables; default `16384` in production when
+/// `persist_lane` is enabled, `0` under `#[cfg(test)]` unless explicitly set).
+pub(crate) fn deep_stage_ahead_cap() -> u64 {
+    if !persist_lane::enabled() {
+        return 0;
+    }
+    #[cfg(not(test))]
+    {
+        latch_env!(u64, {
+            std::env::var("BLVM_IBD_DEEP_STAGE_AHEAD")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(16_384)
+                .clamp(0, 65_536)
+        })
+    }
+    #[cfg(test)]
+    {
+        std::env::var("BLVM_IBD_DEEP_STAGE_AHEAD")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .clamp(0, 65_536)
+    }
+}
+
 /// R-305: raise [`wan_bulk_tip_gap_ahead_cap`] ceiling 2048→8192 (`RUNWAY_SPAN`).
 /// Default **off** — clamp stays 128..=2048 (arm A byte-identical). Opt in:
 /// `BLVM_IBD_WIDE_RUNWAY=1` then `BLVM_IBD_WAN_BULK_TIP_GAP_AHEAD=8192`.
@@ -2717,6 +2753,34 @@ pub(crate) const fn aligned_checkpoint_height(
         return last_exported;
     }
     last_exported.saturating_add(steps.saturating_mul(interval))
+}
+
+/// Optional pre-tip checkpoint target so Phase 3 does not synchronously export a
+/// ~150–200k-block tail when the periodic interval (e.g. 200k) lands far short of `end_h`.
+///
+/// Fires once near `end_h - 15_000` (aligned down to 1_000) when `last_exported` is still
+/// more than `25_000` blocks behind `end_h` and the regular schedule interval is `>= 50_000`.
+pub(crate) const fn pre_tip_checkpoint_target(
+    end_h: i32,
+    last_exported: i32,
+    interval: i32,
+) -> Option<i32> {
+    const PRE_TIP_LEAD: i32 = 15_000;
+    const PRE_TIP_MIN_GAP: i32 = 25_000;
+    const PRE_TIP_MIN_END: i32 = 50_000;
+    const PRE_TIP_MIN_INTERVAL: i32 = 50_000;
+    if end_h < PRE_TIP_MIN_END || interval < PRE_TIP_MIN_INTERVAL {
+        return None;
+    }
+    if last_exported >= end_h.saturating_sub(PRE_TIP_MIN_GAP) {
+        return None;
+    }
+    let target = (end_h.saturating_sub(PRE_TIP_LEAD) / 1000) * 1000;
+    if target > last_exported {
+        Some(target)
+    } else {
+        None
+    }
 }
 
 /// Snapshot height to write when IBD stops before the next aligned checkpoint.
@@ -5509,8 +5573,15 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
                             // R-352: publish the next scheduled checkpoint so the scoreboard's
                             // between-export GC fence advance never passes it. The fence floor
                             // above keeps that target from sliding back under the high water.
+                            let pre_tip_target =
+                                pre_tip_checkpoint_target(end_h_now, last_exported, schedule_iv)
+                                    .filter(|&t| t >= fence_hw);
+                            let next_ckpt_target = match pre_tip_target {
+                                Some(pt) => last_exported.saturating_add(schedule_iv.max(0)).min(pt),
+                                None => last_exported.saturating_add(schedule_iv.max(0)),
+                            };
                             crate::storage::ibd_engine::set_next_checkpoint_target(
-                                last_exported.saturating_add(schedule_iv.max(0)),
+                                next_ckpt_target,
                             );
                             let stop_requested =
                                 CHECKPOINT_EXPORT_STOP.load(Ordering::Acquire);
@@ -5520,7 +5591,7 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
                                 end_h_now,
                                 last_exported,
                                 schedule_iv,
-                            );
+                            ) && pre_tip_target.is_none();
                             let vh_i32 = i32::try_from(vh_now).unwrap_or(i32::MAX);
                             let block_tip_i32 = i32::try_from(
                                 storage_ckpt
@@ -5598,7 +5669,17 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
                             let ckpt = if let Some(h) = shutdown_ckpt {
                                 h
                             } else {
-                                aligned_checkpoint_height(cl, last_exported, schedule_iv)
+                                let aligned =
+                                    aligned_checkpoint_height(cl, last_exported, schedule_iv);
+                                if aligned > last_exported {
+                                    aligned
+                                } else if let Some(pt) = pre_tip_target
+                                    && cl >= pt
+                                {
+                                    pt
+                                } else {
+                                    aligned
+                                }
                             };
                             if ckpt <= last_exported || ckpt <= 0 {
                                 if shutdown_ckpt.is_some() {

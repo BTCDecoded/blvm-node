@@ -2584,3 +2584,85 @@ fn budget_pressured_hot_run_with_many_full_bases_includes_young_deletes_instead_
     super::super::set_gc_fence(i32::MAX);
     std::mem::forget(tmp);
 }
+
+#[serial_test::serial(ibd)]
+#[test]
+fn hot_run_skips_disjoint_tail_and_zero_gc_repack() {
+    let _g = hot_pin_env_lock();
+    unsafe {
+        std::env::remove_var("BLVM_IBD_HOT_PIN");
+        std::env::set_var("BLVM_IBD_DISK_FAN_IN", "4");
+        std::env::set_var("BLVM_IBD_COMPACT_MAX_ENTRIES", "10");
+    }
+    super::super::set_gc_fence(500);
+    LAST_COMPACT_FINISH.store(0, Ordering::Relaxed);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (disk, _) = DiskIndex::new_empty(tmp.path()).expect("DiskIndex");
+    let disk = Arc::new(disk);
+    disk.cache_segments_in_ram(10_000 * OutputKV::SIZE);
+
+    let mk_key = |bucket: u8, i: u8| {
+        let mut k = [0u8; 36];
+        k[0] = bucket;
+        k[1] = i;
+        k
+    };
+    // Key-split base generation: [10, 10, 5] (third segment is a `< full_thresh`
+    // strictly key-disjoint tail chunk).
+    for (b, cnt) in [(0u8, 10u8), (1u8, 10u8), (2u8, 5u8)] {
+        let mut e = Vec::new();
+        for i in 0..cnt {
+            e.push(OutputKV::new_add(
+                mk_key(b, i),
+                100,
+                u64::from(b) * 100 + u64::from(i) + 1,
+            ));
+        }
+        disk.push_run_no_compact(MemoryRun::build(e)).unwrap();
+    }
+    // Add 3 young spills (< fan_in=4). Previously the 5-entry tail was counted as young,
+    // making young_len=4 and falsely triggering compaction of [tail, young0, young1, young2].
+    for s in 0..3u8 {
+        let mut e = Vec::new();
+        for i in 0..8u8 {
+            e.push(OutputKV::new_add(
+                mk_key(0, 50 + s * 10 + i),
+                200 + i32::from(s),
+                1000 + u64::from(s) * 10 + u64::from(i),
+            ));
+        }
+        disk.push_run_no_compact(MemoryRun::build(e)).unwrap();
+    }
+    {
+        let r = disk.segments.read();
+        assert_eq!(
+            DiskIndex::oldest_hot_run_range(&r, 4, 10, false),
+            None,
+            "disjoint <full_thresh tail chunk must count with leading base chunks"
+        );
+    }
+
+    // Add 1 more 8-entry young spill (4 young spills = 32 entries -> 4 chunks, fence stuck):
+    // entries >= 3 * cap (32 >= 30) and out_chunks * 2 > n_in (8 > 4) with stuck fence -> skip.
+    let mut e = Vec::new();
+    for i in 0..8u8 {
+        e.push(OutputKV::new_add(
+            mk_key(0, 90 + i),
+            205,
+            2000 + u64::from(i),
+        ));
+    }
+    disk.push_run_no_compact(MemoryRun::build(e)).unwrap();
+    disk.last_fanin_gc_fence.store(500, Ordering::Release);
+    assert!(
+        disk.hot_run_photocopy_skip(4, 10).is_some(),
+        "0-GC large-segment repack (out_chunks * 2 > n_in, fence stuck, !pressured) must skip"
+    );
+
+    unsafe {
+        std::env::remove_var("BLVM_IBD_DISK_FAN_IN");
+        std::env::remove_var("BLVM_IBD_COMPACT_MAX_ENTRIES");
+    }
+    super::super::set_gc_fence(i32::MAX);
+    std::mem::forget(tmp);
+}

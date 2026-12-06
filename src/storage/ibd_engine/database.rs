@@ -429,6 +429,11 @@ impl UtxoDatabase {
         // Sort + dedup external keys for Phase-2 batch_query (binary search).
         super::memory_run::sort_external_keys(&mut external_keys);
         external_keys.dedup();
+        // Pre-sort `entries` in parallel on `ibd-engine-prep` threads. `Ord for OutputKV`
+        // depends only on `(key, Reverse(height), Reverse(op))` — patching `kv.id` in
+        // `commit_prepared_append` preserves sort order bit-for-bit, removing per-block
+        // sorting from the serial `ibd-engine-append` thread and `MemoryAge[0]` write lock.
+        entries.sort_unstable();
 
         PreparedAppend {
             height,
@@ -477,7 +482,7 @@ impl UtxoDatabase {
                     wal_after,
                 });
         }
-        let pin = self.index.append(prepared.entries, height);
+        let pin = self.index.append_presorted(prepared.entries, height);
         self.persist_contiguous_length();
         Ok((pin, prepared.external_keys, prepared.intra_block_rel_ids))
     }
