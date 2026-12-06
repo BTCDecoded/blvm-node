@@ -1166,41 +1166,34 @@ impl BlockProvider for MockBlockProvider {
     }
 }
 
-/// Run UTXO commitments initial sync
+/// Run UTXO commitments initial sync.
 ///
-/// Fetches the UTXO commitment from peers via consensus. Used when the node wants to
-/// verify its locally-generated commitment against network consensus, or when starting
-/// with an existing chain (non-IBD) and needs the current commitment.
-///
-/// **When to call:**
-/// - After IBD completes: spawn as background task to verify commitment matches peers
-/// - On startup with existing chain: if commitment store is empty, fetch from peers
-///
-/// **Requirements:**
-/// - `headers`: Header chain from genesis to tip (from storage blockstore/chain)
-/// - `peers`: Vec of (PeerInfo, peer_id) — build from `network.peer_socket_addresses()`
-///   with `PeerInfo { address: addr.ip(), asn: None, country: None, implementation: None,
-///   subnet: PeerInfo::extract_subnet(addr.ip()) }` and peer_id e.g. `format!("tcp:{}", addr)`
-///
-/// **Entry point:** No caller in this crate yet. Wire from node orchestration after IBD or on
-/// startup when the commitment store needs a network-fetched commitment (e.g. `node/mod.rs`).
+/// `peers` is `(ip, peer_id)`. ASN comes from `config.asn_map_path` when that file
+/// is set. `sync_mode` and `verification_level` come from `config`, not from
+/// `ConsensusConfig::default()`.
 #[cfg(feature = "utxo-commitments")]
 pub async fn run_utxo_commitments_initial_sync(
     network_manager: std::sync::Arc<tokio::sync::RwLock<crate::network::NetworkManager>>,
     headers: &[blvm_protocol::BlockHeader],
-    peers: Vec<(
-        blvm_protocol::utxo_commitments::peer_consensus::PeerInfo,
-        String,
-    )>,
+    peers: Vec<(std::net::IpAddr, String)>,
+    config: &blvm_protocol::utxo_commitments::config::UtxoCommitmentsConfig,
+    network: blvm_consensus::types::Network,
 ) -> anyhow::Result<blvm_protocol::utxo_commitments::data_structures::UtxoCommitment> {
     use crate::network::utxo_commitments_client::UtxoCommitmentsClient;
     use blvm_protocol::utxo_commitments::initial_sync::InitialSync;
-    use blvm_protocol::utxo_commitments::peer_consensus::ConsensusConfig;
+    use blvm_protocol::utxo_commitments::peer_consensus::{AsnTable, PeerInfo};
+
+    let asn_table = match &config.asn_map_path {
+        Some(path) => AsnTable::load(path)?,
+        None => AsnTable::default(),
+    };
+    let peers = peers
+        .into_iter()
+        .map(|(ip, peer_id)| (PeerInfo::from_address(ip, &asn_table), peer_id))
+        .collect::<Vec<_>>();
 
     let client = UtxoCommitmentsClient::new(std::sync::Arc::clone(&network_manager));
-    let config = ConsensusConfig::default();
-    let initial_sync = InitialSync::new(config);
-
+    let initial_sync = InitialSync::from_config(config.clone(), network);
     let commitment = initial_sync
         .execute_initial_sync(&peers, headers, &client)
         .await?;
