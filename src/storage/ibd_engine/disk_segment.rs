@@ -918,6 +918,10 @@ impl DiskSegment {
         self.height_range
     }
 
+    pub(super) fn key_range(&self) -> Option<([u8; 36], [u8; 36])> {
+        self.key_range
+    }
+
     /// Zero-copy view of `[lo, hi)` entries in the segment mmap.
     ///
     /// Header is 24 bytes (8-aligned); `OutputKV` is 56 bytes / align 8 — entry

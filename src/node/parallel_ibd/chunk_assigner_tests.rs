@@ -15343,9 +15343,13 @@ fn r336_window_assigner_streams_all_ready_peers_lowest_first_and_dups_stalled_fr
     // Window clamp: nothing past header tip.
     let small = wan_tip_assigner(299_990, 299_900, 300_000, &["a", "b"]);
     assert_eq!(small.get_work("a", 1024), Some((299_991, 300_000)));
-    // The tip clamps the window to those ten blocks, so the window is fully
-    // covered and an idle peer takes the R-397 duplicate. Nothing is past the tip.
-    assert_eq!(small.get_work("b", 1024), Some((299_991, 300_000)));
+    // At age 0ms the second peer does not immediately duplicate; once >= 500ms old,
+    // it rescues only the single tip height (nothing is past the tip).
+    assert_eq!(small.get_work("b", 1024), None);
+    for v in small.window_started.lock().unwrap().values_mut() {
+        *v = Instant::now() - Duration::from_millis(600);
+    }
+    assert_eq!(small.get_work("b", 1024), Some((299_991, 299_991)));
 
     // Coordinator "missing" on a young mark is ignored; unmark needs age.
     small.on_chunk_complete_range("a", 299_991, 300_000);
@@ -15527,13 +15531,18 @@ fn covered_window_idle_peer_dups_the_front_immediately() {
         for h in (front.1 + 1)..=(front.0 + 128) {
             done.insert(h, now);
         }
+        // Covered-window dup fires once the front holder is >= 500ms old (avoids age-0 dups).
+        for v in assigner.window_started.lock().unwrap().values_mut() {
+            *v = now - Duration::from_millis(600);
+        }
     }
     let dup = assigner
         .get_work("p1", 128)
-        .expect("idle p1 duplicates the covered front at age 0");
+        .expect("idle p1 duplicates the covered front tip once aged >= 500ms");
     assert_eq!(
-        dup, front,
-        "second cover is the same front tile, got {dup:?}"
+        dup,
+        (front.0, front.0),
+        "second cover is the single tip height, got {dup:?}"
     );
     assert!(
         assigner
@@ -15575,8 +15584,8 @@ fn r354_window_stall_dup_goes_to_an_empty_pipe_first() {
         .expect("idle p1 takes the stall dup");
     assert_eq!(
         dup,
-        window_tile_span(0),
-        "dup covers the stalled front tile"
+        (window_tile_span(0).0, window_tile_span(0).0),
+        "dup covers the stalled tip height"
     );
     assert!(
         assigner
@@ -15615,8 +15624,8 @@ fn r376_idle_pipe_dups_a_young_front_despite_tile_ema() {
         .expect("idle p2 duplicates the front");
     assert_eq!(
         next,
-        window_tile_span(0),
-        "empty pipe duplicates the 4s front, got {next:?}"
+        (window_tile_span(0).0, window_tile_span(0).0),
+        "empty pipe duplicates the 4s front tip, got {next:?}"
     );
     assert!(
         assigner
@@ -15640,7 +15649,7 @@ fn r376_idle_pipe_dups_a_young_front_despite_tile_ema() {
     let next = cold
         .get_work("c1", 1024)
         .expect("idle peer duplicates the front");
-    assert_eq!(next, window_tile_span(0));
+    assert_eq!(next, (window_tile_span(0).0, window_tile_span(0).0));
     ChunkAssigner::window_test_force(false);
 }
 
@@ -16429,8 +16438,8 @@ fn r356_window_stall_dup_fires_before_the_strike_threshold() {
         .expect("idle p1 takes the early dup");
     assert_eq!(
         dup,
-        window_tile_span(0),
-        "dup covers the stalled front tile"
+        (window_tile_span(0).0, window_tile_span(0).0),
+        "dup covers the stalled tip height"
     );
     assert!(
         assigner
@@ -16599,15 +16608,15 @@ fn idle_fast_peer_hedges_aged_near_tip_hole_when_window_is_covered() {
         .expect("idle fast peer must proactively hedge aged near-tip hole");
     assert_eq!(
         hedge,
-        (210_002, 210_005),
-        "must hedge the lowest missing near-tip tile (up to 4 contiguous blocks)"
+        (210_002, 210_002),
+        "must surgically hedge the lowest missing near-tip height"
     );
 
-    // Another idle peer must NOT hedge 210_002..=210_005 again (already 2 covers); it moves to 210_006..=210_009.
+    // Another idle peer must NOT hedge 210_002 again (already 2 covers); it moves to 210_003.
     let next_hedge = assigner
         .get_work("p2", 8)
         .expect("second idle peer hedges next near-tip hole");
-    assert_eq!(next_hedge, (210_006, 210_009));
+    assert_eq!(next_hedge, (210_003, 210_003));
     ChunkAssigner::window_test_force(false);
 }
 
@@ -16637,11 +16646,11 @@ fn idle_fast_peer_hedges_aged_near_tip_hole_before_chasing_past_32() {
     }
 
     // Even though 210_034+ is uncovered (inside the old 256 gate), idle fast peer p1
-    // must hedge the aged near-tip tile starting at 210_002 instead of chasing far-ahead blocks.
+    // must hedge the aged near-tip height 210_002 instead of chasing far-ahead blocks.
     let hedge = assigner
         .get_work("p1", 128)
-        .expect("idle fast peer must hedge aged near-tip hole once +32 runway is covered");
-    assert_eq!(hedge, (210_002, 210_005));
+        .expect("idle fast peer must hedge aged near-tip hole once front runway is covered");
+    assert_eq!(hedge, (210_002, 210_002));
     ChunkAssigner::window_test_force(false);
 }
 
@@ -16728,8 +16737,8 @@ fn idle_fast_peer_hedges_deep_out_of_order_straggler_hole() {
     );
     assert_eq!(
         hedge,
-        (210_080, 210_083),
-        "must hedge lowest out-of-order straggler tile (up to 4 blocks) before next_needed stalls on it"
+        (210_080, 210_080),
+        "must surgically hedge lowest out-of-order straggler height before next_needed stalls on it"
     );
     ChunkAssigner::window_test_force(false);
 }
@@ -16774,7 +16783,7 @@ fn near_tip_hedge_scales_above_wan_gd_ewma_without_starving_forward_chunks() {
 
 #[serial_test::serial(ibd)]
 #[test]
-fn ooo_straggler_hedge_rescues_full_stalled_tile_up_to_512_ahead() {
+fn ooo_straggler_hedge_rescues_single_stalled_height_up_to_128_ahead() {
     ChunkAssigner::window_test_force(true);
     super::super::tip_stage::test_reset_getdata_body_ewma();
     super::super::tip_stage::test_seed_getdata_body_ewma(600, 32);
@@ -16782,38 +16791,39 @@ fn ooo_straggler_hedge_rescues_full_stalled_tile_up_to_512_ahead() {
     let assigner = wan_tip_assigner(210_000, 209_900, 300_000, &peers);
     let now = std::time::Instant::now();
     let fresh = now - std::time::Duration::from_millis(100);
-    let aged_2500ms = now - std::time::Duration::from_millis(2_500);
+    let aged_4500ms = now - std::time::Duration::from_millis(4_500);
     {
         let mut inflight = assigner.in_flight_per_peer.lock().unwrap();
         let mut started = assigner.window_started.lock().unwrap();
         let mut done = assigner.window_done.lock().unwrap();
-        // Cover the entire +512 runway: [210_001..=210_300] fresh, [210_301..=210_304] stalled
-        // slow 4-block tile (2.5s old), [210_305..=210_520] fresh, plus 210_400 already done.
+        // Cover the entire +128 runway: [210_001..=210_080] fresh, [210_081..=210_084] stalled
+        // slow 4-block tile (4.5s old >= 4s OOO threshold), [210_085..=210_140] fresh,
+        // plus 210_100 already done.
         inflight
             .entry("p0".to_string())
             .or_default()
-            .push((210_001, 210_300));
-        started.insert(("p0".to_string(), 210_001, 210_300), fresh);
+            .push((210_001, 210_080));
+        started.insert(("p0".to_string(), 210_001, 210_080), fresh);
         inflight
             .entry("p2".to_string())
             .or_default()
-            .push((210_301, 210_304));
-        started.insert(("p2".to_string(), 210_301, 210_304), aged_2500ms);
+            .push((210_081, 210_084));
+        started.insert(("p2".to_string(), 210_081, 210_084), aged_4500ms);
         inflight
             .entry("p0".to_string())
             .or_default()
-            .push((210_305, 210_520));
-        started.insert(("p0".to_string(), 210_305, 210_520), fresh);
-        done.insert(210_400, now);
+            .push((210_085, 210_140));
+        started.insert(("p0".to_string(), 210_085, 210_140), fresh);
+        done.insert(210_100, now);
     }
 
     let work = assigner
         .get_work("p1", 1024)
-        .expect("idle fast peer should hedge the entire 4-block stalled tile");
+        .expect("idle fast peer should surgically hedge the stalled height");
     assert_eq!(
         work,
-        (210_301, 210_304),
-        "expected full 4-block straggler tile hedge inside +512 runway"
+        (210_081, 210_081),
+        "expected surgical single-block straggler hedge inside +128 runway"
     );
 
     super::super::tip_stage::test_reset_getdata_body_ewma();
@@ -16822,62 +16832,107 @@ fn ooo_straggler_hedge_rescues_full_stalled_tile_up_to_512_ahead() {
 
 #[serial_test::serial(ibd)]
 #[test]
-fn ooo_straggler_hedge_stops_before_delivered_height_and_defers_when_runway_open() {
+fn ooo_straggler_hedge_defers_when_runway_open_and_skips_healthy_wan_tiles() {
     ChunkAssigner::window_test_force(true);
     super::super::tip_stage::test_reset_getdata_body_ewma();
-    super::super::tip_stage::test_seed_getdata_body_ewma(600, 32);
+    // Saturated 1 Gbps WAN EWMA of 2_500ms -> OOO threshold scales to 7_500ms (3x EWMA).
+    super::super::tip_stage::test_seed_getdata_body_ewma(2_500, 32);
     let peers = ["p0", "p1", "p2"];
     let assigner = wan_tip_assigner(210_000, 209_900, 300_000, &peers);
     let now = std::time::Instant::now();
     let fresh = now - std::time::Duration::from_millis(100);
-    let aged_2500ms = now - std::time::Duration::from_millis(2_500);
+    let normal_3500ms = now - std::time::Duration::from_millis(3_500);
     {
         let mut inflight = assigner.in_flight_per_peer.lock().unwrap();
         let mut started = assigner.window_started.lock().unwrap();
         let mut done = assigner.window_done.lock().unwrap();
-        // Runway NOT covered past +512 (stops at 210_400) -> forward bulk must win first.
+        // Cover past +128: [210_001..=210_080] fresh, [210_081..=210_084] 3.5s old (normal
+        // under 2.5s WAN EWMA), [210_085..=210_140] fresh, plus 210_100 done.
         inflight
             .entry("p0".to_string())
             .or_default()
-            .push((210_001, 210_300));
-        started.insert(("p0".to_string(), 210_001, 210_300), fresh);
+            .push((210_001, 210_080));
+        started.insert(("p0".to_string(), 210_001, 210_080), fresh);
         inflight
             .entry("p2".to_string())
             .or_default()
-            .push((210_301, 210_304));
-        started.insert(("p2".to_string(), 210_301, 210_304), aged_2500ms);
+            .push((210_081, 210_084));
+        started.insert(("p2".to_string(), 210_081, 210_084), normal_3500ms);
         inflight
             .entry("p0".to_string())
             .or_default()
-            .push((210_305, 210_400));
-        started.insert(("p0".to_string(), 210_305, 210_400), fresh);
-        done.insert(210_303, now);
-        done.insert(210_400, now);
+            .push((210_085, 210_140));
+        started.insert(("p0".to_string(), 210_085, 210_140), fresh);
+        done.insert(210_100, now);
     }
 
     let forward = assigner
         .get_work("p1", 1024)
-        .expect("open +512 runway must take forward bulk work first");
-    assert_eq!(forward.0, 210_401);
+        .expect("normal 3.5s WAN tile must not be hedged; take forward bulk work");
+    assert_eq!(forward.0, 210_141);
 
-    // Now cover up to 210_520; next idle peer hedges 210_301..=210_302 and stops before done 210_303.
+    // Once that straggler ages past 3x EWMA (8s > 7.5s), surgical hedge fires on 210_081 only.
     {
         let mut inflight = assigner.in_flight_per_peer.lock().unwrap();
         let mut started = assigner.window_started.lock().unwrap();
         inflight.remove("p1");
-        inflight
-            .entry("p0".to_string())
-            .or_default()
-            .push((210_401, 210_520));
-        started.insert(("p0".to_string(), 210_401, 210_520), fresh);
+        started.insert(
+            ("p2".to_string(), 210_081, 210_084),
+            now - std::time::Duration::from_millis(8_000),
+        );
     }
     let hedge = assigner
         .get_work("p1", 1024)
-        .expect("covered +512 runway should hedge undelivered prefix of stalled tile");
+        .expect("8s straggler past 3x WAN EWMA should be hedged");
+    assert_eq!(hedge, (210_081, 210_081));
+
+    super::super::tip_stage::test_reset_getdata_body_ewma();
+    ChunkAssigner::window_test_force(false);
+}
+
+#[serial_test::serial(ibd)]
+#[test]
+fn stall_dup_duplicates_only_tip_and_tip_third_waits_for_second_cover() {
+    ChunkAssigner::window_test_force(true);
+    super::super::tip_stage::test_reset_getdata_body_ewma();
+    let peers = ["p0", "p1", "p2"];
+    let assigner = wan_tip_assigner(210_000, 209_900, 300_000, &peers);
+    assigner
+        .window_tip_uncovered
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let now = std::time::Instant::now();
+    {
+        let mut inflight = assigner.in_flight_per_peer.lock().unwrap();
+        let mut started = assigner.window_started.lock().unwrap();
+        // p0 holds a 4-block front tile aged 4s.
+        inflight
+            .entry("p0".to_string())
+            .or_default()
+            .push((210_001, 210_004));
+        started.insert(
+            ("p0".to_string(), 210_001, 210_004),
+            now - std::time::Duration::from_secs(4),
+        );
+    }
+
+    // p1 rescues only the single tip height (not the whole 4-block tile).
+    let dup = assigner
+        .get_work("p1", 128)
+        .expect("idle peer should rescue stalled tip");
     assert_eq!(
-        hedge,
-        (210_301, 210_302),
-        "hedge span must stop before already-delivered 210_303"
+        dup,
+        (210_001, 210_001),
+        "STALL_DUP must duplicate only next_needed, not trailing tile heights"
+    );
+
+    // Immediately after p1 takes the 2nd cover (young), p2 must NOT pile on a 3rd copy;
+    // it takes forward bulk work instead.
+    let third = assigner
+        .get_work("p2", 128)
+        .expect("p2 should take forward bulk work while 2nd cover is young");
+    assert_eq!(
+        third.0, 210_005,
+        "TIP_THIRD must not pile on while second cover is still fresh"
     );
 
     super::super::tip_stage::test_reset_getdata_body_ewma();

@@ -1261,19 +1261,22 @@ impl DiskIndex {
         pinned_bytes >= budget.saturating_mul(3) / 4
     }
 
-    /// Locate a contiguous run of `fan_in` hot-pinned segments (`[start..start+fan_in]`) to
-    /// compact. To avoid write-amplification loops that re-copy full `cap`-sized base segments
-    /// every ~60s after a 4-chunk split, skip leading near-full base segments (`>= 75%` of
-    /// `cap`) whenever fewer than `fan_in + full_base` hot segments exist and view RAM is not
-    /// under budget pressure, compacting young uncompacted spills first; once enough segments
-    /// accumulate (`>= fan_in + 4`) OR view RAM hits 75% of budget (`budget_pressure`),
-    /// include the oldest base segments immediately so spent Adds GC before FIFO eviction.
-    fn oldest_hot_run_start(
+    /// Locate a contiguous hot-pinned range `[start..end)` to compact.
+    ///
+    /// To avoid write-amplification loops that re-copy full `cap`-sized base segments
+    /// (`>= 75%` of `cap`), compact young uncompacted spills first while view RAM is not
+    /// under pressure. Never select a slice of ONLY full base segments (zero young Delete
+    /// segments): once live UTXOs exceed `fan_in` 20M-entry base chunks (~height 830k),
+    /// picking `r[0..fan_in]` photocopies disjoint base segments (`GC'd 0`) in a loop while
+    /// young tombstones pile up to 28+ segments / 496M entries. When base GC is needed
+    /// (`budget_pressure` or many segments accumulated), include all leading full base
+    /// segments TOGETHER WITH young Delete segments so tombstones cancel in one pass.
+    fn oldest_hot_run_range(
         segs: &[Arc<DiskSegment>],
         fan_in: usize,
         cap: usize,
         budget_pressure: bool,
-    ) -> Option<usize> {
+    ) -> Option<(usize, usize)> {
         if fan_in == 0 || segs.len() < fan_in {
             return None;
         }
@@ -1297,45 +1300,84 @@ impl DiskIndex {
             if run_len < fan_in {
                 continue;
             }
-            let leading_full = segs[run_start..i]
-                .iter()
-                .take_while(|s| s.entry_count >= full_thresh)
-                .count();
-            if leading_full == 0 || budget_pressure {
-                return Some(run_start);
+            // Count the leading prefix of disjoint, near-full base chunks (e.g. a 20M-entry
+            // key-range split from an earlier compaction). A segment whose key range overlaps
+            // the previous chunk's max_key belongs to a newer era (carrying Deletes against
+            // those base chunks) even if it is itself near-full.
+            let mut leading_full = 0usize;
+            let mut prev_max_key: Option<[u8; 36]> = None;
+            for seg in &segs[run_start..i] {
+                if seg.entry_count < full_thresh {
+                    break;
+                }
+                if let (Some(prev_max), Some((min_k, _))) = (prev_max_key, seg.key_range())
+                    && min_k <= prev_max
+                {
+                    break;
+                }
+                prev_max_key = seg.key_range().map(|(_, max_k)| max_k);
+                leading_full += 1;
             }
             let young_len = run_len - leading_full;
+            if young_len == 0 {
+                // All segments in this hot run are already near-full base chunks with no
+                // young Delete segments to cancel against them.
+                continue;
+            }
+            if leading_full == 0 {
+                return Some((run_start, run_start + fan_in));
+            }
+            if budget_pressure {
+                if leading_full < fan_in {
+                    // `fan_in` already spans the base segments plus >=1 young Delete segment.
+                    return Some((run_start, run_start + fan_in));
+                }
+                // `leading_full >= fan_in`: include the full base prefix plus young Delete
+                // segments so spent Adds actually GC instead of photocopying base-only chunks.
+                if young_len >= 2 {
+                    let take_young = young_len.min(fan_in);
+                    return Some((run_start, run_start + leading_full + take_young));
+                }
+                continue;
+            }
             if young_len >= fan_in {
                 // Compact the `fan_in` youngest spills without re-copying full base segs.
-                return Some(run_start + leading_full);
+                return Some((run_start + leading_full, run_start + leading_full + fan_in));
             }
-            if run_len >= fan_in.saturating_add(4) {
+            if leading_full < fan_in && run_len >= fan_in.saturating_add(4) {
                 // Enough spills accumulated on top of base segs: fold oldest to GC old Adds.
-                return Some(run_start);
+                return Some((run_start, run_start + fan_in));
+            }
+            if leading_full >= fan_in && run_len >= leading_full.saturating_add(4) && run_len >= 16
+            {
+                // Even when view RAM is ample, periodically fold young Deletes into the
+                // base segments once total segment count grows so tombstones don't pile up
+                // until Phase 3.
+                return Some((run_start, i));
             }
         }
         None
     }
 
-    /// True when view-RAM hot-pinning has accumulated a contiguous run of ≥ `fan_in`
-    /// hot-pinned segments that can genuinely shrink (either fewer output chunks or GC
-    /// below the current fence). Without this, hot-pinned segments never trigger cold-only
-    /// `FanIn`, causing 24–30 uncompacted segments (4–8× spent-pair RAM bloat) to pile up
-    /// until they overflow RAM.
+    /// True when view-RAM hot-pinning has accumulated a contiguous run of hot-pinned
+    /// segments that can genuinely shrink (either fewer output chunks or GC below the
+    /// current fence). Without this, hot-pinned segments never trigger cold-only `FanIn`,
+    /// causing 24–30 uncompacted segments (4–8× spent-pair RAM bloat) to pile up until
+    /// they overflow RAM.
     fn hot_compact_ready(&self, fan_in: usize, max: usize) -> bool {
         if self.view_ram_budget_bytes.load(Ordering::Relaxed) == 0 {
             return false;
         }
         let r = self.segments.read();
         let pressured = self.hot_view_ram_pressured(&r);
-        if Self::oldest_hot_run_start(&r, fan_in, max, pressured).is_none() {
+        if Self::oldest_hot_run_range(&r, fan_in, max, pressured).is_none() {
             return false;
         }
         drop(r);
         self.hot_run_photocopy_skip(fan_in, max).is_none()
     }
 
-    /// Photocopy check on the selected contiguous run of `fan_in` hot-pinned segments.
+    /// Photocopy check on the selected contiguous hot-pinned range.
     fn hot_run_photocopy_skip(&self, fan_in: usize, cap: usize) -> Option<FaninPhotocopySkip> {
         if cap == 0 || fan_in == 0 {
             return None;
@@ -1344,8 +1386,8 @@ impl DiskIndex {
         let last = self.last_fanin_gc_fence.load(Ordering::Acquire);
         let r = self.segments.read();
         let pressured = self.hot_view_ram_pressured(&r);
-        let start = Self::oldest_hot_run_start(&r, fan_in, cap, pressured)?;
-        let inputs = &r[start..start + fan_in];
+        let (start, end) = Self::oldest_hot_run_range(&r, fan_in, cap, pressured)?;
+        let inputs = &r[start..end];
         let n_in = inputs.len();
         let entries: usize = inputs.iter().map(|s| s.entry_count).sum();
         let min_h = inputs
@@ -2015,8 +2057,9 @@ impl DiskIndex {
                 CompactScope::OldestHotRun => {
                     let cap = compact_max_entries_from_env();
                     let pressured = self.hot_view_ram_pressured(&r);
-                    if let Some(start) = Self::oldest_hot_run_start(&r, fan, cap, pressured) {
-                        r[start..start + fan].to_vec()
+                    if let Some((start, end)) = Self::oldest_hot_run_range(&r, fan, cap, pressured)
+                    {
+                        r[start..end].to_vec()
                     } else {
                         Vec::new()
                     }

@@ -819,12 +819,16 @@ impl ChunkAssigner {
         // the GetData that finally soft-retried had waited 86 s against a 5 s
         // limit. A finished higher tile is not a reason to ignore the EMA cap.
         let mut oldest_age = 0u64;
+        let mut oldest_age_ms = 0u128;
         let mut oldest_holder: Option<(String, u64)> = None;
         for (holder, hold_end, t0) in front_holders.iter() {
             let Some(t0) = t0 else { continue };
-            let age = now.saturating_duration_since(*t0).as_secs();
-            if age > oldest_age || oldest_holder.is_none() {
+            let dur = now.saturating_duration_since(*t0);
+            let age = dur.as_secs();
+            let age_ms = dur.as_millis();
+            if age_ms > oldest_age_ms || oldest_holder.is_none() {
                 oldest_age = age;
+                oldest_age_ms = age_ms;
                 oldest_holder = Some((holder.clone(), *hold_end));
             }
         }
@@ -836,9 +840,12 @@ impl ChunkAssigner {
             let mut evicted_any = false;
             for (holder, hold_end, t0) in front_holders.iter() {
                 let Some(t0) = t0 else { continue };
-                let age = now.saturating_duration_since(*t0).as_secs();
-                if age > oldest_age || oldest_holder.is_none() {
+                let dur = now.saturating_duration_since(*t0);
+                let age = dur.as_secs();
+                let age_ms = dur.as_millis();
+                if age_ms > oldest_age_ms || oldest_holder.is_none() {
                     oldest_age = age;
+                    oldest_age_ms = age_ms;
                     oldest_holder = Some((holder.clone(), *hold_end));
                 }
                 if age < stall {
@@ -971,13 +978,15 @@ impl ChunkAssigner {
                         covered[idx(h)] = true;
                     }
                 }
-            } else if Self::uncovered_tip_third_cover(
-                self.window_tip_uncovered.load(Ordering::Relaxed),
-                mine == 0,
-                front_covers,
-                oldest_age,
-                Self::window_dup_secs(),
-            ) {
+            } else if !any_young
+                && Self::uncovered_tip_third_cover(
+                    self.window_tip_uncovered.load(Ordering::Relaxed),
+                    mine == 0,
+                    front_covers,
+                    oldest_age,
+                    Self::window_dup_secs().max(3),
+                )
+            {
                 Self::insert_in_flight(&mut guard, peer_id, next_needed, next_needed);
                 self.window_started
                     .lock()
@@ -996,7 +1005,8 @@ impl ChunkAssigner {
                 );
                 return Some((next_needed, next_needed));
             } else if front_covers < 2
-                && (Self::window_covered_front_dup_ok(mine == 0, covered.iter().all(|c| *c))
+                && ((oldest_age_ms >= 500
+                    && Self::window_covered_front_dup_ok(mine == 0, covered.iter().all(|c| *c)))
                     || Self::window_front_dup_ok(
                         mine == 0,
                         slow,
@@ -1007,8 +1017,11 @@ impl ChunkAssigner {
                         stall,
                     ))
             {
-                if let Some((holder, hold_end)) = oldest_holder {
-                    let end = hold_end.min(next_needed + tile - 1);
+                if let Some((holder, _hold_end)) = oldest_holder {
+                    // Single-block tip rescue: duplicating trailing heights of a multi-block
+                    // tile wasted 42.7k extra blocks (~55 GB) on 1 Gbps genesis IBD while only
+                    // `next_needed` blocks validation.
+                    let end = next_needed;
                     Self::insert_in_flight(&mut guard, peer_id, next_needed, end);
                     self.window_started
                         .lock()
@@ -1097,23 +1110,15 @@ impl ChunkAssigner {
         }
 
         // Proactive near-tip + out-of-order straggler hole hedge:
-        // Tier 1 (`next_needed ..= next_needed + 32`): ms-resolution hedge (`250 ms`, `150 ms`
-        // when tip-blocking) plus a 3rd cover when both existing covers on `next_needed..=+8`
-        // have aged past `1_000 ms`. Fast peers with `mine <= 1` may rescue a tip-blocking
-        // `next_needed` even if no peer is completely idle.
-        // Tier 2 (`next_needed + 33 ..= next_needed + 512`): out-of-order straggler holes —
-        // heights where at least one strictly higher block has ALREADY landed in `window_done`
-        // and the single holder is `>= 2_000 ms` old (scaled with WAN EWMA up to `3_500 ms`),
-        // ONLY once the 512-block forward runway itself is already covered (`free_span` past
-        // `+512` or window full). Live 400k–620k telemetry showed 95.9% of tip-hole stall time
-        // came from slow-peer tiles assigned 2–8s earlier (`63.1%` in the 2–5s band); hedging
-        // up to 4 contiguous blocks of the same stalled tile clears the whole tile in one RTT
-        // instead of stalling validation 4 separate times.
-        const NEAR_TIP_HEDGE_SPAN: u64 = 32;
-        const OOO_HEDGE_SPAN: u64 = 512;
-        const MAX_HEDGE_TILE_SPAN: u64 = 4;
-        const THIRD_COVER_NEAR_SPAN: u64 = 8;
-        const THIRD_COVER_MIN_AGE_MS: u128 = 1_000;
+        // Keep hedging surgical (single-block) and calibrated above normal saturated-WAN
+        // delivery times so we do not flood a 1 Gbps NIC with duplicate traffic. Genesis
+        // telemetry (2026-12-06, 892.5 GB wire vs 750.7 GB unique) showed 141.8 GB (15.9%)
+        // wasted on loser/already-validated duplicates when 4-block tiles up to +512 were
+        // hedged at a 3.5s cap while normal 4-block tiles took 2.5–4.5s.
+        const NEAR_TIP_HEDGE_SPAN: u64 = 16;
+        const OOO_HEDGE_SPAN: u64 = 128;
+        const THIRD_COVER_NEAR_SPAN: u64 = 0;
+        const THIRD_COVER_MIN_AGE_MS: u128 = 3_000;
         let (base_near_tip_ms, near_tip_env_override): (u128, bool) = {
             #[cfg(not(test))]
             {
@@ -1123,8 +1128,8 @@ impl ChunkAssigner {
                         .ok()
                         .and_then(|v| v.trim().parse::<u128>().ok())
                     {
-                        Some(ms) => (ms.clamp(50, 5_000), true),
-                        None => (250, false),
+                        Some(ms) => (ms.clamp(50, 10_000), true),
+                        None => (500, false),
                     }
                 })
             }
@@ -1134,8 +1139,8 @@ impl ChunkAssigner {
                     .ok()
                     .and_then(|v| v.trim().parse::<u128>().ok())
                 {
-                    Some(ms) => (ms.clamp(50, 5_000), true),
-                    None => (250, false),
+                    Some(ms) => (ms.clamp(50, 10_000), true),
+                    None => (500, false),
                 }
             }
         };
@@ -1148,8 +1153,8 @@ impl ChunkAssigner {
                         .ok()
                         .and_then(|v| v.trim().parse::<u128>().ok())
                     {
-                        Some(ms) => (ms.clamp(500, 15_000), true),
-                        None => (2_000, false),
+                        Some(ms) => (ms.clamp(500, 30_000), true),
+                        None => (4_000, false),
                     }
                 })
             }
@@ -1159,24 +1164,22 @@ impl ChunkAssigner {
                     .ok()
                     .and_then(|v| v.trim().parse::<u128>().ok())
                 {
-                    Some(ms) => (ms.clamp(500, 15_000), true),
-                    None => (2_000, false),
+                    Some(ms) => (ms.clamp(500, 30_000), true),
+                    None => (4_000, false),
                 }
             }
         };
-        // Scale non-blocking hedge thresholds to measured WAN `getdata -> body` delivery latency.
-        // Without this, a fixed 250 ms near-tip threshold fires below normal 400–1500 ms WAN
-        // chunk latency, flooding peers with 1-block duplicate hedges and starving forward
-        // 16-block prefetch (`gd_slow` regression). Keep `tip_urgent_age_ms` aggressive ONLY
-        // when `next_needed` is actively blocking retirement (`tip_blocking_ready`).
+        // Scale non-blocking hedge thresholds above measured WAN `getdata -> body` latency.
+        // Keep `tip_urgent_age_ms` aggressive ONLY when `next_needed` is actively blocking
+        // retirement (`tip_blocking_ready`).
         let gd_ewma_ms: Option<u128> =
             super::tip_stage::getdata_body_ewma_ms().map(|(ms, _)| ms as u128);
         let near_tip_hedge_age_ms: u128 = if near_tip_env_override {
             base_near_tip_ms
         } else if let Some(ewma) = gd_ewma_ms {
             base_near_tip_ms
-                .max(ewma.saturating_mul(3) / 2)
-                .clamp(base_near_tip_ms, 4_000)
+                .max(ewma.saturating_mul(2))
+                .clamp(base_near_tip_ms, 6_000)
         } else {
             base_near_tip_ms
         };
@@ -1184,20 +1187,20 @@ impl ChunkAssigner {
             base_ooo_ms
         } else if let Some(ewma) = gd_ewma_ms {
             base_ooo_ms
-                .max(ewma.saturating_mul(2))
-                .clamp(base_ooo_ms, 3_500)
+                .max(ewma.saturating_mul(3))
+                .clamp(base_ooo_ms, 12_000)
         } else {
             base_ooo_ms
         };
         let third_cover_min_age_ms: u128 = THIRD_COVER_MIN_AGE_MS.max(near_tip_hedge_age_ms);
         let tip_urgent_age_ms: u128 = if near_tip_env_override {
-            (base_near_tip_ms * 3 / 5).max(100)
+            (base_near_tip_ms * 3 / 5).max(150)
         } else if let Some(ewma) = gd_ewma_ms {
             (base_near_tip_ms * 3 / 5)
-                .max(100)
-                .max((ewma / 2).min(500))
+                .max(200)
+                .max((ewma / 2).min(600))
         } else {
-            (base_near_tip_ms * 3 / 5).max(100)
+            (base_near_tip_ms * 3 / 5).max(200)
         };
         let front_runway_covered = match free_span {
             None => true,
@@ -1287,40 +1290,10 @@ impl ChunkAssigner {
                         near_tip_hedge_age_ms
                     };
                     if max_age_ms >= min_age {
-                        // Extend across contiguous undelivered heights in the same stalled tile
-                        // (up to MAX_HEDGE_TILE_SPAN = 4) so one fast-peer RTT clears the whole
-                        // straggler tile instead of stalling validation block-by-block.
-                        let mut hedge_end = hh;
-                        if let Some(holder_e) = single_holder_end {
-                            let max_span_end = holder_e
-                                .min(hh.saturating_add(tile.min(MAX_HEDGE_TILE_SPAN) - 1))
-                                .min(scan_hi);
-                            for h2 in (hh + 1)..=max_span_end {
-                                if done.contains_key(&h2) || failed_by_me(h2) {
-                                    break;
-                                }
-                                if h2 > near_hi && max_done_in_window.is_none_or(|md| h2 >= md) {
-                                    break;
-                                }
-                                let mut h2_covers = 0usize;
-                                let mut h2_by_me = false;
-                                for (p, ranges) in guard.iter() {
-                                    for &(s, e) in ranges {
-                                        if s <= h2 && h2 <= e {
-                                            h2_covers += 1;
-                                            if p == peer_id {
-                                                h2_by_me = true;
-                                            }
-                                        }
-                                    }
-                                }
-                                if h2_by_me || h2_covers != 1 {
-                                    break;
-                                }
-                                hedge_end = h2;
-                            }
-                        }
-                        candidate = Some((hh, hedge_end, max_age_ms));
+                        // Single-block surgical hedge: avoids multiplying wire waste on a
+                        // saturated WAN link while still rescuing stalled heights.
+                        let _ = single_holder_end;
+                        candidate = Some((hh, hh, max_age_ms));
                         break;
                     }
                 } else if covers == 2

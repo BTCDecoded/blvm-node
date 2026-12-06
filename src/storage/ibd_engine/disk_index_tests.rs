@@ -2508,3 +2508,79 @@ fn orphaned_cold_run_behind_hot_segment_compacts_instead_of_stalling() {
     super::super::set_gc_fence(i32::MAX);
     std::mem::forget(tmp);
 }
+
+/// Regression test for live h=830k–978k zero-GC hot-run photocopy loop:
+/// When `leading_full >= fan_in` (all base chunks at cap, disjoint key ranges) and
+/// view RAM is under budget pressure, `OldestHotRun` MUST include the young Delete
+/// segments together with the leading base chunks instead of compacting `r[0..fan_in]`
+/// with 0 young segments (`GC'd 0`).
+#[serial_test::serial(ibd)]
+#[test]
+fn budget_pressured_hot_run_with_many_full_bases_includes_young_deletes_instead_of_photocopying() {
+    let _guard = hot_pin_env_lock();
+    unsafe {
+        std::env::remove_var("BLVM_IBD_HOT_PIN");
+        std::env::set_var("BLVM_IBD_DISK_FAN_IN", "3");
+        std::env::set_var("BLVM_IBD_COMPACT_MAX_ENTRIES", "10");
+    }
+    super::super::set_gc_fence(500);
+    LAST_COMPACT_FINISH.store(0, Ordering::Relaxed);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (disk, _) = DiskIndex::new_empty(tmp.path()).expect("DiskIndex");
+    let disk = Arc::new(disk);
+    // Budget holds 60 entries; 4 full base segs (40) + 2 young delete segs (14) = 54 >= 75%.
+    disk.cache_segments_in_ram(60 * OutputKV::SIZE);
+
+    let mk_key = |bucket: u8, i: u8| {
+        let mut k = [0u8; 36];
+        k[0] = bucket;
+        k[1] = i;
+        k
+    };
+    // 4 disjoint full base segments (leading_full = 4 > fan_in = 3).
+    for b in 0..4u8 {
+        let mut e = Vec::new();
+        for i in 0..10u8 {
+            e.push(OutputKV::new_add(
+                mk_key(b, i),
+                100,
+                u64::from(b) * 10 + u64::from(i) + 1,
+            ));
+        }
+        disk.push_run_no_compact(MemoryRun::build(e)).unwrap();
+    }
+    // 2 young segments cancelling 7 Adds in base 0 and 7 Adds in base 1.
+    let mut del0 = Vec::new();
+    for i in 0..7u8 {
+        del0.push(OutputKV::new_delete(mk_key(0, i), 200));
+    }
+    let mut del1 = Vec::new();
+    for i in 0..7u8 {
+        del1.push(OutputKV::new_delete(mk_key(1, i), 250));
+    }
+    disk.push_run_no_compact(MemoryRun::build(del0)).unwrap();
+    disk.push_run_no_compact(MemoryRun::build(del1)).unwrap();
+
+    assert!(
+        disk.hot_compact_ready(3, 10),
+        "leading_full >= fan_in with young Deletes under pressure must compact"
+    );
+    disk.compact_oldest_if_needed().unwrap();
+    let total_entries: usize = disk.segments.read().iter().map(|s| s.entry_count).sum();
+    assert_eq!(
+        total_entries, 26,
+        "all 14 spent pairs must GC (40 Adds - 14 Deletes = 26 live, not 54)"
+    );
+    // With only full base chunks and 0 young segments left, hot_compact_ready must be false.
+    assert!(
+        !disk.hot_compact_ready(3, 10),
+        "must not photocopy all-full base segments with zero young Delete segments"
+    );
+
+    unsafe {
+        std::env::remove_var("BLVM_IBD_DISK_FAN_IN");
+        std::env::remove_var("BLVM_IBD_COMPACT_MAX_ENTRIES");
+    }
+    super::super::set_gc_fence(i32::MAX);
+    std::mem::forget(tmp);
+}
