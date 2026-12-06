@@ -315,7 +315,7 @@ impl<'a> CheckpointChunkWriter<'a> {
     fn absorb_live_add(&mut self, kv: OutputKV) -> Result<()> {
         if !kv.is_add()
             || kv.id == 0
-            || kv.height > self.checkpoint_height
+            || kv.height() > self.checkpoint_height
             || self.mem_deletes.contains(&kv.key)
         {
             return Ok(());
@@ -945,7 +945,7 @@ fn partition_memory_overlay(
         while i < mem.len() && mem[i].key == key {
             let entry = mem[i];
             i += 1;
-            if entry.height > checkpoint_height {
+            if entry.height() > checkpoint_height {
                 continue;
             }
             if decided {

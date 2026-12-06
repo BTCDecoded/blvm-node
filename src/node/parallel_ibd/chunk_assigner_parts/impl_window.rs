@@ -350,13 +350,14 @@ impl ChunkAssigner {
     }
 
     /// R-358: milliseconds of a peer's *own* measured throughput one tile should cover
-    /// (`BLVM_IBD_WINDOW_TILE_MS`, default 600, clamp 100–5000; 0 = off, byte tile only).
+    /// (`BLVM_IBD_WINDOW_TILE_MS`, default 1500, clamp 100–5000; 0 = off, byte tile only).
     /// R-357 300–340k: one peer served 34 % of the wire at 38 ms per 4-block tile
     /// (busy-frac 0.96), the next three ran 212–234 ms per tile at 0.99 busy — every one
     /// drains its pipe at each tile boundary and waits a round trip for the next getdata,
     /// so a fast peer is capped at ≈ 1 MB / RTT. Top-10 peers carried 64–72 % of the wire
-    /// from 250k. Sizing the tile to the peer's rate keeps its pipe full for `TILE_MS`
-    /// instead of one RTT; slow peers keep the byte tile (this only grows a tile).
+    /// from 250k. Sizing deep-runway tiles to 1500 ms of a fast peer's rate keeps its pipe
+    /// saturated across RTT boundaries (4–10 MB/s peers also scale above 4-block tiles);
+    /// slow peers keep the byte tile and immediate tip tiles (`<= next+64`) stay capped.
     fn window_tile_ms() -> u64 {
         latch_env!(u64, {
             match std::env::var("BLVM_IBD_WINDOW_TILE_MS")
@@ -365,7 +366,7 @@ impl ChunkAssigner {
             {
                 Some(0) => 0,
                 Some(v) => v.clamp(100, 5000),
-                None => 600,
+                None => 1500,
             }
         })
     }
@@ -650,7 +651,8 @@ impl ChunkAssigner {
         }
         // R-358: byte tile grown to TILE_MS of this peer's own measured rate (fast peers
         // take bigger tiles so their pipe does not drain at every tile boundary).
-        let tile = self.window_tile_for_peer(peer_id, self.window_tile_dyn());
+        let base_tile = self.window_tile_dyn();
+        let tile = self.window_tile_for_peer(peer_id, base_tile);
         let now = Instant::now();
 
         // Benched (front-staller) peers get no window work until their bench expires.
@@ -1112,9 +1114,16 @@ impl ChunkAssigner {
                 continue;
             }
             let start = h;
+            // Keep immediate tip tiles compact (`<= max(base_tile, 8)`) so a fast peer's
+            // deep-runway tile size never increases front-of-window tail risk.
+            let span_tile = if start <= next_needed.saturating_add(64) && tile > base_tile {
+                tile.min(base_tile.max(8))
+            } else {
+                tile
+            };
             let mut end = h;
             while end < assign_hi
-                && end + 1 - start < tile
+                && end + 1 - start < span_tile
                 && !covered[idx(end + 1)]
                 && !failed_by_me(end + 1)
             {
@@ -1126,12 +1135,13 @@ impl ChunkAssigner {
 
         // Proactive near-tip + out-of-order straggler hole hedge:
         // Keep hedging surgical (single-block) and calibrated above normal saturated-WAN
-        // delivery times so we do not flood a 1 Gbps NIC with duplicate traffic. Genesis
-        // telemetry (2026-12-06, 892.5 GB wire vs 750.7 GB unique) showed 141.8 GB (15.9%)
-        // wasted on loser/already-validated duplicates when 4-block tiles up to +512 were
-        // hedged at a 3.5s cap while normal 4-block tiles took 2.5–4.5s.
-        const NEAR_TIP_HEDGE_SPAN: u64 = 16;
-        const OOO_HEDGE_SPAN: u64 = 128;
+        // delivery times so we rescue straggler holes 2–4 s *before* `next_needed` reaches
+        // them and drains the validation pipeline, without flooding the NIC with multi-block
+        // duplicates (4-block hedging wasted 15.9% wire; 1-block surgical hedging keeps dups ~2%).
+        const FRONT_RUNWAY_GATE: u64 = 32;
+        const OOO_RUNWAY_GATE: u64 = 128;
+        const NEAR_TIP_HEDGE_SPAN: u64 = 64;
+        const OOO_HEDGE_SPAN: u64 = 512;
         const THIRD_COVER_NEAR_SPAN: u64 = 0;
         const THIRD_COVER_MIN_AGE_MS: u128 = 3_000;
         let (base_near_tip_ms, near_tip_env_override): (u128, bool) = {
@@ -1169,7 +1179,7 @@ impl ChunkAssigner {
                         .and_then(|v| v.trim().parse::<u128>().ok())
                     {
                         Some(ms) => (ms.clamp(500, 30_000), true),
-                        None => (4_000, false),
+                        None => (2_500, false),
                     }
                 })
             }
@@ -1180,7 +1190,7 @@ impl ChunkAssigner {
                     .and_then(|v| v.trim().parse::<u128>().ok())
                 {
                     Some(ms) => (ms.clamp(500, 30_000), true),
-                    None => (4_000, false),
+                    None => (2_500, false),
                 }
             }
         };
@@ -1194,7 +1204,7 @@ impl ChunkAssigner {
         } else if let Some(ewma) = gd_ewma_ms {
             base_near_tip_ms
                 .max(ewma.saturating_mul(2))
-                .clamp(base_near_tip_ms, 6_000)
+                .clamp(base_near_tip_ms, 3_500)
         } else {
             base_near_tip_ms
         };
@@ -1203,7 +1213,7 @@ impl ChunkAssigner {
         } else if let Some(ewma) = gd_ewma_ms {
             base_ooo_ms
                 .max(ewma.saturating_mul(3))
-                .clamp(base_ooo_ms, 12_000)
+                .clamp(base_ooo_ms, 8_000)
         } else {
             base_ooo_ms
         };
@@ -1219,11 +1229,11 @@ impl ChunkAssigner {
         };
         let front_runway_covered = match free_span {
             None => true,
-            Some((start, _)) => start > next_needed.saturating_add(NEAR_TIP_HEDGE_SPAN),
+            Some((start, _)) => start > next_needed.saturating_add(FRONT_RUNWAY_GATE),
         };
         let ooo_runway_covered = match free_span {
             None => true,
-            Some((start, _)) => start > next_needed.saturating_add(OOO_HEDGE_SPAN),
+            Some((start, _)) => start > next_needed.saturating_add(OOO_RUNWAY_GATE),
         };
         if front_runway_covered && !slow && !cooled && mine <= 1 {
             let near_hi = next_needed
@@ -1718,6 +1728,33 @@ mod slow_walk_tests {
         assert!(
             got.is_some_and(|(s, _)| s > 1000),
             "peer-b must not re-issue STALL_DUP on already-done tip 1000, got {got:?}"
+        );
+    }
+
+    #[test]
+    fn set_ibd_ready_peers_prunes_disconnected_peer_blk_ms() {
+        use super::ChunkAssigner;
+        use std::collections::HashSet;
+
+        let val_h = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let a = ChunkAssigner::new(
+            vec![(1000, 10_000)],
+            vec!["live".to_string(), "gone".to_string()],
+            val_h,
+            1000,
+            true,
+        );
+        {
+            let mut per = a.window_peer_blk_ms.lock().unwrap();
+            per.insert("live".to_string(), (80, 10));
+            per.insert("gone".to_string(), (900, 10));
+        }
+        a.set_ibd_ready_peers(HashSet::from(["live".to_string()]));
+        let per = a.window_peer_blk_ms.lock().unwrap();
+        assert!(per.contains_key("live"), "live peer timing must be kept");
+        assert!(
+            !per.contains_key("gone"),
+            "disconnected peer timing must be pruned"
         );
     }
 }

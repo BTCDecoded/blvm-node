@@ -1224,7 +1224,7 @@ impl UtxoIndex {
             }
             for run in self.disk_index.pending_spills.read().iter() {
                 for e in &run.entries {
-                    if e.height <= max_height {
+                    if e.height() <= max_height {
                         mem.push(*e);
                     }
                 }
@@ -1243,7 +1243,7 @@ impl UtxoIndex {
             loop {
                 match reader.advance() {
                     Ok(Some(entry)) => {
-                        if entry.height <= max_height {
+                        if entry.height() <= max_height {
                             all_entries.push(entry);
                         }
                     }
@@ -1407,7 +1407,7 @@ impl CheckpointStream {
             // Skip entries beyond the checkpoint — do NOT mark key as seen.
             // A later entry for the same key at valid height is still the deciding one.
             // Example: Delete(h=700k) then Add(h=100) → UTXO is live at fence=640k.
-            if entry.height > self.max_height {
+            if entry.height() > self.max_height {
                 continue;
             }
 

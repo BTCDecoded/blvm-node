@@ -862,7 +862,7 @@ impl MemoryRun {
             if e.key != *key {
                 break;
             }
-            if e.height < since || e.height >= before {
+            if e.height() < since || e.height() >= before {
                 i += 1;
                 continue;
             }
@@ -871,7 +871,7 @@ impl MemoryRun {
                 let next = slice.get(i + 1);
                 if let Some(n) = next
                     && n.key == *key
-                    && n.height == e.height
+                    && n.height() == e.height()
                     && n.is_delete()
                 {
                     i += 2; // skip both (same-height create+spend)
@@ -996,7 +996,7 @@ impl MemoryRun {
             if e.key != *key {
                 break;
             }
-            if e.height < since || e.height >= before {
+            if e.height() < since || e.height() >= before {
                 i += 1;
                 continue;
             }
@@ -1004,7 +1004,7 @@ impl MemoryRun {
                 let next = slice.get(i + 1);
                 if let Some(n) = next
                     && n.key == *key
-                    && n.height == e.height
+                    && n.height() == e.height()
                     && n.is_delete()
                 {
                     i += 2;
@@ -1132,7 +1132,7 @@ impl MemoryRun {
                 // Case 1 (same-height): Add was already pushed to gc last.
                 if let Some(last) = gc.last()
                     && last.key == e.key
-                    && last.height == e.height
+                    && last.height() == e.height()
                     && last.is_add()
                 {
                     // Same-height Add+Delete: always dead (spent in the same block).
@@ -1144,16 +1144,16 @@ impl MemoryRun {
             } else {
                 // Add entry.
                 if let Some(d) = pending_del.take() {
-                    if d.key == e.key && d.height > e.height {
-                        // Cross-height cancel: created at e.height, spent at d.height.
+                    if d.key == e.key && d.height() > e.height() {
+                        // Cross-height cancel: created at e.height(), spent at d.height().
                         //
-                        // Safety check: if d.height > CHECKPOINT_GC_FENCE we must NOT
+                        // Safety check: if d.height() > CHECKPOINT_GC_FENCE we must NOT
                         // cancel. A concurrent `scan_live_at_height(fence)` needs to see
                         // the Add (e) because the UTXO was alive at the checkpoint height.
                         // Cancelling here would make it invisible, producing an incomplete
                         // checkpoint and "UTXO not found" errors on resume.
                         let fence = CHECKPOINT_GC_FENCE.load(Ordering::Acquire);
-                        if delete_is_at_or_below_fence(d.height, fence) {
+                        if delete_is_at_or_below_fence(d.height(), fence) {
                             continue; // drop both (spent at or before a stored checkpoint)
                         }
                         // Delete is after fence — keep both to preserve checkpoint correctness.
@@ -1188,7 +1188,7 @@ impl MemoryRun {
     /// Rebuilds directory and filter after removal.
     pub fn erase_since(&mut self, since: i32) {
         debug_assert!(self.is_mutable, "erase_since on frozen run");
-        self.entries.retain(|e| e.height < since);
+        self.entries.retain(|e| e.height() < since);
         self.height_range = height_range_of(&self.entries);
         self.directory = Directory::build(&self.entries);
         self.filter = BloomFilter::build(&self.entries);
@@ -1275,8 +1275,8 @@ fn height_range_of(entries: &[OutputKV]) -> (i32, i32) {
     if entries.is_empty() {
         return (i32::MAX, i32::MIN);
     }
-    let min = entries.iter().map(|e| e.height).min().unwrap_or(i32::MAX);
-    let max = entries.iter().map(|e| e.height).max().unwrap_or(i32::MIN);
+    let min = entries.iter().map(|e| e.height()).min().unwrap_or(i32::MAX);
+    let max = entries.iter().map(|e| e.height()).max().unwrap_or(i32::MIN);
     (min, max)
 }
 
@@ -1605,12 +1605,12 @@ mod tests {
         assert!(
             kept.entries
                 .iter()
-                .any(|e| e.is_add() && e.height == 100_000)
+                .any(|e| e.is_add() && e.height() == 100_000)
         );
         assert!(
             kept.entries
                 .iter()
-                .any(|e| e.is_delete() && e.height == 200_100)
+                .any(|e| e.is_delete() && e.height() == 200_100)
         );
     }
 
@@ -1651,7 +1651,7 @@ mod tests {
             "expected 1 live entry, got {:?}",
             merged.entries
         );
-        assert_eq!(merged.entries[0].height, 300);
+        assert_eq!(merged.entries[0].height(), 300);
         assert_eq!(merged.entries[0].id, 99);
         assert!(merged.entries[0].is_add());
     }

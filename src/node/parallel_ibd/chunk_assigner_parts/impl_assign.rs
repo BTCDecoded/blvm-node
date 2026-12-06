@@ -380,6 +380,12 @@ impl ChunkAssigner {
     /// P0-A: refresh from coordinator (async network poll → sync snapshot).
     pub(crate) fn set_ibd_ready_peers(&self, ready: HashSet<String>) {
         let n = ready.len();
+        if n > 0 {
+            self.window_peer_blk_ms
+                .lock()
+                .unwrap()
+                .retain(|p, _| ready.contains(p));
+        }
         *self.ibd_ready_peers.lock().unwrap() = ready;
         crate::node::parallel_ibd::ms_breakdown::note_peers_conn(n);
     }

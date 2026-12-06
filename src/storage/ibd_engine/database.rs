@@ -724,11 +724,11 @@ fn replay_wal(
     let mut batch: Vec<OutputKV> = Vec::new();
     let mut height: Option<i32> = None;
     for entry in entries {
-        if height != Some(entry.height) {
+        if height != Some(entry.height()) {
             if let Some(h) = height.take() {
                 drop(index.append(std::mem::take(&mut batch), h));
             }
-            height = Some(entry.height);
+            height = Some(entry.height());
         }
         batch.push(entry);
     }

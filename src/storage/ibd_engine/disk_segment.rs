@@ -106,7 +106,7 @@ fn note_pread(byte_count: usize) {
     });
 }
 
-const DISK_SEG_MAGIC: u64 = 0xD15C_DEAD_B10C_0001;
+const DISK_SEG_MAGIC: u64 = 0xD15C_DEAD_B10C_0002;
 const HEADER_SIZE: u64 = 24; // magic(8) + count(4) + min_h(4) + max_h(4) + pad(4)
 pub(super) const HEADER_SIZE_USIZE: usize = HEADER_SIZE as usize;
 
@@ -542,6 +542,30 @@ pub(super) fn hot_pin_eligible(entry_count: usize) -> bool {
         && entry_count <= hot_pin_max_entries()
 }
 
+/// Whether `DiskSegment` hot bodies use zero-copy read-only file `mmap` (`HotBody::Mmap`)
+/// instead of anonymous `Vec<OutputKV>` heap copies (`HotBody::Heap`).
+///
+/// Default **on** on Unix with `libc`: eliminates 10–14 GiB of double-buffered `RssAnon`
+/// (and post-compaction multi-second `load_all_entries()` copies) while running the exact
+/// same zero-syscall `batch_lookup_hot` path directly over Linux's OS page cache.
+/// Set `BLVM_IBD_HOT_BODY_MMAP=0` to force legacy anonymous heap copies.
+pub(super) fn hot_body_mmap_from_env() -> bool {
+    #[cfg(all(unix, feature = "libc"))]
+    {
+        !matches!(
+            std::env::var("BLVM_IBD_HOT_BODY_MMAP")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0") | Some("false") | Some("no") | Some("off")
+        )
+    }
+    #[cfg(not(all(unix, feature = "libc")))]
+    {
+        false
+    }
+}
+
 /// Read-only `mmap` of a segment file (header + entries).
 struct SegMmap {
     ptr: *mut u8,
@@ -571,10 +595,15 @@ impl SegMmap {
         };
         if ptr == libc::MAP_FAILED {
             tracing::warn!(
-                "DiskSegment: mmap failed len={} — falling back to pread",
+                "DiskSegment: mmap failed len={} — falling back to pread/heap",
                 len
             );
             return None;
+        }
+        // Directory bucket lookups are random 4 KiB probes; disable sequential readahead
+        // amplification so cold page faults only pull the touched pages.
+        unsafe {
+            libc::madvise(ptr, len, libc::MADV_RANDOM);
         }
         Some(Arc::new(Self {
             ptr: ptr as *mut u8,
@@ -587,8 +616,37 @@ impl SegMmap {
         None
     }
 
+    #[inline]
     fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    /// Zero-copy slice of all `entry_count` `OutputKV` records after the 24-byte header.
+    ///
+    /// Header is 24 bytes (8-aligned) and `OutputKV` is 48 bytes (8-aligned), so
+    /// `ptr + HEADER_SIZE` is always aligned for `OutputKV`.
+    #[inline]
+    fn entries_slice(&self, entry_count: usize) -> &[OutputKV] {
+        if entry_count == 0 {
+            return &[];
+        }
+        let byte_offset = HEADER_SIZE as usize;
+        let byte_count = entry_count * OutputKV::SIZE;
+        let end = byte_offset + byte_count;
+        debug_assert!(end <= self.len);
+        let raw = &self.as_slice()[byte_offset..end];
+        debug_assert_eq!(raw.as_ptr() as usize % std::mem::align_of::<OutputKV>(), 0);
+        // Safety: aligned repr(C) 48-byte OutputKV image written by this crate.
+        unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const OutputKV, entry_count) }
+    }
+
+    fn advise_dontneed(&self) {
+        #[cfg(all(unix, feature = "libc"))]
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::madvise(self.ptr as *mut libc::c_void, self.len, libc::MADV_DONTNEED);
+            }
+        }
     }
 }
 
@@ -599,6 +657,33 @@ impl Drop for SegMmap {
             unsafe {
                 libc::munmap(self.ptr as *mut libc::c_void, self.len);
             }
+        }
+    }
+}
+
+/// Backing store for a hot `DiskSegment` body.
+///
+/// `Mmap` maps `seg_*.bin` read-only with zero `RssAnon` duplication; `Heap` retains an
+/// anonymous `Vec<OutputKV>` copy (fallback when `BLVM_IBD_HOT_BODY_MMAP=0` or non-Unix).
+enum HotBody {
+    Heap(Arc<Vec<OutputKV>>),
+    Mmap(Arc<SegMmap>),
+}
+
+impl HotBody {
+    #[inline]
+    fn as_slice(&self, entry_count: usize) -> &[OutputKV] {
+        match self {
+            Self::Heap(v) => v.as_slice(),
+            Self::Mmap(m) => m.entries_slice(entry_count),
+        }
+    }
+
+    #[inline]
+    fn anon_bytes(&self) -> usize {
+        match self {
+            Self::Heap(v) => v.len() * OutputKV::SIZE,
+            Self::Mmap(_) => 0,
         }
     }
 }
@@ -636,9 +721,11 @@ pub struct DiskSegment {
     file: Arc<File>,
     /// Optional file-backed mmap of header+entries (`BLVM_IBD_DISK_MMAP=1`).
     mmap: Option<Arc<SegMmap>>,
-    /// F10: optional pinned body for RAM `batch_lookup` (newest mega seg only).
+    /// F10 / view-RAM: optional hot body for zero-syscall `batch_lookup_hot`.
+    /// Backed by zero-copy file `mmap` by default (`HotBody::Mmap`), or anonymous
+    /// `Vec<OutputKV>` (`HotBody::Heap`) when `BLVM_IBD_HOT_BODY_MMAP=0`.
     /// Interior mutability so `DiskIndex` can clear under memory pressure.
-    hot_body: parking_lot::RwLock<Option<Arc<Vec<OutputKV>>>>,
+    hot_body: parking_lot::RwLock<Option<HotBody>>,
 }
 
 impl DiskSegment {
@@ -705,12 +792,28 @@ impl DiskSegment {
             .zip(entries.last())
             .map(|(a, b)| (a.key, b.key));
         let hot_body = if pin {
-            tracing::info!(
-                "DiskSegment: hot-pin install entries={} (~{} MiB)",
-                entry_count,
-                (entry_count * OutputKV::SIZE) / (1024 * 1024)
-            );
-            Some(Arc::new(entries))
+            let map_len = HEADER_SIZE as usize + entry_count.saturating_mul(OutputKV::SIZE);
+            let mapped = if hot_body_mmap_from_env() && entry_count > 0 {
+                mmap.clone().or_else(|| SegMmap::map_file(&file, map_len))
+            } else {
+                None
+            };
+            if let Some(m) = mapped {
+                drop(entries);
+                tracing::info!(
+                    "DiskSegment: hot-body mmap install entries={} (~{} MiB, anon=0 MiB)",
+                    entry_count,
+                    (entry_count * OutputKV::SIZE) / (1024 * 1024)
+                );
+                Some(HotBody::Mmap(m))
+            } else {
+                tracing::info!(
+                    "DiskSegment: hot-pin install entries={} (~{} MiB)",
+                    entry_count,
+                    (entry_count * OutputKV::SIZE) / (1024 * 1024)
+                );
+                Some(HotBody::Heap(Arc::new(entries)))
+            }
         } else {
             drop(entries);
             None
@@ -730,7 +833,10 @@ impl DiskSegment {
     }
 
     pub(super) fn clear_hot_body(&self) {
-        if self.hot_body.write().take().is_some() {
+        if let Some(old) = self.hot_body.write().take() {
+            if let HotBody::Mmap(ref m) = old {
+                m.advise_dontneed();
+            }
             tracing::info!("DiskSegment: hot-pin cleared path={}", self.path.display());
         }
     }
@@ -743,7 +849,7 @@ impl DiskSegment {
         self.entry_count.saturating_mul(OutputKV::SIZE)
     }
 
-    /// Attach a HotPin body after an async spill wrote the file without pinning
+    /// Attach a HotPin heap body after an async spill wrote the file without pinning
     /// (entries stayed queryable in a pending `MemoryRun` during the write).
     pub(super) fn attach_hot_pin(&self, entries: Vec<OutputKV>) {
         let entry_count = entries.len();
@@ -752,7 +858,33 @@ impl DiskSegment {
             entry_count,
             (entry_count * OutputKV::SIZE) / (1024 * 1024)
         );
-        *self.hot_body.write() = Some(Arc::new(entries));
+        *self.hot_body.write() = Some(HotBody::Heap(Arc::new(entries)));
+    }
+
+    /// Install a hot body from the on-disk segment file.
+    ///
+    /// Uses zero-copy read-only `mmap` (`HotBody::Mmap`, ~10 µs, 0 bytes `RssAnon`) when
+    /// `hot_body_mmap_from_env()` is enabled; otherwise streams entries via `load_all_entries()`
+    /// into `HotBody::Heap`.
+    pub(super) fn attach_hot_body_from_disk(&self) -> anyhow::Result<()> {
+        if self.entry_count == 0 {
+            *self.hot_body.write() = Some(HotBody::Heap(Arc::new(Vec::new())));
+            return Ok(());
+        }
+        if hot_body_mmap_from_env() {
+            let map_len = HEADER_SIZE as usize + self.entry_count.saturating_mul(OutputKV::SIZE);
+            if let Some(m) = self
+                .mmap
+                .clone()
+                .or_else(|| SegMmap::map_file(&self.file, map_len))
+            {
+                *self.hot_body.write() = Some(HotBody::Mmap(m));
+                return Ok(());
+            }
+        }
+        let entries = self.load_all_entries()?;
+        self.attach_hot_pin(entries);
+        Ok(())
     }
 
     /// Bulk-load all segment entries (used to HotPin a streaming seed segment that
@@ -1049,7 +1181,7 @@ impl DiskSegment {
         let hot_guard = self.hot_body.read();
         let disk_bucket;
         let bucket: &[OutputKV] = if let Some(body) = hot_guard.as_ref() {
-            &body[lo..hi]
+            &body.as_slice(self.entry_count)[lo..hi]
         } else {
             drop(hot_guard);
             note_pread((hi - lo) * OutputKV::SIZE);
@@ -1064,7 +1196,7 @@ impl DiskSegment {
             if e.key != *key {
                 break;
             }
-            if e.height < since || e.height >= before {
+            if e.height() < since || e.height() >= before {
                 i += 1;
                 continue;
             }
@@ -1072,7 +1204,7 @@ impl DiskSegment {
                 let next = bucket.get(i + 1);
                 if let Some(n) = next
                     && n.key == *key
-                    && n.height == e.height
+                    && n.height() == e.height()
                     && n.is_delete()
                 {
                     i += 2; // same-height create+spend: cancelled
@@ -1179,11 +1311,12 @@ impl DiskSegment {
                     first_key = Some(entry.key);
                 }
                 last_key = entry.key;
-                if entry.height < min_height {
-                    min_height = entry.height;
+                let h = entry.height();
+                if h < min_height {
+                    min_height = h;
                 }
-                if entry.height > max_height {
-                    max_height = entry.height;
+                if h > max_height {
+                    max_height = h;
                 }
                 entry_count += 1;
                 // Safety: OutputKV is repr(C); writing raw bytes is correct.
@@ -1247,13 +1380,14 @@ impl DiskSegment {
         })
     }
 
-    /// Approximate resident bytes for this segment's in-RAM structures (bloom + directory + pin).
+    /// Approximate resident anonymous bytes for this segment's in-RAM structures (bloom + directory + heap pin).
+    /// File-backed `HotBody::Mmap` uses OS page cache (`RssFile`), contributing 0 `RssAnon`.
     pub(super) fn ram_bytes(&self) -> usize {
         let pin = self
             .hot_body
             .read()
             .as_ref()
-            .map(|b| b.len() * OutputKV::SIZE)
+            .map(HotBody::anon_bytes)
             .unwrap_or(0);
         self.filter.mem_bytes() + self.directory.mem_bytes() + pin
     }
@@ -1289,11 +1423,17 @@ impl DiskSegment {
             return Ok(());
         }
 
-        // F10: pinned body — hold read guard (no Arc clone per lookup).
+        // F10 / view-RAM: hot body (zero-copy mmap or heap pin) — hold read guard.
         {
             let guard = self.hot_body.read();
             if let Some(body) = guard.as_ref() {
-                return self.batch_lookup_hot(body.as_ref(), keys, ids, since, before);
+                return self.batch_lookup_hot(
+                    body.as_slice(self.entry_count),
+                    keys,
+                    ids,
+                    since,
+                    before,
+                );
             }
         }
 
@@ -1694,7 +1834,7 @@ fn resolve_key_in_slice(
         if e.key != *key {
             break;
         }
-        if e.height < since || e.height >= before {
+        if e.height() < since || e.height() >= before {
             i += 1;
             continue;
         }
@@ -1702,7 +1842,7 @@ fn resolve_key_in_slice(
             let next = slice.get(i + 1);
             if let Some(n) = next
                 && n.key == e.key
-                && n.height == e.height
+                && n.height() == e.height()
                 && n.is_delete()
             {
                 i += 2;

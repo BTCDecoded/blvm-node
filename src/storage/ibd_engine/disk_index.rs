@@ -222,8 +222,9 @@ fn height_range_of_entries(entries: &[OutputKV]) -> Option<(i32, i32)> {
     let mut min_h = i32::MAX;
     let mut max_h = i32::MIN;
     for e in entries {
-        min_h = min_h.min(e.height);
-        max_h = max_h.max(e.height);
+        let h = e.height();
+        min_h = min_h.min(h);
+        max_h = max_h.max(h);
     }
     if min_h == i32::MAX {
         None
@@ -421,8 +422,9 @@ impl DiskIndex {
         let mut min_h = i32::MAX;
         let mut max_h = i32::MIN;
         for e in &entries {
-            min_h = min_h.min(e.height);
-            max_h = max_h.max(e.height);
+            let h = e.height();
+            min_h = min_h.min(h);
+            max_h = max_h.max(h);
         }
         let height_range = (min_h, max_h);
         let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
@@ -465,17 +467,17 @@ impl DiskIndex {
             return;
         }
         let t0 = std::time::Instant::now();
-        match seg.load_all_entries() {
-            Ok(entries) => {
-                if hot_pin {
-                    self.trim_hot_pins_for_new(super::disk_segment::hot_pin_max_segs());
-                }
-                seg.attach_hot_pin(entries);
+        if hot_pin {
+            self.trim_hot_pins_for_new(super::disk_segment::hot_pin_max_segs());
+        }
+        match seg.attach_hot_body_from_disk() {
+            Ok(()) => {
                 tracing::info!(
-                    "DiskIndex: seed {} loaded entries={} in {:.1}s",
+                    "DiskIndex: seed {} attached entries={} in {:.1}s (mmap={})",
                     if hot_pin { "HotPin" } else { "view-RAM" },
                     seg.entry_count,
-                    t0.elapsed().as_secs_f64()
+                    t0.elapsed().as_secs_f64(),
+                    super::disk_segment::hot_body_mmap_from_env(),
                 );
             }
             Err(e) => {
@@ -683,16 +685,25 @@ impl DiskIndex {
                         }
                         // HotPin after publish (pread path already serves the segment).
                         if pin {
-                            match Arc::try_unwrap(run) {
-                                Ok(mut owned) => {
-                                    let entries = std::mem::take(&mut owned.entries);
-                                    seg.attach_hot_pin(entries);
-                                }
-                                Err(shared) => {
+                            if super::disk_segment::hot_body_mmap_from_env() {
+                                drop(run);
+                                if let Err(e) = seg.attach_hot_body_from_disk() {
                                     tracing::warn!(
-                                        "DiskIndex: async spill hot-pin skipped (run still shared, strong={})",
-                                        Arc::strong_count(&shared)
+                                        "DiskIndex: async spill mmap hot-body failed: {e:#}"
                                     );
+                                }
+                            } else {
+                                match Arc::try_unwrap(run) {
+                                    Ok(mut owned) => {
+                                        let entries = std::mem::take(&mut owned.entries);
+                                        seg.attach_hot_pin(entries);
+                                    }
+                                    Err(shared) => {
+                                        tracing::warn!(
+                                            "DiskIndex: async spill hot-pin skipped (run still shared, strong={})",
+                                            Arc::strong_count(&shared)
+                                        );
+                                    }
                                 }
                             }
                         } else {
@@ -809,6 +820,11 @@ impl DiskIndex {
         if pressure >= 1 {
             return false;
         }
+        // File-backed read-only mmap (`HotBody::Mmap`) uses OS page cache (`RssFile`)
+        // and adds 0 bytes of `RssAnon`, so anon-RSS headroom does not constrain it.
+        if super::disk_segment::hot_body_mmap_from_env() {
+            return true;
+        }
         let live_limit_mb = crate::node::parallel_ibd::memory::live_rss_limit_mb_snapshot();
         if live_limit_mb == 0 {
             return true;
@@ -923,9 +939,8 @@ impl DiskIndex {
             if !Self::view_ram_headroom_allows(sz, 0) {
                 break;
             }
-            match seg.load_all_entries() {
-                Ok(entries) => {
-                    seg.attach_hot_pin(entries);
+            match seg.attach_hot_body_from_disk() {
+                Ok(()) => {
                     files += 1;
                     used = used.saturating_add(sz);
                 }
@@ -2203,17 +2218,17 @@ impl DiskIndex {
                         // Sort order: key ASC, height DESC, Add before Delete for same h.
                         // Case 1: same-height Add + Delete  →  [Add(h), Delete(h)]
                         // Case 2: cross-height Delete + Add  →  [Delete(hd), Add(ha)] hd>ha
-                        if a.is_add() && b.is_delete() && a.height == b.height {
+                        if a.is_add() && b.is_delete() && a.height() == b.height() {
                             // Created and spent in one block: dead at the end of that block.
                         } else if a.is_delete()
                             && b.is_add()
-                            && a.height > b.height
-                            && !super::memory_run::delete_is_at_or_below_fence(a.height, self.fence)
+                            && a.height() > b.height()
+                            && !super::memory_run::delete_is_at_or_below_fence(a.height(), self.fence)
                         {
                             // Spend is after the stored fence, or no fence is stored yet.
                             self.out_buf.push_back(a);
                             self.out_buf.push_back(b);
-                        } else if !(a.is_delete() && b.is_add() && a.height > b.height) {
+                        } else if !(a.is_delete() && b.is_add() && a.height() > b.height()) {
                             // Unexpected ordering — keep both defensively.
                             self.out_buf.push_back(a);
                             self.out_buf.push_back(b);
@@ -2300,7 +2315,7 @@ impl DiskIndex {
                 let e = self.inner.next()?;
                 self.merge_ns
                     .fetch_add(t_merge.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                if e.is_add() && e.id != 0 && (self.ckpt < 0 || e.height <= self.ckpt) {
+                if e.is_add() && e.id != 0 && (self.ckpt < 0 || e.height() <= self.ckpt) {
                     let t_sink = std::time::Instant::now();
                     let sink_res = (self.on_live)(e);
                     self.sink_ns
@@ -2478,16 +2493,16 @@ impl DiskIndex {
                 break;
             }
             let t_load = std::time::Instant::now();
-            match seg.load_all_entries() {
-                Ok(entries) => {
-                    seg.attach_hot_pin(entries);
+            match seg.attach_hot_body_from_disk() {
+                Ok(()) => {
                     batch_cached_bytes = batch_cached_bytes.saturating_add(seg_bytes);
                     freed_hot_bytes = freed_hot_bytes.saturating_sub(seg_bytes);
                     tracing::info!(
-                        "DiskIndex: compacted segment cached in view RAM (entries={}, mb={:.1}, load_ms={})",
+                        "DiskIndex: compacted segment cached in view RAM (entries={}, mb={:.1}, load_ms={}, mmap={})",
                         seg.entry_count,
                         seg_bytes as f64 / (1024.0 * 1024.0),
                         t_load.elapsed().as_millis(),
+                        super::disk_segment::hot_body_mmap_from_env(),
                     );
                 }
                 Err(e) => {
@@ -2511,15 +2526,15 @@ impl DiskIndex {
                     continue;
                 }
                 let t_load = std::time::Instant::now();
-                match seg.load_all_entries() {
-                    Ok(entries) => {
-                        seg.attach_hot_pin(entries);
+                match seg.attach_hot_body_from_disk() {
+                    Ok(()) => {
                         freed_hot_bytes = freed_hot_bytes.saturating_sub(seg_bytes);
                         tracing::info!(
-                            "DiskIndex: cold segment re-promoted to view RAM (entries={}, mb={:.1}, load_ms={})",
+                            "DiskIndex: cold segment re-promoted to view RAM (entries={}, mb={:.1}, load_ms={}, mmap={})",
                             seg.entry_count,
                             seg_bytes as f64 / (1024.0 * 1024.0),
                             t_load.elapsed().as_millis(),
+                            super::disk_segment::hot_body_mmap_from_env(),
                         );
                     }
                     Err(e) => {

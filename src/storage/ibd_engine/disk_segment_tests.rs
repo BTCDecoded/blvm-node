@@ -438,3 +438,53 @@ fn r345_glued_fat_bucket_probes_each_candidate() {
     );
     std::mem::forget(tmp);
 }
+
+#[cfg(all(unix, feature = "libc"))]
+#[test]
+fn hot_body_mmap_zero_anon_and_lookup_roundtrip() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let n = 4096usize;
+    let entries: Vec<OutputKV> = (0..n as u32)
+        .map(|i| {
+            let mut k = [0u8; 36];
+            k[..4].copy_from_slice(&i.to_be_bytes());
+            OutputKV::new_add(k, 100 + (i % 50) as i32, 10_000 + u64::from(i))
+        })
+        .collect();
+    let seg = DiskSegment::write_owned(tmp.path(), 0, (100, 149), entries, true)
+        .expect("write_owned pin");
+    assert!(seg.has_hot_body(), "pinned segment must have hot body");
+    // Mmap-backed hot body reports 0 anon body bytes, so ram_bytes < body_bytes.
+    assert!(
+        seg.ram_bytes() < seg.body_bytes(),
+        "mmap hot body must not count body_bytes as RssAnon: ram={} body={}",
+        seg.ram_bytes(),
+        seg.body_bytes()
+    );
+    let mut keys = Vec::new();
+    for i in [0u32, 1, 1337, 4095] {
+        let mut k = [0u8; 36];
+        k[..4].copy_from_slice(&i.to_be_bytes());
+        keys.push(k);
+    }
+    reset_disk_io_stats();
+    let mut ids = vec![OutputId::MAX; keys.len()];
+    seg.batch_lookup(&keys, &mut ids, 0, 200)
+        .expect("mmap hot lookup");
+    let (preads, _, _, cands, _) = take_disk_io_stats();
+    assert_eq!(preads, 0, "hot mmap lookup must perform 0 preads");
+    assert_eq!(cands, 4);
+    assert_eq!(ids, vec![10_000, 10_001, 11_337, 14_095]);
+
+    seg.clear_hot_body();
+    assert!(!seg.has_hot_body());
+    // Re-attach from disk via mmap and verify lookups still succeed.
+    seg.attach_hot_body_from_disk()
+        .expect("attach_hot_body_from_disk");
+    assert!(seg.has_hot_body());
+    let mut ids2 = vec![OutputId::MAX; keys.len()];
+    seg.batch_lookup(&keys, &mut ids2, 0, 200)
+        .expect("re-attached mmap lookup");
+    assert_eq!(ids2, vec![10_000, 10_001, 11_337, 14_095]);
+    std::mem::forget(tmp);
+}

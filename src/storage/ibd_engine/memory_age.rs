@@ -475,7 +475,7 @@ impl MemoryAge {
         let guard = self.runs.read();
         for run in guard.iter() {
             for &entry in &run.entries {
-                if entry.height <= max_height {
+                if entry.height() <= max_height {
                     out.push(entry);
                 }
             }
