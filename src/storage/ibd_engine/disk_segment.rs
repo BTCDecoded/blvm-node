@@ -1347,17 +1347,30 @@ impl DiskSegment {
         ACC_WRITE_PASS1_MS.with(|c| c.set(t_pass1.elapsed().as_millis() as u64));
 
         // ── Pass 2: directory + bloom sized to actual n (not caller capacity) ─
+        // Map `tmp_path` directly when available so Pass 2 builds `Directory` and
+        // parallel `BloomFilter` zero-copy straight from OS page cache (no SegmentReader
+        // pread/alloc loop).
         let t_dir = std::time::Instant::now();
         let (directory, filter) = {
             let file = OpenOptions::new().read(true).open(&tmp_path)?;
-            let mut reader = SegmentReader {
-                file: Arc::new(file),
-                buf: vec![],
-                buf_pos: 0,
-                file_offset: HEADER_SIZE,
-                file_end: HEADER_SIZE + entry_count * OutputKV::SIZE as u64,
-            };
-            Directory::build_streaming_with_bloom(&mut reader, entry_count as usize, key_range)?
+            let map_len = HEADER_SIZE as usize + (entry_count as usize).saturating_mul(OutputKV::SIZE);
+            if entry_count > 0
+                && let Some(mapped) = SegMmap::map_file(&file, map_len)
+            {
+                let entries = mapped.entries_slice(entry_count as usize);
+                let dir = Directory::build(entries);
+                let flt = BloomFilter::build(entries);
+                (dir, flt)
+            } else {
+                let mut reader = SegmentReader {
+                    file: Arc::new(file),
+                    buf: vec![],
+                    buf_pos: 0,
+                    file_offset: HEADER_SIZE,
+                    file_end: HEADER_SIZE + entry_count * OutputKV::SIZE as u64,
+                };
+                Directory::build_streaming_with_bloom(&mut reader, entry_count as usize, key_range)?
+            }
         };
         ACC_WRITE_DIR_MS.with(|c| c.set(t_dir.elapsed().as_millis() as u64));
 

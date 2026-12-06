@@ -1366,15 +1366,16 @@ impl DiskIndex {
                 }
                 continue;
             }
-            if young_len >= fan_in {
-                // Compact the `fan_in` youngest spills without re-copying full base segs.
-                return Some((run_start + leading_full, run_start + leading_full + fan_in));
+            let young_fan = fan_in.min(6);
+            if young_len >= young_fan {
+                // Compact young spills promptly without re-copying full base segs.
+                return Some((run_start + leading_full, run_start + leading_full + young_fan));
             }
             if leading_full < fan_in && run_len >= fan_in.saturating_add(4) {
                 // Enough spills accumulated on top of base segs: fold oldest to GC old Adds.
                 return Some((run_start, run_start + fan_in));
             }
-            if leading_full >= fan_in && run_len >= leading_full.saturating_add(4) && run_len >= 16
+            if leading_full >= fan_in && run_len >= leading_full.saturating_add(4) && run_len >= 12
             {
                 // Even when view RAM is ample, periodically fold young Deletes into the
                 // base segments once total segment count grows so tombstones don't pile up

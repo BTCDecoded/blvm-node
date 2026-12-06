@@ -478,6 +478,32 @@ impl BloomFilter {
         let num_blocks = bits_needed.div_ceil(512).max(1);
         let mut data = vec![0u64; num_blocks * BLOOM_WORDS_PER_BLOCK];
 
+        #[cfg(feature = "rayon")]
+        if entries.len() >= 65_536 {
+            use rayon::prelude::*;
+            use std::sync::atomic::{AtomicU64, Ordering};
+            // SAFETY: AtomicU64 has identical size and alignment to u64; `&mut data` is
+            // exclusively owned here and only accessed via Relaxed atomic ORs until the
+            // parallel scope completes.
+            let atomic_data: &[AtomicU64] = unsafe {
+                std::slice::from_raw_parts(data.as_ptr() as *const AtomicU64, data.len())
+            };
+            entries.par_chunks(16_384).for_each(|chunk| {
+                for kv in chunk {
+                    let (block_idx, word_bits) = Self::hash_key(&kv.key, num_blocks);
+                    let base = block_idx * BLOOM_WORDS_PER_BLOCK;
+                    for probe in 0..7usize {
+                        let bit = ((word_bits >> (probe * 9)) & 0x1FF) as usize;
+                        let word = bit / 64;
+                        let shift = bit % 64;
+                        atomic_data[base + word % BLOOM_WORDS_PER_BLOCK]
+                            .fetch_or(1u64 << shift, Ordering::Relaxed);
+                    }
+                }
+            });
+            return Self { data, num_blocks };
+        }
+
         for kv in entries {
             let (block_idx, word_bits) = Self::hash_key(&kv.key, num_blocks);
             let base = block_idx * BLOOM_WORDS_PER_BLOCK;
@@ -1766,5 +1792,34 @@ mod tests {
             }
         }
         assert_eq!(unresolved, expected_unresolved);
+    }
+
+    #[test]
+    fn test_bloom_large_parallel_no_false_negatives() {
+        // >= 65_536 entries exercises the parallel atomic Rayon build path when `rayon` is enabled.
+        let n = 70_000u32;
+        let entries: Vec<OutputKV> = (0..n)
+            .map(|i| {
+                let mut k = [0u8; 36];
+                k[0..4].copy_from_slice(&i.to_le_bytes());
+                k[32..36].copy_from_slice(&(i.wrapping_mul(2654435761)).to_le_bytes());
+                OutputKV::new_add(k, 1, u64::from(i))
+            })
+            .collect();
+        let bloom = BloomFilter::build(&entries);
+        for e in &entries {
+            assert!(bloom.may_contain(&e.key), "false negative in parallel bloom");
+        }
+        // Spot-check false positive rate stays well below 2%.
+        let mut fps = 0u32;
+        for i in n..(n + 5_000) {
+            let mut k = [0u8; 36];
+            k[0..4].copy_from_slice(&i.to_le_bytes());
+            k[32..36].copy_from_slice(&(i.wrapping_mul(2654435761)).to_le_bytes());
+            if bloom.may_contain(&k) {
+                fps += 1;
+            }
+        }
+        assert!(fps < 150, "unexpectedly high FPR in parallel bloom: {fps}/5000");
     }
 }

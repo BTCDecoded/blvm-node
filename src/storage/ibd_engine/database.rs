@@ -133,13 +133,15 @@ impl UtxoDatabase {
 
         if ram_budget > 0 {
             // Allocate view-RAM headroom to `DiskIndex` FIRST (existing + newly evicted
-            // `seg_*.bin` files), capping `UtxoTable` at min(25%, 1 GiB) on high-RAM hosts.
-            // A cold DiskIndex segment is probed on every input that misses RAM (100–2000
-            // random preads/block at 300k–900k), whereas `utxo_table` only needs a modest
-            // recent tail cache and fetches older UTXO scripts via batched io_uring — so
-            // DiskIndex RAM has ~10x higher leverage and must never be starved on 400k–979k.
-            const MAX_TABLE_VIEW_RAM_BYTES: usize = 1024 * 1024 * 1024;
-            let table_total_budget = (ram_budget / 4).min(MAX_TABLE_VIEW_RAM_BYTES);
+            // `seg_*.bin` files), capping `UtxoTable` at `BLVM_IBD_TABLE_VIEW_RAM_MB`
+            // (default 256 MiB, `0` disables anonymous table cache — OS page cache +
+            // UtxoTable's own 512-block mutable tail already serve recent outputs).
+            let max_table_view_ram_bytes: usize = std::env::var("BLVM_IBD_TABLE_VIEW_RAM_MB")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(256)
+                .saturating_mul(1024 * 1024);
+            let table_total_budget = (ram_budget / 4).min(max_table_view_ram_bytes);
             seg_budget = ram_budget.saturating_sub(table_total_budget);
             let (seg_files, seg_bytes) = self.index.cache_disk_segments_in_ram(seg_budget);
             ram_files += seg_files;

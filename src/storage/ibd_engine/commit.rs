@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use super::types::OutputKV;
 
 pub const MAGIC: &[u8; 8] = b"BLVMC001";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const RECORD_SIZE: usize = 56;
 
 const HEADER_LEN: usize = 92;
