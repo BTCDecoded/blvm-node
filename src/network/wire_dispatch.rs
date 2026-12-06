@@ -1191,10 +1191,32 @@ impl NetworkManager {
                 return Ok(());
             }
             #[cfg(feature = "utxo-commitments")]
-            ProtocolMessage::GetUtxoTipCheck(_) | ProtocolMessage::UtxoTipCheck(_) => {
-                tracing::warn!(
-                    "UTXO tip cross-check message from {peer_addr} is not answered by this build"
-                );
+            ProtocolMessage::GetUtxoTipCheck(_) => {
+                let _ = self.peer_tx().send(NetworkMessage::GetUtxoTipCheckReceived(
+                    data,
+                    peer_addr,
+                ));
+                return Ok(());
+            }
+            #[cfg(feature = "utxo-commitments")]
+            ProtocolMessage::UtxoTipCheck(_) => {
+                let _ = self
+                    .peer_tx()
+                    .send(NetworkMessage::UtxoTipCheckReceived(data, peer_addr));
+                return Ok(());
+            }
+            #[cfg(feature = "utxo-commitments")]
+            ProtocolMessage::GetUtxoChunk(_) => {
+                let _ = self
+                    .peer_tx()
+                    .send(NetworkMessage::GetUtxoChunkReceived(data, peer_addr));
+                return Ok(());
+            }
+            #[cfg(feature = "utxo-commitments")]
+            ProtocolMessage::UtxoChunk(_) => {
+                let _ = self
+                    .peer_tx()
+                    .send(NetworkMessage::UtxoChunkReceived(data, peer_addr));
                 return Ok(());
             }
             #[cfg(feature = "utxo-commitments")]

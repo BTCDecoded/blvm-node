@@ -95,6 +95,14 @@ pub enum NetworkMessage {
     #[cfg(feature = "utxo-commitments")]
     GetUTXOSetReceived(Vec<u8>, SocketAddr), // (data, peer_addr)
     #[cfg(feature = "utxo-commitments")]
+    GetUtxoChunkReceived(Vec<u8>, SocketAddr),
+    #[cfg(feature = "utxo-commitments")]
+    UtxoChunkReceived(Vec<u8>, SocketAddr),
+    #[cfg(feature = "utxo-commitments")]
+    GetUtxoTipCheckReceived(Vec<u8>, SocketAddr),
+    #[cfg(feature = "utxo-commitments")]
+    UtxoTipCheckReceived(Vec<u8>, SocketAddr),
+    #[cfg(feature = "utxo-commitments")]
     GetFilteredBlockReceived(Vec<u8>, SocketAddr), // (data, peer_addr)
     #[cfg(feature = "stratum-v2")]
     StratumV2MessageReceived(Vec<u8>, SocketAddr), // (data, peer_addr)

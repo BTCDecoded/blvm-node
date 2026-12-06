@@ -44,18 +44,9 @@ pub async fn handle_get_utxo_set(
         }
     };
 
-    // Get UTXO set from storage
+    let (block_height, block_hash) = chain_utxo_position(&storage, message.height, message.block_hash)?;
     let utxo_set = storage.load_chain_utxo_set()?;
     let utxo_count = utxo_set.len() as u64;
-
-    // Get block hash and height
-    let block_height = message.height;
-    let block_hash = if block_height == 0 || message.block_hash == [0; 32] {
-        // Use current tip if not specified
-        storage.chain().get_tip_hash()?.unwrap_or([0; 32])
-    } else {
-        message.block_hash
-    };
 
     // Build Merkle tree from UTXO set
     #[cfg(feature = "utxo-commitments")]
@@ -101,6 +92,167 @@ pub async fn handle_get_utxo_set(
         utxo_count,
         is_complete: true,
         chunk_id: None,
+    })
+}
+
+fn chain_utxo_position(
+    storage: &crate::storage::Storage,
+    height: u64,
+    block_hash: [u8; 32],
+) -> Result<(u64, [u8; 32])> {
+    let chain_height = storage
+        .chain()
+        .get_height()?
+        .ok_or_else(|| anyhow::anyhow!("no chain height for the UTXO set"))?;
+    if height != chain_height {
+        return Err(anyhow::anyhow!(
+            "UTXO set is at height {chain_height}, not {height}"
+        ));
+    }
+    let header = storage
+        .blocks()
+        .get_header_at_height(chain_height)?
+        .ok_or_else(|| anyhow::anyhow!("missing header at height {chain_height}"))?;
+    let id = blvm_consensus::block::block_header_hash(&header);
+    if block_hash != id {
+        return Err(anyhow::anyhow!(
+            "requested block hash is not the header at height {chain_height}"
+        ));
+    }
+    Ok((chain_height, id))
+}
+
+#[cfg(feature = "utxo-commitments")]
+pub fn handle_get_utxo_chunk(
+    message: blvm_protocol::GetUtxoChunkMessage,
+    storage: Arc<Storage>,
+) -> Result<blvm_protocol::UtxoChunkMessage> {
+    use blvm_protocol::UtxoCoinWire;
+    if let Some(coins) =
+        crate::node::sync::snapshot_coin_records(&storage, message.height, message.block_hash)
+    {
+        return chunk_from_sorted(
+            message.height,
+            message.block_hash,
+            message.chunk_index,
+            message.chunk_size,
+            coins,
+        );
+    }
+    let (height, block_hash) =
+        chain_utxo_position(&storage, message.height, message.block_hash)?;
+    if let Some(cached) = cached_chunk_coins(&block_hash) {
+        return chunk_from_sorted(height, block_hash, message.chunk_index, message.chunk_size, cached);
+    }
+    let utxo_set = storage.load_chain_utxo_set()?;
+    let mut coins = Vec::with_capacity(utxo_set.len());
+    for (outpoint, utxo) in &utxo_set {
+        let coin_height = u32::try_from(utxo.height)
+            .map_err(|_| anyhow::anyhow!("coin height does not fit a Core coin"))?;
+        coins.push(UtxoCoinWire {
+            txid: outpoint.hash,
+            vout: outpoint.index,
+            height: coin_height,
+            coinbase: utxo.is_coinbase,
+            amount: utxo.value,
+            script: utxo.script_pubkey.as_ref().to_vec(),
+        });
+    }
+    coins.sort_by(|left, right| left.txid.cmp(&right.txid).then(left.vout.cmp(&right.vout)));
+    store_chunk_coins(block_hash, coins.clone());
+    chunk_from_sorted(height, block_hash, message.chunk_index, message.chunk_size, coins)
+}
+
+#[cfg(feature = "utxo-commitments")]
+fn chunk_from_sorted(
+    height: u64,
+    block_hash: [u8; 32],
+    chunk_index: u32,
+    chunk_size: u32,
+    coins: Vec<blvm_protocol::UtxoCoinWire>,
+) -> Result<blvm_protocol::UtxoChunkMessage> {
+    let size = chunk_size.max(1) as usize;
+    let chunk_count = coins.len().div_ceil(size).max(1) as u32;
+    if chunk_index >= chunk_count {
+        return Err(anyhow::anyhow!(
+            "UTXO chunk {chunk_index} is past the end of {chunk_count}"
+        ));
+    }
+    let start = chunk_index as usize * size;
+    let end = (start + size).min(coins.len());
+    let slice = if start >= coins.len() {
+        Vec::new()
+    } else {
+        coins[start..end].to_vec()
+    };
+    Ok(blvm_protocol::UtxoChunkMessage {
+        height,
+        block_hash,
+        chunk_index,
+        chunk_count,
+        coins: slice,
+    })
+}
+
+#[cfg(feature = "utxo-commitments")]
+static CHUNK_CACHE: std::sync::Mutex<Option<([u8; 32], Vec<blvm_protocol::UtxoCoinWire>)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(feature = "utxo-commitments")]
+fn cached_chunk_coins(block_hash: &[u8; 32]) -> Option<Vec<blvm_protocol::UtxoCoinWire>> {
+    let guard = CHUNK_CACHE.lock().expect("utxo chunk cache");
+    guard.as_ref().and_then(|(hash, coins)| {
+        if hash == block_hash {
+            Some(coins.clone())
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(feature = "utxo-commitments")]
+fn store_chunk_coins(block_hash: [u8; 32], coins: Vec<blvm_protocol::UtxoCoinWire>) {
+    *CHUNK_CACHE.lock().expect("utxo chunk cache") = Some((block_hash, coins));
+}
+
+#[cfg(feature = "utxo-commitments")]
+pub async fn handle_get_utxo_tip(
+    message: blvm_protocol::GetUtxoTipCheckMessage,
+    storage: Arc<Storage>,
+) -> Result<blvm_protocol::UtxoTipCheckMessage> {
+    if let Some(commitment) =
+        crate::node::sync::stored_commitment_at(&storage, message.height, message.block_hash)?
+    {
+        return Ok(blvm_protocol::UtxoTipCheckMessage {
+            height: message.height,
+            block_hash: message.block_hash,
+            commitment: blvm_protocol::UTXOCommitment {
+                merkle_root: commitment.merkle_root,
+                total_supply: commitment.total_supply,
+                utxo_count: commitment.utxo_count,
+                block_height: commitment.block_height,
+                block_hash: commitment.block_hash,
+            },
+        });
+    }
+    let set = handle_get_utxo_set(
+        crate::network::protocol::GetUTXOSetMessage {
+            height: message.height,
+            block_hash: message.block_hash,
+        },
+        Some(storage),
+    )
+    .await?;
+    Ok(blvm_protocol::UtxoTipCheckMessage {
+        height: set.commitment.block_height,
+        block_hash: set.commitment.block_hash,
+        commitment: blvm_protocol::UTXOCommitment {
+            merkle_root: set.commitment.merkle_root,
+            total_supply: set.commitment.total_supply,
+            utxo_count: set.commitment.utxo_count,
+            block_height: set.commitment.block_height,
+            block_hash: set.commitment.block_hash,
+        },
     })
 }
 

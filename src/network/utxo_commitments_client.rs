@@ -127,6 +127,127 @@ pub(crate) fn parse_utxo_commitment_peer_id(
 }
 
 #[cfg(feature = "utxo-commitments")]
+struct SnapshotSink {
+    storage: std::sync::Arc<crate::storage::Storage>,
+    muhash: std::sync::Mutex<blvm_muhash::MuHash3072>,
+}
+
+#[cfg(feature = "utxo-commitments")]
+static SNAPSHOT_SINK: std::sync::Mutex<Option<SnapshotSink>> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "utxo-commitments")]
+pub fn begin_snapshot_capture(storage: std::sync::Arc<crate::storage::Storage>) {
+    if let Ok(tree) = storage.open_tree(crate::node::sync::COMMITMENT_SNAPSHOT_TREE) {
+        let _ = tree.clear();
+    }
+    *SNAPSHOT_SINK.lock().expect("snapshot sink") = Some(SnapshotSink {
+        storage,
+        muhash: std::sync::Mutex::new(blvm_muhash::MuHash3072::new()),
+    });
+}
+
+#[cfg(feature = "utxo-commitments")]
+pub fn finish_snapshot_capture() -> Option<[u8; 32]> {
+    let sink = SNAPSHOT_SINK.lock().expect("snapshot sink").take()?;
+    Some(sink.muhash.lock().expect("snapshot muhash").clone().finalize())
+}
+
+#[cfg(feature = "utxo-commitments")]
+pub fn cancel_snapshot_capture() {
+    if let Some(sink) = SNAPSHOT_SINK.lock().expect("snapshot sink").take()
+        && let Ok(tree) = sink
+            .storage
+            .open_tree(crate::node::sync::COMMITMENT_SNAPSHOT_TREE)
+    {
+        let _ = tree.clear();
+    }
+}
+
+#[cfg(feature = "utxo-commitments")]
+fn remember_snapshot_coins(
+    coins: &[blvm_protocol::utxo_commitments::network_integration::UtxoCoinRecord],
+) {
+    let guard = SNAPSHOT_SINK.lock().expect("snapshot sink");
+    let Some(sink) = guard.as_ref() else {
+        return;
+    };
+    let Ok(tree) = sink
+        .storage
+        .open_tree(crate::node::sync::COMMITMENT_SNAPSHOT_TREE)
+    else {
+        return;
+    };
+    let codec = sink.storage.utxo_value_codec();
+    let mut muhash = sink.muhash.lock().expect("snapshot muhash");
+    for coin in coins {
+        muhash.insert_coin_mut(
+            &coin.txid,
+            coin.vout,
+            coin.height,
+            coin.coinbase,
+            coin.amount,
+            &coin.script,
+        );
+        let utxo = blvm_protocol::UTXO {
+            value: coin.amount,
+            script_pubkey: coin.script.clone().into(),
+            height: u64::from(coin.height),
+            is_coinbase: coin.coinbase,
+        };
+        let key = crate::storage::disk_utxo::outpoint_to_key(&blvm_protocol::OutPoint {
+            hash: coin.txid,
+            index: coin.vout,
+        });
+        if let Ok(bytes) = crate::storage::utxo_value_codec::encode_utxo_with_codec(codec, &utxo) {
+            let _ = tree.insert(&key, &bytes);
+        }
+    }
+}
+
+#[cfg(feature = "utxo-commitments")]
+async fn exchange(
+    network: std::sync::Arc<crate::network::NetworkManager>,
+    peer_id: &str,
+    message: crate::network::protocol::ProtocolMessage,
+) -> UtxoCommitmentResult<Vec<u8>> {
+    use crate::network::protocol::ProtocolParser;
+    let addr: std::net::SocketAddr = peer_id
+        .strip_prefix("tcp:")
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(|| {
+            blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
+                format!("UTXO set download uses a tcp peer id, got {peer_id}"),
+            )
+        })?;
+    let (_id, rx) = network.register_request(addr);
+    let bytes = ProtocolParser::serialize_message(&message).map_err(|e| {
+        blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
+            format!("Failed to serialize UTXO request: {e}"),
+        )
+    })?;
+    network.send_to_peer(addr, bytes).await.map_err(|e| {
+        blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
+            format!("Failed to send UTXO request to {addr}: {e}"),
+        )
+    })?;
+    let timeout_seconds = network
+        .request_timeout_config()
+        .utxo_commitment_request_timeout_seconds;
+    tokio::select! {
+        result = rx => result.map_err(|_| {
+            blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
+                "Response channel closed".to_string(),
+            )
+        }),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(timeout_seconds)) => {
+            Err(blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
+                format!("Request timeout: no response received within {timeout_seconds} seconds"),
+            ))
+        }
+    }
+}
+
+#[cfg(feature = "utxo-commitments")]
 impl UtxoCommitmentsClient {
     /// Create a new UTXO commitments client
     pub fn new(network_manager: Arc<NetworkManager>) -> Self {
@@ -366,6 +487,78 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
                         format!("Request timeout: no response received within {timeout_seconds} seconds")
                     ))
                 }
+            }
+        })
+    }
+
+    fn request_utxo_chunk(
+        &self,
+        peer_id: &str,
+        height: Natural,
+        block_hash: Hash,
+        chunk_index: u32,
+        chunk_size: u32,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = UtxoCommitmentResult<
+                        blvm_protocol::utxo_commitments::network_integration::UtxoCoinChunk,
+                    >,
+                > + Send
+                + '_,
+        >,
+    > {
+        let network_manager = self.network_manager.clone();
+        let peer_id = peer_id.to_string();
+        Box::pin(async move {
+            let bytes = exchange(
+                network_manager,
+                &peer_id,
+                crate::network::protocol::ProtocolMessage::GetUtxoChunk(
+                    blvm_protocol::GetUtxoChunkMessage {
+                        height,
+                        block_hash,
+                        chunk_index,
+                        chunk_size,
+                    },
+                ),
+            )
+            .await?;
+            use crate::network::protocol::{ProtocolMessage, ProtocolParser};
+            match ProtocolParser::parse_message(&bytes).map_err(|e| {
+                blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
+                    format!("Failed to parse UTXO chunk: {e}"),
+                )
+            })? {
+                ProtocolMessage::UtxoChunk(msg) => {
+                    let coins = msg
+                        .coins
+                        .into_iter()
+                        .map(|coin| {
+                            blvm_protocol::utxo_commitments::network_integration::UtxoCoinRecord {
+                                txid: coin.txid,
+                                vout: coin.vout,
+                                height: coin.height,
+                                coinbase: coin.coinbase,
+                                amount: coin.amount,
+                                script: coin.script,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    remember_snapshot_coins(&coins);
+                    Ok(
+                        blvm_protocol::utxo_commitments::network_integration::UtxoCoinChunk {
+                            chunk_index: msg.chunk_index,
+                            chunk_count: msg.chunk_count,
+                            coins,
+                        },
+                    )
+                }
+                _ => Err(
+                    blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
+                        "Unexpected response type: expected UtxoChunk".to_string(),
+                    ),
+                ),
             }
         })
     }
@@ -736,6 +929,47 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
 /// request_utxo_proof returns raw proof bytes - deserialize to MerkleProof in verification code.
 #[cfg(feature = "utxo-commitments")]
 impl UtxoCommitmentsClient {
+    pub fn request_tip_commitment(
+        &self,
+        peer_id: &str,
+        height: u64,
+        block_hash: Hash,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = UtxoCommitmentResult<UtxoCommitment>> + Send + '_>,
+    > {
+        let network_manager = self.network_manager.clone();
+        let peer_id = peer_id.to_string();
+        Box::pin(async move {
+            let bytes = exchange(
+                network_manager,
+                &peer_id,
+                crate::network::protocol::ProtocolMessage::GetUtxoTipCheck(
+                    blvm_protocol::GetUtxoTipCheckMessage { height, block_hash },
+                ),
+            )
+            .await?;
+            use crate::network::protocol::{ProtocolMessage, ProtocolParser};
+            match ProtocolParser::parse_message(&bytes).map_err(|e| {
+                blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
+                    format!("Failed to parse tip check: {e}"),
+                )
+            })? {
+                ProtocolMessage::UtxoTipCheck(msg) => Ok(UtxoCommitment {
+                    merkle_root: msg.commitment.merkle_root,
+                    total_supply: msg.commitment.total_supply,
+                    utxo_count: msg.commitment.utxo_count,
+                    block_height: msg.commitment.block_height,
+                    block_hash: msg.commitment.block_hash,
+                }),
+                _ => Err(
+                    blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
+                        "Unexpected response type: expected UtxoTipCheck".to_string(),
+                    ),
+                ),
+            }
+        })
+    }
+
     /// Request UTXO proof from a peer
     ///
     /// Sends GetUTXOProof message and awaits UTXOProof response.

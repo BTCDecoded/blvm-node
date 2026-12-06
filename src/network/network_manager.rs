@@ -126,6 +126,8 @@ fn protocol_message_type(msg: &ProtocolMessage) -> &'static str {
         ProtocolMessage::UTXOSet(_) => cmd::UTXOSET,
         ProtocolMessage::GetUtxoTipCheck(_) => cmd::GETUTXOTIP,
         ProtocolMessage::UtxoTipCheck(_) => cmd::UTXOTIP,
+        ProtocolMessage::GetUtxoChunk(_) => cmd::GETUTXOCHUNK,
+        ProtocolMessage::UtxoChunk(_) => cmd::UTXOCHUNK,
         ProtocolMessage::GetUTXOProof(_) => cmd::GETUTXOPROOF,
         ProtocolMessage::UTXOProof(_) => cmd::UTXOPROOF,
         ProtocolMessage::GetFilteredBlock(_) => cmd::GETFILTEREDBLOCK,
@@ -1240,6 +1242,30 @@ impl NetworkManager {
             })
         });
         (request_id, rx)
+    }
+
+    /// Complete the oldest pending request to this peer.
+    ///
+    /// UTXO commitment replies are matched by peer because the request id is
+    /// local. Callers send one request at a time to a peer.
+    pub fn complete_request_for_peer(&self, peer_addr: SocketAddr, response: Vec<u8>) -> bool {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let mut pending = self.pending_requests.lock().await;
+                let found = pending
+                    .iter()
+                    .filter(|(_, req)| req.peer_addr == peer_addr)
+                    .min_by_key(|(_, req)| req.timestamp)
+                    .map(|(id, _)| *id);
+                if let Some(id) = found
+                    && let Some(pending_req) = pending.remove(&id)
+                {
+                    pending_req.send_response(response);
+                    return true;
+                }
+                false
+            })
+        })
     }
 
     /// Complete a pending request by sending the response

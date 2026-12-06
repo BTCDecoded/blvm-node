@@ -121,4 +121,47 @@ impl NetworkManager {
 
         Ok(())
     }
+
+    pub(crate) async fn handle_get_utxo_chunk_request(
+        &self,
+        data: Vec<u8>,
+        peer_addr: SocketAddr,
+    ) -> Result<()> {
+        let protocol_msg = ProtocolParser::parse_message(&data)?;
+        let message = match protocol_msg {
+            ProtocolMessage::GetUtxoChunk(msg) => msg,
+            _ => return Err(anyhow::anyhow!("Expected GetUtxoChunk message")),
+        };
+        let storage = self
+            .storage()
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| anyhow::anyhow!("storage is required to serve a UTXO chunk"))?;
+        let response = crate::network::protocol_extensions::handle_get_utxo_chunk(message, storage)?;
+        let wire = ProtocolParser::serialize_message(&ProtocolMessage::UtxoChunk(response))?;
+        self.send_to_peer(peer_addr, wire).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn handle_get_utxo_tip_request(
+        &self,
+        data: Vec<u8>,
+        peer_addr: SocketAddr,
+    ) -> Result<()> {
+        let protocol_msg = ProtocolParser::parse_message(&data)?;
+        let message = match protocol_msg {
+            ProtocolMessage::GetUtxoTipCheck(msg) => msg,
+            _ => return Err(anyhow::anyhow!("Expected GetUtxoTipCheck message")),
+        };
+        let storage = self
+            .storage()
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| anyhow::anyhow!("storage is required to answer a tip check"))?;
+        let response =
+            crate::network::protocol_extensions::handle_get_utxo_tip(message, storage).await?;
+        let wire = ProtocolParser::serialize_message(&ProtocolMessage::UtxoTipCheck(response))?;
+        self.send_to_peer(peer_addr, wire).await?;
+        Ok(())
+    }
 }
