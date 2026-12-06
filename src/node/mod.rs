@@ -2239,14 +2239,15 @@ impl Node {
             }
         };
 
-        // Version start_height and inv bumps are stale; always probe headers for the live tip.
+        // Version start_height is an advertisement. The probe stores linking
+        // headers; those heights are the only catch-up target. Folding the
+        // advertisement in with `max` lets one peer restart a no-op IBD.
         if let Ok((tip_hash, _)) = self.storage.chain().get_tip_hash_and_height()
             && let Ok(Some(probed)) = self
                 .network
                 .refresh_peer_tip_via_headers(synced_tip, tip_hash)
                 .await
         {
-            peer_height = peer_height.max(probed.peer_height);
             // A short heavier fork must not start parallel IBD at tip+1.
             // That path reseeds the UTXO snapshot and downloads whatever hash
             // already claimed the next height, which is the lighter chain.
@@ -2315,13 +2316,43 @@ impl Node {
             }
         }
 
-        let target_height = peer_height.max(synced_tip);
-        if synced_tip >= target_height {
-            debug!(
-                "[CATCH_UP] Up to date (synced_tip={} >= target={})",
-                synced_tip, target_height
-            );
+        let proven = crate::node::parallel_ibd::headers::highest_extending_height(
+            self.storage.blocks().as_ref(),
+            synced_tip,
+        )
+        .unwrap_or(synced_tip);
+        let Some(target_height) = crate::node::parallel_ibd::headers::catch_up_body_target(
+            synced_tip,
+            peer_height,
+            proven,
+        ) else {
+            if peer_height > synced_tip {
+                static LAST_IGNORED_ADVERTISED: AtomicU64 = AtomicU64::new(u64::MAX);
+                let prev = LAST_IGNORED_ADVERTISED.swap(peer_height, Ordering::Relaxed);
+                if prev != peer_height {
+                    info!(
+                        "[CATCH_UP] advertised peer_tip={} does not extend synced_tip={} — not starting parallel IBD",
+                        peer_height, synced_tip
+                    );
+                } else {
+                    debug!(
+                        "[CATCH_UP] still ignoring advertised peer_tip={} (synced_tip={})",
+                        peer_height, synced_tip
+                    );
+                }
+            } else {
+                debug!(
+                    "[CATCH_UP] Up to date (synced_tip={} >= advertised={})",
+                    synced_tip, peer_height
+                );
+            }
             return Ok(());
+        };
+        if peer_height > target_height {
+            info!(
+                "[CATCH_UP] clamping advertised peer_tip={} to linked header tip {}",
+                peer_height, target_height
+            );
         }
         // av2: the block at synced_tip+1 double-spends an output the connected
         // parent already spent. Retrying reseeds the same snapshot and fails again.

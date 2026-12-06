@@ -190,6 +190,24 @@ pub(crate) fn ibd_target_height(
     synced_tip
 }
 
+/// Body-download end once `synced_tip` is already validated.
+///
+/// `advertised` is the highest version `start_height`. `proven` is the highest
+/// stored header that extends `synced_tip`. A version height with no linking
+/// header is not a parallel-IBD target: one peer advertising tip+6000 otherwise
+/// restarts a no-op header walk on every catch-up poll (live 2026-12-06,
+/// synced 978980 vs advertised 985003).
+pub(crate) fn catch_up_body_target(synced_tip: u64, advertised: u64, proven: u64) -> Option<u64> {
+    if proven <= synced_tip {
+        return None;
+    }
+    Some(if advertised > synced_tip {
+        proven.min(advertised)
+    } else {
+        proven
+    })
+}
+
 /// Highest stored height whose header links back to `synced_tip`.
 ///
 /// Uses [`contiguous_stored_header_tip`] so a resume with headers near tip does
@@ -1813,6 +1831,34 @@ mod ibd_target_tests {
     #[test]
     fn a_fresh_node_still_bootstraps_without_peers_or_headers() {
         assert_eq!(ibd_target_height(0, None, 0), 1_000_000);
+    }
+}
+
+#[cfg(test)]
+mod catch_up_body_target_tests {
+    use super::catch_up_body_target;
+
+    #[test]
+    fn an_advertised_tip_with_no_linking_header_does_not_start_ibd() {
+        assert_eq!(catch_up_body_target(978_980, 985_003, 978_980), None);
+        assert_eq!(catch_up_body_target(978_980, 978_980, 978_980), None);
+    }
+
+    #[test]
+    fn linked_headers_clamp_an_inflated_advertisement() {
+        assert_eq!(
+            catch_up_body_target(978_980, 985_003, 978_981),
+            Some(978_981)
+        );
+        assert_eq!(
+            catch_up_body_target(978_980, 979_000, 979_500),
+            Some(979_000)
+        );
+    }
+
+    #[test]
+    fn stored_headers_still_download_when_version_height_is_not_ahead() {
+        assert_eq!(catch_up_body_target(100, 100, 180), Some(180));
     }
 }
 
