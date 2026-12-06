@@ -2003,3 +2003,57 @@ fn load_contiguous_store_batch_streams_prefix_and_stops_at_gap() {
     let heights: Vec<u64> = loaded.iter().map(|(h, _, _)| *h).collect();
     assert_eq!(heights, vec![101, 102]);
 }
+
+#[test]
+fn verify_block_merkle_root_accepts_valid_and_rejects_corrupt_or_mutated() {
+    let mk_tx = |val: i64| Transaction {
+        version: 1,
+        inputs: blvm_protocol::tx_inputs![],
+        outputs: blvm_protocol::tx_outputs![TransactionOutput {
+            value: val,
+            script_pubkey: vec![0x51],
+        }],
+        lock_time: 0,
+    };
+    let tx0 = mk_tx(50_0000_0000);
+    let tx1 = mk_tx(25_0000_0000);
+    let valid_root = blvm_protocol::mining::calculate_merkle_root(&[tx0.clone(), tx1.clone()])
+        .expect("valid root");
+
+    let valid_block = Block {
+        header: BlockHeader {
+            version: 4,
+            merkle_root: valid_root,
+            timestamp: 1_600_000_000,
+            ..Default::default()
+        },
+        transactions: vec![tx0.clone(), tx1.clone()].into(),
+    };
+    assert!(verify_block_merkle_root(&valid_block));
+
+    // Corrupted transaction body with the original header merkle_root must be rejected.
+    let mut corrupt = valid_block.clone();
+    corrupt.transactions = vec![tx0.clone(), mk_tx(1_0000_0000)].into();
+    assert!(!verify_block_merkle_root(&corrupt));
+
+    // Empty transaction list must be rejected.
+    let mut empty = valid_block.clone();
+    empty.transactions = vec![].into();
+    assert!(!verify_block_merkle_root(&empty));
+
+    // CVE-2012-2459 duplicate-tail mutation ([tx0, tx1, tx1] shares root with [tx0, tx1]
+    // for 3-tx tree? For 2 vs 3: [tx0, tx1] -> H(tx0,tx1), [tx0, tx1, tx1, tx1] -> duplicate pair).
+    let tx2 = mk_tx(10_0000_0000);
+    let root3 = blvm_protocol::mining::calculate_merkle_root(&[tx0.clone(), tx1.clone(), tx2.clone()])
+        .expect("root3");
+    let mutated = Block {
+        header: BlockHeader {
+            version: 4,
+            merkle_root: root3,
+            timestamp: 1_600_000_000,
+            ..Default::default()
+        },
+        transactions: vec![tx0, tx1, tx2.clone(), tx2].into(),
+    };
+    assert!(!verify_block_merkle_root(&mutated));
+}

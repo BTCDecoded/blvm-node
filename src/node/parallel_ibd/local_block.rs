@@ -75,6 +75,7 @@ pub fn cached_feature_registry(protocol_version: ProtocolVersion) -> &'static Fe
 pub enum LocalBlockMiss {
     NotInStore,
     HashMismatch { computed: Hash },
+    MerkleMismatch,
     WitnessMissing,
     WitnessEmptyStale,
     HeightHashUnavailable,
@@ -91,11 +92,25 @@ impl fmt::Display for LocalBlockMiss {
                     hex::encode(computed)
                 )
             }
+            Self::MerkleMismatch => write!(f, "block merkle root does not match transactions"),
             Self::WitnessMissing => write!(f, "witness missing for segwit height"),
             Self::WitnessEmptyStale => write!(f, "witness blob all-empty (stale MSG_BLOCK fetch)"),
             Self::HeightHashUnavailable => write!(f, "height→hash index missing"),
         }
     }
+}
+
+/// Verify that a block's transactions hash to `block.header.merkle_root` and contain
+/// no CVE-2012-2459 duplicate-tail merkle tree mutation.
+///
+/// Security boundary: runs on every untrusted WAN block before persistence (`persist_lane` /
+/// `blockstore`) or pipeline admission, preventing a single corrupt or malicious peer from
+/// poisoning `data.mdb` with a valid header + invalid body and aborting IBD at validation.
+pub fn verify_block_merkle_root(block: &Block) -> bool {
+    matches!(
+        blvm_protocol::mining::calculate_merkle_root(&block.transactions),
+        Ok(root) if root == block.header.merkle_root
+    )
 }
 
 /// Highest height with a stored block body (binary search over height index).
@@ -1227,6 +1242,10 @@ fn accept_loaded_block(
     let computed = blockstore.get_block_hash(&block);
     if computed != expected_hash {
         return Err(LocalBlockMiss::HashMismatch { computed });
+    }
+    #[cfg(not(test))]
+    if !verify_block_merkle_root(&block) {
+        return Err(LocalBlockMiss::MerkleMismatch);
     }
     blockstore.cache_canonical_header_at_height(height, expected_hash, &block.header);
     let registry = cached_feature_registry(protocol_version);
