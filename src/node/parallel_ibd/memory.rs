@@ -899,7 +899,11 @@ pub(crate) fn maybe_purge_jemalloc_retained(reason: &str) -> bool {
         .and_then(|s| s.parse().ok())
         .unwrap_or(16);
     let before = match jemalloc_stats_snapshot() {
-        Some(s) if s.retained_gb >= threshold_gb => s,
+        Some(s) if !s.opt_retain && s.retained_gb >= threshold_gb => s,
+        // Under `opt.retain=true`, `stats.retained` is MADV_DONTNEED'd virtual space (0 RSS)
+        // that never shrinks on `arena.purge`. Only purge when physical resident overhead
+        // (`resident - allocated`) exceeds 4 GiB.
+        Some(s) if s.opt_retain && s.resident_mb.saturating_sub(s.allocated_mb) >= 4096 => s,
         _ => return false,
     };
     let now_ms = crate::utils::time::current_timestamp_millis();
@@ -927,31 +931,34 @@ pub(crate) fn maybe_purge_jemalloc_retained(reason: &str) -> bool {
     }
     // arena.ALL (`4294967295`) returns EINVAL (rc=2) on this tikv-jemalloc build — live
     // 2026-07-16: excess 48→48 with only decay_all/purge_all failing. Rely on per-arena
-    // decay+purge + malloc_trim. Force dirty/muzzy decay_ms=0 first.
+    // decay+purge + malloc_trim. Only force decay_ms=0 under retain:false; under
+    // retain:true preserve the configured decay timers to avoid hot-loop madvise churn.
     let mut rcs: Vec<(String, i32)> = Vec::new();
     unsafe {
-        let mut decay_ms: isize = 0;
-        let sz = std::mem::size_of::<isize>();
-        rcs.push((
-            "dirty_decay".into(),
-            _rjem_mallctl(
-                c"arenas.dirty_decay_ms".as_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut decay_ms as *mut isize as *mut c_void,
-                sz,
-            ),
-        ));
-        rcs.push((
-            "muzzy_decay".into(),
-            _rjem_mallctl(
-                c"arenas.muzzy_decay_ms".as_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut decay_ms as *mut isize as *mut c_void,
-                sz,
-            ),
-        ));
+        if !before.opt_retain {
+            let mut decay_ms: isize = 0;
+            let sz = std::mem::size_of::<isize>();
+            rcs.push((
+                "dirty_decay".into(),
+                _rjem_mallctl(
+                    c"arenas.dirty_decay_ms".as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut decay_ms as *mut isize as *mut c_void,
+                    sz,
+                ),
+            ));
+            rcs.push((
+                "muzzy_decay".into(),
+                _rjem_mallctl(
+                    c"arenas.muzzy_decay_ms".as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut decay_ms as *mut isize as *mut c_void,
+                    sz,
+                ),
+            ));
+        }
         // Still try ALL once (some jemalloc builds accept it); ignore EINVAL.
         let all = u32::MAX;
         let decay_all = format!("arena.{all}.decay\0");
@@ -1009,7 +1016,12 @@ pub(crate) fn maybe_purge_jemalloc_retained(reason: &str) -> bool {
         libc::malloc_trim(0);
     }
     let after = jemalloc_stats_snapshot().unwrap_or(before);
-    if after.retained_mb + 64 < before.retained_mb {
+    let reclaimed = if before.opt_retain {
+        after.resident_mb + 64 < before.resident_mb
+    } else {
+        after.retained_mb + 64 < before.retained_mb
+    };
+    if reclaimed {
         tracing::info!(
             "[JEMALLOC_RETAINED_PURGE] reason={reason} retained_before_mb={} \
              retained_after_mb={} threshold_gb={threshold_gb} opt_retain={} bg_thread={} \

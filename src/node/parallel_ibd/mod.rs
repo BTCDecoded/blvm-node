@@ -11665,19 +11665,26 @@ impl ParallelIBD {
             // its own LMDB write transaction and called fdatasync on commit — 50 fsyncs per
             // 50-block chunk. Over 8 chunks × 2 serial flush threads that is ~800 fsyncs per
             // IBD flush cycle, causing 30–90 s stalls on single-writer LMDB backends.
+            // Heights below `published_undo_floor()` skip historical undo writes during IBD.
+            let undo_floor = local_block::published_undo_floor();
             #[cfg(feature = "production")]
             {
                 let undo_entries: Vec<(
                     &blvm_protocol::types::Hash,
                     &blvm_consensus::reorganization::BlockUndoLog,
                 )> = (0..block_hashes.len())
+                    .filter(|&i| local_block::should_persist_ibd_undo(chunk[i].2, undo_floor))
                     .map(|i| (&block_hashes[i], &chunk[i].3))
                     .collect();
-                blockstore.store_undo_logs_batch(&undo_entries)?;
+                if !undo_entries.is_empty() {
+                    blockstore.store_undo_logs_batch(&undo_entries)?;
+                }
             }
             #[cfg(not(feature = "production"))]
             for i in 0..block_hashes.len() {
-                blockstore.store_undo_log(&block_hashes[i], &chunk[i].3)?;
+                if local_block::should_persist_ibd_undo(chunk[i].2, undo_floor) {
+                    blockstore.store_undo_log(&block_hashes[i], &chunk[i].3)?;
+                }
             }
 
             if opts.log_progress {

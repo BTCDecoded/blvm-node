@@ -23,6 +23,16 @@ static FLUSH_PATH_BODY_TIP: AtomicU64 = AtomicU64::new(0);
 /// Incremental-prune keep boundary. `0` = archive (GAP_PERSIST unchanged).
 /// Heights below this are not written and are not deleted on the validation thread.
 static IBD_PRUNE_HORIZON: AtomicU64 = AtomicU64::new(0);
+static IBD_UNDO_FLOOR: AtomicU64 = AtomicU64::new(0);
+
+/// Default IBD undo-log retention horizon (blocks behind target tip).
+///
+/// One full difficulty epoch (`2016` blocks) is 84× deeper than the deepest historical
+/// Bitcoin mainnet reorg (24 blocks) and 336× deeper than `STARTUP_VERIFY_DEPTH` (6).
+/// Skipping uncompressed LMDB undo writes for older historical IBD blocks eliminates
+/// hundreds of GB of B-tree write amplification while keeping full reorg safety near tip.
+/// Override via `BLVM_IBD_UNDO_HORIZON=N` (`0` or `all` persists undo from height 1).
+pub const DEFAULT_IBD_UNDO_HORIZON: u64 = 2016;
 
 /// Inclusive range of heights inserted from the block store into reorder.
 /// Packed as `(start << 32) | through`. `0` means nothing has been inserted.
@@ -726,6 +736,57 @@ pub fn published_prune_horizon() -> u64 {
 /// and `height == horizon` is still inside the keep window.
 pub(crate) fn height_below_prune_horizon(height: u64, horizon: u64) -> bool {
     horizon > 0 && height < horizon
+}
+
+/// Parse `BLVM_IBD_UNDO_HORIZON`:
+/// - Unset / empty → `Some(DEFAULT_IBD_UNDO_HORIZON)` (`2016` blocks).
+/// - `"0"` / `"all"` / `"off"` / `"none"` / `"false"` → `None` (persist undo from height 1).
+/// - Positive `N` → `Some(N.max(STARTUP_VERIFY_DEPTH))`.
+pub fn ibd_undo_horizon_window() -> Option<u64> {
+    parse_ibd_undo_horizon_env(std::env::var("BLVM_IBD_UNDO_HORIZON").ok().as_deref())
+}
+
+pub(crate) fn parse_ibd_undo_horizon_env(raw: Option<&str>) -> Option<u64> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(DEFAULT_IBD_UNDO_HORIZON);
+    };
+    if matches!(
+        s.to_ascii_lowercase().as_str(),
+        "0" | "all" | "off" | "none" | "false"
+    ) {
+        return None;
+    }
+    match s.parse::<u64>() {
+        Ok(0) => None,
+        Ok(n) => Some(n.max(crate::node::startup_verify::STARTUP_VERIFY_DEPTH)),
+        Err(_) => Some(DEFAULT_IBD_UNDO_HORIZON),
+    }
+}
+
+/// Minimum height whose IBD undo log must be persisted.
+/// Returns `0` when `window` is `None` or when `tip <= window` (every height persists).
+pub fn ibd_undo_floor(header_tip: u64, end_height: u64, window: Option<u64>) -> u64 {
+    let Some(w) = window else {
+        return 0;
+    };
+    header_tip.max(end_height).saturating_sub(w)
+}
+
+/// Publish the active IBD undo floor so both skip-undo and block-flush paths agree.
+/// `0` means persist undo for all heights.
+pub fn publish_ibd_undo_floor(floor: u64) {
+    IBD_UNDO_FLOOR.store(floor, Ordering::Relaxed);
+}
+
+/// Undo floor last published by the validation loop (`0` = persist all heights).
+pub fn published_undo_floor() -> u64 {
+    IBD_UNDO_FLOOR.load(Ordering::Relaxed)
+}
+
+/// True when `height` is at or above `undo_floor` (always true when `undo_floor == 0`).
+#[inline]
+pub(crate) fn should_persist_ibd_undo(height: u64, undo_floor: u64) -> bool {
+    height >= undo_floor
 }
 
 pub fn gc_pruned_window_gap_persist(blockstore: &BlockStore, gc_height: u64) -> Result<bool> {
