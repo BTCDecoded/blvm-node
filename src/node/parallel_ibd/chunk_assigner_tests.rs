@@ -17242,3 +17242,130 @@ fn window_deep_stage_stays_active_under_elevated_max_ahead_and_pauses_on_emergen
         "Emergency memory pressure must suppress deep-stage expansion past +462"
     );
 }
+
+#[serial_test::serial(ibd)]
+#[test]
+fn wave15_chronic_fail_peer_is_slow_and_kept_off_front_and_tip_rescues() {
+    ChunkAssigner::window_test_force(true);
+    let assigner = wan_tip_assigner(210_000, 209_900, 300_000, &["holder", "zombie", "fast"]);
+    mark_peers_ibd_ready(&assigner, &["holder", "zombie", "fast"]);
+    let tip = 210_001u64;
+
+    // 3 consecutive chunk failures with 0 net completions marks `zombie` as slow even with no
+    // latency EMA sample.
+    for i in 0..3u64 {
+        assigner.window_note_fail(tip + 100 + i, tip + 100 + i, Some("zombie"));
+    }
+    assert!(
+        assigner.window_peer_is_slow("zombie"),
+        "0-block peer with 3 failures must be classified slow"
+    );
+    assert!(
+        !assigner.window_peer_is_slow("fast"),
+        "healthy peer must not be slow"
+    );
+
+    // Put an aged holder on `tip` with `window_tip_uncovered = true` so `STALL_DUP`/`TIP_FRESH`
+    // would normally fire for an idle peer. `zombie` must stay past the +256 front reserve
+    // instead of poisoning the tip rescue; `fast` takes the tip rescue immediately.
+    {
+        let mut g = assigner.in_flight_per_peer.lock().unwrap();
+        ChunkAssigner::insert_in_flight(&mut g, "holder", tip, tip + 3);
+    }
+    assigner
+        .window_started
+        .lock()
+        .unwrap()
+        .insert(("holder".to_string(), tip, tip + 3), Instant::now() - Duration::from_secs(10));
+    assigner.set_window_tip_uncovered(true);
+
+    let zombie_work = assigner
+        .get_work("zombie", 2048)
+        .expect("zombie still gets deep-runway work past front reserve");
+    assert!(
+        zombie_work.0 >= tip + 256,
+        "chronic-fail zombie peer must stay past +256 front reserve and off tip rescues, got {zombie_work:?}"
+    );
+
+    let fast_work = assigner
+        .get_work("fast", 2048)
+        .expect("healthy fast peer rescues stalled tip");
+    assert_eq!(
+        fast_work,
+        (tip, tip),
+        "healthy fast peer must take the tip rescue"
+    );
+
+    // Paying down failure debt via net completions restores the peer once it proves delivery.
+    for i in 0..3u64 {
+        let s = tip + 300 + i * 4;
+        assigner
+            .window_started
+            .lock()
+            .unwrap()
+            .insert(("zombie".to_string(), s, s + 3), Instant::now() - Duration::from_millis(100));
+        assigner.window_note_complete("zombie", s, s + 3, 4);
+    }
+    assert!(
+        !assigner.window_peer_is_slow("zombie"),
+        "peer that pays down failure debt with net completions recovers"
+    );
+
+    assigner.set_window_tip_uncovered(false);
+    ChunkAssigner::window_test_force(false);
+}
+
+#[serial_test::serial(ibd)]
+#[test]
+fn wave15_fresh_window_done_stops_stall_dup_spin_loop_while_preserving_stale_rescue() {
+    ChunkAssigner::window_test_force(true);
+    let assigner = wan_tip_assigner(210_000, 209_900, 300_000, &["slow_holder", "rescuer"]);
+    mark_peers_ibd_ready(&assigner, &["slow_holder", "rescuer"]);
+    let tip = 210_001u64;
+
+    // `slow_holder` is still holding `tip` at age 6s while `rescuer` JUST delivered `tip`
+    // milliseconds ago and `window_tip_uncovered` hasn't cleared yet (~80ms body->feeder).
+    {
+        let mut g = assigner.in_flight_per_peer.lock().unwrap();
+        ChunkAssigner::insert_in_flight(&mut g, "slow_holder", tip, tip + 3);
+    }
+    assigner.window_started.lock().unwrap().insert(
+        ("slow_holder".to_string(), tip, tip + 3),
+        Instant::now() - Duration::from_secs(6),
+    );
+    assigner.window_done.lock().unwrap().insert(tip, Instant::now());
+    assigner.set_window_tip_uncovered(true);
+
+    // `rescuer` calling `get_work` microseconds after delivering `tip` must NOT be handed
+    // `tip` again in a STALL_DUP spin-loop; it advances to the next free tile.
+    let next_work = assigner
+        .get_work("rescuer", 2048)
+        .expect("rescuer gets next free work");
+    assert!(
+        next_work.0 > tip,
+        "fresh (<250ms) window_done on tip must suppress STALL_DUP spin-loop, got {next_work:?}"
+    );
+
+    // Once the `window_done` mark ages past 250ms and `tip` is still uncovered, rescue resumes.
+    assigner
+        .in_flight_per_peer
+        .lock()
+        .unwrap()
+        .remove("rescuer");
+    assigner
+        .window_done
+        .lock()
+        .unwrap()
+        .insert(tip, Instant::now() - Duration::from_millis(400));
+    let retry_work = assigner
+        .get_work("rescuer", 2048)
+        .expect("stale (>250ms) window_done on uncovered tip must still trigger rescue");
+    assert_eq!(
+        retry_work,
+        (tip, tip),
+        "stale window_done on uncovered tip must still trigger STALL_DUP rescue"
+    );
+
+    assigner.set_window_tip_uncovered(false);
+    ChunkAssigner::window_test_force(false);
+}

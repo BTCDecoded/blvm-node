@@ -123,6 +123,7 @@ impl ChunkAssigner {
             window_tile_ms_ema: AtomicU64::new(0),
             window_blk_ms_ema: AtomicU64::new(0),
             window_peer_blk_ms: Mutex::new(HashMap::new()),
+            window_peer_fails: Mutex::new(HashMap::new()),
             noprog_ok: Mutex::new(HashMap::new()),
             validation_height,
             bootstrap_complete,

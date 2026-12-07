@@ -613,14 +613,44 @@ impl ChunkAssigner {
         })
     }
 
-    /// R-341 + Wave 9: slow-peer predicate from per-peer vs roster per-block tile time.
+    /// Wave 15: true when `peer_id` has an unrecovered chronic chunk-failure streak
+    /// (`>= 3` fails with `0` net completions, or `>= 5` net failure debt `>= ok_chunks`).
+    /// Unlike latency-slow peers (which still deliver blocks and may rescue a Resume26 stall),
+    /// chronic-failure zombie peers must never occupy `STALL_DUP` / `TIP_THIRD` / `TIP_FRESH`
+    /// / `IBD_TIP_SECOND` tip-rescue slots or the `+256` front reserve.
+    fn window_peer_is_chronic_fail(&self, peer_id: &str) -> bool {
+        let fails = self
+            .window_peer_fails
+            .lock()
+            .unwrap()
+            .get(peer_id)
+            .copied()
+            .unwrap_or(0);
+        if fails < 3 {
+            return false;
+        }
+        let ok_chunks = self
+            .window_peer_blk_ms
+            .lock()
+            .unwrap()
+            .get(peer_id)
+            .map(|&(_, n)| n)
+            .unwrap_or(0);
+        (fails >= 3 && ok_chunks == 0) || (fails >= 5 && fails >= ok_chunks)
+    }
+
+    /// R-341 + Wave 9 + Wave 15: slow-peer predicate from per-peer vs roster per-block tile time
+    /// and chronic chunk failures.
     /// Uses `max(roster_median_blk_ms, window_blk_ms_ema)` once `>= 4` peers have been
     /// measured so a handful of ultra-fast peers cannot label 80–85% of the swarm `slow`
     /// and lock healthy peers out of the front reserve and surgical hole rescues.
     #[inline(never)]
     fn window_peer_is_slow(&self, peer_id: &str) -> bool {
-        let global = self.window_blk_ms_ema.load(Ordering::Relaxed);
+        if self.window_peer_is_chronic_fail(peer_id) {
+            return true;
+        }
         let per = self.window_peer_blk_ms.lock().unwrap();
+        let global = self.window_blk_ms_ema.load(Ordering::Relaxed);
         let ref_ms = Self::window_roster_median_blk_ms_locked(&per).max(global);
         if ref_ms == 0 {
             return false;
@@ -734,8 +764,9 @@ impl ChunkAssigner {
             c.retain(|_, until| *until > now);
             c.contains_key(peer_id)
         };
+        let chronic_fail = self.window_peer_is_chronic_fail(peer_id);
         let slow =
-            Self::window_front_reserve() > 0 && (cooled || self.window_peer_is_slow(peer_id));
+            Self::window_front_reserve() > 0 && (cooled || chronic_fail || self.window_peer_is_slow(peer_id));
         let walk_from = if slow {
             slow_peer_walk_from(next_needed, Self::window_front_reserve(), window_hi)
         } else {
@@ -753,7 +784,7 @@ impl ChunkAssigner {
             // Also allow fast peers at cap to rescue an actively blocking head-of-line
             // tip hole at adaptive sub-second latency (300–600 ms) instead of waiting
             // for the 1 s integer floor or an idle peer.
-            if !cooled {
+            if !cooled && !chronic_fail {
                 let floor = Self::window_dup_secs().max(1);
                 let gd_ewma_ms_cap: Option<u128> =
                     super::tip_stage::getdata_body_ewma_ms().map(|(ms, _)| ms as u128);
@@ -790,8 +821,11 @@ impl ChunkAssigner {
                             .next()
                             .is_some();
                         (
-                            done.contains_key(&next_needed)
-                                && self.window_done_covers_height(next_needed, next_needed),
+                            done.get(&next_needed).is_some_and(|&done_at| {
+                                self.window_done_covers_height(next_needed, next_needed)
+                                    || now.saturating_duration_since(done_at)
+                                        < Duration::from_millis(250)
+                            }),
                             done_ahead,
                         )
                     };
@@ -948,8 +982,10 @@ impl ChunkAssigner {
                 .next()
                 .is_some();
             (
-                done.contains_key(&next_needed)
-                    && self.window_done_covers_height(next_needed, next_needed),
+                done.get(&next_needed).is_some_and(|&done_at| {
+                    self.window_done_covers_height(next_needed, next_needed)
+                        || now.saturating_duration_since(done_at) < Duration::from_millis(250)
+                }),
                 tip_done_ahead,
             )
         };
@@ -1141,6 +1177,8 @@ impl ChunkAssigner {
                     }
                 }
             } else if !any_young
+                && !chronic_fail
+                && !cooled
                 && (Self::uncovered_tip_third_cover(
                     tip_uncovered_now,
                     mine == 0,
@@ -1149,7 +1187,6 @@ impl ChunkAssigner {
                     Self::window_dup_secs().max(3),
                 ) || (tip_uncovered_now
                     && !slow
-                    && !cooled
                     && mine == 0
                     && front_covers == 2
                     && oldest_age_ms >= tip_third_urgent_ms))
@@ -1172,6 +1209,7 @@ impl ChunkAssigner {
                 );
                 return Some((next_needed, next_needed));
             } else if front_covers < 2
+                && !chronic_fail
                 && ((tip_blocking_front
                     && !slow
                     && !cooled
@@ -1220,7 +1258,7 @@ impl ChunkAssigner {
             } else if Self::tip_needs_fresh_cover(
                 self.window_tip_uncovered.load(Ordering::Relaxed),
                 holds_front,
-                cooled,
+                cooled || chronic_fail,
                 mine == 0,
                 any_young,
                 dedicated,
@@ -1620,6 +1658,16 @@ impl ChunkAssigner {
                 (e.0 * 3 + per_blk) / 4
             };
             e.1 = e.1.saturating_add(1);
+            // Wave 15: a net-block completion pays down chronic failure debt so recovered peers
+            // can re-enter the front reserve after proving delivery on deep-runway tiles.
+            let mut fails = self.window_peer_fails.lock().unwrap();
+            if let Some(f) = fails.get_mut(peer_id) {
+                if *f <= 1 {
+                    fails.remove(peer_id);
+                } else {
+                    *f -= 1;
+                }
+            }
         }
         let next = self.next_needed_height();
         if end < next {
@@ -1786,6 +1834,9 @@ impl ChunkAssigner {
                 .lock()
                 .unwrap()
                 .insert((start, end), (p.to_string(), Instant::now()));
+            let mut fails = self.window_peer_fails.lock().unwrap();
+            let entry = fails.entry(p.to_string()).or_insert(0);
+            *entry = entry.saturating_add(1);
         }
         true
     }
@@ -1817,10 +1868,20 @@ impl ChunkAssigner {
             let g = self.window_blk_ms_ema.load(Ordering::Relaxed);
             let pct = Self::window_slow_pct();
             let per = self.window_peer_blk_ms.lock().unwrap();
+            let fails = self.window_peer_fails.lock().unwrap();
             let ref_ms = Self::window_roster_median_blk_ms_locked(&per).max(g);
-            per.values()
-                .filter(|&&(ms, n)| ref_ms > 0 && n >= 3 && ms * 100 > ref_ms * pct)
-                .count()
+            let mut slow_peers: std::collections::HashSet<&str> = per
+                .iter()
+                .filter(|&(_, &(ms, n))| ref_ms > 0 && n >= 3 && ms * 100 > ref_ms * pct)
+                .map(|(p, _)| p.as_str())
+                .collect();
+            for (p, &f) in fails.iter() {
+                let ok_chunks = per.get(p).map(|&(_, n)| n).unwrap_or(0);
+                if (f >= 3 && ok_chunks == 0) || (f >= 5 && f >= ok_chunks) {
+                    slow_peers.insert(p.as_str());
+                }
+            }
+            slow_peers.len()
         };
         Some(format!(
             "[IBD_WINDOW] next={} busy={} tiles={} frontier=+{} done_ahead={} benched={} ready={} tile={} fast_tile={}/{} blk_kb={} tile_ms={} stall_s={} dup_s={} blk_ms={} slow={}",
