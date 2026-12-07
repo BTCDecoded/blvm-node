@@ -92,6 +92,21 @@ static IBD_LIVE_RSS_LIMIT_MB: AtomicU64 = AtomicU64::new(0);
 static IBD_SWAP_CONSTRAINED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Process-level host total RAM (MiB) published once at IBD start (`0` = unset / test default).
+/// Shared across `persist_lane`, `late_body`, `download_parts::admit`, and coordinator byte caps
+/// so weak-hardware (4–16 GiB) boxes keep total live block-pipeline RAM strictly bounded.
+static IBD_HOST_TOTAL_RAM_MB: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn set_ibd_host_total_ram_mb(total_mb: u64) {
+    IBD_HOST_TOTAL_RAM_MB.store(total_mb, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn ibd_host_total_ram_mb() -> u64 {
+    IBD_HOST_TOTAL_RAM_MB.load(Ordering::Relaxed)
+}
+
 /// Process-level workload class latch (0xff = not yet set, 0 = Shared, 1 = Dedicated).
 ///
 /// Once the first `MemoryGuard::new_for_ibd` call determines the workload class, it stores
@@ -3612,7 +3627,7 @@ impl MemoryGuard {
         scaled.min(cap_by_est_blocks).max(32 * 1024 * 1024)
     }
 
-    /// Diagnostic: current RSS and available memory (MB).
+        /// Diagnostic: current RSS and available memory (MB).
     pub(crate) fn memory_diag(&mut self) -> Option<(u64, u64)> {
         #[cfg(feature = "sysinfo")]
         {
@@ -3630,6 +3645,92 @@ impl MemoryGuard {
         }
         #[cfg(not(feature = "sysinfo"))]
         None
+    }
+}
+
+/// Wave 18: RAM-tiered reorder-buffer byte cap (bytes).
+///
+/// Prevents 2–4 MB Ordinals/Runes blocks (`h >= 700k`) from filling a count-only `2,000`-block
+/// reorder buffer to `6–8 GiB` during tip holes or checkpoint pauses, especially on 4–16 GiB hosts.
+/// Override: `BLVM_IBD_REORDER_MAX_MB` (`32..=8192`).
+pub(crate) fn reorder_buffer_bytes_cap(total_mb: u64) -> u64 {
+    let default_mb: u64 = if total_mb == 0 {
+        512
+    } else if total_mb <= 4_608 {
+        96
+    } else if total_mb <= 9_216 {
+        192
+    } else if total_mb <= MemoryGuard::EXTENDED_SIXTEEN_CLASS_MB {
+        384
+    } else if total_mb <= 32 * 1024 {
+        768
+    } else {
+        1_536
+    };
+    let mb = std::env::var("BLVM_IBD_REORDER_MAX_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(32, 8_192))
+        .unwrap_or(default_mb);
+    mb * 1024 * 1024
+}
+
+/// Wave 18: height- and pressure-aware dynamic block cap for `reorder_buffer`.
+///
+/// Combines the boot count cap `coord_buffer_limit` with a live byte budget (`reorder_bytes_cap`)
+/// scaled down under `Elevated` (`75%`), `Critical` (`40%`), and `Emergency` (`20%`). Never drops
+/// below `32` blocks so the validation tip runway always fits.
+pub(crate) fn effective_reorder_block_cap(
+    coord_buffer_limit: usize,
+    reorder_bytes_cap: u64,
+    current_height: u64,
+    reorder_len: usize,
+    reorder_bytes: u64,
+    pressure: PressureLevel,
+) -> usize {
+    if coord_buffer_limit <= 32 {
+        return coord_buffer_limit.max(1);
+    }
+    let pressure_pct: u64 = match pressure {
+        PressureLevel::None => 100,
+        PressureLevel::Elevated => 75,
+        PressureLevel::Critical => 40,
+        PressureLevel::Emergency => 20,
+    };
+    let effective_bytes = (reorder_bytes_cap.saturating_mul(pressure_pct) / 100)
+        .max(32 * 1024 * 1024);
+    let height_fallback_bytes: u64 = match current_height {
+        0..=250_000 => 64 * 1024,
+        250_001..=480_000 => 640 * 1024,
+        480_001..=750_000 => 1_500 * 1024,
+        _ => 2_800 * 1024,
+    };
+    let avg_block_bytes = if reorder_len >= 16 && reorder_bytes > 0 {
+        // Blend live measured bytes with height fallback (guards against 16 tiny blocks).
+        (reorder_bytes / reorder_len as u64).max(height_fallback_bytes / 2)
+    } else {
+        height_fallback_bytes
+    }
+    .max(32 * 1024);
+    let by_bytes = (effective_bytes / avg_block_bytes) as usize;
+    by_bytes.clamp(32, coord_buffer_limit)
+}
+
+/// Wave 18: RAM-tiered `(floor, ceiling)` for the bounded download→coordinator `block_tx` channel.
+///
+/// Previously lumped all `<= 18 GiB` hosts into a `1,024`-block ceiling (~3.5 GiB at `h >= 800k`,
+/// which alone exceeds a 4 GiB machine's total RAM).
+pub(crate) fn download_block_queue_ceiling_for_ram(total_mb: u64) -> (usize, usize) {
+    if total_mb > 0 && total_mb <= 4_608 {
+        (64, 128)
+    } else if total_mb > 0 && total_mb <= 9_216 {
+        (64, 256)
+    } else if total_mb <= MemoryGuard::EXTENDED_SIXTEEN_CLASS_MB {
+        (128, 512)
+    } else if total_mb <= 32 * 1024 {
+        (256, 2_048)
+    } else {
+        (256, 4_096)
     }
 }
 
@@ -4302,5 +4403,75 @@ Rss:              262144 kB
             1536,
             "Elevated step-down must respect 1s cooldown instead of cascading in <1s"
         );
+    }
+
+    #[test]
+    fn wave18_reorder_and_download_queue_caps_bound_weak_hardware() {
+        use super::{
+            download_block_queue_ceiling_for_ram, effective_reorder_block_cap,
+            reorder_buffer_bytes_cap,
+        };
+        // Weak-hardware download queue ceilings stay strictly bounded.
+        assert_eq!(download_block_queue_ceiling_for_ram(4 * 1024), (64, 128));
+        assert_eq!(download_block_queue_ceiling_for_ram(8 * 1024), (64, 256));
+        assert_eq!(download_block_queue_ceiling_for_ram(16 * 1024), (128, 512));
+        assert_eq!(download_block_queue_ceiling_for_ram(32 * 1024), (256, 2_048));
+        assert_eq!(download_block_queue_ceiling_for_ram(96 * 1024), (256, 4_096));
+
+        // 4 GiB host at h=850k (3 MiB Ordinals blocks): reorder shrinks to ~32–34 blocks (~96 MiB).
+        let cap4 = reorder_buffer_bytes_cap(4 * 1024);
+        assert_eq!(cap4, 96 * 1024 * 1024);
+        let eff4_none = effective_reorder_block_cap(
+            2000,
+            cap4,
+            850_000,
+            100,
+            300 * 1024 * 1024,
+            PressureLevel::None,
+        );
+        assert_eq!(eff4_none, 32);
+
+        // 96 GiB host at h=850k (3 MiB blocks): None => ~512 blocks (1.5 GiB vs old 6+ GiB),
+        // Critical => ~204 blocks (~614 MiB), Emergency => ~102 blocks (~307 MiB).
+        let cap96 = reorder_buffer_bytes_cap(96 * 1024);
+        assert_eq!(cap96, 1_536 * 1024 * 1024);
+        let eff96_none = effective_reorder_block_cap(
+            2000,
+            cap96,
+            850_000,
+            500,
+            1_500 * 1024 * 1024,
+            PressureLevel::None,
+        );
+        let eff96_crit = effective_reorder_block_cap(
+            2000,
+            cap96,
+            850_000,
+            500,
+            1_500 * 1024 * 1024,
+            PressureLevel::Critical,
+        );
+        let eff96_em = effective_reorder_block_cap(
+            2000,
+            cap96,
+            850_000,
+            500,
+            1_500 * 1024 * 1024,
+            PressureLevel::Emergency,
+        );
+        assert_eq!(eff96_none, 512);
+        assert_eq!(eff96_crit, 204);
+        assert_eq!(eff96_em, 102);
+
+        // Early small blocks (h=100k, ~64 KiB): 96 GiB still gets full coord_buffer_limit.
+        let eff96_early = effective_reorder_block_cap(
+            2000,
+            cap96,
+            100_000,
+            0,
+            0,
+            PressureLevel::None,
+        );
+        assert_eq!(eff96_early, 2000);
     }
 }

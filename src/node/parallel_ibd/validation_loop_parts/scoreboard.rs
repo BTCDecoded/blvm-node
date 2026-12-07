@@ -1384,7 +1384,14 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         };
                         let gap_flush_on_abort =
                             memory::GAP_FLUSH_ON_ABORT_BLOCKS.load(Ordering::Relaxed);
-                        let pipeline_buffers_mb = reorder_bytes_mb + bridge_est_mb;
+                        let persist_q_count = crate::node::parallel_ibd::persist_lane::queued_count();
+                        let persist_q_mb = crate::node::parallel_ibd::persist_lane::queued_bytes()
+                            / (1024 * 1024);
+                        let late_q_count = crate::node::parallel_ibd::late_body::queued_count();
+                        let late_q_mb =
+                            crate::node::parallel_ibd::late_body::queued_bytes() / (1024 * 1024);
+                        let pipeline_buffers_mb =
+                            reorder_bytes_mb + bridge_est_mb + persist_q_mb + late_q_mb;
                         let adjusted_unexplained_mb =
                             unexplained_mb.saturating_sub(pipeline_buffers_mb);
                         let post_rayon_unexplained_mb =
@@ -1663,7 +1670,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                              inflight len={inflight_n} cap={inflight_cap} table~{inflight_table_mb}MB arc~{inflight_arc_mb}MB | \
                              pending={pending_n} ~{pending_est_mb}MB recently_acc={recently_acc_n} | \
                              pending_blocks_flush={pb_count} ~{pb_bytes_mb}MB | \
-                             reorder={reorder_count} ~{reorder_bytes_mb}MB bridge_pending={bridge_pending} ~{bridge_est_mb}MB gap_flush_on_abort={} dl_received={} block_tx_len={} | \
+                             reorder={reorder_count} ~{reorder_bytes_mb}MB bridge_pending={bridge_pending} ~{bridge_est_mb}MB persist_q={persist_q_count}(~{persist_q_mb}MB) late_q={late_q_count}(~{late_q_mb}MB) gap_flush_on_abort={} dl_received={} block_tx_len={} | \
                              staged={staged_n} ~{staged_est_kb}KB feeder={feeder_n} ~{feeder_est_kb}KB | \
                              engine_append in_place={engine_in_place} slow={engine_slow} slow_pct={engine_slow_pct}% contention={engine_contention} contention_pct={engine_contention_pct}% | \
                              ENGINE_MEM index={}MB compacter_inflight={}MB tail={}MB total={}MB table_file={}MB | \

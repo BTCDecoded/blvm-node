@@ -2331,6 +2331,73 @@ pub(crate) fn evict_reorder_gap_pressure(
     evicted
 }
 
+/// Wave 18: byte- and RAM-pressure eviction for `reorder_buffer`.
+///
+/// Complements [`evict_reorder_gap_pressure`]: even when `gap_missing` and `bridge_full` are
+/// false (e.g. `validation_loop` paused on a checkpoint export while 3 MB Ordinals blocks fill
+/// `reorder_buffer`), evict farthest-ahead blocks above `dynamic_buffer_limit` so `reorder_buffer`
+/// stays inside its RAM-tier byte budget (`effective_reorder_block_cap`). Always protects the
+/// immediate tip runway `[next_needed, next_needed + 32]` so validation never starves.
+pub(crate) fn evict_reorder_memory_pressure(
+    reorder_buffer: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    next_needed: u64,
+    dynamic_buffer_limit: usize,
+) -> usize {
+    if reorder_buffer.len() <= dynamic_buffer_limit {
+        return 0;
+    }
+    let mut evicted = 0usize;
+    let stale: Vec<u64> = reorder_buffer
+        .keys()
+        .filter(|&&h| h < next_needed)
+        .copied()
+        .collect();
+    for h in stale {
+        body_dup::note_discard(body_dup::DiscardReason::ReorderEvict, Some(h), 0);
+        reorder_buffer.remove(&h);
+        evicted += 1;
+    }
+
+    let tip_protect_hi = next_needed.saturating_add(32);
+    const MEM_EVICT_BATCH_MAX: usize = 64;
+    let mut batch_evicted = 0usize;
+    // Pass 1: prefer evicting unreserved farthest-ahead entries.
+    while reorder_buffer.len() > dynamic_buffer_limit && batch_evicted < MEM_EVICT_BATCH_MAX {
+        let Some(max_h) = reorder_buffer
+            .keys()
+            .rev()
+            .copied()
+            .find(|&h| h > tip_protect_hi && !lookahead_height_reserved(h))
+        else {
+            break;
+        };
+        body_dup::note_discard(body_dup::DiscardReason::ReorderEvict, Some(max_h), 0);
+        reorder_buffer.remove(&max_h);
+        evicted += 1;
+        batch_evicted += 1;
+    }
+    // Pass 2: if still over the byte-derived cap, OOM protection beats speculative lookahead
+    // reservation (never touches `[next_needed, next_needed + 32]`).
+    while reorder_buffer.len() > dynamic_buffer_limit && batch_evicted < MEM_EVICT_BATCH_MAX {
+        let Some(max_h) = reorder_buffer
+            .keys()
+            .rev()
+            .copied()
+            .find(|&h| h > tip_protect_hi)
+        else {
+            break;
+        };
+        body_dup::note_discard(body_dup::DiscardReason::ReorderEvict, Some(max_h), 0);
+        reorder_buffer.remove(&max_h);
+        evicted += 1;
+        batch_evicted += 1;
+    }
+    if evicted > 0 {
+        memory::REORDER_EVICT_BLOCKS.fetch_add(evicted as u64, Ordering::Relaxed);
+    }
+    evicted
+}
+
 /// W34/W54: peel bridge + extract tip block for forced handoff when tip is stranded in reorder.
 ///
 /// **W54:** Do **not** gate on feeder depth. Live soft-resume (2026-07-16): feeder held ~383
@@ -7305,16 +7372,22 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 }
             }
         }
-        let dynamic_buffer_limit = coord_buffer_limit;
-        // W29: near-tip crawl uses tight admit (64); bulk catch-up uses deep admit;
-        // local/body uses 256. Genesis body_tip=0 is still WAN crawl (match assigner).
-        let wan_tip_crawl_now = validation_height_for_coord
-            .load(Ordering::Relaxed)
-            .saturating_add(1)
-            > live_body_tip_for_coord;
         let next_for_admit = validation_height_for_coord
             .load(Ordering::Relaxed)
             .saturating_add(1);
+        // Wave 18: live height-, byte-, and pressure-aware reorder cap so 3 MB Ordinals blocks
+        // (`h >= 700k`) or Critical/Emergency pressure cannot inflate `reorder_buffer` to 6+ GiB.
+        let dynamic_buffer_limit = memory::effective_reorder_block_cap(
+            coord_buffer_limit,
+            memory::reorder_buffer_bytes_cap(memory::ibd_host_total_ram_mb()),
+            next_for_admit,
+            reorder_buffer.len(),
+            memory::BLOCK_BUFFER_BYTES.load(Ordering::Relaxed),
+            memory::ibd_pressure_level_snapshot(),
+        );
+        // W29: near-tip crawl uses tight admit (64); bulk catch-up uses deep admit;
+        // local/body uses 256. Genesis body_tip=0 is still WAN crawl (match assigner).
+        let wan_tip_crawl_now = next_for_admit > live_body_tip_for_coord;
         let bulk_catchup_now = wan_bulk_catchup(
             assigner_for_coord
                 .header_tip()
@@ -7325,8 +7398,13 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
             next_for_admit,
             effective_gap_admit_window(wan_tip_crawl_now, bulk_catchup_now),
         );
-        let admit_window = if (raw_admit as usize) > coord_buffer_limit {
-            bound_bulk_windows(coord_buffer_limit, raw_admit as usize, coord_buffer_limit).0 as u64
+        let admit_window = if (raw_admit as usize) > dynamic_buffer_limit {
+            bound_bulk_windows(
+                dynamic_buffer_limit,
+                raw_admit as usize,
+                dynamic_buffer_limit,
+            )
+            .0 as u64
         } else {
             raw_admit
         };
@@ -7540,6 +7618,11 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 dynamic_buffer_limit,
                 admit_window,
                 bridge_pending_max,
+            );
+            let _ = evict_reorder_memory_pressure(
+                &mut reorder_buffer,
+                next_needed,
+                dynamic_buffer_limit,
             );
             // GAP-8 / B1 / W18: proactive bridge eviction + stale-below-floor purge.
             // W18: always invoke so stale purge runs even when tip is healthy
@@ -9588,6 +9671,7 @@ impl ParallelIBD {
             db_file_size_mb,
         };
         let mut mem_guard = MemoryGuard::new_for_ibd(ibd_tuning);
+        memory::set_ibd_host_total_ram_mb(mem_guard.system_total_ram_mb());
 
         // Drop extremely slow peers (>90s average latency); keep at least two peers when possible.
         const MAX_ACCEPTABLE_LATENCY_MS: f64 = 90_000.0; // 90 seconds
@@ -9970,22 +10054,9 @@ impl ParallelIBD {
             let h = pipeline.clamp(1, PIPELINE_HORIZON_FOR_CAP);
             let base = bl.saturating_mul(4);
             let parallel = total_download_workers.saturating_mul(h).saturating_mul(2);
-            let floor = if mem_guard.system_total_ram_mb()
-                <= memory::MemoryGuard::EXTENDED_SIXTEEN_CLASS_MB
-            {
-                128
-            } else {
-                256
-            };
+            let (floor, ram_ceiling) =
+                memory::download_block_queue_ceiling_for_ram(mem_guard.system_total_ram_mb());
             let raw = base.max(parallel).clamp(floor, 8192);
-            // Cap blocks buffered on the bounded tokio queue (≠ `MemoryGuard::max_ahead_blocks` /
-            // `tier_max_download_ahead_blocks`, which throttle download prefetch). Two separate knobs.
-            let ram_ceiling = match mem_guard.system_total_ram_mb() {
-                // ≤~18 GiB physical — keep worst‑case queued full blocks bounded on tight hosts.
-                m if m <= memory::MemoryGuard::EXTENDED_SIXTEEN_CLASS_MB => 1024,
-                m if m <= 32 * 1024 => 4096,
-                _ => 8192,
-            };
             let env_cap = std::env::var("BLVM_IBD_DOWNLOAD_QUEUE_MAX_BLOCKS")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())

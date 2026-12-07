@@ -4062,3 +4062,37 @@ fn deferred_flush_never_rewinds_chain_tip_backwards() {
     assert!(!should_advance_tip_on_flush(978_774, 978_774));
     assert!(!should_advance_tip_on_flush(978_774, 961_641));
 }
+
+#[test]
+fn wave18_evict_reorder_memory_pressure_preserves_tip_runway() {
+    use blvm_protocol::{Block, BlockHeader};
+    let blk: SharedBlock = Arc::new(Block {
+        header: BlockHeader::default(),
+        transactions: vec![].into(),
+    });
+    let w: SharedWitnesses = Arc::new(vec![]);
+    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let next_needed = 850_000u64;
+    // Populate stale (< next_needed), protected tip runway [0..=32], and far-ahead [33..=119].
+    for h in (next_needed - 5)..(next_needed + 120) {
+        reorder.insert(h, (Arc::clone(&blk), Arc::clone(&w)));
+    }
+    let evicted1 = evict_reorder_memory_pressure(&mut reorder, next_needed, 64);
+    assert!(evicted1 > 0);
+    // Stale heights below next_needed must be gone.
+    for h in (next_needed - 5)..next_needed {
+        assert!(!reorder.contains_key(&h));
+    }
+    // Drain down to cap (batch limit is 64/call); tip runway [next_needed..=next_needed+32] stays intact.
+    let _ = evict_reorder_memory_pressure(&mut reorder, next_needed, 64);
+    assert_eq!(reorder.len(), 64);
+    for h in next_needed..=(next_needed + 32) {
+        assert!(reorder.contains_key(&h), "tip runway h={h} must be protected");
+    }
+    // Even if cap < 33, protected runway [next_needed..=next_needed+32] is never evicted.
+    let _ = evict_reorder_memory_pressure(&mut reorder, next_needed, 10);
+    assert_eq!(reorder.len(), 33);
+    for h in next_needed..=(next_needed + 32) {
+        assert!(reorder.contains_key(&h), "tip runway h={h} must survive tight cap");
+    }
+}

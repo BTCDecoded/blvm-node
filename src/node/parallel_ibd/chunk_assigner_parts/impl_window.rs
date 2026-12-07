@@ -688,15 +688,19 @@ impl ChunkAssigner {
     pub(crate) fn window_get_work(&self, peer_id: &str, max_ahead: u64) -> Option<(u64, u64)> {
         let next_needed = self.next_needed_height();
         // Deep disk-backed staging streams blocks beyond `wan_bulk_admit_window()` directly
-        // to `persist_lane` → `data.mdb` (0 heap RAM). Keep it active across `Elevated`
-        // `max_ahead` step-downs (e.g. 462 on a shared-RAM host) and only suppress it on
-        // `Emergency` memory pressure or tiny emergency/test windows (`max_ahead < 256`).
-        let mut deep_ahead =
-            if max_ahead >= 256 && !crate::node::parallel_ibd::memory::ibd_pressure_is_emergency() {
-                crate::node::parallel_ibd::deep_stage_ahead_cap()
-            } else {
-                0
-            };
+        // to `persist_lane` → `data.mdb`. Keep it active across `Elevated` `max_ahead`
+        // step-downs (e.g. 462 on a shared-RAM host), and suppress it whenever:
+        // - `max_ahead < 256` (tiny emergency/test windows),
+        // - `IBD_PRESSURE_LEVEL >= Critical` (Wave 18: do not fill RAM while trimming), or
+        // - `persist_lane::is_backpressured()` (Wave 18: checkpoint LMDB write lock active).
+        let mut deep_ahead = if max_ahead >= 256
+            && !crate::node::parallel_ibd::memory::ibd_pressure_is_critical_or_worse()
+            && !crate::node::parallel_ibd::persist_lane::is_backpressured()
+        {
+            crate::node::parallel_ibd::deep_stage_ahead_cap()
+        } else {
+            0
+        };
         // Wave 10: pause far-ahead deep-stage expansion (> +max_ahead) when `next_needed`
         // is missing from `window_done` AND we already have >= 1024 pre-buffered blocks
         // ahead. Prevents 80+ peers from saturating the WAN downlink with blocks 5,000+
