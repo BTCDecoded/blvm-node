@@ -1791,6 +1791,117 @@ mod tests {
         );
     }
 
+    #[test]
+    fn wave17_fifo_hot_pin_rotation_under_anon_headroom_and_weak_hardware() {
+        use crate::node::parallel_ibd::memory::MemorySnapshot;
+        use crate::storage::ibd_engine::{IdCodec, OutputKV};
+
+        let tmp = NamedTempFile::new().unwrap();
+        let db = UtxoDatabase::open(tmp.path(), 8 * 1024).unwrap();
+        let di = &db.index.disk_index;
+
+        // Create 5 segments, each ~1.44 MiB (30_000 * 48B) so every segment is ≥1 MiB.
+        for seg_idx in 0u32..5 {
+            let entries: Vec<OutputKV> = (0u32..30_000)
+                .map(|i| {
+                    let mut key = [0u8; 36];
+                    key[0..4].copy_from_slice(&seg_idx.to_be_bytes());
+                    key[4..8].copy_from_slice(&i.to_be_bytes());
+                    OutputKV::new_add(key, seg_idx as i32 + 1, IdCodec::encode(i as u64 * 32, 32))
+                })
+                .collect();
+            di.push_sorted_segment_owned(entries).unwrap();
+        }
+        // Generous budget (64 MiB) so `pinned_bytes (~7.2 MiB) + new_bytes (2 MiB) << budget`.
+        let (files, _) = di.cache_segments_in_ram(64 * 1024 * 1024);
+        assert_eq!(files, 5);
+
+        // 1. Weak 8 GiB / tight shared host right at 78% anon headroom:
+        //    live_limit=1000 MB -> headroom_limit=780 MB.
+        //    snap.rss_anon_mb=779 MB, new_bytes=2 MiB -> needs ≥1 MiB evicted even though
+        //    `pinned_bytes + new_bytes << budget`. Must rotate oldest non-seed [1] out,
+        //    preserve seed [0] + newest [2..=4], and allow pinning the brand-new segment!
+        let at_headroom = MemorySnapshot {
+            mem_total_mb: 8_192,
+            sys_avail_mb: 3_000,
+            rss_anon_mb: 779,
+            ..Default::default()
+        };
+        assert!(
+            di.reserve_view_ram_for_segment_with_snap(
+                2 * 1024 * 1024,
+                None,
+                1_000,
+                false,
+                0,
+                false,
+                &at_headroom,
+            ),
+            "must allow pinning brand-new hot segment by rotating oldest non-seed [1]"
+        );
+        {
+            let segs = di.segments.read();
+            assert!(segs[0].has_hot_body(), "seed [0] must stay pinned");
+            assert!(!segs[1].has_hot_body(), "oldest non-seed [1] must rotate cold");
+            assert!(segs[2].has_hot_body() && segs[3].has_hot_body() && segs[4].has_hot_body(),
+                "newer tail [2..=4] must stay hot");
+        }
+
+        // 2. Non-destructive pre-flight: when anon is way above headroom (needs 100 MiB
+        //    evicted, but only ~4.3 MiB non-seed pins remain), refuse WITHOUT clearing
+        //    any remaining hot pins!
+        let way_over = MemorySnapshot {
+            mem_total_mb: 8_192,
+            sys_avail_mb: 3_000,
+            rss_anon_mb: 880,
+            ..Default::default()
+        };
+        assert!(
+            !di.reserve_view_ram_for_segment_with_snap(
+                2 * 1024 * 1024,
+                None,
+                1_000,
+                false,
+                0,
+                false,
+                &way_over,
+            ),
+            "must refuse when non-seed pins cannot bring anon under headroom"
+        );
+        {
+            let segs = di.segments.read();
+            assert!(
+                segs[0].has_hot_body() && segs[2].has_hot_body() && segs[3].has_hot_body() && segs[4].has_hot_body(),
+                "non-destructive pre-flight must leave existing pins untouched on refusal"
+            );
+        }
+
+        // 3. Hard host OOM guard (sys_avail < 2 * reserve_mb = 1024 MB on 8 GiB host):
+        //    refuse without touching any pins.
+        let host_low = MemorySnapshot {
+            mem_total_mb: 8_192,
+            sys_avail_mb: 900,
+            rss_anon_mb: 400,
+            ..Default::default()
+        };
+        assert!(
+            !di.reserve_view_ram_for_segment_with_snap(
+                2 * 1024 * 1024,
+                None,
+                1_000,
+                false,
+                0,
+                false,
+                &host_low,
+            ),
+            "must refuse when host MemAvailable is below 2x OOM reserve"
+        );
+        {
+            let segs = di.segments.read();
+            assert!(segs[2].has_hot_body() && segs[4].has_hot_body());
+        }
+    }
+
     #[serial_test::serial(ibd_pressure)]
     #[test]
     fn test_warm_view_files_reserves_disk_index_before_table_prefix() {
