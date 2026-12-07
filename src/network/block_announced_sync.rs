@@ -332,8 +332,17 @@ impl NetworkManager {
         Ok(())
     }
 
-    /// When version `start_height` equals our tip, probe the best peer with `getheaders` to learn
+    /// How many peers catch-up asks before trusting that nothing extends the tip.
+    /// One silent or lying address must not hide a real next header, and a full
+    /// peer-set walk must not run on every idle poll.
+    const CATCH_UP_HEADER_PROBES: usize = 3;
+
+    /// When version `start_height` equals our tip, probe peers with `getheaders` to learn
     /// the live chain tip (handles multi-block gaps while connections stay open).
+    ///
+    /// Stops at the first peer that extends `local_height` or offers a heavier fork.
+    /// A peer that is merely at our tip does not end the search: the next addresses
+    /// still get a probe, up to `CATCH_UP_HEADER_PROBES`.
     pub(crate) async fn refresh_peer_tip_via_headers(
         &self,
         local_height: u64,
@@ -345,12 +354,29 @@ impl NetworkManager {
         }
         let network_port = ProtocolParser::dns_seed_network().1;
         let ordered = order_header_probe_peers(&peers, network_port, &header_probe_failures());
-        let Some(peer) = ordered.first().copied() else {
+        if ordered.is_empty() {
             debug!("[CATCH_UP] every connected peer recently failed a header probe");
             return Ok(None);
-        };
-        self.refresh_peer_tip_from(peer, local_height, tip_hash)
-            .await
+        }
+        let mut last = None;
+        for peer in ordered.into_iter().take(Self::CATCH_UP_HEADER_PROBES) {
+            match self
+                .refresh_peer_tip_from(peer, local_height, tip_hash)
+                .await
+            {
+                Ok(Some(probed)) => {
+                    let extends = probed.peer_height > local_height;
+                    let heavier_fork = probed.heavier_than_tip && probed.forks_before_tip;
+                    if extends || heavier_fork {
+                        return Ok(Some(probed));
+                    }
+                    last = Some(probed);
+                }
+                Ok(None) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(last)
     }
 
     /// Probe `peer_addr` with `getheaders` and store the linking prefix.
