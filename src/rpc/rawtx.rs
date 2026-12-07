@@ -1269,29 +1269,49 @@ impl RawTxRpc {
             if crate::node::chain_view::refused(settle0) {
                 return Err(RpcError::chain_view_moved());
             }
-            // Check mempool first if requested
-            if include_mempool && let Some(ref mempool) = self.mempool {
-                if mempool.spends_outpoint(&outpoint) {
-                    return settled(Value::Null);
-                }
-                if let Some(tx) = mempool.get_transaction(&txid_array)
-                    && (n as usize) < tx.outputs.len()
-                {
-                    let output = &tx.outputs[n as usize];
-                    let (best_hash, _) = storage.chain().get_tip_hash_and_height()?;
-                    return settled(json!({
-                                "bestblock": Self::rpc_txid(&best_hash),
-                                "confirmations": 0,
-                                "value": output.value as f64 / 100_000_000.0,
-                                "scriptPubKey": {
-                                    "asm": "",
-                                    "hex": hex::encode(&output.script_pubkey),
-                                    "type": script_pubkey_type(output.script_pubkey.as_ref()),
-                    "desc": script_pubkey_desc(output.script_pubkey.as_ref())
-                                },
-                                "coinbase": false
-                            }));
-                }
+            if include_mempool
+                && let Some(ref mempool) = self.mempool
+                && mempool.spends_outpoint(&outpoint)
+            {
+                return settled(Value::Null);
+            }
+            #[cfg(feature = "utxo-commitments")]
+            if let Some(utxo) = crate::node::sync::commitment_snapshot_utxo(storage, &outpoint) {
+                let (best_hash, tip_height) = storage.chain().get_tip_hash_and_height()?;
+                let confirmations =
+                    crate::node::sync::snapshot_confirmations(tip_height, utxo.height);
+                return settled(json!({
+                    "bestblock": Self::rpc_txid(&best_hash),
+                    "confirmations": confirmations,
+                    "value": utxo.value as f64 / 100_000_000.0,
+                    "scriptPubKey": {
+                        "asm": "",
+                        "hex": hex::encode(utxo.script_pubkey.as_ref()),
+                        "type": script_pubkey_type(utxo.script_pubkey.as_ref()),
+                        "desc": script_pubkey_desc(utxo.script_pubkey.as_ref())
+                    },
+                    "coinbase": utxo.is_coinbase
+                }));
+            }
+            if include_mempool
+                && let Some(ref mempool) = self.mempool
+                && let Some(tx) = mempool.get_transaction(&txid_array)
+                && (n as usize) < tx.outputs.len()
+            {
+                let output = &tx.outputs[n as usize];
+                let (best_hash, _) = storage.chain().get_tip_hash_and_height()?;
+                return settled(json!({
+                            "bestblock": Self::rpc_txid(&best_hash),
+                            "confirmations": 0,
+                            "value": output.value as f64 / 100_000_000.0,
+                            "scriptPubKey": {
+                                "asm": "",
+                                "hex": hex::encode(&output.script_pubkey),
+                                "type": script_pubkey_type(output.script_pubkey.as_ref()),
+                "desc": script_pubkey_desc(output.script_pubkey.as_ref())
+                            },
+                            "coinbase": false
+                        }));
             }
 
             // Check storage with timeout to prevent hanging (wrap sync operations)

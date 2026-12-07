@@ -32,6 +32,7 @@ pub const KNOWN_TREE_NAMES: &[&str] = &[
     "address_input_index",
     "value_index",
     "utxo_commitments",
+    "utxo_commitment_snapshot",
     "commitment_height_index",
     "vaults",
     "pools",

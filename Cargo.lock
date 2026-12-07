@@ -364,9 +364,9 @@ dependencies = [
 
 [[package]]
 name = "blvm-consensus"
-version = "0.1.84"
+version = "0.1.91"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db2d68cd6476c0eb5cd0ff5b3910c9c0d53fd60cb669289e98e491f0526456d1"
+checksum = "03084b9b7ee694fe758a058be1b8871aac166a9b71e7c23238823e4ff1a9d3aa"
 dependencies = [
  "bitcoin_hashes",
  "blvm-primitives",
@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "blvm-node"
-version = "0.1.120"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -492,9 +492,9 @@ dependencies = [
 
 [[package]]
 name = "blvm-protocol"
-version = "0.1.55"
+version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d573b60992ad0614a35f0a4b4668d3cc60cb7c7228941584d38d6911e05f14fb"
+checksum = "41b0b4db95ce8122962b6fecb53ec043ce2bc5fcd3c868c48096d4f36f236d40"
 dependencies = [
  "aead",
  "anyhow",
@@ -503,6 +503,7 @@ dependencies = [
  "blvm-consensus",
  "blvm-secp256k1",
  "chacha20poly1305",
+ "futures",
  "getrandom 0.2.17",
  "hex",
  "hkdf",
@@ -517,6 +518,7 @@ dependencies = [
  "smallvec",
  "sparse-merkle-tree",
  "thiserror 1.0.69",
+ "tokio",
  "tracing",
 ]
 

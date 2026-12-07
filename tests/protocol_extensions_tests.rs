@@ -55,8 +55,7 @@ async fn test_handle_get_utxo_set_no_storage() {
 }
 
 #[tokio::test]
-async fn test_handle_get_utxo_set_with_storage() {
-    // Test GetUTXOSet with storage available
+async fn test_handle_get_utxo_set_empty_storage_has_no_chain() {
     let storage = create_test_storage();
     let message = GetUTXOSetMessage {
         height: 0,
@@ -65,15 +64,14 @@ async fn test_handle_get_utxo_set_with_storage() {
 
     let result = handle_get_utxo_set(message, Some(storage)).await;
 
-    // Should succeed even with empty storage
-    assert!(result.is_ok());
-    let response = result.unwrap();
-    assert_eq!(response.commitment.block_height, 0);
+    let error = result
+        .expect_err("empty storage has no chain to serve")
+        .to_string();
+    assert!(error.contains("no chain height"), "{error}");
 }
 
 #[tokio::test]
-async fn test_handle_get_utxo_set_specific_height() {
-    // Test GetUTXOSet with specific height
+async fn test_handle_get_utxo_set_refuses_a_height_without_that_header() {
     let storage = create_test_storage();
     let message = GetUTXOSetMessage {
         height: 100,
@@ -82,9 +80,10 @@ async fn test_handle_get_utxo_set_specific_height() {
 
     let result = handle_get_utxo_set(message, Some(storage)).await;
 
-    assert!(result.is_ok());
-    let response = result.unwrap();
-    assert_eq!(response.commitment.block_height, 100);
+    let error = result
+        .expect_err("a height with no header is not served")
+        .to_string();
+    assert!(error.contains("no chain height"), "{error}");
 }
 
 #[tokio::test]

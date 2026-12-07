@@ -7,12 +7,11 @@ use std::time::Duration;
 use blvm_node::network::NetworkManager;
 use blvm_node::network::utxo_commitments_client::UtxoCommitmentsClient;
 use blvm_protocol::types::Natural;
-use tokio::sync::RwLock;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn request_utxo_proof_rejects_an_invalid_peer_id() {
     let manager = NetworkManager::new("127.0.0.1:0".parse::<SocketAddr>().expect("addr"));
-    let client = UtxoCommitmentsClient::new(Arc::new(RwLock::new(manager)));
+    let client = UtxoCommitmentsClient::new(Arc::new(manager));
 
     let call =
         client.request_utxo_proof("not-a-peer", [0xab; 32], 0, Natural::from(0u64), [0xcd; 32]);

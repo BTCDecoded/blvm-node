@@ -245,10 +245,29 @@ pub(crate) async fn handle_network_message(
             .await;
         }
         #[cfg(feature = "utxo-commitments")]
-        NetworkMessage::UTXOSetReceived(data, _peer_addr) => {
-            if let Ok(ProtocolMessage::UTXOSet(msg)) = ProtocolParser::parse_message(&data) {
-                nm.complete_request(msg.request_id, data);
-            }
+        NetworkMessage::UTXOSetReceived(data, peer_addr) => {
+            nm.complete_request_for_peer(peer_addr, data);
+        }
+        #[cfg(feature = "utxo-commitments")]
+        NetworkMessage::UtxoChunkReceived(data, peer_addr)
+        | NetworkMessage::UtxoTipCheckReceived(data, peer_addr) => {
+            nm.complete_request_for_peer(peer_addr, data);
+        }
+        #[cfg(feature = "utxo-commitments")]
+        NetworkMessage::GetUtxoChunkReceived(data, peer_addr) => {
+            ignore_error(
+                || nm.handle_get_utxo_chunk_request(data, peer_addr),
+                &format!("Error handling GetUtxoChunk from {peer_addr}"),
+            )
+            .await;
+        }
+        #[cfg(feature = "utxo-commitments")]
+        NetworkMessage::GetUtxoTipCheckReceived(data, peer_addr) => {
+            ignore_error(
+                || nm.handle_get_utxo_tip_request(data, peer_addr),
+                &format!("Error handling GetUtxoTipCheck from {peer_addr}"),
+            )
+            .await;
         }
         #[cfg(feature = "utxo-commitments")]
         NetworkMessage::FilteredBlockReceived(data, _peer_addr) => {
@@ -617,7 +636,7 @@ mod tests {
     }
 
     #[cfg(feature = "utxo-commitments")]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn utxo_commitment_messages_smoke() {
         let nm = manager();
         let addr: SocketAddr = "127.0.0.1:18337".parse().unwrap();
