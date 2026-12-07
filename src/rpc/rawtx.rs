@@ -1269,10 +1269,17 @@ impl RawTxRpc {
             if crate::node::chain_view::refused(settle0) {
                 return Err(RpcError::chain_view_moved());
             }
+            if include_mempool
+                && let Some(ref mempool) = self.mempool
+                && mempool.spends_outpoint(&outpoint)
+            {
+                return settled(Value::Null);
+            }
             #[cfg(feature = "utxo-commitments")]
             if let Some(utxo) = crate::node::sync::commitment_snapshot_utxo(storage, &outpoint) {
                 let (best_hash, tip_height) = storage.chain().get_tip_hash_and_height()?;
-                let confirmations = tip_height.saturating_sub(utxo.height);
+                let confirmations =
+                    crate::node::sync::snapshot_confirmations(tip_height, utxo.height);
                 return settled(json!({
                     "bestblock": Self::rpc_txid(&best_hash),
                     "confirmations": confirmations,
@@ -1286,11 +1293,7 @@ impl RawTxRpc {
                     "coinbase": utxo.is_coinbase
                 }));
             }
-            // Check mempool first if requested
             if include_mempool && let Some(ref mempool) = self.mempool {
-                if mempool.spends_outpoint(&outpoint) {
-                    return settled(Value::Null);
-                }
                 if let Some(tx) = mempool.get_transaction(&txid_array)
                     && (n as usize) < tx.outputs.len()
                 {

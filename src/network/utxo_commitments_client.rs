@@ -22,7 +22,7 @@ use blvm_protocol::types::{BlockHeader, Hash, Natural};
 #[cfg(feature = "utxo-commitments")]
 use blvm_protocol::utxo_commitments::data_structures::UtxoCommitment;
 #[cfg(feature = "utxo-commitments")]
-use blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentResult;
+use blvm_protocol::utxo_commitments::data_structures::{UtxoCommitmentError, UtxoCommitmentResult};
 #[cfg(feature = "utxo-commitments")]
 use blvm_protocol::utxo_commitments::network_integration::{
     FilteredBlock, UtxoCommitmentsNetworkClient,
@@ -136,14 +136,24 @@ struct SnapshotSink {
 static SNAPSHOT_SINK: std::sync::Mutex<Option<SnapshotSink>> = std::sync::Mutex::new(None);
 
 #[cfg(feature = "utxo-commitments")]
-pub fn begin_snapshot_capture(storage: std::sync::Arc<crate::storage::Storage>) {
-    if let Ok(tree) = storage.open_tree(crate::node::sync::COMMITMENT_SNAPSHOT_TREE) {
-        let _ = tree.clear();
-    }
+pub fn begin_snapshot_capture(
+    storage: std::sync::Arc<crate::storage::Storage>,
+) -> UtxoCommitmentResult<()> {
+    let tree = storage
+        .open_tree(crate::node::sync::COMMITMENT_SNAPSHOT_TREE)
+        .map_err(|e| {
+            UtxoCommitmentError::VerificationFailed(format!(
+                "UTXO snapshot tree is not writable: {e}"
+            ))
+        })?;
+    tree.clear().map_err(|e| {
+        UtxoCommitmentError::VerificationFailed(format!("UTXO snapshot tree did not clear: {e}"))
+    })?;
     *SNAPSHOT_SINK.lock().expect("snapshot sink") = Some(SnapshotSink {
         storage,
         muhash: std::sync::Mutex::new(blvm_muhash::MuHash3072::new()),
     });
+    Ok(())
 }
 
 #[cfg(feature = "utxo-commitments")]
@@ -153,41 +163,64 @@ pub fn finish_snapshot_capture() -> Option<[u8; 32]> {
 }
 
 #[cfg(feature = "utxo-commitments")]
-pub fn cancel_snapshot_capture() {
-    if let Some(sink) = SNAPSHOT_SINK.lock().expect("snapshot sink").take()
-        && let Ok(tree) = sink
-            .storage
-            .open_tree(crate::node::sync::COMMITMENT_SNAPSHOT_TREE)
-    {
-        let _ = tree.clear();
-    }
+pub fn cancel_snapshot_capture() -> UtxoCommitmentResult<()> {
+    let Some(sink) = SNAPSHOT_SINK.lock().expect("snapshot sink").take() else {
+        return Ok(());
+    };
+    let tree = sink
+        .storage
+        .open_tree(crate::node::sync::COMMITMENT_SNAPSHOT_TREE)
+        .map_err(|e| {
+            UtxoCommitmentError::VerificationFailed(format!(
+                "UTXO snapshot tree is not writable: {e}"
+            ))
+        })?;
+    tree.clear().map_err(|e| {
+        UtxoCommitmentError::VerificationFailed(format!("UTXO snapshot tree did not clear: {e}"))
+    })?;
+    Ok(())
+}
+
+#[cfg(feature = "utxo-commitments")]
+fn reset_snapshot_attempt() -> UtxoCommitmentResult<()> {
+    let guard = SNAPSHOT_SINK.lock().expect("snapshot sink");
+    let Some(sink) = guard.as_ref() else {
+        return Ok(());
+    };
+    let tree = sink
+        .storage
+        .open_tree(crate::node::sync::COMMITMENT_SNAPSHOT_TREE)
+        .map_err(|e| {
+            UtxoCommitmentError::VerificationFailed(format!(
+                "UTXO snapshot tree is not writable: {e}"
+            ))
+        })?;
+    tree.clear().map_err(|e| {
+        UtxoCommitmentError::VerificationFailed(format!("UTXO snapshot tree did not clear: {e}"))
+    })?;
+    *sink.muhash.lock().expect("snapshot muhash") = blvm_muhash::MuHash3072::new();
+    Ok(())
 }
 
 #[cfg(feature = "utxo-commitments")]
 fn remember_snapshot_coins(
     coins: &[blvm_protocol::utxo_commitments::network_integration::UtxoCoinRecord],
-) {
+) -> UtxoCommitmentResult<()> {
     let guard = SNAPSHOT_SINK.lock().expect("snapshot sink");
     let Some(sink) = guard.as_ref() else {
-        return;
+        return Ok(());
     };
-    let Ok(tree) = sink
+    let tree = sink
         .storage
         .open_tree(crate::node::sync::COMMITMENT_SNAPSHOT_TREE)
-    else {
-        return;
-    };
+        .map_err(|err| {
+            blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::VerificationFailed(
+                format!("UTXO snapshot tree is not writable: {err}"),
+            )
+        })?;
     let codec = sink.storage.utxo_value_codec();
     let mut muhash = sink.muhash.lock().expect("snapshot muhash");
     for coin in coins {
-        muhash.insert_coin_mut(
-            &coin.txid,
-            coin.vout,
-            coin.height,
-            coin.coinbase,
-            coin.amount,
-            &coin.script,
-        );
         let utxo = blvm_protocol::UTXO {
             value: coin.amount,
             script_pubkey: coin.script.clone().into(),
@@ -198,10 +231,28 @@ fn remember_snapshot_coins(
             hash: coin.txid,
             index: coin.vout,
         });
-        if let Ok(bytes) = crate::storage::utxo_value_codec::encode_utxo_with_codec(codec, &utxo) {
-            let _ = tree.insert(&key, &bytes);
-        }
+        let bytes = crate::storage::utxo_value_codec::encode_utxo_with_codec(codec, &utxo).map_err(
+            |err| {
+                blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::VerificationFailed(
+                    format!("UTXO snapshot coin could not be encoded: {err}"),
+                )
+            },
+        )?;
+        tree.insert(&key, &bytes).map_err(|err| {
+            blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::VerificationFailed(
+                format!("UTXO snapshot coin could not be stored: {err}"),
+            )
+        })?;
+        muhash.insert_coin_mut(
+            &coin.txid,
+            coin.vout,
+            coin.height,
+            coin.coinbase,
+            coin.amount,
+            &coin.script,
+        );
     }
+    Ok(())
 }
 
 #[cfg(feature = "utxo-commitments")]
@@ -511,6 +562,9 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
         let network_manager = self.network_manager.clone();
         let peer_id = peer_id.to_string();
         Box::pin(async move {
+    if chunk_index == 0 {
+        reset_snapshot_attempt()?;
+    }
             let bytes = exchange(
                 network_manager,
                 &peer_id,
@@ -545,7 +599,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
                             }
                         })
                         .collect::<Vec<_>>();
-                    remember_snapshot_coins(&coins);
+                    remember_snapshot_coins(&coins)?;
                     Ok(
                         blvm_protocol::utxo_commitments::network_integration::UtxoCoinChunk {
                             chunk_index: msg.chunk_index,
@@ -1128,5 +1182,68 @@ mod parse_tests {
         {
             assert!(parse_utxo_commitment_peer_id(&peer_id).is_err());
         }
+    }
+}
+
+#[cfg(all(test, feature = "utxo-commitments"))]
+mod capture_tests {
+    use super::{
+        begin_snapshot_capture, finish_snapshot_capture, remember_snapshot_coins,
+        reset_snapshot_attempt,
+    };
+    use blvm_protocol::utxo_commitments::network_integration::UtxoCoinRecord;
+
+    fn coin(txid_byte: u8) -> UtxoCoinRecord {
+        UtxoCoinRecord {
+            txid: [txid_byte; 32],
+            vout: 0,
+            height: 1,
+            coinbase: true,
+            amount: 50_000,
+            script: vec![0x51],
+        }
+    }
+
+    #[test]
+    fn the_next_peer_replaces_a_failed_download() {
+        let dir = std::env::temp_dir().join(format!(
+            "blvm-utxo-snapshot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let storage = std::sync::Arc::new(crate::storage::Storage::new(&dir).expect("storage"));
+        begin_snapshot_capture(std::sync::Arc::clone(&storage)).expect("capture");
+        remember_snapshot_coins(&[coin(1)]).expect("failed peer coin");
+        reset_snapshot_attempt().expect("clear");
+        remember_snapshot_coins(&[coin(2)]).expect("next peer coin");
+        let digest = finish_snapshot_capture().expect("muhash");
+        let mut expected = blvm_muhash::MuHash3072::new();
+        let good = coin(2);
+        expected.insert_coin_mut(
+            &good.txid,
+            good.vout,
+            good.height,
+            good.coinbase,
+            good.amount,
+            &good.script,
+        );
+        assert_eq!(digest, expected.finalize());
+        let tree = storage
+            .open_tree(crate::node::sync::COMMITMENT_SNAPSHOT_TREE)
+            .expect("tree");
+        let bad_key = crate::storage::disk_utxo::outpoint_to_key(&blvm_protocol::OutPoint {
+            hash: [1; 32],
+            index: 0,
+        });
+        let good_key = crate::storage::disk_utxo::outpoint_to_key(&blvm_protocol::OutPoint {
+            hash: [2; 32],
+            index: 0,
+        });
+        assert!(tree.get(&bad_key).expect("read").is_none());
+        assert!(tree.get(&good_key).expect("read").is_some());
     }
 }

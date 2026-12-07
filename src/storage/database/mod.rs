@@ -673,6 +673,8 @@ pub(crate) mod redb_impl {
         TableDefinition::new("network_hashrate_cache");
     static UTXO_COMMITMENTS_TABLE: TableDefinition<&[u8], &[u8]> =
         TableDefinition::new("utxo_commitments");
+    static UTXO_COMMITMENT_SNAPSHOT_TABLE: TableDefinition<&[u8], &[u8]> =
+        TableDefinition::new("utxo_commitment_snapshot");
     static COMMITMENT_HEIGHT_INDEX_TABLE: TableDefinition<&[u8], &[u8]> =
         TableDefinition::new("commitment_height_index");
     // Payment system tables
@@ -815,6 +817,7 @@ pub(crate) mod redb_impl {
                             let _ = write_txn.open_table(UTXO_STATS_CACHE_TABLE)?;
                             let _ = write_txn.open_table(NETWORK_HASHRATE_CACHE_TABLE)?;
                             let _ = write_txn.open_table(UTXO_COMMITMENTS_TABLE)?;
+                            let _ = write_txn.open_table(UTXO_COMMITMENT_SNAPSHOT_TABLE)?;
                             let _ = write_txn.open_table(COMMITMENT_HEIGHT_INDEX_TABLE)?;
                             // Module DB tables (blvm-sdk open_module_db)
                             let _ = write_txn.open_table(SCHEMA_TABLE)?;
@@ -876,6 +879,7 @@ pub(crate) mod redb_impl {
                 let _ = write_txn.open_table(UTXO_STATS_CACHE_TABLE)?;
                 let _ = write_txn.open_table(NETWORK_HASHRATE_CACHE_TABLE)?;
                 let _ = write_txn.open_table(UTXO_COMMITMENTS_TABLE)?;
+                let _ = write_txn.open_table(UTXO_COMMITMENT_SNAPSHOT_TABLE)?;
                 let _ = write_txn.open_table(COMMITMENT_HEIGHT_INDEX_TABLE)?;
                 // Payment system tables
                 let _ = write_txn.open_table(VAULTS_TABLE)?;
@@ -924,6 +928,7 @@ pub(crate) mod redb_impl {
                 "utxo_stats_cache" => Some(&UTXO_STATS_CACHE_TABLE),
                 "network_hashrate_cache" => Some(&NETWORK_HASHRATE_CACHE_TABLE),
                 "utxo_commitments" => Some(&UTXO_COMMITMENTS_TABLE),
+                "utxo_commitment_snapshot" => Some(&UTXO_COMMITMENT_SNAPSHOT_TABLE),
                 "commitment_height_index" => Some(&COMMITMENT_HEIGHT_INDEX_TABLE),
                 // Payment system tables
                 "vaults" => Some(&VAULTS_TABLE),
