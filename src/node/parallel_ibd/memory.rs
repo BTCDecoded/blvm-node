@@ -85,6 +85,13 @@ static IBD_RSS_ANON_MB: AtomicU64 = AtomicU64::new(0);
 /// live host `MemAvailable` headroom. `0` = not initialized yet (tests / non-IBD callers).
 static IBD_LIVE_RSS_LIMIT_MB: AtomicU64 = AtomicU64::new(0);
 
+/// Latest `swap_is_constrained` snapshot from `MemoryGuard::pressure_level`.
+/// Used by `DiskIndex::view_ram_headroom_allows` so view-RAM growth stays below the
+/// active `elev_line` (`65%` when swap-constrained, `82%` otherwise) and cannot
+/// self-trigger a `Critical` hot-pin wipe / re-promotion sawtooth loop.
+static IBD_SWAP_CONSTRAINED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Process-level workload class latch (0xff = not yet set, 0 = Shared, 1 = Dedicated).
 ///
 /// Once the first `MemoryGuard::new_for_ibd` call determines the workload class, it stores
@@ -119,6 +126,16 @@ pub(crate) fn publish_live_rss_limit_mb(mb: u64) {
 #[inline]
 pub(crate) fn live_rss_limit_mb_snapshot() -> u64 {
     IBD_LIVE_RSS_LIMIT_MB.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn publish_ibd_swap_constrained(constrained: bool) {
+    IBD_SWAP_CONSTRAINED.store(constrained, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn ibd_swap_constrained_snapshot() -> bool {
+    IBD_SWAP_CONSTRAINED.load(Ordering::Relaxed)
 }
 
 #[inline]
@@ -199,6 +216,7 @@ pub(crate) fn reset_ibd_pressure_on_session_end() {
     IBD_PRESSURE_LEVEL.store(PressureLevel::None as u8, Ordering::Release);
     IBD_RSS_ANON_MB.store(0, Ordering::Release);
     IBD_LIVE_RSS_LIMIT_MB.store(0, Ordering::Release);
+    IBD_SWAP_CONSTRAINED.store(false, Ordering::Release);
     LAST_PRESSURE_SOURCE.store(0, Ordering::Release);
 }
 
@@ -1363,6 +1381,33 @@ pub(crate) fn read_proc_anon_rss_mb() -> u64 {
 /// of whether pages are resident or swapped. This is the right metric for an
 /// OOM gate on no-swap hosts: even if the process's in-RAM RSS looks healthy,
 /// heavy swapping means the kernel is already under fatal memory pressure.
+/// Read live `(MemTotal, MemAvailable, SwapTotal, SwapFree, RssAnon, VmSwap)` directly
+/// from `/proc/meminfo` and `/proc/self/status` (~15 µs). Used by background engine
+/// allocators and the 1s host-OOM reactor so memory protection stays active even when
+/// `validation_loop` is stalled on a network gap.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_proc_live_memory_snapshot() -> MemorySnapshot {
+    let mut snap = MemorySnapshot::default();
+    if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
+        proc_parse_meminfo_into(&s, &mut snap);
+    }
+    let (anon, swap) = read_proc_anon_and_swap_mb();
+    snap.rss_anon_mb = anon;
+    snap.rss_mb = anon;
+    snap.vm_swap_mb = swap;
+    snap
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn read_proc_live_memory_snapshot() -> MemorySnapshot {
+    let mut snap = MemorySnapshot::default();
+    let (anon, swap) = read_proc_anon_and_swap_mb();
+    snap.rss_anon_mb = anon;
+    snap.rss_mb = anon;
+    snap.vm_swap_mb = swap;
+    snap
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn read_proc_anon_and_swap_mb() -> (u64, u64) {
     if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
@@ -2712,6 +2757,7 @@ impl MemoryGuard {
         let limit = effective_live_limit_mb(base_limit, snap);
         publish_live_rss_limit_mb(limit);
         let swap_tight = swap_is_constrained(self.no_swap_at_boot, snap);
+        publish_ibd_swap_constrained(swap_tight);
         let node = classify_node_pressure(limit, swap_tight, current, snap);
         if let Some(host) = classify_host_oom_backstop(snap) {
             LAST_PRESSURE_SOURCE.store(1, Ordering::Relaxed);
@@ -4227,10 +4273,13 @@ Rss:              262144 kB
         use std::time::{Duration, Instant};
 
         let mut guard = MemoryGuard::new();
+        guard.no_swap_at_boot = false;
         guard.last_ahead_adjust = Instant::now() - Duration::from_secs(2);
-        // Construct a snapshot guaranteed to classify as `Elevated` (just above 70% of rss_budget_mb
-        // with ample sys_avail_mb so it is Elevated, not Critical/Emergency).
-        let elevated_rss = (guard.rss_budget_mb * 75 / 100).max(1);
+        // Construct a snapshot guaranteed to classify as `Elevated` (between 82% and 92% of
+        // footprint_limit_mb with ample sys_avail_mb so it is Elevated, not Critical/Emergency,
+        // regardless of the host's live MemAvailable at test time).
+        let limit = super::footprint_limit_mb(guard.rss_budget_mb).max(100);
+        let elevated_rss = limit * 86 / 100;
         let snap = MemorySnapshot {
             rss_mb: elevated_rss,
             rss_anon_mb: elevated_rss,

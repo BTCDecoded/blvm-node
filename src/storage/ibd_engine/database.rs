@@ -29,7 +29,65 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+
+/// Action decided by the 1s background engine memory reactor (`ibd-engine-memguard`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BgMemAction {
+    None,
+    TrimCritical,
+    ShedEmergency,
+}
+
+/// Pure decision function for the 1s background host-OOM reactor (works even when
+/// `validation_loop` is parked on a network gap for 30s+).
+pub(super) fn evaluate_bg_memguard_action(
+    snap: &crate::node::parallel_ibd::memory::MemorySnapshot,
+    base_limit_mb: u64,
+) -> BgMemAction {
+    use crate::node::parallel_ibd::memory::{
+        effective_live_limit_mb, host_oom_reserve_mb, swap_is_constrained,
+    };
+    let reserve_mb = host_oom_reserve_mb(snap.mem_total_mb);
+    let total_anon = snap.rss_anon_mb.saturating_add(snap.vm_swap_mb);
+    let dynamic_limit = if base_limit_mb > 0 {
+        effective_live_limit_mb(base_limit_mb, snap)
+    } else {
+        0
+    };
+    if (snap.sys_avail_mb > 0 && snap.sys_avail_mb < reserve_mb)
+        || (dynamic_limit > 0 && total_anon >= dynamic_limit)
+    {
+        return BgMemAction::ShedEmergency;
+    }
+    let tight_avail = reserve_mb.saturating_mul(3) / 2;
+    let swap_tight = swap_is_constrained(false, snap);
+    let crit_pct = if swap_tight { 75 } else { 92 };
+    if (snap.sys_avail_mb > 0 && snap.sys_avail_mb < tight_avail)
+        || (dynamic_limit > 0 && total_anon >= dynamic_limit.saturating_mul(crit_pct) / 100)
+    {
+        return BgMemAction::TrimCritical;
+    }
+    BgMemAction::None
+}
+
+struct BgMemGuardHandle {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for BgMemGuardHandle {
+    fn drop(&mut self) {
+        {
+            let mut stopped = self.stop.0.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+        }
+        self.stop.1.notify_all();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
 
 thread_local! {
     /// Txids of the block being appended. The dispatch thread reuses this set.
@@ -57,6 +115,8 @@ pub struct UtxoDatabase {
     /// Intra-block `(key, OutputId)` pairs for a height whose `PartialSpendSession`
     /// is still open. Not a field on that public struct: adding one is a semver break.
     intra_block_ids: Mutex<HashMap<i32, Vec<(OutputKey, OutputId)>>>,
+    /// Optional 1s background host-OOM / tight-RAM reactor (`ibd-engine-memguard`).
+    bg_memguard: Mutex<Option<BgMemGuardHandle>>,
 }
 
 /// Pre-encoded outputs and classified/sorted inputs produced off the serial append thread
@@ -112,6 +172,119 @@ impl UtxoDatabase {
             .remove(&height)
     }
 
+    /// Spawn the 1-second background host-OOM / tight-RAM reactor so optional engine
+    /// caches are trimmed or shed even when `validation_loop` is stalled on a network gap.
+    #[cfg(all(target_os = "linux", not(test)))]
+    fn start_bg_memguard(&self, rss_budget_mb: u64) {
+        let mut slot = self.bg_memguard.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_bg = Arc::clone(&stop);
+        let table = Arc::clone(&self.table);
+        let disk_index = Arc::clone(&self.index.disk_index);
+        let eviction_age_live = self.index.eviction_age_live_arc();
+        let base_limit = crate::node::parallel_ibd::memory::footprint_limit_mb(rss_budget_mb);
+        let builder = std::thread::Builder::new().name("ibd-engine-memguard".to_string());
+        if let Ok(handle) = builder.spawn(move || {
+            use crate::node::parallel_ibd::memory::{
+                PressureLevel, effective_live_limit_mb, host_oom_reserve_mb,
+                ibd_pressure_level_snapshot, live_rss_limit_mb_snapshot, publish_ibd_pressure,
+                publish_ibd_swap_constrained, publish_live_rss_limit_mb, purge_jemalloc_arenas,
+                read_proc_live_memory_snapshot, swap_is_constrained,
+            };
+            let mut last_trim = std::time::Instant::now() - std::time::Duration::from_secs(10);
+            let mut last_shed = std::time::Instant::now() - std::time::Duration::from_secs(10);
+            let mut bg_raised_pressure = false;
+            loop {
+                {
+                    let (lock, cvar) = &*stop_bg;
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(guard, std::time::Duration::from_secs(1))
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                }
+                let snap = read_proc_live_memory_snapshot();
+                let anchor_limit = if base_limit > 0 {
+                    base_limit
+                } else {
+                    live_rss_limit_mb_snapshot()
+                };
+                let live_limit = if anchor_limit > 0 {
+                    effective_live_limit_mb(anchor_limit, &snap)
+                } else {
+                    0
+                };
+                if base_limit > 0 && live_limit > 0 {
+                    publish_live_rss_limit_mb(live_limit);
+                }
+                let swap_tight = swap_is_constrained(snap.swap_total_mb == 0, &snap);
+                publish_ibd_swap_constrained(swap_tight);
+                match evaluate_bg_memguard_action(&snap, anchor_limit) {
+                    BgMemAction::ShedEmergency => {
+                        publish_ibd_pressure(PressureLevel::Emergency);
+                        bg_raised_pressure = true;
+                        if last_shed.elapsed() >= std::time::Duration::from_secs(2) {
+                            last_shed = std::time::Instant::now();
+                            table.clear_ram_prefix();
+                            disk_index.clear_all_hot_pins();
+                            eviction_age_live.store(super::index::K_MUTABLE_AGES, Ordering::Release);
+                            purge_jemalloc_arenas();
+                            tracing::warn!(
+                                "[IBD_BG_MEMGUARD] Emergency shed: sys_avail={}MB anon={}MB swap={}MB live_limit={}MB — cleared all optional caches + purged jemalloc",
+                                snap.sys_avail_mb,
+                                snap.rss_anon_mb,
+                                snap.vm_swap_mb,
+                                live_limit
+                            );
+                        }
+                    }
+                    BgMemAction::TrimCritical => {
+                        if ibd_pressure_level_snapshot() < PressureLevel::Critical {
+                            publish_ibd_pressure(PressureLevel::Critical);
+                            bg_raised_pressure = true;
+                        }
+                        if last_trim.elapsed() >= std::time::Duration::from_secs(2) {
+                            last_trim = std::time::Instant::now();
+                            let (cleared, _) = disk_index.trim_hot_pins_for_critical();
+                            if cleared > 0 {
+                                purge_jemalloc_arenas();
+                            }
+                        }
+                    }
+                    BgMemAction::None => {
+                        if bg_raised_pressure {
+                            let reserve_mb = host_oom_reserve_mb(snap.mem_total_mb);
+                            let safe_avail = snap.sys_avail_mb == 0
+                                || snap.sys_avail_mb >= reserve_mb.saturating_mul(2);
+                            let safe_anon = live_limit == 0
+                                || snap.rss_anon_mb < live_limit.saturating_mul(65) / 100;
+                            if safe_avail && safe_anon {
+                                bg_raised_pressure = false;
+                                publish_ibd_pressure(PressureLevel::None);
+                            }
+                        }
+                    }
+                }
+            }
+        }) {
+            *slot = Some(BgMemGuardHandle {
+                stop,
+                handle: Some(handle),
+            });
+        }
+    }
+
+    #[cfg(not(all(target_os = "linux", not(test))))]
+    fn start_bg_memguard(&self, _rss_budget_mb: u64) {}
+
     pub fn shed_all_optional_caches(&self) {
         self.table.clear_ram_prefix();
         self.index.shed_all_optional_caches();
@@ -129,6 +302,7 @@ impl UtxoDatabase {
     }
 
     pub fn warm_view_files_with_rss_budget(&self, rss_budget_mb: u64) {
+        self.start_bg_memguard(rss_budget_mb);
         let started = std::time::Instant::now();
         let ram_budget = view_ram_budget_bytes(self.avail_mb, rss_budget_mb);
         let mut ram_files = 0u32;
@@ -342,6 +516,7 @@ impl UtxoDatabase {
             commit_mode: AtomicBool::new(commit_mode),
             pending: Mutex::new(Vec::new()),
             intra_block_ids: Mutex::new(HashMap::new()),
+            bg_memguard: Mutex::new(None),
         })
     }
 
@@ -1433,6 +1608,187 @@ mod tests {
             "shed_all_optional_caches must clear seg 0 hot_body too"
         );
         reset_ibd_pressure_on_session_end();
+    }
+
+    #[test]
+    fn wave16_critical_incremental_trim_keeps_seed_and_newest_and_contiguous_cold_prefix() {
+        use super::super::memory_run::MemoryRun;
+        let dir = tempfile::tempdir().unwrap();
+        let (disk, _) = DiskIndex::new(dir.path()).unwrap();
+        let disk = Arc::new(disk);
+
+        // Give plenty of view-RAM budget so all 6 segments stay hot initially.
+        disk.cache_segments_in_ram(1024 * OutputKV::SIZE);
+        for i in 0..6u8 {
+            let mut entries = Vec::with_capacity(4);
+            for j in 0..4u8 {
+                let mut key = [0u8; 36];
+                key[0] = i;
+                key[1] = j;
+                entries.push(OutputKV::new_add(key, (i as i32 + 1) * 100, j as u64));
+            }
+            disk.push_run_no_compact(MemoryRun::build(entries)).unwrap();
+        }
+        {
+            let segs = disk.segments.read();
+            assert_eq!(segs.len(), 6);
+            assert!(segs.iter().all(|s| s.has_hot_body()));
+        }
+
+        // First Critical trim (~25% of 5 non-seed segments = 1.25 segs -> clears seg[1] and seg[2]).
+        let seg_bytes = disk.segments.read()[1].body_bytes();
+        let (cleared1, freed1) = disk.trim_hot_pins_for_critical_with_bounds(1, 1024 * 1024);
+        assert_eq!(
+            cleared1, 2,
+            "25% of 5 equal segs is 1.25 -> must clear 2 oldest non-seed segs"
+        );
+        assert_eq!(freed1, seg_bytes * 2);
+        {
+            let segs = disk.segments.read();
+            assert!(segs[0].has_hot_body(), "seed seg[0] must stay hot");
+            assert!(!segs[1].has_hot_body(), "oldest non-seed seg[1] must be cold");
+            assert!(
+                !segs[2].has_hot_body(),
+                "next oldest non-seed seg[2] must be cold"
+            );
+            assert!(segs[3].has_hot_body(), "newer tail seg[3] must stay hot");
+            assert!(segs[4].has_hot_body(), "newer tail seg[4] must stay hot");
+            assert!(segs[5].has_hot_body(), "newest seg[5] must stay hot");
+        }
+
+        // Second Critical trim continues from seg[3], preserving contiguous cold prefix [1..=3].
+        let (cleared2, _) = disk.trim_hot_pins_for_critical_with_bounds(1, 1024 * 1024);
+        assert_eq!(
+            cleared2, 1,
+            "25% of 3 remaining non-seed segs -> clears 1 segment"
+        );
+        {
+            let segs = disk.segments.read();
+            assert!(segs[0].has_hot_body(), "seed seg[0] still hot");
+            assert!(
+                !segs[1].has_hot_body() && !segs[2].has_hot_body() && !segs[3].has_hot_body()
+            );
+            assert!(
+                segs[4].has_hot_body() && segs[5].has_hot_body(),
+                "newest tail still hot"
+            );
+        }
+
+        // View-RAM headroom ceiling must stay strictly below active elev_line (65% no-swap, 82% normal).
+        assert!(DiskIndex::view_ram_headroom_pct(true) < 65);
+        assert!(DiskIndex::view_ram_headroom_pct(false) < 82);
+    }
+
+    #[test]
+    fn wave16_live_meminfo_blocks_oom_repromote_and_protects_weak_hardware() {
+        use crate::node::parallel_ibd::memory::MemorySnapshot;
+
+        // 1. Replay Wave 15 OOM at h=616k: validation stalled so pressure=0 and stale
+        //    live_limit=20G, while co-tenant (/tmp 46G + rustc) drained sys_avail to 2,500 MB.
+        //    Live /proc/meminfo floor (2 * 4096 = 8,192 MB) must immediately block re-promotion
+        //    and bg memguard must trigger Emergency shed before global OOM!
+        let w15_oom_snap = MemorySnapshot {
+            mem_total_mb: 94_161,
+            sys_avail_mb: 2_500,
+            swap_total_mb: 16_383,
+            swap_free_mb: 0,
+            rss_mb: 12_000,
+            rss_anon_mb: 12_000,
+            vm_swap_mb: 0,
+            ..Default::default()
+        };
+        assert!(
+            !DiskIndex::view_ram_headroom_allows_with_snap(
+                130 * 1024 * 1024,
+                0,
+                20_000,
+                false,
+                0,
+                false,
+                &w15_oom_snap,
+            ),
+            "stale pressure=0 must NOT allow optional view-RAM allocation when live sys_avail < 2*reserve"
+        );
+        assert_eq!(
+            evaluate_bg_memguard_action(&w15_oom_snap, 20_000),
+            BgMemAction::ShedEmergency,
+            "bg memguard must immediately shed all optional caches when sys_avail < host_oom_reserve"
+        );
+
+        // 2. Weak hardware (4 GiB SBC, reserve=512 MiB):
+        //    - Ample free RAM (1,800 MB avail, 700 MB anon vs 2,400 MB limit): view-RAM allowed, bg=None.
+        let pi_ok = MemorySnapshot {
+            mem_total_mb: 4_096,
+            sys_avail_mb: 1_800,
+            rss_anon_mb: 700,
+            ..Default::default()
+        };
+        assert!(DiskIndex::view_ram_headroom_allows_with_snap(
+            64 * 1024 * 1024,
+            0,
+            2_400,
+            false,
+            0,
+            false,
+            &pi_ok,
+        ));
+        assert_eq!(evaluate_bg_memguard_action(&pi_ok, 2_400), BgMemAction::None);
+
+        //    - Tight RAM (700 MB avail < 1.5*512=768 MB): refuse new view-RAM + TrimCritical.
+        let pi_tight = MemorySnapshot {
+            mem_total_mb: 4_096,
+            sys_avail_mb: 700,
+            rss_anon_mb: 1_100,
+            ..Default::default()
+        };
+        assert!(!DiskIndex::view_ram_headroom_allows_with_snap(
+            64 * 1024 * 1024,
+            0,
+            2_400,
+            false,
+            0,
+            false,
+            &pi_tight,
+        ));
+        assert_eq!(
+            evaluate_bg_memguard_action(&pi_tight, 2_400),
+            BgMemAction::TrimCritical
+        );
+
+        //    - Host OOM imminent (450 MB avail < 512 MB reserve): ShedEmergency!
+        let pi_oom = MemorySnapshot {
+            mem_total_mb: 4_096,
+            sys_avail_mb: 450,
+            rss_anon_mb: 1_200,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_bg_memguard_action(&pi_oom, 2_400),
+            BgMemAction::ShedEmergency
+        );
+
+        // 3. Clean 94 GiB run (16 GiB avail, 10 GiB anon vs 20 GiB limit): allowed & healthy!
+        let clean_94g = MemorySnapshot {
+            mem_total_mb: 94_161,
+            sys_avail_mb: 16_000,
+            swap_total_mb: 16_383,
+            swap_free_mb: 0,
+            rss_anon_mb: 10_000,
+            ..Default::default()
+        };
+        assert!(DiskIndex::view_ram_headroom_allows_with_snap(
+            150 * 1024 * 1024,
+            0,
+            20_000,
+            false,
+            0,
+            false,
+            &clean_94g,
+        ));
+        assert_eq!(
+            evaluate_bg_memguard_action(&clean_94g, 20_000),
+            BgMemAction::None
+        );
     }
 
     #[serial_test::serial(ibd_pressure)]

@@ -64,7 +64,7 @@ extern crate tempfile;
 /// Number of age tiers.
 const K_AGES: usize = 7;
 /// Oldest mutable age (ages 0..K_MUTABLE are mutable).
-const K_MUTABLE_AGES: usize = 3;
+pub(super) const K_MUTABLE_AGES: usize = 3;
 /// Fan-in: trigger merge after this many runs in one age.
 const K_FAN_IN: usize = 8;
 /// Number of compacter worker threads.
@@ -549,6 +549,8 @@ pub struct UtxoIndex {
     critical_entered_ms: AtomicU64,
     /// Unix ms when Emergency first observed under `HOT_PIN_EMERGENCY_HOLD_MS` (0 = clear).
     emergency_pin_entered_ms: AtomicU64,
+    /// Unix ms of the last incremental Critical hot-pin trim (0 = none / cleared on pressure < Critical).
+    last_critical_pin_trim_ms: AtomicU64,
 }
 
 impl UtxoIndex {
@@ -633,6 +635,7 @@ impl UtxoIndex {
             boot_eviction_age: eviction_age,
             critical_entered_ms: AtomicU64::new(0),
             emergency_pin_entered_ms: AtomicU64::new(0),
+            last_critical_pin_trim_ms: AtomicU64::new(0),
         })
     }
 
@@ -812,12 +815,18 @@ impl UtxoIndex {
             }
         }
         if level_u8 >= 2 {
-            // F10: default — drop HotPin under Critical+.
-            // F11: BLVM_IBD_HOT_PIN_KEEP_ON_CRITICAL=1 → only Emergency (3) clears.
-            // HP-M1: BLVM_IBD_HOT_PIN_EMERGENCY_HOLD_MS defers that Emergency clear.
-            let drop_pin = if level_u8 >= 3 {
+            // F10 / Wave 16:
+            // - Emergency (3): full `clear_hot_pins_keep_seed()` (subject to optional
+            //   `BLVM_IBD_HOT_PIN_EMERGENCY_HOLD_MS`) for hard OOM protection.
+            // - Critical (2): unless `BLVM_IBD_HOT_PIN_KEEP_ON_CRITICAL=1`, incrementally
+            //   trim the oldest ~25% (512 MiB..=2 GiB) of non-seed hot pins with a 2s
+            //   cooldown so brief Critical flickers shed only the needed headroom without
+            //   nuking 6 GiB of hot view-RAM and triggering a cold-pread + re-promotion
+            //   sawtooth storm.
+            const CRITICAL_HOT_PIN_TRIM_COOLDOWN_MS: u64 = 2_000;
+            if level_u8 >= 3 {
                 let hold = hot_pin_emergency_hold_ms_from_env();
-                if hold == 0 {
+                let drop_all = if hold == 0 {
                     self.emergency_pin_entered_ms.store(0, Ordering::Relaxed);
                     true
                 } else {
@@ -838,14 +847,25 @@ impl UtxoIndex {
                         );
                     }
                     sustained
+                };
+                if drop_all {
+                    // Dens late-view confirm: keep seed HotPin under Emergency clear.
+                    self.disk_index.clear_hot_pins_keep_seed();
+                    crate::node::parallel_ibd::memory::purge_jemalloc_arenas();
                 }
             } else {
                 self.emergency_pin_entered_ms.store(0, Ordering::Relaxed);
-                !hot_pin_keep_on_critical_from_env()
-            };
-            if drop_pin {
-                // Dens late-view confirm: keep seed HotPin under Emergency clear.
-                self.disk_index.clear_hot_pins_keep_seed();
+                if !hot_pin_keep_on_critical_from_env() {
+                    let now = unix_now_ms();
+                    let last = self.last_critical_pin_trim_ms.load(Ordering::Relaxed);
+                    if last == 0 || now.saturating_sub(last) >= CRITICAL_HOT_PIN_TRIM_COOLDOWN_MS {
+                        self.last_critical_pin_trim_ms.store(now, Ordering::Relaxed);
+                        let (cleared, _) = self.disk_index.trim_hot_pins_for_critical();
+                        if cleared > 0 {
+                            crate::node::parallel_ibd::memory::purge_jemalloc_arenas();
+                        }
+                    }
+                }
             }
             for i in 0..K_AGES {
                 if self.ages[i].merge_ready() {
@@ -854,8 +874,14 @@ impl UtxoIndex {
             }
         } else {
             self.emergency_pin_entered_ms.store(0, Ordering::Relaxed);
+            self.last_critical_pin_trim_ms.store(0, Ordering::Relaxed);
         }
         // mi_collect removed from pressure tick — see index.rs compacter comment.
+    }
+
+    /// Live eviction age handle (shared with background host-OOM reactor).
+    pub(super) fn eviction_age_live_arc(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.compacter.eviction_age_live)
     }
 
     /// Hard host-OOM / `[RSS_HARD_GATE]` cache shed: drops **all** `hot_body` pins

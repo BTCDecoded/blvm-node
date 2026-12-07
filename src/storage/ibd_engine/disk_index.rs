@@ -813,27 +813,84 @@ impl DiskIndex {
         self.reserve_view_ram_for_segment(new_bytes, None)
     }
 
-    /// True when the process is under memory pressure or lacks anonymous-RSS headroom
-    /// for an optional `new_bytes` view-RAM allocation.
+    /// View-RAM anon-RSS ceiling percentage of `live_limit_mb`, strictly below the
+    /// active `elev_line` (`65%` when swap-constrained, `82%` otherwise) so view-RAM
+    /// allocations and cold re-promotions never self-trigger `Critical` hot-pin trims.
+    #[inline]
+    pub(super) fn view_ram_headroom_pct(swap_constrained: bool) -> u64 {
+        if swap_constrained { 62 } else { 78 }
+    }
+
+    /// Pure decision helper for [`Self::view_ram_headroom_allows`] — takes an explicit
+    /// live `/proc` snapshot so weak-hardware (4–16 GiB) and tight-co-tenant scenarios
+    /// can be unit-tested deterministically.
+    pub(super) fn view_ram_headroom_allows_with_snap(
+        new_bytes: usize,
+        evicted_bytes: usize,
+        live_limit_mb: u64,
+        swap_constrained_hint: bool,
+        pressure_u8: u8,
+        mmap_hot_body: bool,
+        snap: &crate::node::parallel_ibd::memory::MemorySnapshot,
+    ) -> bool {
+        if pressure_u8 >= 1 {
+            return false;
+        }
+        let net_add_bytes = new_bytes.saturating_sub(evicted_bytes);
+        let net_add_mb = (net_add_bytes as u64).div_ceil(1024 * 1024);
+
+        // Hard live host-MemAvailable floor: even if `validation_loop` is stalled on a
+        // network gap and `IBD_PRESSURE_LEVEL` / `IBD_LIVE_RSS_LIMIT_MB` are stale,
+        // never allocate optional view-RAM into the host OOM reserve safety band
+        // (`2 × host_oom_reserve_mb`: 1 GiB on 4–8 GiB hosts, ~2 GiB on 16 GiB, 8 GiB on 96 GiB).
+        if snap.sys_avail_mb > 0 {
+            let reserve_mb =
+                crate::node::parallel_ibd::memory::host_oom_reserve_mb(snap.mem_total_mb);
+            let min_avail_mb = reserve_mb.saturating_mul(2).saturating_add(net_add_mb);
+            if snap.sys_avail_mb < min_avail_mb {
+                return false;
+            }
+        }
+
+        // File-backed read-only mmap (`HotBody::Mmap`) uses OS page cache (`RssFile`)
+        // and adds 0 bytes of `RssAnon`, so anon-RSS headroom does not constrain it.
+        if mmap_hot_body {
+            return true;
+        }
+        if live_limit_mb == 0 {
+            return true;
+        }
+        let dynamic_limit_mb =
+            crate::node::parallel_ibd::memory::effective_live_limit_mb(live_limit_mb, snap);
+        let swap_tight = swap_constrained_hint
+            || crate::node::parallel_ibd::memory::swap_is_constrained(false, snap);
+        let pct = Self::view_ram_headroom_pct(swap_tight);
+        let headroom_limit_mb = dynamic_limit_mb.saturating_mul(pct) / 100;
+        snap.rss_anon_mb
+            .saturating_add(snap.vm_swap_mb)
+            .saturating_add(net_add_mb)
+            <= headroom_limit_mb
+    }
+
+    /// True when the process is under memory pressure or lacks anonymous-RSS / host
+    /// `MemAvailable` headroom for an optional `new_bytes` view-RAM allocation.
     fn view_ram_headroom_allows(new_bytes: usize, evicted_bytes: usize) -> bool {
         let pressure = crate::node::parallel_ibd::memory::ibd_pressure_level_snapshot() as u8;
         if pressure >= 1 {
             return false;
         }
-        // File-backed read-only mmap (`HotBody::Mmap`) uses OS page cache (`RssFile`)
-        // and adds 0 bytes of `RssAnon`, so anon-RSS headroom does not constrain it.
-        if super::disk_segment::hot_body_mmap_from_env() {
-            return true;
-        }
         let live_limit_mb = crate::node::parallel_ibd::memory::live_rss_limit_mb_snapshot();
-        if live_limit_mb == 0 {
-            return true;
-        }
-        let (anon_mb, swap_mb) = crate::node::parallel_ibd::memory::read_proc_anon_and_swap_mb();
-        let net_add_bytes = new_bytes.saturating_sub(evicted_bytes);
-        let net_add_mb = (net_add_bytes as u64).div_ceil(1024 * 1024);
-        let headroom_limit_mb = live_limit_mb.saturating_mul(82) / 100;
-        anon_mb.saturating_add(swap_mb).saturating_add(net_add_mb) <= headroom_limit_mb
+        let swap_hint = crate::node::parallel_ibd::memory::ibd_swap_constrained_snapshot();
+        let snap = crate::node::parallel_ibd::memory::read_proc_live_memory_snapshot();
+        Self::view_ram_headroom_allows_with_snap(
+            new_bytes,
+            evicted_bytes,
+            live_limit_mb,
+            swap_hint,
+            pressure,
+            super::disk_segment::hot_body_mmap_from_env(),
+            &snap,
+        )
     }
 
     /// Reserve view-RAM headroom for `new_bytes` ONLY if free budget remains without
@@ -973,6 +1030,67 @@ impl DiskIndex {
         for seg in snapshot.iter().skip(1) {
             seg.clear_hot_body();
         }
+    }
+
+    /// Wave 16: incremental `Critical`-pressure view-RAM trim that sheds only the
+    /// oldest non-seed `hot_body` segments (`index 1..`) until ~25% of pinned
+    /// non-seed bytes (clamped to `[min_free_bytes, max_free_bytes]`) are released.
+    ///
+    /// Preserves both the seed base (`index 0`) and the newest/hottest spilled
+    /// segments at the tail, keeps cold segments in a single contiguous prefix
+    /// `[1..=k]` for compaction, and avoids the nuclear wipe -> cold pread storm ->
+    /// 553x re-promotion sawtooth loop observed on `Critical` flickers.
+    pub(super) fn trim_hot_pins_for_critical_with_bounds(
+        &self,
+        min_free_bytes: usize,
+        max_free_bytes: usize,
+    ) -> (usize, usize) {
+        let snapshot = Arc::clone(&*self.segments.read());
+        let non_seed_pinned: usize = snapshot
+            .iter()
+            .skip(1)
+            .filter(|s| s.has_hot_body())
+            .map(|s| s.body_bytes())
+            .sum();
+        if non_seed_pinned == 0 {
+            return (0, 0);
+        }
+        let target_free = (non_seed_pinned / 4)
+            .clamp(min_free_bytes, max_free_bytes)
+            .min(non_seed_pinned);
+        let mut cleared = 0usize;
+        let mut freed = 0usize;
+        for seg in snapshot.iter().skip(1) {
+            if !seg.has_hot_body() {
+                continue;
+            }
+            let sz = seg.body_bytes();
+            seg.clear_hot_body();
+            cleared += 1;
+            freed = freed.saturating_add(sz);
+            if freed >= target_free {
+                break;
+            }
+        }
+        if cleared > 0 {
+            let remaining = non_seed_pinned.saturating_sub(freed);
+            tracing::info!(
+                "DiskIndex: Critical incremental hot-pin trim cleared {} segment(s) ({:.1} MiB freed, {:.1} MiB non-seed remaining)",
+                cleared,
+                freed as f64 / (1024.0 * 1024.0),
+                remaining as f64 / (1024.0 * 1024.0),
+            );
+        }
+        (cleared, freed)
+    }
+
+    /// Production `Critical` hot-pin trim: 25% of non-seed pinned view-RAM, clamped to
+    /// `128 MiB..=2 GiB` so both 4–8 GiB weak hosts and 96 GiB servers shed smoothly.
+    /// Emergency pressure still calls [`Self::clear_hot_pins_keep_seed`].
+    pub fn trim_hot_pins_for_critical(&self) -> (usize, usize) {
+        const MIN_FREE: usize = 128 * 1024 * 1024;
+        const MAX_FREE: usize = 2 * 1024 * 1024 * 1024;
+        self.trim_hot_pins_for_critical_with_bounds(MIN_FREE, MAX_FREE)
     }
 
     /// Evict `run` to disk and kick async segment compaction (legacy combined path).
@@ -2516,33 +2634,49 @@ impl DiskIndex {
         }
         // Opportunistically re-promote any existing cold segments (newest-first) if GC
         // compaction freed view-RAM headroom, so transient spills never stay permanently cold.
+        // Wave 16: prioritize segment compaction when segment backlog is high (`> 16` total
+        // segments or another fan-in batch is already ready) and cap re-promotion per pass
+        // at 512 MiB so the single compaction thread cannot stall for minutes re-reading
+        // evicted segments while new spills pile up behind it.
+        const MAX_REPROMOTE_BYTES_PER_PASS: usize = 512 * 1024 * 1024;
         if view_budget > 0 {
             let current_segs = Arc::clone(&*self.segments.read());
-            for seg in current_segs.iter().rev() {
-                if seg.entry_count == 0 || seg.has_hot_body() {
-                    continue;
-                }
-                let seg_bytes = seg.body_bytes();
-                if !self.reserve_view_ram_without_evicting(seg_bytes, freed_hot_bytes) {
-                    continue;
-                }
-                let t_load = std::time::Instant::now();
-                match seg.attach_hot_body_from_disk() {
-                    Ok(()) => {
-                        freed_hot_bytes = freed_hot_bytes.saturating_sub(seg_bytes);
-                        tracing::info!(
-                            "DiskIndex: cold segment re-promoted to view RAM (entries={}, mb={:.1}, load_ms={}, mmap={})",
-                            seg.entry_count,
-                            seg_bytes as f64 / (1024.0 * 1024.0),
-                            t_load.elapsed().as_millis(),
-                            super::disk_segment::hot_body_mmap_from_env(),
-                        );
+            let backlog_high = current_segs.len() > 16
+                || self.compactable_count() >= disk_fan_in_from_env();
+            if !backlog_high {
+                let mut repromoted_bytes = 0usize;
+                for seg in current_segs.iter().rev() {
+                    if seg.entry_count == 0 || seg.has_hot_body() {
+                        continue;
                     }
-                    Err(e) => {
-                        tracing::warn!(
-                            "DiskIndex: cold segment view-RAM re-promotion failed (entries={}): {e:#}",
-                            seg.entry_count,
-                        );
+                    let seg_bytes = seg.body_bytes();
+                    if repromoted_bytes > 0
+                        && repromoted_bytes.saturating_add(seg_bytes) > MAX_REPROMOTE_BYTES_PER_PASS
+                    {
+                        break;
+                    }
+                    if !self.reserve_view_ram_without_evicting(seg_bytes, freed_hot_bytes) {
+                        continue;
+                    }
+                    let t_load = std::time::Instant::now();
+                    match seg.attach_hot_body_from_disk() {
+                        Ok(()) => {
+                            freed_hot_bytes = freed_hot_bytes.saturating_sub(seg_bytes);
+                            repromoted_bytes = repromoted_bytes.saturating_add(seg_bytes);
+                            tracing::info!(
+                                "DiskIndex: cold segment re-promoted to view RAM (entries={}, mb={:.1}, load_ms={}, mmap={})",
+                                seg.entry_count,
+                                seg_bytes as f64 / (1024.0 * 1024.0),
+                                t_load.elapsed().as_millis(),
+                                super::disk_segment::hot_body_mmap_from_env(),
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "DiskIndex: cold segment view-RAM re-promotion failed (entries={}): {e:#}",
+                                seg.entry_count,
+                            );
+                        }
                     }
                 }
             }
