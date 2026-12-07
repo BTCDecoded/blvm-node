@@ -34,6 +34,11 @@ jobs:
     name: cargo-semver-checks
     if: github.event_name == 'pull_request'
     runs-on: [self-hosted, Linux, X64, builds]
+    env:
+      # This job rustdocs the default set, which compiles RocksDB. Unbounded
+      # cc1plus processes were SIGKILLed. Same cap as Test and Clippy.
+      # Override with repo variable BLVM_CARGO_BUILD_JOBS.
+      CARGO_BUILD_JOBS: ${{ vars.BLVM_CARGO_BUILD_JOBS || '4' }}
     steps:
       - uses: actions/checkout@v6
         with:
