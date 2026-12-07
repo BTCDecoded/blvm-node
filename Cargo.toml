@@ -204,10 +204,8 @@ windows-sys = { version = "=0.59", features = ["Win32_System_JobObjects", "Win32
 
 [features]
 # Storage: `database_backend = "auto"` picks heed3 when the `heed3` feature is enabled
-# (see `storage/database/mod.rs::default_backend`). RocksDB stays off `default`.
-# The `blvm` binary turns it on itself. A dependent that uses `default` does not
-# compile it, so a cross build does not run bindgen. It is not part of `minimal`.
-# Redb stays optional.
+# (see `storage/database/mod.rs::default_backend`). RocksDB is on so Bitcoin Core
+# import builds by default. It is not part of `minimal`. Redb stays optional.
 default = [
     "sysinfo",
     "heed3",
@@ -222,6 +220,7 @@ default = [
     "dandelion",
     "sigop",
     "rest-api",
+    "rocksdb",
 ]
 # Audit-surface subset. Not part of `default`. Excludes the module loader,
 # iroh, governance, utxo-commitments, dandelion, rest-api, sigop, and rocksdb.
@@ -245,7 +244,7 @@ sysinfo = ["dep:sysinfo"]
 # The crate is not linked. Module KV uses heed3.
 sled = []
 redb = ["blvm-storage-fence/redb"]
-# Chainstate import and block-file reuse. Off `default`, off `minimal`.
+# Bitcoin Core chainstate import and block-file reuse. On `default`, off `minimal`.
 rocksdb = ["blvm-storage-fence/rocksdb", "dep:rusty-leveldb", "dep:clap"]
 heed3 = ["blvm-storage-fence/heed3", "dep:rkyv"]
 # Process sandboxing (Unix)
