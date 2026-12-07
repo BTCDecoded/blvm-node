@@ -2666,3 +2666,115 @@ fn hot_run_skips_disjoint_tail_and_zero_gc_repack() {
     super::super::set_gc_fence(i32::MAX);
     std::mem::forget(tmp);
 }
+
+#[test]
+#[serial_test::serial]
+fn wave21_shutdown_and_checkpoint_waiting_yield_background_compaction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (disk, _) = DiskIndex::new(tmp.path()).unwrap();
+    let mk_key = |seg: u8, i: u8| {
+        let mut k = [0u8; 36];
+        k[0] = seg;
+        k[1] = i;
+        k
+    };
+    // Push 10 small segments (above default fan_in=8).
+    for s in 0..10u8 {
+        let entries: Vec<OutputKV> = (0..4u8)
+            .map(|i| OutputKV::new_add(mk_key(s, i), 100 + i32::from(s), u64::from(s) * 10 + u64::from(i) + 1))
+            .collect();
+        disk.push_run_no_compact_sync(MemoryRun::build(entries)).unwrap();
+    }
+    assert_eq!(disk.segment_count(), 10);
+
+    // While a checkpoint export is waiting, background multi-pass compaction must yield immediately.
+    disk.checkpoint_waiting.store(true, Ordering::Release);
+    assert_eq!(disk.run_fanin_and_stall_split().unwrap(), (0, 0));
+    assert_eq!(disk.segment_count(), 10);
+    disk.checkpoint_waiting.store(false, Ordering::Release);
+
+    // Once IBD shutdown is requested, background compaction must also yield immediately.
+    disk.request_shutdown();
+    assert_eq!(disk.run_fanin_and_stall_split().unwrap(), (0, 0));
+    disk.compact_oldest_if_needed().unwrap();
+    assert_eq!(disk.segment_count(), 10);
+
+    std::mem::forget(tmp);
+}
+
+#[test]
+#[serial_test::serial]
+fn wave21_shutdown_checkpoint_export_uses_teescan_without_rewriting_or_hotpinning() {
+    super::super::set_gc_fence(500);
+    let tmp = tempfile::tempdir().unwrap();
+    let (disk, _) = DiskIndex::new(tmp.path()).unwrap();
+
+    let mk_key = |id: u8| {
+        let mut k = [0u8; 36];
+        k[0] = id;
+        k
+    };
+    // Seg 0: Add keys 1, 2 at h=100
+    disk.push_run_no_compact_sync(MemoryRun::build(vec![
+        OutputKV::new_add(mk_key(1), 100, 11),
+        OutputKV::new_add(mk_key(2), 100, 22),
+    ]))
+    .unwrap();
+    // Seg 1: Add key 3 at h=200, Delete key 2 at h=250
+    disk.push_run_no_compact_sync(MemoryRun::build(vec![
+        OutputKV::new_delete(mk_key(2), 250),
+        OutputKV::new_add(mk_key(3), 200, 33),
+    ]))
+    .unwrap();
+    // Seg 2: Add key 4 at h=300
+    disk.push_run_no_compact_sync(MemoryRun::build(vec![OutputKV::new_add(
+        mk_key(4),
+        300,
+        44,
+    )]))
+    .unwrap();
+
+    // Enable view-RAM budget after pushing cold segments: shutdown export must not hot-pin them.
+    disk.view_ram_budget_bytes
+        .store(64 * 1024 * 1024, Ordering::Release);
+    for seg in disk.segments.read().iter() {
+        assert!(!seg.has_hot_body());
+    }
+    let idx_before = disk.next_idx.load(Ordering::Acquire);
+    let segs_before = disk.segment_count();
+
+    disk.request_shutdown();
+    let mut seen: Vec<u8> = Vec::new();
+    let (tee_count, _cold) = disk
+        .compact_for_checkpoint_sync_with_sink(
+            500,
+            Some(|kv: OutputKV| {
+                seen.push(kv.key[0]);
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+    seen.sort();
+    assert_eq!(tee_count, 3);
+    assert_eq!(seen, vec![1, 3, 4], "TeeScan must emit exact live Adds at ckpt=500");
+    assert_eq!(
+        disk.next_idx.load(Ordering::Acquire),
+        idx_before,
+        "shutdown TeeScan must not write throwaway disk segments"
+    );
+    assert_eq!(disk.segment_count(), segs_before);
+    for seg in disk.segments.read().iter() {
+        assert!(
+            !seg.has_hot_body(),
+            "shutdown export must not hot-pin cold segments back into RAM"
+        );
+    }
+    assert!(
+        !disk.checkpoint_waiting.load(Ordering::Acquire),
+        "CheckpointWaitingGuard must clear checkpoint_waiting on return"
+    );
+
+    super::super::set_gc_fence(i32::MAX);
+    std::mem::forget(tmp);
+}

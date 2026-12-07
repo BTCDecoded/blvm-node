@@ -276,6 +276,12 @@ pub struct DiskIndex {
     /// Anonymous-RAM budget (`BLVM_IBD_VIEW_RAM_MB` slice) for keeping on-disk
     /// segment bodies resident in `hot_body` across `kswapd0` reclaim and fresh spills.
     view_ram_budget_bytes: AtomicUsize,
+    /// True while a checkpoint export is waiting for (or running) compaction so
+    /// background multi-pass `run_fanin_and_stall_split` yields after its current pass.
+    checkpoint_waiting: AtomicBool,
+    /// True once IBD shutdown is requested: halts background compaction, skips
+    /// hot-pin re-promotion, and routes shutdown checkpoint export through TeeScan.
+    shutdown_requested: AtomicBool,
 }
 
 /// RAII: holds `spill_write_busy` for the duration of a segment file write.
@@ -389,9 +395,24 @@ impl DiskIndex {
                 last_checkpoint_compact_fence: AtomicI32::new(-1),
                 last_fanin_gc_fence: AtomicI32::new(i32::MIN),
                 view_ram_budget_bytes: AtomicUsize::new(0),
+                checkpoint_waiting: AtomicBool::new(false),
+                shutdown_requested: AtomicBool::new(false),
             },
             max_height,
         ))
+    }
+
+    /// Signal IBD shutdown: background compactions yield after their current pass,
+    /// post-compaction hot-pin re-promotion is skipped, and shutdown checkpoint export
+    /// streams via read-only `TeeScan` instead of writing throwaway disk segments.
+    pub fn request_shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn should_yield_background_compact(&self) -> bool {
+        self.checkpoint_waiting.load(Ordering::Acquire)
+            || self.shutdown_requested.load(Ordering::Acquire)
     }
 
     fn begin_spill_write(&self) -> SpillWriteGuard<'_> {
@@ -1703,6 +1724,9 @@ impl DiskIndex {
     /// disk is two segs — take-all of dest-bc 144G would ENOSPC on 65G free.
     /// HP-M4: 1–3 stay.
     pub fn compact_oldest_async(self: &Arc<Self>) {
+        if self.should_yield_background_compact() {
+            return;
+        }
         let fan_in = disk_fan_in_from_env();
         let max = compact_max_entries_from_env();
         let len = self.compactable_count();
@@ -1812,6 +1836,15 @@ impl DiskIndex {
     where
         F: FnMut(super::types::OutputKV) -> anyhow::Result<()>,
     {
+        struct CheckpointWaitingGuard<'a>(&'a AtomicBool);
+        impl Drop for CheckpointWaitingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.checkpoint_waiting.store(true, Ordering::Release);
+        let _ckpt_wait_guard = CheckpointWaitingGuard(&self.checkpoint_waiting);
+
         self.wait_pending_spills();
         // Do not clear HotPin. The tee reads those files in place; dropping the
         // pin forces every lookup back to pread for the whole export wall.
@@ -1863,9 +1896,10 @@ impl DiskIndex {
             // hold the compact lock while stall pairs try to shrink it into AllCold.
             // AllCold omits HotPin segments, and those UTXOs are not in the memory
             // overlay, so a pin forces TeeScan.
+            let shutdown_req = self.shutdown_requested.load(Ordering::Acquire);
             let max = compact_max_entries_from_env();
             let fan = disk_fan_in_from_env();
-            let fits_allcold = {
+            let fits_allcold = !shutdown_req && {
                 let r = self.segments.read();
                 let any_hot = r.iter().any(|s| s.has_hot_body());
                 let cold: Vec<_> = r.iter().filter(|s| !s.has_hot_body()).collect();
@@ -1904,6 +1938,11 @@ impl DiskIndex {
                 let r = self.segments.read();
                 if r.is_empty() {
                     (CompactScope::TeeScan, Some(Vec::new()))
+                } else if shutdown_req && need_tee {
+                    // Shutdown snapshot marks the engine dirty after persisting — stream
+                    // directly via read-only TeeScan instead of writing throwaway disk
+                    // segments and hot-pinning hundreds of MiB right before exiting.
+                    (CompactScope::TeeScan, Some(r.iter().cloned().collect()))
                 } else {
                     let any_hot = r.iter().any(|s| s.has_hot_body());
                     let cold: Vec<_> = r.iter().filter(|s| !s.has_hot_body()).collect();
@@ -1969,6 +2008,9 @@ impl DiskIndex {
     /// fold dest-bc megas (oldest+last oversized GC) when compactable ≥ stall min (`7` @660k).
     /// Safe to call after releasing any memory-age `is_merging` lock.
     pub fn compact_oldest_if_needed(&self) -> anyhow::Result<()> {
+        if self.should_yield_background_compact() {
+            return Ok(());
+        }
         let fan_in = disk_fan_in_from_env();
         let max = compact_max_entries_from_env();
         let len = self.compactable_count();
@@ -2034,6 +2076,9 @@ impl DiskIndex {
         let mut passes = 0u32;
         let mut stall_alls = 0u32;
         for _ in 0..128 {
+            if self.should_yield_background_compact() {
+                break;
+            }
             if self.has_oversized_cold() {
                 let over = self
                     .segments
@@ -2118,9 +2163,12 @@ impl DiskIndex {
         // R-268 358k: 5 overlapping segs sat below fan_in=8 after export GC + re-spill.
         // dest-bc checkpoint compact had already collapsed to 1–2. HP-M4 1–3 stay.
         // Do not chain after a mega stall-pair drain (middle tinies must remain).
-        if stall_alls == 0 {
+        if stall_alls == 0 && !self.should_yield_background_compact() {
             let min = self.midband_min_compactable(fan_in);
             for _ in 0..8 {
+                if self.should_yield_background_compact() {
+                    break;
+                }
                 match self.select_cold_midband_slice(min, fan_in, max) {
                     Ok(slice) => {
                         let (n0, e0) = self.cold_len_and_entries();
@@ -2165,9 +2213,9 @@ impl DiskIndex {
         // Compact accumulated hot-pinned (or mixed hot+cold) segments when total_segs >= fan_in
         // so spent pairs GC promptly and view RAM stays compact (≤ fan_in segs) instead of
         // piling 24–30 uncompacted spills until RAM overflows to cold disk.
-        if stall_alls == 0 {
+        if stall_alls == 0 && !self.should_yield_background_compact() {
             for _ in 0..8 {
-                if !self.hot_compact_ready(fan_in, max) {
+                if self.should_yield_background_compact() || !self.hot_compact_ready(fan_in, max) {
                     break;
                 }
                 let (n0, e0) = self.total_len_and_entries();
@@ -2726,7 +2774,11 @@ impl DiskIndex {
             crate::node::parallel_ibd::memory::purge_jemalloc_arenas();
         }
 
-        let view_budget = self.view_ram_budget_bytes.load(Ordering::Relaxed);
+        let view_budget = if self.shutdown_requested.load(Ordering::Acquire) {
+            0
+        } else {
+            self.view_ram_budget_bytes.load(Ordering::Relaxed)
+        };
         let mut batch_cached_bytes = 0usize;
         for seg in &published_segs {
             if seg.entry_count == 0 || seg.has_hot_body() {

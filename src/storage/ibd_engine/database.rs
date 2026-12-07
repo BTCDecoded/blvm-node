@@ -438,6 +438,12 @@ impl UtxoDatabase {
         self.index.disk_cold_entry_count()
     }
 
+    /// Signal IBD shutdown so background disk compactions yield after their current pass,
+    /// hot-pin re-promotion is skipped, and shutdown export streams via read-only TeeScan.
+    pub fn request_shutdown(&self) {
+        self.index.request_shutdown();
+    }
+
     /// Live disk-eviction age (spill tier is `eviction_age - 1`).
     pub fn eviction_age_live(&self) -> usize {
         self.index.eviction_age_live()

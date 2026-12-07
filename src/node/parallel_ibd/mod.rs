@@ -5677,6 +5677,9 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
                             );
                             let stop_requested =
                                 CHECKPOINT_EXPORT_STOP.load(Ordering::Acquire);
+                            if stop_requested {
+                                engine_clone.request_shutdown();
+                            }
                             let range_done = checkpoint_export_thread_should_exit(
                                 vh_now,
                                 cl,

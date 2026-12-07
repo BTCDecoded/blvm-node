@@ -695,6 +695,12 @@ impl UtxoIndex {
         self.disk_index.cold_entry_count()
     }
 
+    /// Signal IBD shutdown to the disk index so background compactions yield immediately,
+    /// hot-pin re-promotion is skipped, and shutdown export uses read-only TeeScan.
+    pub fn request_shutdown(&self) {
+        self.disk_index.request_shutdown();
+    }
+
     /// Per-age diagnostics: (run_count, mem_mb) for each age tier, plus disk (segment_count, bloom_mb).
     ///
     /// Used by MEM_REPORT to show per-tier breakdown so operators can see if the compacter
