@@ -2668,8 +2668,9 @@ fn hot_run_skips_disjoint_tail_and_zero_gc_repack() {
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(ibd)]
 fn wave21_shutdown_and_checkpoint_waiting_yield_background_compaction() {
+    let _guard = hot_pin_env_lock();
     let tmp = tempfile::tempdir().unwrap();
     let (disk, _) = DiskIndex::new(tmp.path()).unwrap();
     let mk_key = |seg: u8, i: u8| {
@@ -2710,8 +2711,9 @@ fn wave21_shutdown_and_checkpoint_waiting_yield_background_compaction() {
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(ibd)]
 fn wave21_shutdown_checkpoint_export_uses_teescan_without_rewriting_or_hotpinning() {
+    let _guard = hot_pin_env_lock();
     super::super::set_gc_fence(500);
     let tmp = tempfile::tempdir().unwrap();
     let (disk, _) = DiskIndex::new(tmp.path()).unwrap();
