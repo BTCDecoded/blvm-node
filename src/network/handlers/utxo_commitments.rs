@@ -137,7 +137,8 @@ impl NetworkManager {
             .as_ref()
             .map(Arc::clone)
             .ok_or_else(|| anyhow::anyhow!("storage is required to serve a UTXO chunk"))?;
-        let response = crate::network::protocol_extensions::handle_get_utxo_chunk(message, storage)?;
+        let response =
+            crate::network::protocol_extensions::handle_get_utxo_chunk(message, storage)?;
         let wire = ProtocolParser::serialize_message(&ProtocolMessage::UtxoChunk(response))?;
         self.send_to_peer(peer_addr, wire).await?;
         Ok(())

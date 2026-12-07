@@ -1225,7 +1225,6 @@ pub const COMMITMENT_SNAPSHOT_TREE: &str = "utxo_commitment_snapshot";
 
 static REPLAY_TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 #[cfg(feature = "utxo-commitments")]
-
 #[derive(Clone)]
 struct AcceptedSnapshot {
     height: u64,
@@ -1303,10 +1302,7 @@ pub fn replay_height_pending(height: u64) -> bool {
 #[cfg(feature = "utxo-commitments")]
 
 pub fn note_replay_muhash(height: u64, digest: &[u8; 32]) {
-    let snap = ACCEPTED_SNAPSHOT
-        .lock()
-        .expect("accepted snapshot")
-        .clone();
+    let snap = ACCEPTED_SNAPSHOT.lock().expect("accepted snapshot").clone();
     let Some(snap) = snap else {
         return;
     };
@@ -1374,9 +1370,11 @@ pub fn snapshot_coin_records(
     height: u64,
     block_hash: [u8; 32],
 ) -> Option<Vec<blvm_protocol::UtxoCoinWire>> {
-    let matches = ACCEPTED_SNAPSHOT.lock().expect("accepted snapshot").as_ref().is_some_and(
-        |snap| snap.height == height && snap.block_hash == block_hash,
-    );
+    let matches = ACCEPTED_SNAPSHOT
+        .lock()
+        .expect("accepted snapshot")
+        .as_ref()
+        .is_some_and(|snap| snap.height == height && snap.block_hash == block_hash);
     if !matches || !SNAPSHOT_OVERLAY.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
@@ -1391,8 +1389,7 @@ pub fn snapshot_coin_records(
         let mut key_bytes = [0u8; 40];
         key_bytes.copy_from_slice(&key);
         let outpoint = crate::storage::disk_utxo::key_to_outpoint(&key_bytes);
-        let utxo =
-            crate::storage::utxo_value_codec::decode_utxo_with_codec(codec, &bytes).ok()?;
+        let utxo = crate::storage::utxo_value_codec::decode_utxo_with_codec(codec, &bytes).ok()?;
         let coin_height = u32::try_from(utxo.height).ok()?;
         coins.push(blvm_protocol::UtxoCoinWire {
             txid: outpoint.hash,
@@ -1404,11 +1401,7 @@ pub fn snapshot_coin_records(
         });
     }
     coins.sort_by(|left, right| left.txid.cmp(&right.txid).then(left.vout.cmp(&right.vout)));
-    if coins.is_empty() {
-        None
-    } else {
-        Some(coins)
-    }
+    if coins.is_empty() { None } else { Some(coins) }
 }
 #[cfg(feature = "utxo-commitments")]
 
@@ -1458,7 +1451,8 @@ pub fn commitment_snapshot_utxo(
     let tree = storage.open_tree(COMMITMENT_SNAPSHOT_TREE).ok()?;
     let key = crate::storage::disk_utxo::outpoint_to_key(outpoint);
     let bytes = tree.get(&key).ok().flatten()?;
-    crate::storage::utxo_value_codec::decode_utxo_with_codec(storage.utxo_value_codec(), &bytes).ok()
+    crate::storage::utxo_value_codec::decode_utxo_with_codec(storage.utxo_value_codec(), &bytes)
+        .ok()
 }
 
 /// Wallet and RPC serving stay on until a background replay or a tip cross-check disagrees.
@@ -1596,12 +1590,7 @@ async fn watch_tip_commitment(
         }
         let tip = storage.chain().get_height().ok().flatten().unwrap_or(0);
         let height = tip.saturating_sub(6);
-        if let Some(header) = storage
-            .blocks()
-            .get_header_at_height(height)
-            .ok()
-            .flatten()
-        {
+        if let Some(header) = storage.blocks().get_header_at_height(height).ok().flatten() {
             let block_hash = blvm_consensus::block::block_header_hash(&header);
             let same_snapshot = local.block_height == height && local.block_hash == block_hash;
             if !same_snapshot {
@@ -1653,8 +1642,8 @@ fn apply_initial_cross_check(outcome: InitialCrossCheck) -> bool {
 }
 
 #[cfg(feature = "utxo-commitments")]
-fn accepted_commitment()
--> Option<blvm_protocol::utxo_commitments::data_structures::UtxoCommitment> {
+fn accepted_commitment() -> Option<blvm_protocol::utxo_commitments::data_structures::UtxoCommitment>
+{
     let snap = ACCEPTED_SNAPSHOT.lock().expect("accepted snapshot");
     snap.as_ref().map(|snap| {
         blvm_protocol::utxo_commitments::data_structures::UtxoCommitment::new(

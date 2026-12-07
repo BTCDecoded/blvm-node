@@ -44,7 +44,8 @@ pub async fn handle_get_utxo_set(
         }
     };
 
-    let (block_height, block_hash) = chain_utxo_position(&storage, message.height, message.block_hash)?;
+    let (block_height, block_hash) =
+        chain_utxo_position(&storage, message.height, message.block_hash)?;
     let utxo_set = storage.load_chain_utxo_set()?;
     let utxo_count = utxo_set.len() as u64;
 
@@ -139,10 +140,15 @@ pub fn handle_get_utxo_chunk(
             coins,
         );
     }
-    let (height, block_hash) =
-        chain_utxo_position(&storage, message.height, message.block_hash)?;
+    let (height, block_hash) = chain_utxo_position(&storage, message.height, message.block_hash)?;
     if let Some(cached) = cached_chunk_coins(&block_hash) {
-        return chunk_from_sorted(height, block_hash, message.chunk_index, message.chunk_size, cached);
+        return chunk_from_sorted(
+            height,
+            block_hash,
+            message.chunk_index,
+            message.chunk_size,
+            cached,
+        );
     }
     let utxo_set = storage.load_chain_utxo_set()?;
     let mut coins = Vec::with_capacity(utxo_set.len());
@@ -160,7 +166,13 @@ pub fn handle_get_utxo_chunk(
     }
     coins.sort_by(|left, right| left.txid.cmp(&right.txid).then(left.vout.cmp(&right.vout)));
     store_chunk_coins(block_hash, coins.clone());
-    chunk_from_sorted(height, block_hash, message.chunk_index, message.chunk_size, coins)
+    chunk_from_sorted(
+        height,
+        block_hash,
+        message.chunk_index,
+        message.chunk_size,
+        coins,
+    )
 }
 
 #[cfg(feature = "utxo-commitments")]

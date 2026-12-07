@@ -159,7 +159,13 @@ pub fn begin_snapshot_capture(
 #[cfg(feature = "utxo-commitments")]
 pub fn finish_snapshot_capture() -> Option<[u8; 32]> {
     let sink = SNAPSHOT_SINK.lock().expect("snapshot sink").take()?;
-    Some(sink.muhash.lock().expect("snapshot muhash").clone().finalize())
+    Some(
+        sink.muhash
+            .lock()
+            .expect("snapshot muhash")
+            .clone()
+            .finalize(),
+    )
 }
 
 #[cfg(feature = "utxo-commitments")]
@@ -563,9 +569,9 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
         let network_manager = self.network_manager.clone();
         let peer_id = peer_id.to_string();
         Box::pin(async move {
-    if chunk_index == 0 {
-        reset_snapshot_attempt()?;
-    }
+            if chunk_index == 0 {
+                reset_snapshot_attempt()?;
+            }
             let bytes = exchange(
                 network_manager,
                 &peer_id,

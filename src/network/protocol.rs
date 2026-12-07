@@ -1248,8 +1248,12 @@ impl ProtocolParser {
             cmd::GETUTXOTIP => Ok(ProtocolMessage::GetUtxoTipCheck(bincode::deserialize(
                 payload,
             )?)),
-            cmd::UTXOTIP => Ok(ProtocolMessage::UtxoTipCheck(bincode::deserialize(payload)?)),
-            cmd::GETUTXOCHUNK => Ok(ProtocolMessage::GetUtxoChunk(bincode::deserialize(payload)?)),
+            cmd::UTXOTIP => Ok(ProtocolMessage::UtxoTipCheck(bincode::deserialize(
+                payload,
+            )?)),
+            cmd::GETUTXOCHUNK => Ok(ProtocolMessage::GetUtxoChunk(bincode::deserialize(
+                payload,
+            )?)),
             cmd::UTXOCHUNK => Ok(ProtocolMessage::UtxoChunk(bincode::deserialize(payload)?)),
             cmd::UTXOSET => Ok(ProtocolMessage::UTXOSet(bincode::deserialize(payload)?)),
             cmd::GETUTXOPROOF => Ok(ProtocolMessage::GetUTXOProof(bincode::deserialize(

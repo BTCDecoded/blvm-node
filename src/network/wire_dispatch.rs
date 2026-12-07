@@ -1192,10 +1192,9 @@ impl NetworkManager {
             }
             #[cfg(feature = "utxo-commitments")]
             ProtocolMessage::GetUtxoTipCheck(_) => {
-                let _ = self.peer_tx().send(NetworkMessage::GetUtxoTipCheckReceived(
-                    data,
-                    peer_addr,
-                ));
+                let _ = self
+                    .peer_tx()
+                    .send(NetworkMessage::GetUtxoTipCheckReceived(data, peer_addr));
                 return Ok(());
             }
             #[cfg(feature = "utxo-commitments")]
