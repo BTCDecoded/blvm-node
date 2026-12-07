@@ -1813,7 +1813,7 @@ where
     if !ibd_local_gap_fill_enabled() {
         return Ok(Vec::new());
     }
-    let scan_cap = (max_count as u64).saturating_mul(4).max(256).min(512);
+    let scan_cap = (max_count as u64).saturating_mul(4).clamp(256, 512);
     let mut missing: Vec<u64> = Vec::with_capacity(max_count);
     let mut scan_lo: Option<u64> = None;
     let mut scan_hi = start_height;

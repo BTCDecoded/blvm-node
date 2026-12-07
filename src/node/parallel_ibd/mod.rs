@@ -8639,8 +8639,9 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 && IBD_FEEDER_BUFFER_BLOCKS.load(Ordering::Relaxed) == 0
                 && !tip_stage::tip_taken_by_validation(next_needed_poll)
         } else {
-            (gap_poll || IBD_FEEDER_BUFFER_BLOCKS.load(Ordering::Relaxed) < 64)
-                && (gap_poll || reorder_buffer.len() < dynamic_buffer_limit)
+            gap_poll
+                || (IBD_FEEDER_BUFFER_BLOCKS.load(Ordering::Relaxed) < 64
+                    && reorder_buffer.len() < dynamic_buffer_limit)
         };
         if deep_stage_ahead_cap() > 0
             && ibd_local_gap_fill_enabled()
