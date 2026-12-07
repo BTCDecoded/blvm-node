@@ -1085,6 +1085,89 @@ fn copy_range_pread_enabled() -> bool {
     )
 }
 
+#[cfg(target_os = "linux")]
+fn copy_range_dontneed_enabled() -> bool {
+    !matches!(
+        std::env::var("BLVM_HEED3_COPY_RANGE_DONTNEED").as_deref(),
+        Ok("0") | Ok("false") | Ok("FALSE") | Ok("off") | Ok("no")
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn os_page_size() -> u64 {
+    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if ps >= 4096 && (ps as u64).is_power_of_two() {
+            ps as u64
+        } else {
+            4096
+        }
+    })
+}
+
+/// Strictly interior page-aligned `(page_start, byte_len)` inside `[off, off + len)`.
+///
+/// Skipping both the leading partial page (which holds LMDB's 16-byte `MDB_page` overflow
+/// header) and any trailing partial page guarantees `POSIX_FADV_DONTNEED` only evicts pure
+/// consumed overflow payload pages and never touches LMDB B-tree metadata or adjacent rows.
+#[cfg(target_os = "linux")]
+#[inline]
+fn interior_page_span(off: u64, len: usize, page_size: u64) -> Option<(u64, u64)> {
+    debug_assert!(page_size.is_power_of_two() && page_size >= 4096);
+    let mask = page_size - 1;
+    let end = off.checked_add(len as u64)?;
+    let page_start = off.checked_add(mask)? & !mask;
+    let page_end = end & !mask;
+    (page_end > page_start).then_some((page_start, page_end - page_start))
+}
+
+#[cfg(target_os = "linux")]
+fn evict_interior_pages_after_pread(file: &std::fs::File, sorted_off_len: &[(u64, usize)]) {
+    use std::os::fd::AsRawFd;
+
+    let page_size = os_page_size();
+    let fd = file.as_raw_fd();
+    let mut cur: Option<(u64, u64)> = None; // (start, end)
+    for &(off, len) in sorted_off_len {
+        let Some((ps, plen)) = interior_page_span(off, len, page_size) else {
+            continue;
+        };
+        let pe = ps + plen;
+        match cur {
+            Some((cs, ce)) if ps <= ce => {
+                cur = Some((cs, ce.max(pe)));
+            }
+            Some((cs, ce)) => {
+                // SAFETY: `posix_fadvise(POSIX_FADV_DONTNEED)` is advisory on a valid open fd.
+                unsafe {
+                    libc::posix_fadvise(
+                        fd,
+                        cs as libc::off_t,
+                        (ce - cs) as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    );
+                }
+                cur = Some((ps, pe));
+            }
+            None => {
+                cur = Some((ps, pe));
+            }
+        }
+    }
+    if let Some((cs, ce)) = cur {
+        // SAFETY: `posix_fadvise(POSIX_FADV_DONTNEED)` is advisory on a valid open fd.
+        unsafe {
+            libc::posix_fadvise(
+                fd,
+                cs as libc::off_t,
+                (ce - cs) as libc::off_t,
+                libc::POSIX_FADV_DONTNEED,
+            );
+        }
+    }
+}
+
 /// One put or delete inside [`Heed3Tree::commit_shared`].
 pub struct SharedWrite<'a> {
     pub tree: &'a Heed3Tree,
@@ -1534,7 +1617,7 @@ impl Heed3Tree {
                 large_jobs.sort_unstable_by_key(|&(off, _, _, _)| off);
                 let chunk_size = (large_jobs.len() / 16).clamp(1, 4);
                 let file = &pread.file;
-                let completed: Vec<(usize, Vec<u8>, Option<Vec<u8>>)> = large_jobs
+                let completed: Vec<(u64, usize, usize, Vec<u8>, Option<Vec<u8>>)> = large_jobs
                     .par_chunks(chunk_size)
                     .flat_map_iter(|chunk| {
                         chunk.iter().map(|(off, idx, key, len)| {
@@ -1544,13 +1627,31 @@ impl Heed3Tree {
                             } else {
                                 None
                             };
-                            (*idx, key.clone(), val)
+                            (*off, *len, *idx, key.clone(), val)
                         })
                     })
                     .collect();
-                for (idx, key, val_opt) in completed {
-                    let val = val_opt.unwrap_or_else(|| refs[idx].1.to_vec());
+                let mut evict_spans: Vec<(u64, usize)> = if copy_range_dontneed_enabled() {
+                    Vec::with_capacity(completed.len())
+                } else {
+                    Vec::new()
+                };
+                for (off, len, idx, key, val_opt) in completed {
+                    let val = match val_opt {
+                        Some(buf) => {
+                            if copy_range_dontneed_enabled() {
+                                evict_spans.push((off, len));
+                            }
+                            buf
+                        }
+                        None => refs[idx].1.to_vec(),
+                    };
                     slots[idx] = Some((key, val));
+                }
+                if !evict_spans.is_empty() {
+                    // `completed` preserves `large_jobs` ascending offset order (Rayon `par_chunks`
+                    // + `collect` is order-preserving).
+                    evict_interior_pages_after_pread(file, &evict_spans);
                 }
             }
             return Ok(slots.into_iter().map(|s| s.expect("slot filled")).collect());
@@ -2377,5 +2478,124 @@ mod map_txn_gate_tests {
             assert_eq!(got.1.len(), exp.1.len(), "value length mismatch");
             assert_eq!(got.1, exp.1, "value bytes mismatch");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interior_page_span_skips_partial_edge_pages_and_handles_small_values() {
+        // LMDB overflow page starts at page + 16 (16-byte MDB_page header).
+        // For a 1 MiB value at offset 4096 + 16, skip leading page (4096..8192) and partial tail.
+        assert_eq!(
+            super::interior_page_span(4096 + 16, 1_000_000, 4096),
+            Some((8192, (4096 + 16 + 1_000_000) / 4096 * 4096 - 8192))
+        );
+        // Exact page-aligned span keeps every full page.
+        assert_eq!(
+            super::interior_page_span(8192, 16_384, 4096),
+            Some((8192, 16_384))
+        );
+        // Value spanning < 1 full interior page returns None (never evicts shared pages).
+        assert_eq!(super::interior_page_span(4096 + 16, 4096, 4096), None);
+        assert_eq!(super::interior_page_span(4096 + 16, 8000, 4096), None);
+        // Overflow safety near u64::MAX.
+        assert_eq!(super::interior_page_span(u64::MAX - 10, 100, 4096), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copy_key_range_dontneed_evicts_interior_overflow_pages_from_page_cache() {
+        use crate::storage::database::Database;
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Match production `nosync=false` so committed overflow pages are clean on disk and
+        // immediately evictable by `POSIX_FADV_DONTNEED`.
+        let db = super::Heed3Database::new_inner(dir.path(), None, false, Some(32))
+            .unwrap();
+        let tree = db.open_tree("blocks").unwrap();
+        let htree = tree.as_heed3_tree().unwrap();
+
+        let key_evict = 1u64.to_be_bytes();
+        let key_keep = 2u64.to_be_bytes();
+        let val_evict: Vec<u8> = (0..524_288).map(|i| ((i * 13 + 7) & 0xff) as u8).collect();
+        let val_keep: Vec<u8> = (0..524_288).map(|i| ((i * 29 + 3) & 0xff) as u8).collect();
+        tree.insert(&key_evict, &val_evict).unwrap();
+        tree.insert(&key_keep, &val_keep).unwrap();
+
+        // Read the file offset of both values via a read txn without dereferencing their payload
+        // bytes (so we don't fault PTEs into LMDB's mmap).
+        let pread = htree.pread_handle().expect("DataMdbPread on Linux");
+        let (off_evict, off_keep) = {
+            let rtxn = htree.env.read_txn().unwrap();
+            let v1 = htree.db.get(&rtxn, &key_evict).unwrap().unwrap();
+            let v2 = htree.db.get(&rtxn, &key_keep).unwrap().unwrap();
+            (
+                pread
+                    .ptr_len_to_file_offset(v1.as_ptr() as usize, v1.len())
+                    .unwrap(),
+                pread
+                    .ptr_len_to_file_offset(v2.as_ptr() as usize, v2.len())
+                    .unwrap(),
+            )
+        };
+
+        // Consuming key 1 via `copy_key_range` must return exact bytes AND evict its interior pages.
+        let rows = htree
+            .copy_key_range(&1u64.to_be_bytes(), &2u64.to_be_bytes())
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, val_evict);
+
+        // On `tmpfs` (e.g. Arch `/tmp`), pages are RAM-backed and `POSIX_FADV_DONTNEED` cannot
+        // evict them; only assert `mincore` residency on disk-backed filesystems.
+        let is_tmpfs = {
+            let cpath = CString::new(dir.path().as_os_str().as_bytes()).unwrap();
+            let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::statfs(cpath.as_ptr(), &mut st) };
+            rc == 0 && (st.f_type as i64) == (libc::TMPFS_MAGIC as i64)
+        };
+        if is_tmpfs {
+            return;
+        }
+
+        let page_size = super::os_page_size() as usize;
+        let count_resident = |off: u64, len: usize| -> (usize, usize) {
+            let (ps, plen) = super::interior_page_span(off, len, page_size as u64).unwrap();
+            let npages = (plen as usize) / page_size;
+            let map = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    plen as usize,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    pread.file.as_raw_fd(),
+                    ps as libc::off_t,
+                )
+            };
+            assert_ne!(map, libc::MAP_FAILED);
+            let mut vec = vec![0u8; npages];
+            let rc = unsafe { libc::mincore(map, plen as usize, vec.as_mut_ptr()) };
+            unsafe { libc::munmap(map, plen as usize) };
+            assert_eq!(rc, 0, "mincore failed");
+            let res = vec.iter().filter(|&&b| (b & 1) != 0).count();
+            (res, npages)
+        };
+
+        let (evicted_res, evicted_total) = count_resident(off_evict, val_evict.len());
+        let (kept_res, kept_total) = count_resident(off_keep, val_keep.len());
+        assert!(evicted_total >= 64, "expected >=64 interior pages");
+        // On Linux 6.x/7.x, the leading/trailing partial edge pages may belong to a 64 KiB
+        // (16-page) large folio, leaving up to 15 pages at each boundary resident while every
+        // interior folio is evicted (`127 -> 15` on ext4 for a 512 KiB overflow value).
+        assert!(
+            evicted_res * 4 <= evicted_total,
+            "copy_key_range POSIX_FADV_DONTNEED must evict >=75% of consumed overflow pages (still resident: {evicted_res}/{evicted_total})"
+        );
+        assert_eq!(
+            kept_res, kept_total,
+            "unconsumed sibling overflow value must stay resident in page cache ({kept_res}/{kept_total})"
+        );
     }
 }
