@@ -1172,21 +1172,9 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         unsafe { libmimalloc_sys::mi_collect(true); }
                     }
 
-                    // Every poll (10s): for jemalloc, purge all arenas to return dirty freed
-                    // pages to the OS via MADV_DONTNEED. The background thread does this
-                    // automatically after dirty_decay_ms, but an explicit purge here ensures
-                    // freed pages are returned promptly during the watchdog window.
-                    #[cfg(all(feature = "jemalloc", not(test), not(target_os = "windows")))]
-                    {
-                        use std::os::raw::c_void;
-                        unsafe extern "C" {
-                            fn _rjem_mallctl(name: *const std::ffi::c_char, oldp: *mut c_void, oldlenp: *mut usize, newp: *mut c_void, newlen: usize) -> i32;
-                        }
-                        unsafe {
-                            _rjem_mallctl(c"arena.4294967295.purge".as_ptr(),
-                                          std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0);
-                        }
-                    }
+                    // Every poll (10s): for jemalloc, purge all arenas via MALLCTL_ARENAS_ALL
+                    // (4096) to return dirty freed pages to the OS via MADV_DONTNEED promptly.
+                    memory::purge_jemalloc_arenas();
 
                     // Memory pressure diagnostics (every poll). Kill decisions are handled
                     // externally by scripts/ibd-mem-monitor.sh — not inside the binary.

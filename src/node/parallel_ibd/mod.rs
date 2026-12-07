@@ -9672,6 +9672,7 @@ impl ParallelIBD {
         };
         let mut mem_guard = MemoryGuard::new_for_ibd(ibd_tuning);
         memory::set_ibd_host_total_ram_mb(mem_guard.system_total_ram_mb());
+        memory::configure_jemalloc_for_ram(mem_guard.system_total_ram_mb());
 
         // Drop extremely slow peers (>90s average latency); keep at least two peers when possible.
         const MAX_ACCEPTABLE_LATENCY_MS: f64 = 90_000.0; // 90 seconds

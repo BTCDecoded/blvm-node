@@ -158,7 +158,131 @@ pub(crate) fn host_oom_backstop_active() -> bool {
     LAST_PRESSURE_SOURCE.load(Ordering::Relaxed) == 1
 }
 
+/// jemalloc `MALLCTL_ARENAS_ALL` (`jemalloc_macros.h.in`: `#define MALLCTL_ARENAS_ALL 4096`).
+///
+/// Prior code passed `4294967295` (`u32::MAX`), which always returned `EINVAL` (rc=2) — turning
+/// every `purge_jemalloc_arenas()` and 10s watchdog purge into a silent no-op and leaving up to
+/// 1.8 GiB of freed dirty pages resident inside 4 GiB cgroups.
+pub(crate) const JEMALLOC_MALLCTL_ARENAS_ALL: u32 = 4096;
+
+/// RAM-tiered `(dirty_decay_ms, muzzy_decay_ms)` for jemalloc arenas during IBD (Wave 19).
+///
+/// jemalloc's built-in 10,000 ms decay timer hoards 1.5–1.8 GiB of already-freed pages on
+/// weak hardware (observed live at `h=212k` in a 4 GiB / 0-swap cgroup: `allocated=1024MB`,
+/// `resident=2878MB`). Tighter decay timers + `background_thread=true` return freed pages
+/// within 0.25–0.5s on weak hardware without requiring operators to set `MALLOC_CONF`.
+#[inline]
+pub(crate) fn jemalloc_decay_ms_for_ram(total_mb: u64) -> (isize, isize) {
+    if total_mb > 0 && total_mb <= 9_216 {
+        (250, 500)
+    } else if total_mb > 0 && total_mb <= MemoryGuard::EXTENDED_SIXTEEN_CLASS_MB {
+        (500, 1_000)
+    } else if total_mb > 0 && total_mb <= 32 * 1024 {
+        (1_000, 2_000)
+    } else {
+        (2_000, 5_000)
+    }
+}
+
+/// True when `MALLOC_CONF` / `_RJEM_MALLOC_CONF` already explicitly sets `key:`.
+pub(crate) fn malloc_conf_has_key(conf: &str, key: &str) -> bool {
+    conf.split(',').any(|tok| {
+        tok.trim()
+            .split_once(':')
+            .is_some_and(|(k, _)| k.trim() == key)
+    })
+}
+
+/// Tune jemalloc decay timers and background purge thread once at IBD startup based on host RAM.
+/// Preserves explicit `dirty_decay_ms` / `muzzy_decay_ms` / `background_thread` settings from
+/// `MALLOC_CONF` or `_RJEM_MALLOC_CONF`.
+pub(crate) fn configure_jemalloc_for_ram(total_mb: u64) {
+    #[cfg(all(feature = "jemalloc", not(test), not(target_os = "windows")))]
+    {
+        use std::os::raw::c_void;
+        unsafe extern "C" {
+            fn _rjem_mallctl(
+                name: *const std::ffi::c_char,
+                oldp: *mut c_void,
+                oldlenp: *mut usize,
+                newp: *mut c_void,
+                newlen: usize,
+            ) -> i32;
+        }
+        let env_conf = format!(
+            "{},{}",
+            std::env::var("MALLOC_CONF").unwrap_or_default(),
+            std::env::var("_RJEM_MALLOC_CONF").unwrap_or_default()
+        );
+        let (dirty_ms, muzzy_ms) = jemalloc_decay_ms_for_ram(total_mb);
+        let mut rc_dirty = -1i32;
+        let mut rc_muzzy = -1i32;
+        let mut rc_bg = -1i32;
+        unsafe {
+            let sz_isize = std::mem::size_of::<isize>();
+            if !malloc_conf_has_key(&env_conf, "dirty_decay_ms") {
+                let mut v = dirty_ms;
+                let _ = _rjem_mallctl(
+                    c"arenas.dirty_decay_ms".as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut v as *mut isize as *mut c_void,
+                    sz_isize,
+                );
+                rc_dirty = _rjem_mallctl(
+                    c"arena.4096.dirty_decay_ms".as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut v as *mut isize as *mut c_void,
+                    sz_isize,
+                );
+            }
+            if !malloc_conf_has_key(&env_conf, "muzzy_decay_ms") {
+                let mut v = muzzy_ms;
+                let _ = _rjem_mallctl(
+                    c"arenas.muzzy_decay_ms".as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut v as *mut isize as *mut c_void,
+                    sz_isize,
+                );
+                rc_muzzy = _rjem_mallctl(
+                    c"arena.4096.muzzy_decay_ms".as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut v as *mut isize as *mut c_void,
+                    sz_isize,
+                );
+            }
+            if !malloc_conf_has_key(&env_conf, "background_thread") {
+                let mut bg: bool = true;
+                rc_bg = _rjem_mallctl(
+                    c"background_thread".as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut bg as *mut bool as *mut c_void,
+                    std::mem::size_of::<bool>(),
+                );
+            }
+        }
+        tracing::info!(
+            "[IBD_JEMALLOC_TUNED] total_ram_mb={} dirty_decay_ms={} muzzy_decay_ms={} rc_dirty={} rc_muzzy={} rc_bg={}",
+            total_mb,
+            dirty_ms,
+            muzzy_ms,
+            rc_dirty,
+            rc_muzzy,
+            rc_bg,
+        );
+    }
+    #[cfg(not(all(feature = "jemalloc", not(test), not(target_os = "windows"))))]
+    let _ = total_mb;
+}
+
 /// Purge jemalloc dirty pages back to the OS on Linux/macOS release builds.
+///
+/// Uses `MALLCTL_ARENAS_ALL` (`4096`: `arena.4096.decay` + `arena.4096.purge`), falling back
+/// to per-arena purge (`0..narenas`) if `arena.4096.purge` ever returns non-zero.
 pub(crate) fn purge_jemalloc_arenas() {
     #[cfg(all(feature = "jemalloc", not(test), not(target_os = "windows")))]
     {
@@ -173,13 +297,41 @@ pub(crate) fn purge_jemalloc_arenas() {
             ) -> i32;
         }
         unsafe {
-            _rjem_mallctl(
-                c"arena.4294967295.purge".as_ptr(),
+            let _ = _rjem_mallctl(
+                c"arena.4096.decay".as_ptr(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 0,
             );
+            let rc = _rjem_mallctl(
+                c"arena.4096.purge".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            );
+            if rc != 0 {
+                let mut narenas: u32 = 0;
+                let mut sz = std::mem::size_of::<u32>();
+                let _ = _rjem_mallctl(
+                    c"arenas.narenas".as_ptr(),
+                    &mut narenas as *mut u32 as *mut c_void,
+                    &mut sz,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                for i in 0..narenas.min(256) {
+                    let purge = format!("arena.{i}.purge\0");
+                    let _ = _rjem_mallctl(
+                        purge.as_ptr() as *const std::ffi::c_char,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        0,
+                    );
+                }
+            }
         }
     }
 }
@@ -992,8 +1144,8 @@ pub(crate) fn maybe_purge_jemalloc_retained(reason: &str) -> bool {
                 ),
             ));
         }
-        // Still try ALL once (some jemalloc builds accept it); ignore EINVAL.
-        let all = u32::MAX;
+        // Use jemalloc's `MALLCTL_ARENAS_ALL` (`4096`) to decay and purge all arenas at once.
+        let all = JEMALLOC_MALLCTL_ARENAS_ALL;
         let decay_all = format!("arena.{all}.decay\0");
         let purge_all = format!("arena.{all}.purge\0");
         rcs.push((
@@ -4473,5 +4625,27 @@ Rss:              262144 kB
             PressureLevel::None,
         );
         assert_eq!(eff96_early, 2000);
+    }
+
+    #[test]
+    fn wave19_jemalloc_arenas_all_and_ram_tiered_decay() {
+        use super::{
+            JEMALLOC_MALLCTL_ARENAS_ALL, jemalloc_decay_ms_for_ram, malloc_conf_has_key,
+        };
+        // tikv-jemalloc-sys jemalloc_macros.h.in: `#define MALLCTL_ARENAS_ALL 4096`.
+        assert_eq!(JEMALLOC_MALLCTL_ARENAS_ALL, 4096);
+        assert_eq!(jemalloc_decay_ms_for_ram(4 * 1024), (250, 500));
+        assert_eq!(jemalloc_decay_ms_for_ram(8 * 1024), (250, 500));
+        assert_eq!(jemalloc_decay_ms_for_ram(16 * 1024), (500, 1_000));
+        assert_eq!(jemalloc_decay_ms_for_ram(32 * 1024), (1_000, 2_000));
+        assert_eq!(jemalloc_decay_ms_for_ram(96 * 1024), (2_000, 5_000));
+        assert!(malloc_conf_has_key(
+            "retain:false,dirty_decay_ms:100,narenas:16",
+            "dirty_decay_ms"
+        ));
+        assert!(!malloc_conf_has_key(
+            "retain:false,narenas:16",
+            "dirty_decay_ms"
+        ));
     }
 }
