@@ -1852,7 +1852,7 @@ impl MemoryGuard {
             (total, avail, swap_total, swap_free)
         };
         #[cfg(not(target_os = "linux"))]
-        let (mut total_mb, mut available_mb, startup_swap_total_mb, startup_swap_free_mb) =
+        let (mut total_mb, mut available_mb, mut startup_swap_total_mb, mut startup_swap_free_mb) =
             (0u64, 0u64, 0u64, 0u64);
 
         // Supplement with sysinfo on non-Linux or if /proc gave nothing.
@@ -3455,7 +3455,7 @@ impl MemoryGuard {
             sys_avail_mb: self.sys.available_memory() / (1024 * 1024),
             swap_total_mb: self.sys.total_swap() / (1024 * 1024),
             swap_free_mb: self.sys.free_swap() / (1024 * 1024),
-            cached_mb: 0,
+            rss_shmem_mb: 0,
         }
     }
 
