@@ -8541,14 +8541,25 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
         };
         // Deep disk-backed staging: blocks downloaded beyond `wan_bulk_admit_window()` were
         // persisted directly to `blockstore` via `persist_lane` and skipped `block_rx`.
-        // When validation catches up to them (or feeder/reorder needs refilling), load a
-        // batch straight from `blockstore` (OS page cache, parallel Rayon decode) BEFORE
-        // calling `window_reissue_absent` or parking in `block_rx.recv(50ms)`.
+        // When `ibd-store-ahead` is active, it owns background local-store streaming
+        // directly into `feeder_state`; only invoke the coordinator's `try_inject_local_gap`
+        // on a genuine tip miss (`gap_poll && !tip_in_feeder_poll && feeder == 0`) so disk
+        // holes still trigger `note_disk_miss_height` / `pull_wan_body_tip_for_hole` without
+        // racing `ibd-store-ahead` on duplicate `read_gap_rows` I/O.
+        let store_ahead_active = feeder::store_ahead_feeder_enabled();
+        let need_local_gap_inject = if store_ahead_active {
+            gap_poll
+                && !tip_in_feeder_poll
+                && IBD_FEEDER_BUFFER_BLOCKS.load(Ordering::Relaxed) == 0
+                && !tip_stage::tip_taken_by_validation(next_needed_poll)
+        } else {
+            (gap_poll || IBD_FEEDER_BUFFER_BLOCKS.load(Ordering::Relaxed) < 64)
+                && (gap_poll || reorder_buffer.len() < dynamic_buffer_limit)
+        };
         if deep_stage_ahead_cap() > 0
             && ibd_local_gap_fill_enabled()
             && !local_block::is_disk_miss_height(next_needed_poll)
-            && (gap_poll || IBD_FEEDER_BUFFER_BLOCKS.load(Ordering::Relaxed) < 64)
-            && (gap_poll || reorder_buffer.len() < dynamic_buffer_limit)
+            && need_local_gap_inject
         {
             if gap_poll && !tip_in_feeder_poll {
                 dispatched.remove(&next_needed_poll);

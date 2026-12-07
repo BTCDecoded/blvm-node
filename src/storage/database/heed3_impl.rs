@@ -10,10 +10,10 @@ use blvm_storage_fence::heed3::types::Bytes;
 use blvm_storage_fence::heed3::{
     Database as HeedDatabase, Env, EnvFlags, EnvOpenOptions, FlagSetMode, PutFlags, WithoutTls,
 };
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 type ByteDb = HeedDatabase<Bytes, Bytes>;
@@ -903,6 +903,7 @@ impl Database for Heed3Database {
             txn_gate: Arc::clone(&self.txn_gate),
             db,
             name: name.to_string(),
+            pread_cache: OnceLock::new(),
         }))
     }
 
@@ -952,6 +953,136 @@ pub struct Heed3Tree {
     txn_gate: Arc<MapTxnGate>,
     db: ByteDb,
     name: String,
+    pread_cache: OnceLock<Option<Arc<DataMdbPread>>>,
+}
+
+/// Cached read-only `data.mdb` file descriptor + `/proc/self/maps` VMA table so
+/// bulk range copies (`copy_key_range`) and background prefetch (`willneed_key_ranges_sorted_bounded`)
+/// can translate LMDB mmap pointers to exact `data.mdb` file offsets and perform
+/// parallel `pread` / `posix_fadvise(WILLNEED)` without taking `MADV_RANDOM` 4 KiB
+/// page faults or contending on `mm->mmap_lock`.
+struct DataMdbPread {
+    #[cfg(target_os = "linux")]
+    file: std::fs::File,
+    #[cfg(target_os = "linux")]
+    canonical_path: String,
+    #[cfg(target_os = "linux")]
+    vmas: RwLock<Vec<(usize, usize, u64)>>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_maps_vmas_for_path<R: std::io::BufRead>(
+    reader: R,
+    target_path: &str,
+) -> Vec<(usize, usize, u64)> {
+    use std::io::BufRead;
+    let mut vmas = Vec::new();
+    for line in reader.lines().map_while(Result::ok) {
+        // Format: "addr_start-addr_end perms offset dev inode   pathname"
+        let trimmed = line.trim_end();
+        let mut parts = trimmed.split_whitespace();
+        let Some(range_tok) = parts.next() else {
+            continue;
+        };
+        let Some(perms_tok) = parts.next() else {
+            continue;
+        };
+        let Some(offset_tok) = parts.next() else {
+            continue;
+        };
+        let Some(_dev_tok) = parts.next() else {
+            continue;
+        };
+        let Some(inode_tok) = parts.next() else {
+            continue;
+        };
+        if !perms_tok.starts_with('r') {
+            continue;
+        }
+        // Locate pathname after the 5th field (inode), preserving spaces in paths.
+        let inode_ptr = inode_tok.as_ptr() as usize;
+        let line_ptr = trimmed.as_ptr() as usize;
+        let after_inode = inode_ptr.saturating_sub(line_ptr).saturating_add(inode_tok.len());
+        if after_inode >= trimmed.len() {
+            continue;
+        }
+        let path_part = trimmed[after_inode..].trim_start();
+        if path_part != target_path {
+            continue;
+        }
+        let mut range_parts = range_tok.splitn(2, '-');
+        let (Some(s), Some(e)) = (range_parts.next(), range_parts.next()) else {
+            continue;
+        };
+        let (Ok(start), Ok(end), Ok(file_off)) = (
+            usize::from_str_radix(s, 16),
+            usize::from_str_radix(e, 16),
+            u64::from_str_radix(offset_tok, 16),
+        ) else {
+            continue;
+        };
+        if end > start {
+            vmas.push((start, end, file_off));
+        }
+    }
+    vmas
+}
+
+#[cfg(target_os = "linux")]
+impl DataMdbPread {
+    fn open(env_path: &Path) -> Option<Arc<Self>> {
+        let data_mdb = env_path.join("data.mdb");
+        let file = std::fs::File::open(&data_mdb).ok()?;
+        let canonical = std::fs::canonicalize(&data_mdb).unwrap_or(data_mdb);
+        let canonical_path = canonical.to_string_lossy().into_owned();
+        let vmas = Self::load_vmas(&canonical_path);
+        Some(Arc::new(Self {
+            file,
+            canonical_path,
+            vmas: RwLock::new(vmas),
+        }))
+    }
+
+    fn load_vmas(canonical_path: &str) -> Vec<(usize, usize, u64)> {
+        let Ok(maps) = std::fs::File::open("/proc/self/maps") else {
+            return Vec::new();
+        };
+        parse_proc_maps_vmas_for_path(std::io::BufReader::new(maps), canonical_path)
+    }
+
+    #[inline]
+    fn lookup_in(vmas: &[(usize, usize, u64)], addr: usize, len: usize) -> Option<u64> {
+        let end = addr.checked_add(len)?;
+        for &(vma_start, vma_end, vma_off) in vmas {
+            if addr >= vma_start && end <= vma_end {
+                return vma_off.checked_add((addr - vma_start) as u64);
+            }
+        }
+        None
+    }
+
+    fn ptr_len_to_file_offset(&self, addr: usize, len: usize) -> Option<u64> {
+        {
+            let guard = self.vmas.read();
+            if let Some(off) = Self::lookup_in(&guard, addr, len) {
+                return Some(off);
+            }
+        }
+        // VMA miss (first call before mmap populated or after `ensure_map_headroom_mb` remap):
+        // refresh once from `/proc/self/maps`.
+        let fresh = Self::load_vmas(&self.canonical_path);
+        let found = Self::lookup_in(&fresh, addr, len);
+        *self.vmas.write() = fresh;
+        found
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn copy_range_pread_enabled() -> bool {
+    !matches!(
+        std::env::var("BLVM_HEED3_COPY_RANGE_PREAD").as_deref(),
+        Ok("0") | Ok("false") | Ok("FALSE") | Ok("off") | Ok("no")
+    )
 }
 
 /// One put or delete inside [`Heed3Tree::commit_shared`].
@@ -1176,7 +1307,64 @@ fn willneed_sorted_extents(extents: &mut [(usize, usize)]) {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "libc"))]
+fn fadvise_sorted_file_extents(fd: std::os::unix::io::RawFd, extents: &mut [(u64, usize)]) {
+    if extents.is_empty() {
+        return;
+    }
+    const PAGE: u64 = 4096;
+    extents.sort_unstable_by_key(|&(off, _)| off);
+    let max_span = WILLNEED_MAX_SPAN_BYTES as u64;
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for &(off, len) in extents.iter() {
+        if len == 0 {
+            continue;
+        }
+        let start = off & !(PAGE - 1);
+        let end = off
+            .saturating_add(len as u64)
+            .saturating_add(PAGE - 1)
+            & !(PAGE - 1);
+        if end <= start {
+            continue;
+        }
+        if let Some((cur_start, cur_end)) = merged.last_mut() {
+            let gap = start.saturating_sub(*cur_end);
+            let new_end = (*cur_end).max(end);
+            if gap <= WILLNEED_COALESCE_GAP_BYTES as u64
+                && new_end.saturating_sub(*cur_start) <= max_span
+            {
+                *cur_end = new_end;
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    for (start, end) in merged {
+        let len = end.saturating_sub(start);
+        if len > 0 {
+            // SAFETY: `posix_fadvise(POSIX_FADV_WILLNEED)` is purely advisory on a valid
+            // read-only `data.mdb` fd and never touches `mm->mmap_lock`.
+            unsafe {
+                let _ = libc::posix_fadvise(
+                    fd,
+                    start as libc::off_t,
+                    len as libc::off_t,
+                    libc::POSIX_FADV_WILLNEED,
+                );
+            }
+        }
+    }
+}
+
 impl Heed3Tree {
+    #[cfg(target_os = "linux")]
+    fn pread_handle(&self) -> Option<&Arc<DataMdbPread>> {
+        self.pread_cache
+            .get_or_init(|| DataMdbPread::open(self.env.path()))
+            .as_ref()
+    }
+
     /// Submit elevator-sorted, gap-coalesced `MADV_WILLNEED` for large LMDB values
     /// in `start..end` without faulting or copying their bytes.
     ///
@@ -1200,15 +1388,20 @@ impl Heed3Tree {
         Ok(count)
     }
 
-    /// Submit one combined elevator-sorted `MADV_WILLNEED` wave capped at `max_bytes`.
+    /// Submit one combined elevator-sorted prefetch wave capped at `max_bytes`.
     ///
     /// Returns `(extents_advised, last_height_advised)` where `last_height_advised` is
     /// decoded from the big-endian `u64` prefix of the last advised key in `self` (if any).
     ///
+    /// On Linux, translates LMDB mmap pointers to `data.mdb` file offsets and issues
+    /// `posix_fadvise(POSIX_FADV_WILLNEED)` so background readahead never acquires
+    /// `mm->mmap_lock` (eliminating `lock_mm_and_find_vma` contention with concurrent
+    /// page faults and jemalloc `munmap`). Falls back to `madvise(MADV_WILLNEED)`.
+    ///
     /// IMPORTANT: Never dereference `v` bytes here — `v.as_ptr()` and `v.len()` come
     /// directly from LMDB B-tree leaf metadata without faulting overflow pages.
     /// Reading even `&v[..4]` would synchronously page-fault every block in random
-    /// key order and defeat ascending elevator `MADV_WILLNEED`.
+    /// key order and defeat ascending elevator readahead.
     pub fn willneed_key_ranges_sorted_bounded(
         &self,
         extra: Option<&Heed3Tree>,
@@ -1263,6 +1456,28 @@ impl Heed3Tree {
             }
         }
         let count = extents.len();
+        #[cfg(all(target_os = "linux", feature = "libc"))]
+        {
+            if let Some(pread) = self.pread_handle() {
+                let mut file_extents: Vec<(u64, usize)> = Vec::with_capacity(extents.len());
+                let mut fallback_extents: Vec<(usize, usize)> = Vec::new();
+                for (addr, len) in extents {
+                    if let Some(off) = pread.ptr_len_to_file_offset(addr, len) {
+                        file_extents.push((off, len));
+                    } else {
+                        fallback_extents.push((addr, len));
+                    }
+                }
+                if !file_extents.is_empty() {
+                    use std::os::unix::io::AsRawFd;
+                    fadvise_sorted_file_extents(pread.file.as_raw_fd(), &mut file_extents);
+                }
+                if !fallback_extents.is_empty() {
+                    willneed_sorted_extents(&mut fallback_extents);
+                }
+                return Ok((count, last_height));
+            }
+        }
         willneed_sorted_extents(&mut extents);
         Ok((count, last_height))
     }
@@ -1270,16 +1485,17 @@ impl Heed3Tree {
     /// Copy `start..end` in one read transaction. Keys are ordered, so a big-endian
     /// height prefix walks consecutive blocks without a transaction per key.
     ///
-    /// Two-pass under `EnvFlags::NO_READ_AHEAD`: pass 1 walks B-tree leaf pages
-    /// without faulting overflow values and submits elevator-sorted, gap-coalesced
-    /// `MADV_WILLNEED` for every large value; pass 2 copies values in ascending
-    /// mmap address order (so any not-yet-resident fallback page faults also sweep
-    /// in ascending LBA order) while returning rows in exact LMDB key order.
+    /// On Linux, large LMDB overflow values (`>= 4 KiB`) are translated from their mmap
+    /// pointers to `data.mdb` file offsets and read in parallel via `pread` (`read_exact_at`)
+    /// sorted in ascending offset order. This bypasses `EnvFlags::NO_READ_AHEAD` (`MADV_RANDOM`)
+    /// 4 KiB QD=1 page faults and `mm->mmap_lock` contention, turning ~60 MB/s single-threaded
+    /// faults into contiguous multi-queue NVMe DMA reads with zero `file_backed` RSS growth.
+    /// Small values (`< 4 KiB`, already resident in B-tree leaf pages) and non-Linux platforms
+    /// copy directly from the mmap.
     pub fn copy_key_range(&self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let _permit = self.txn_gate.enter();
         let rtxn = self.env.read_txn().context("heed3 range read_txn failed")?;
         let mut refs: Vec<(&[u8], &[u8])> = Vec::new();
-        let mut extents: Vec<(usize, usize)> = Vec::new();
         let range = self.db.range(
             &rtxn,
             &(
@@ -1289,10 +1505,62 @@ impl Heed3Tree {
         )?;
         for item in range {
             let (k, v) = item?;
+            refs.push((k, v));
+        }
+        if refs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        #[cfg(target_os = "linux")]
+        if copy_range_pread_enabled()
+            && let Some(pread) = self.pread_handle()
+        {
+            use rayon::prelude::*;
+            use std::os::unix::fs::FileExt;
+
+            let mut slots: Vec<Option<(Vec<u8>, Vec<u8>)>> = vec![None; refs.len()];
+            // `(file_offset, orig_idx, key_bytes, value_len)`
+            let mut large_jobs: Vec<(u64, usize, Vec<u8>, usize)> = Vec::new();
+            for (idx, &(k, v)) in refs.iter().enumerate() {
+                if v.len() >= 4096
+                    && let Some(off) = pread.ptr_len_to_file_offset(v.as_ptr() as usize, v.len())
+                {
+                    large_jobs.push((off, idx, k.to_vec(), v.len()));
+                } else {
+                    slots[idx] = Some((k.to_vec(), v.to_vec()));
+                }
+            }
+            if !large_jobs.is_empty() {
+                large_jobs.sort_unstable_by_key(|&(off, _, _, _)| off);
+                let chunk_size = (large_jobs.len() / 16).clamp(1, 4);
+                let file = &pread.file;
+                let completed: Vec<(usize, Vec<u8>, Option<Vec<u8>>)> = large_jobs
+                    .par_chunks(chunk_size)
+                    .flat_map_iter(|chunk| {
+                        chunk.iter().map(|(off, idx, key, len)| {
+                            let mut buf = vec![0u8; *len];
+                            let val = if file.read_exact_at(&mut buf, *off).is_ok() {
+                                Some(buf)
+                            } else {
+                                None
+                            };
+                            (*idx, key.clone(), val)
+                        })
+                    })
+                    .collect();
+                for (idx, key, val_opt) in completed {
+                    let val = val_opt.unwrap_or_else(|| refs[idx].1.to_vec());
+                    slots[idx] = Some((key, val));
+                }
+            }
+            return Ok(slots.into_iter().map(|s| s.expect("slot filled")).collect());
+        }
+
+        let mut extents: Vec<(usize, usize)> = Vec::new();
+        for &(_, v) in &refs {
             if v.len() >= 4096 {
                 extents.push((v.as_ptr() as usize, v.len()));
             }
-            refs.push((k, v));
         }
         willneed_sorted_extents(&mut extents);
         if refs.len() <= 1 {
@@ -1761,6 +2029,7 @@ impl Database for Heed3ModuleDatabase {
             txn_gate: Arc::clone(&self.txn_gate),
             db,
             name: name.to_string(),
+            pread_cache: OnceLock::new(),
         }))
     }
 
@@ -2039,5 +2308,74 @@ mod map_txn_gate_tests {
             bounded_count, 4,
             "2 blocks + 2 matching witness rows advised"
         );
+    }
+
+    #[test]
+    fn parse_proc_maps_vmas_for_path_filters_exact_readable_mappings() {
+        let sample = "\
+7f0000000000-7f0001000000 r--s 00000000 fe:01 12345 /tmp/test dir/heed3/data.mdb\n\
+7f0002000000-7f0003000000 ---s 00001000 fe:01 12345 /tmp/test dir/heed3/data.mdb\n\
+7f0004000000-7f0005000000 r--s 00200000 fe:01 12345 /tmp/test dir/heed3/data.mdb\n\
+7f0006000000-7f0007000000 r--s 00000000 fe:01 99999 /tmp/test dir/heed3/data.mdb (deleted)\n\
+7f0008000000-7f0009000000 r--s 00000000 fe:01 54321 /tmp/other/heed3/data.mdb\n";
+        let vmas = super::parse_proc_maps_vmas_for_path(
+            std::io::Cursor::new(sample.as_bytes()),
+            "/tmp/test dir/heed3/data.mdb",
+        );
+        assert_eq!(
+            vmas,
+            vec![
+                (0x7f0000000000usize, 0x7f0001000000usize, 0x0u64),
+                (0x7f0004000000usize, 0x7f0005000000usize, 0x200000u64),
+            ]
+        );
+    }
+
+    #[test]
+    fn copy_key_range_pread_matches_small_and_large_values_in_key_order() {
+        use crate::storage::database::Database;
+        let dir = tempfile::tempdir().unwrap();
+        let db = super::Heed3Database::new_for_ibd_with_map_size_mb(dir.path(), None, 32).unwrap();
+        let tree = db.open_tree("blocks").unwrap();
+        let htree = tree.as_heed3_tree().unwrap();
+
+        // Insert 24 heights out of order with mixed small (<4 KiB) and large (up to 256 KiB)
+        // non-uniform payloads so any offset or ordering bug immediately fails byte comparison.
+        let mut expected: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let heights: Vec<u64> = (1..=24).rev().collect();
+        for &h in &heights {
+            let mut key = Vec::with_capacity(40);
+            key.extend_from_slice(&h.to_be_bytes());
+            key.extend_from_slice(&[(h as u8).wrapping_mul(7); 32]);
+            let len = if h % 3 == 0 {
+                512 + (h as usize) * 13
+            } else if h % 2 == 0 {
+                262_144 + (h as usize) * 37
+            } else {
+                12_288 + (h as usize) * 19
+            };
+            let val: Vec<u8> = (0..len)
+                .map(|i| ((i as u64).wrapping_mul(31).wrapping_add(h * 17) & 0xff) as u8)
+                .collect();
+            tree.insert(&key, &val).unwrap();
+            expected.push((key, val));
+        }
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+
+        #[cfg(target_os = "linux")]
+        assert!(
+            htree.pread_handle().is_some(),
+            "Linux heed3 tree should open DataMdbPread handle"
+        );
+
+        let start = 1u64.to_be_bytes();
+        let end = 25u64.to_be_bytes();
+        let rows = htree.copy_key_range(&start, &end).unwrap();
+        assert_eq!(rows.len(), expected.len());
+        for (got, exp) in rows.iter().zip(expected.iter()) {
+            assert_eq!(got.0, exp.0, "key order mismatch");
+            assert_eq!(got.1.len(), exp.1.len(), "value length mismatch");
+            assert_eq!(got.1, exp.1, "value bytes mismatch");
+        }
     }
 }
