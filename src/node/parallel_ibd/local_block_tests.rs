@@ -2051,8 +2051,9 @@ fn verify_block_merkle_root_accepts_valid_and_rejects_corrupt_or_mutated() {
     // CVE-2012-2459 duplicate-tail mutation ([tx0, tx1, tx1] shares root with [tx0, tx1]
     // for 3-tx tree? For 2 vs 3: [tx0, tx1] -> H(tx0,tx1), [tx0, tx1, tx1, tx1] -> duplicate pair).
     let tx2 = mk_tx(10_0000_0000);
-    let root3 = blvm_protocol::mining::calculate_merkle_root(&[tx0.clone(), tx1.clone(), tx2.clone()])
-        .expect("root3");
+    let root3 =
+        blvm_protocol::mining::calculate_merkle_root(&[tx0.clone(), tx1.clone(), tx2.clone()])
+            .expect("root3");
     let mutated = Block {
         header: BlockHeader {
             version: 4,
@@ -2067,9 +2068,7 @@ fn verify_block_merkle_root_accepts_valid_and_rejects_corrupt_or_mutated() {
     // Parity with calculate_merkle_root across odd/even/power-of-two transaction counts
     // (verifies compute_block_tx_ids + calculate_merkle_root_from_tx_ids matches exactly).
     for count in [1usize, 2, 3, 4, 5, 7, 16] {
-        let txs: Vec<Transaction> = (0..count)
-            .map(|i| mk_tx(1000 + i as i64))
-            .collect();
+        let txs: Vec<Transaction> = (0..count).map(|i| mk_tx(1000 + i as i64)).collect();
         let expected_root =
             blvm_protocol::mining::calculate_merkle_root(&txs).expect("expected root");
         let blk = Block {

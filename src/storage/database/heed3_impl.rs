@@ -13,8 +13,8 @@ use blvm_storage_fence::heed3::{
 use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 type ByteDb = HeedDatabase<Bytes, Bytes>;
 type HeedEnv = Env<WithoutTls>;
@@ -1002,7 +1002,9 @@ fn parse_proc_maps_vmas_for_path<R: std::io::BufRead>(
         // Locate pathname after the 5th field (inode), preserving spaces in paths.
         let inode_ptr = inode_tok.as_ptr() as usize;
         let line_ptr = trimmed.as_ptr() as usize;
-        let after_inode = inode_ptr.saturating_sub(line_ptr).saturating_add(inode_tok.len());
+        let after_inode = inode_ptr
+            .saturating_sub(line_ptr)
+            .saturating_add(inode_tok.len());
         if after_inode >= trimmed.len() {
             continue;
         }
@@ -1404,10 +1406,7 @@ fn fadvise_sorted_file_extents(fd: std::os::unix::io::RawFd, extents: &mut [(u64
             continue;
         }
         let start = off & !(PAGE - 1);
-        let end = off
-            .saturating_add(len as u64)
-            .saturating_add(PAGE - 1)
-            & !(PAGE - 1);
+        let end = off.saturating_add(len as u64).saturating_add(PAGE - 1) & !(PAGE - 1);
         if end <= start {
             continue;
         }
@@ -2512,8 +2511,7 @@ mod map_txn_gate_tests {
         let dir = tempfile::tempdir().unwrap();
         // Match production `nosync=false` so committed overflow pages are clean on disk and
         // immediately evictable by `POSIX_FADV_DONTNEED`.
-        let db = super::Heed3Database::new_inner(dir.path(), None, false, Some(32))
-            .unwrap();
+        let db = super::Heed3Database::new_inner(dir.path(), None, false, Some(32)).unwrap();
         let tree = db.open_tree("blocks").unwrap();
         let htree = tree.as_heed3_tree().unwrap();
 

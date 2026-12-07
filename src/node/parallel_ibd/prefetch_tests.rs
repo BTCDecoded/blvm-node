@@ -578,10 +578,17 @@ fn bridge_direct_feeder_emit_does_not_leak_bytes_or_reinsert_consumed_heights() 
     let _ = bridge.try_emit_in_order_to_feeder(50, dummy_ready(50), &feeder, 49);
 
     let mut fg = feeder.0.lock();
-    assert!(fg.0.get(50).is_none(), "consumed height 50 must not be re-inserted");
+    assert!(
+        fg.0.get(50).is_none(),
+        "consumed height 50 must not be re-inserted"
+    );
     assert!(fg.0.get(51).is_some(), "buffered height 51 preserved");
     assert!(fg.0.get(52).is_some(), "new height 52 flushed");
-    assert_eq!(fg.2, fg.0.total_bytes(), "fg.2 must stay exact without overwrite leak");
+    assert_eq!(
+        fg.2,
+        fg.0.total_bytes(),
+        "fg.2 must stay exact without overwrite leak"
+    );
 
     // Draining 51 and 52 must return fg.2 cleanly to 0.
     let _ = fg.0.remove(51);

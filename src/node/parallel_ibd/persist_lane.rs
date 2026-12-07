@@ -211,8 +211,7 @@ pub(crate) fn is_backpressured() -> bool {
     };
     let q_bytes = QUEUED_BYTES.load(Ordering::Relaxed);
     let q_jobs = QUEUED.load(Ordering::Relaxed);
-    q_bytes >= lane.max_bytes.saturating_mul(3) / 4
-        || q_jobs >= lane.max_jobs.saturating_mul(3) / 4
+    q_bytes >= lane.max_bytes.saturating_mul(3) / 4 || q_jobs >= lane.max_jobs.saturating_mul(3) / 4
 }
 
 /// Current queued job count (for `[MEM_REPORT]` attribution).
@@ -240,10 +239,8 @@ pub(crate) fn submit(job: PersistJob) -> PersistSubmitOutcome {
         STAT_BACKPRESSURE_SKIP.fetch_add(1, Ordering::Relaxed);
         return PersistSubmitOutcome::SkippedBackpressure;
     }
-    let job_bytes = estimate_job_heap_bytes(
-        job.bytes,
-        job.wire.as_ref().map(|w| w.len()).unwrap_or(0),
-    );
+    let job_bytes =
+        estimate_job_heap_bytes(job.bytes, job.wire.as_ref().map(|w| w.len()).unwrap_or(0));
     let cur_bytes = QUEUED_BYTES.load(Ordering::Relaxed);
     let cur_jobs = QUEUED.load(Ordering::Relaxed);
     if cur_jobs > 0 && cur_bytes.saturating_add(job_bytes) > lane.max_bytes {
@@ -355,10 +352,7 @@ fn run(
         let batch_heap_bytes: u64 = jobs
             .iter()
             .map(|j| {
-                estimate_job_heap_bytes(
-                    j.bytes,
-                    j.wire.as_ref().map(|w| w.len()).unwrap_or(0),
-                )
+                estimate_job_heap_bytes(j.bytes, j.wire.as_ref().map(|w| w.len()).unwrap_or(0))
             })
             .sum();
         let batch_n = jobs.len();

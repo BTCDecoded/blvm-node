@@ -4087,12 +4087,18 @@ fn wave18_evict_reorder_memory_pressure_preserves_tip_runway() {
     let _ = evict_reorder_memory_pressure(&mut reorder, next_needed, 64);
     assert_eq!(reorder.len(), 64);
     for h in next_needed..=(next_needed + 32) {
-        assert!(reorder.contains_key(&h), "tip runway h={h} must be protected");
+        assert!(
+            reorder.contains_key(&h),
+            "tip runway h={h} must be protected"
+        );
     }
     // Even if cap < 33, protected runway [next_needed..=next_needed+32] is never evicted.
     let _ = evict_reorder_memory_pressure(&mut reorder, next_needed, 10);
     assert_eq!(reorder.len(), 33);
     for h in next_needed..=(next_needed + 32) {
-        assert!(reorder.contains_key(&h), "tip runway h={h} must survive tight cap");
+        assert!(
+            reorder.contains_key(&h),
+            "tip runway h={h} must survive tight cap"
+        );
     }
 }

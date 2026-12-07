@@ -17161,14 +17161,20 @@ fn wave9_bench_cap_keeps_75pct_of_swarm_active_and_front_cools_overflow() {
         .insert("p0".into(), (1, now - Duration::from_secs(4)));
     // p1 triggers second strike on p0: p0's front tile is released, p0 is NOT benched
     // (25% cap reached), and p0 gets front-cooled so it still downloads bulk tiles ahead.
-    let taken = assigner.get_work("p1", 1024).expect("p1 takes released front");
+    let taken = assigner
+        .get_work("p1", 1024)
+        .expect("p1 takes released front");
     assert_eq!(taken, window_tile_span(0));
     assert!(
         !assigner.window_bench.lock().unwrap().contains_key("p0"),
         "overflow strike-out beyond ready/4 cap must not bench peer off entire window"
     );
     assert!(
-        assigner.window_front_cool.lock().unwrap().contains_key("p0"),
+        assigner
+            .window_front_cool
+            .lock()
+            .unwrap()
+            .contains_key("p0"),
         "overflow strike-out must apply front-only cooldown"
     );
     let bulk = assigner
@@ -17272,11 +17278,10 @@ fn wave15_chronic_fail_peer_is_slow_and_kept_off_front_and_tip_rescues() {
         let mut g = assigner.in_flight_per_peer.lock().unwrap();
         ChunkAssigner::insert_in_flight(&mut g, "holder", tip, tip + 3);
     }
-    assigner
-        .window_started
-        .lock()
-        .unwrap()
-        .insert(("holder".to_string(), tip, tip + 3), Instant::now() - Duration::from_secs(10));
+    assigner.window_started.lock().unwrap().insert(
+        ("holder".to_string(), tip, tip + 3),
+        Instant::now() - Duration::from_secs(10),
+    );
     assigner.set_window_tip_uncovered(true);
 
     let zombie_work = assigner
@@ -17299,11 +17304,10 @@ fn wave15_chronic_fail_peer_is_slow_and_kept_off_front_and_tip_rescues() {
     // Paying down failure debt via net completions restores the peer once it proves delivery.
     for i in 0..3u64 {
         let s = tip + 300 + i * 4;
-        assigner
-            .window_started
-            .lock()
-            .unwrap()
-            .insert(("zombie".to_string(), s, s + 3), Instant::now() - Duration::from_millis(100));
+        assigner.window_started.lock().unwrap().insert(
+            ("zombie".to_string(), s, s + 3),
+            Instant::now() - Duration::from_millis(100),
+        );
         assigner.window_note_complete("zombie", s, s + 3, 4);
     }
     assert!(
@@ -17333,7 +17337,11 @@ fn wave15_fresh_window_done_stops_stall_dup_spin_loop_while_preserving_stale_res
         ("slow_holder".to_string(), tip, tip + 3),
         Instant::now() - Duration::from_secs(6),
     );
-    assigner.window_done.lock().unwrap().insert(tip, Instant::now());
+    assigner
+        .window_done
+        .lock()
+        .unwrap()
+        .insert(tip, Instant::now());
     assigner.set_window_tip_uncovered(true);
 
     // `rescuer` calling `get_work` microseconds after delivering `tip` must NOT be handed

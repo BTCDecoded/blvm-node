@@ -1008,7 +1008,9 @@ impl DiskIndex {
             u64::MAX
         };
 
-        let budget_excess = pinned_bytes.saturating_add(new_bytes).saturating_sub(budget);
+        let budget_excess = pinned_bytes
+            .saturating_add(new_bytes)
+            .saturating_sub(budget);
         let anon_excess_bytes: usize = if !mmap_hot_body && live_limit_mb > 0 {
             let excess_mb = snap
                 .rss_anon_mb
@@ -1079,8 +1081,7 @@ impl DiskIndex {
             return false;
         }
         let net_add_mb = (new_bytes.saturating_sub(evicted_bytes) as u64).div_ceil(1024 * 1024);
-        if snap.sys_avail_mb > 0
-            && snap.sys_avail_mb < min_host_avail_mb.saturating_add(net_add_mb)
+        if snap.sys_avail_mb > 0 && snap.sys_avail_mb < min_host_avail_mb.saturating_add(net_add_mb)
         {
             return false;
         }
@@ -1636,7 +1637,10 @@ impl DiskIndex {
             let young_fan = fan_in.min(6);
             if young_len >= young_fan {
                 // Compact young spills promptly without re-copying full base segs.
-                return Some((run_start + leading_full, run_start + leading_full + young_fan));
+                return Some((
+                    run_start + leading_full,
+                    run_start + leading_full + young_fan,
+                ));
             }
             if leading_full < fan_in && run_len >= fan_in.saturating_add(4) {
                 // Enough spills accumulated on top of base segs: fold oldest to GC old Adds.
@@ -2518,7 +2522,10 @@ impl DiskIndex {
                         } else if a.is_delete()
                             && b.is_add()
                             && a.height() > b.height()
-                            && !super::memory_run::delete_is_at_or_below_fence(a.height(), self.fence)
+                            && !super::memory_run::delete_is_at_or_below_fence(
+                                a.height(),
+                                self.fence,
+                            )
                         {
                             // Spend is after the stored fence, or no fence is stored yet.
                             self.out_buf.push_back(a);
@@ -2827,8 +2834,8 @@ impl DiskIndex {
         const MAX_REPROMOTE_BYTES_PER_PASS: usize = 512 * 1024 * 1024;
         if view_budget > 0 {
             let current_segs = Arc::clone(&*self.segments.read());
-            let backlog_high = current_segs.len() > 16
-                || self.compactable_count() >= disk_fan_in_from_env();
+            let backlog_high =
+                current_segs.len() > 16 || self.compactable_count() >= disk_fan_in_from_env();
             if !backlog_high {
                 let mut repromoted_bytes = 0usize;
                 for seg in current_segs.iter().rev() {

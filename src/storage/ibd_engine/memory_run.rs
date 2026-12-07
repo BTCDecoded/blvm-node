@@ -1839,7 +1839,10 @@ mod tests {
             .collect();
         let bloom = BloomFilter::build(&entries);
         for e in &entries {
-            assert!(bloom.may_contain(&e.key), "false negative in parallel bloom");
+            assert!(
+                bloom.may_contain(&e.key),
+                "false negative in parallel bloom"
+            );
         }
         // Spot-check false positive rate stays well below 2%.
         let mut fps = 0u32;
@@ -1851,6 +1854,9 @@ mod tests {
                 fps += 1;
             }
         }
-        assert!(fps < 150, "unexpectedly high FPR in parallel bloom: {fps}/5000");
+        assert!(
+            fps < 150,
+            "unexpectedly high FPR in parallel bloom: {fps}/5000"
+        );
     }
 }

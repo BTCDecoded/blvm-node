@@ -1413,7 +1413,11 @@ pub(crate) fn maybe_madvise_data_mdb_keep_tail(file_backed_mb: u64, reason: &str
         let drop_start = start.saturating_add(META_PROTECT_BYTES);
         let drop_len = (len - keep_bytes - META_PROTECT_BYTES).min(budget);
         unsafe {
-            libc::madvise(drop_start as *mut libc::c_void, drop_len, libc::MADV_DONTNEED);
+            libc::madvise(
+                drop_start as *mut libc::c_void,
+                drop_len,
+                libc::MADV_DONTNEED,
+            );
         }
         advised_bytes += drop_len as u64;
         budget = budget.saturating_sub(drop_len);
@@ -3804,7 +3808,7 @@ impl MemoryGuard {
         scaled.min(cap_by_est_blocks).max(32 * 1024 * 1024)
     }
 
-        /// Diagnostic: current RSS and available memory (MB).
+    /// Diagnostic: current RSS and available memory (MB).
     pub(crate) fn memory_diag(&mut self) -> Option<(u64, u64)> {
         #[cfg(feature = "sysinfo")]
         {
@@ -3874,8 +3878,8 @@ pub(crate) fn effective_reorder_block_cap(
         PressureLevel::Critical => 40,
         PressureLevel::Emergency => 20,
     };
-    let effective_bytes = (reorder_bytes_cap.saturating_mul(pressure_pct) / 100)
-        .max(32 * 1024 * 1024);
+    let effective_bytes =
+        (reorder_bytes_cap.saturating_mul(pressure_pct) / 100).max(32 * 1024 * 1024);
     let height_fallback_bytes: u64 = match current_height {
         0..=250_000 => 64 * 1024,
         250_001..=480_000 => 640 * 1024,
@@ -4522,7 +4526,10 @@ Size:             262144 kB
 Rss:              262144 kB
 ";
         let (mdb_mb, ranges) = super::parse_smaps_data_mdb_rss_and_ranges(sample.as_bytes());
-        assert_eq!(mdb_mb, 500, "must count only data.mdb RSS, ignoring seg_*.bin");
+        assert_eq!(
+            mdb_mb, 500,
+            "must count only data.mdb RSS, ignoring seg_*.bin"
+        );
         assert_eq!(ranges, vec![(0x7f01_0000_0000, 0x7f02_0000_0000)]);
     }
 
@@ -4536,9 +4543,15 @@ Rss:              262144 kB
         assert_eq!(spare, 24_956 - 8_192);
         let tier_cap = MemoryGuard::tier_max_download_ahead_blocks(94_161);
         let max_ahead = (spare / 8).clamp(64, 8192).min(tier_cap);
-        assert_eq!(max_ahead, 2048, "94 GiB host with 25 GiB avail must keep full 2048 window");
+        assert_eq!(
+            max_ahead, 2048,
+            "94 GiB host with 25 GiB avail must keep full 2048 window"
+        );
         let prefetch_q = (spare / 10).clamp(16, 2048);
-        assert!(prefetch_q >= 1600, "prefetch_queue must stay deep, got {prefetch_q}");
+        assert!(
+            prefetch_q >= 1600,
+            "prefetch_queue must stay deep, got {prefetch_q}"
+        );
 
         // Smaller 16 GiB host still caps effective_avail to 40% and keeps 22% reserve (~3.5 GiB).
         let spare_16g = MemoryGuard::spare_mb_for_pipeline(16_384, 12_000);
@@ -4571,7 +4584,11 @@ Rss:              262144 kB
 
         let live = AtomicU64::new(2048);
         guard.adjust_max_ahead_live(&snap, &live, 924);
-        assert_eq!(live.load(Ordering::Relaxed), 1536, "first Elevated tick steps down 25%");
+        assert_eq!(
+            live.load(Ordering::Relaxed),
+            1536,
+            "first Elevated tick steps down 25%"
+        );
 
         // Immediate second call within 1s must not cascade-shrink `max_ahead` down to the floor.
         guard.adjust_max_ahead_live(&snap, &live, 924);
@@ -4592,8 +4609,14 @@ Rss:              262144 kB
         assert_eq!(download_block_queue_ceiling_for_ram(4 * 1024), (64, 128));
         assert_eq!(download_block_queue_ceiling_for_ram(8 * 1024), (64, 256));
         assert_eq!(download_block_queue_ceiling_for_ram(16 * 1024), (128, 512));
-        assert_eq!(download_block_queue_ceiling_for_ram(32 * 1024), (256, 2_048));
-        assert_eq!(download_block_queue_ceiling_for_ram(96 * 1024), (256, 4_096));
+        assert_eq!(
+            download_block_queue_ceiling_for_ram(32 * 1024),
+            (256, 2_048)
+        );
+        assert_eq!(
+            download_block_queue_ceiling_for_ram(96 * 1024),
+            (256, 4_096)
+        );
 
         // 4 GiB host at h=850k (3 MiB Ordinals blocks): reorder shrinks to ~32–34 blocks (~96 MiB).
         let cap4 = reorder_buffer_bytes_cap(4 * 1024);
@@ -4641,22 +4664,14 @@ Rss:              262144 kB
         assert_eq!(eff96_em, 102);
 
         // Early small blocks (h=100k, ~64 KiB): 96 GiB still gets full coord_buffer_limit.
-        let eff96_early = effective_reorder_block_cap(
-            2000,
-            cap96,
-            100_000,
-            0,
-            0,
-            PressureLevel::None,
-        );
+        let eff96_early =
+            effective_reorder_block_cap(2000, cap96, 100_000, 0, 0, PressureLevel::None);
         assert_eq!(eff96_early, 2000);
     }
 
     #[test]
     fn wave19_jemalloc_arenas_all_and_ram_tiered_decay() {
-        use super::{
-            JEMALLOC_MALLCTL_ARENAS_ALL, jemalloc_decay_ms_for_ram, malloc_conf_has_key,
-        };
+        use super::{JEMALLOC_MALLCTL_ARENAS_ALL, jemalloc_decay_ms_for_ram, malloc_conf_has_key};
         // tikv-jemalloc-sys jemalloc_macros.h.in: `#define MALLCTL_ARENAS_ALL 4096`.
         assert_eq!(JEMALLOC_MALLCTL_ARENAS_ALL, 4096);
         assert_eq!(jemalloc_decay_ms_for_ram(4 * 1024), (250, 500));

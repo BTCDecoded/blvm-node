@@ -1818,7 +1818,9 @@ where
     let mut scan_lo: Option<u64> = None;
     let mut scan_hi = start_height;
     let mut h = start_height;
-    let end_scan = start_height.saturating_add(scan_cap).min(max_height.saturating_add(1));
+    let end_scan = start_height
+        .saturating_add(scan_cap)
+        .min(max_height.saturating_add(1));
     while h < end_scan && missing.len() < max_count {
         if already_have(h) {
             h = h.saturating_add(1);

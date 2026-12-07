@@ -769,8 +769,8 @@ impl ChunkAssigner {
             c.contains_key(peer_id)
         };
         let chronic_fail = self.window_peer_is_chronic_fail(peer_id);
-        let slow =
-            Self::window_front_reserve() > 0 && (cooled || chronic_fail || self.window_peer_is_slow(peer_id));
+        let slow = Self::window_front_reserve() > 0
+            && (cooled || chronic_fail || self.window_peer_is_slow(peer_id));
         let walk_from = if slow {
             slow_peer_walk_from(next_needed, Self::window_front_reserve(), window_hi)
         } else {
@@ -817,7 +817,10 @@ impl ChunkAssigner {
                         }
                     }
                 }
-                if !holds && covers == 1 && (oldest >= floor || (!slow && oldest_ms >= tip_cap_urgent_ms)) {
+                if !holds
+                    && covers == 1
+                    && (oldest >= floor || (!slow && oldest_ms >= tip_cap_urgent_ms))
+                {
                     let (front_done, tip_done_ahead) = {
                         let done = self.window_done.lock().unwrap();
                         let done_ahead = done
@@ -864,7 +867,10 @@ impl ChunkAssigner {
                         .map(|e| e.saturating_mul(3).saturating_div(2).clamp(900, 4_500))
                         .unwrap_or(900);
                     let done = self.window_done.lock().unwrap();
-                    let max_done = done.range(next_needed..=window_hi).next_back().map(|(&h, _)| h);
+                    let max_done = done
+                        .range(next_needed..=window_hi)
+                        .next_back()
+                        .map(|(&h, _)| h);
                     if let Some(md) = max_done {
                         let scan_hi = proven_near_hi.min(md.saturating_sub(1));
                         if scan_hi > next_needed {
@@ -1434,9 +1440,7 @@ impl ChunkAssigner {
         let tip_urgent_age_ms: u128 = if near_tip_env_override {
             (base_near_tip_ms * 3 / 5).max(150)
         } else if let Some(ewma) = gd_ewma_ms {
-            (base_near_tip_ms * 3 / 5)
-                .max(200)
-                .max((ewma / 2).min(600))
+            (base_near_tip_ms * 3 / 5).max(200).max((ewma / 2).min(600))
         } else {
             (base_near_tip_ms * 3 / 5).max(200)
         };
@@ -1465,7 +1469,10 @@ impl ChunkAssigner {
                     .is_some();
             // Highest delivered block inside the window: any missing height strictly below
             // `max_done_in_window` is a proven out-of-order hole left by a slower peer.
-            let max_done_in_window = done.range(next_needed..=window_hi).next_back().map(|(&h, _)| h);
+            let max_done_in_window = done
+                .range(next_needed..=window_hi)
+                .next_back()
+                .map(|(&h, _)| h);
             let scan_hi = if mine == 0 {
                 if ooo_runway_covered && max_done_in_window.is_some() {
                     ooo_hi

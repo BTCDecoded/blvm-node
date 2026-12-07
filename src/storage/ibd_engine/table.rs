@@ -195,10 +195,11 @@ fn decode_utxo_record(data: &[u8]) -> Option<(OutputHeader, SharedByteString)> {
         if data.len() < 4 + OutputHeader::SIZE {
             return None;
         }
-        let header = unsafe {
-            std::ptr::read_unaligned(data[4..].as_ptr() as *const OutputHeader)
-        };
-        return Some((header, SharedByteString::from(&data[4 + OutputHeader::SIZE..])));
+        let header = unsafe { std::ptr::read_unaligned(data[4..].as_ptr() as *const OutputHeader) };
+        return Some((
+            header,
+            SharedByteString::from(&data[4 + OutputHeader::SIZE..]),
+        ));
     }
 
     let height = (tag & RECORD_HEIGHT_MASK) as i32;
@@ -791,8 +792,7 @@ impl UtxoTable {
                                 && let Ok(start) = usize::try_from(offset)
                                 && let Some(end) = start.checked_add(length)
                                 && end <= prefix.len()
-                                && let Some((hdr, script)) =
-                                    decode_utxo_record(&prefix[start..end])
+                                && let Some((hdr, script)) = decode_utxo_record(&prefix[start..end])
                             {
                                 result_slots[slot] = Some(output_detail_from_parts(hdr, script));
                                 continue;

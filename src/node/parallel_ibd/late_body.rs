@@ -148,8 +148,7 @@ pub(crate) fn try_admit(
     if !is_exact_tip && super::memory::ibd_pressure_is_critical_or_worse() {
         return false;
     }
-    let (max_blocks, max_bytes) =
-        late_body_caps_for_ram(super::memory::ibd_host_total_ram_mb());
+    let (max_blocks, max_bytes) = late_body_caps_for_ram(super::memory::ibd_host_total_ram_mb());
     let est_bytes = (estimate_block_bytes(&block, &witnesses) as u64).max(4 * 1024);
     let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if !is_exact_tip
@@ -312,7 +311,10 @@ mod tests {
         assert_eq!(late_body_caps_for_ram(4 * 1024), (64, 32 * 1024 * 1024));
         assert_eq!(late_body_caps_for_ram(8 * 1024), (128, 64 * 1024 * 1024));
         assert_eq!(late_body_caps_for_ram(16 * 1024), (256, 128 * 1024 * 1024));
-        assert_eq!(late_body_caps_for_ram(96 * 1024), (1_024, 512 * 1024 * 1024));
+        assert_eq!(
+            late_body_caps_for_ram(96 * 1024),
+            (1_024, 512 * 1024 * 1024)
+        );
 
         // Under Critical pressure: ahead late body is rejected, exact tip h == next_needed is admitted.
         let h_ahead = [0xB1u8; 32];

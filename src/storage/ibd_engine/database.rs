@@ -1652,7 +1652,10 @@ mod tests {
         {
             let segs = disk.segments.read();
             assert!(segs[0].has_hot_body(), "seed seg[0] must stay hot");
-            assert!(!segs[1].has_hot_body(), "oldest non-seed seg[1] must be cold");
+            assert!(
+                !segs[1].has_hot_body(),
+                "oldest non-seed seg[1] must be cold"
+            );
             assert!(
                 !segs[2].has_hot_body(),
                 "next oldest non-seed seg[2] must be cold"
@@ -1671,9 +1674,7 @@ mod tests {
         {
             let segs = disk.segments.read();
             assert!(segs[0].has_hot_body(), "seed seg[0] still hot");
-            assert!(
-                !segs[1].has_hot_body() && !segs[2].has_hot_body() && !segs[3].has_hot_body()
-            );
+            assert!(!segs[1].has_hot_body() && !segs[2].has_hot_body() && !segs[3].has_hot_body());
             assert!(
                 segs[4].has_hot_body() && segs[5].has_hot_body(),
                 "newest tail still hot"
@@ -1738,7 +1739,10 @@ mod tests {
             false,
             &pi_ok,
         ));
-        assert_eq!(evaluate_bg_memguard_action(&pi_ok, 2_400), BgMemAction::None);
+        assert_eq!(
+            evaluate_bg_memguard_action(&pi_ok, 2_400),
+            BgMemAction::None
+        );
 
         //    - Tight RAM (700 MB avail < 1.5*512=768 MB): refuse new view-RAM + TrimCritical.
         let pi_tight = MemorySnapshot {
@@ -1848,9 +1852,14 @@ mod tests {
         {
             let segs = di.segments.read();
             assert!(segs[0].has_hot_body(), "seed [0] must stay pinned");
-            assert!(!segs[1].has_hot_body(), "oldest non-seed [1] must rotate cold");
-            assert!(segs[2].has_hot_body() && segs[3].has_hot_body() && segs[4].has_hot_body(),
-                "newer tail [2..=4] must stay hot");
+            assert!(
+                !segs[1].has_hot_body(),
+                "oldest non-seed [1] must rotate cold"
+            );
+            assert!(
+                segs[2].has_hot_body() && segs[3].has_hot_body() && segs[4].has_hot_body(),
+                "newer tail [2..=4] must stay hot"
+            );
         }
 
         // 2. Non-destructive pre-flight: when anon is way above headroom (needs 100 MiB
@@ -1877,7 +1886,10 @@ mod tests {
         {
             let segs = di.segments.read();
             assert!(
-                segs[0].has_hot_body() && segs[2].has_hot_body() && segs[3].has_hot_body() && segs[4].has_hot_body(),
+                segs[0].has_hot_body()
+                    && segs[2].has_hot_body()
+                    && segs[3].has_hot_body()
+                    && segs[4].has_hot_body(),
                 "non-destructive pre-flight must leave existing pins untouched on refusal"
             );
         }

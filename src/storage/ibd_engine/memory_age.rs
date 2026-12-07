@@ -662,7 +662,10 @@ impl MemoryAge {
     /// Avoids cloning + re-merging a 35k mutable run and avoids running `freeze()`
     /// synchronously on the serial `ibd-engine-append` thread.
     pub fn append_prebuilt_frozen(&self, run: Arc<MemoryRun>) {
-        debug_assert!(!run.is_mutable, "append_prebuilt_frozen: run must be frozen");
+        debug_assert!(
+            !run.is_mutable,
+            "append_prebuilt_frozen: run must be frozen"
+        );
         self.try_merge_dispatch_staging();
         // If a smaller preceding mutable tip exists, freeze it once so all runs remain
         // strictly ordered by height and immutable before pushing `run`.
@@ -1109,10 +1112,7 @@ mod tests {
         assert_eq!(MemoryAge::merge_take_count(16, 1, 8, 0), Some(1));
         // Mutable age-0 (small in-memory runs under deep pipeline) takes full fan-in
         // instead of 2-way micro-merges when >= fan_in runs are mergeable.
-        assert_eq!(
-            MemoryAge::merge_take_count_for(32, 8, 8, 0, true),
-            Some(8)
-        );
+        assert_eq!(MemoryAge::merge_take_count_for(32, 8, 8, 0, true), Some(8));
         // Not yet 2× fan_in: full fan-in when mergeable.
         assert_eq!(MemoryAge::merge_take_count(8, 8, 8, 0), Some(8));
         assert_eq!(MemoryAge::merge_take_count(10, 8, 8, 0), Some(8));
@@ -1128,7 +1128,9 @@ mod tests {
         entries.sort_unstable();
         let dir = super::super::memory_run::Directory::build(&entries);
         let filter = super::super::memory_run::BloomFilter::build(&entries);
-        let frozen = Arc::new(MemoryRun::build_presorted_with_accel(entries, 11, dir, filter));
+        let frozen = Arc::new(MemoryRun::build_presorted_with_accel(
+            entries, 11, dir, filter,
+        ));
         age.append_prebuilt_frozen(frozen);
 
         assert_eq!(age.run_count(), 2);

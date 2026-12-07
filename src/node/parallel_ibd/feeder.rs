@@ -289,8 +289,8 @@ pub(crate) fn run_store_ahead_feeder_thread(
                 }
                 let val_h = cfg.validation_height.load(Ordering::Acquire);
                 let end_h = cfg.effective_end_live.load(Ordering::Relaxed);
-                let wait_tip = crate::node::parallel_ibd::IBD_FEEDER_WAIT_TIP
-                    .load(Ordering::Relaxed);
+                let wait_tip =
+                    crate::node::parallel_ibd::IBD_FEEDER_WAIT_TIP.load(Ordering::Relaxed);
 
                 #[cfg(target_os = "linux")]
                 let effective_target = if super::memory::ibd_pressure_is_emergency() {
@@ -322,8 +322,8 @@ pub(crate) fn run_store_ahead_feeder_thread(
                         let room = effective_target
                             .saturating_sub(guard.0.len())
                             .min(BATCH_BLOCKS);
-                        let scan_span = (effective_target.saturating_add(BATCH_BLOCKS) as u64)
-                            .min(512);
+                        let scan_span =
+                            (effective_target.saturating_add(BATCH_BLOCKS) as u64).min(512);
                         let scan_end = start_h
                             .saturating_add(scan_span)
                             .min(end_h.saturating_add(1));
@@ -364,11 +364,7 @@ pub(crate) fn run_store_ahead_feeder_thread(
                 ) {
                     Ok(v) => v,
                     Err(e) => {
-                        tracing::debug!(
-                            "[IBD_STORE_AHEAD] load error at h={}: {}",
-                            start_h,
-                            e
-                        );
+                        tracing::debug!("[IBD_STORE_AHEAD] load error at h={}: {}", start_h, e);
                         std::thread::sleep(Duration::from_millis(16));
                         continue;
                     }
@@ -391,8 +387,8 @@ pub(crate) fn run_store_ahead_feeder_thread(
                         break;
                     }
                     let buffer_was_empty = guard.0.is_empty();
-                    let cur_wait_tip = crate::node::parallel_ibd::IBD_FEEDER_WAIT_TIP
-                        .load(Ordering::Relaxed);
+                    let cur_wait_tip =
+                        crate::node::parallel_ibd::IBD_FEEDER_WAIT_TIP.load(Ordering::Relaxed);
                     let cur_floor = cur_val_h.max(guard.0.max_removed_height());
                     for (h, arc_b, arc_w) in loaded {
                         if h <= cur_floor || guard.0.get(h).is_some() {
@@ -549,7 +545,8 @@ mod tests {
             None,
         )
         .unwrap();
-        let blockstore = Arc::new(crate::storage::blockstore::BlockStore::new(Arc::from(db)).unwrap());
+        let blockstore =
+            Arc::new(crate::storage::blockstore::BlockStore::new(Arc::from(db)).unwrap());
         let mk = |ts| Block {
             header: BlockHeader {
                 version: 4,
@@ -599,7 +596,10 @@ mod tests {
         {
             let guard = feeder_state.0.lock();
             for h in 10u64..=14 {
-                assert!(guard.0.get(h).is_some(), "expected height {h} loaded by store-ahead");
+                assert!(
+                    guard.0.get(h).is_some(),
+                    "expected height {h} loaded by store-ahead"
+                );
             }
             assert!(guard.2 > 0, "estimated bytes must be tracked");
             assert_eq!(guard.2, guard.0.total_bytes());
@@ -646,7 +646,8 @@ mod tests {
             None,
         )
         .unwrap();
-        let blockstore = Arc::new(crate::storage::blockstore::BlockStore::new(Arc::from(db)).unwrap());
+        let blockstore =
+            Arc::new(crate::storage::blockstore::BlockStore::new(Arc::from(db)).unwrap());
         let mk = |ts| Block {
             header: BlockHeader {
                 version: 4,

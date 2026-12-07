@@ -2681,9 +2681,16 @@ fn wave21_shutdown_and_checkpoint_waiting_yield_background_compaction() {
     // Push 10 small segments (above default fan_in=8).
     for s in 0..10u8 {
         let entries: Vec<OutputKV> = (0..4u8)
-            .map(|i| OutputKV::new_add(mk_key(s, i), 100 + i32::from(s), u64::from(s) * 10 + u64::from(i) + 1))
+            .map(|i| {
+                OutputKV::new_add(
+                    mk_key(s, i),
+                    100 + i32::from(s),
+                    u64::from(s) * 10 + u64::from(i) + 1,
+                )
+            })
             .collect();
-        disk.push_run_no_compact_sync(MemoryRun::build(entries)).unwrap();
+        disk.push_run_no_compact_sync(MemoryRun::build(entries))
+            .unwrap();
     }
     assert_eq!(disk.segment_count(), 10);
 
@@ -2757,7 +2764,11 @@ fn wave21_shutdown_checkpoint_export_uses_teescan_without_rewriting_or_hotpinnin
 
     seen.sort();
     assert_eq!(tee_count, 3);
-    assert_eq!(seen, vec![1, 3, 4], "TeeScan must emit exact live Adds at ckpt=500");
+    assert_eq!(
+        seen,
+        vec![1, 3, 4],
+        "TeeScan must emit exact live Adds at ckpt=500"
+    );
     assert_eq!(
         disk.next_idx.load(Ordering::Acquire),
         idx_before,

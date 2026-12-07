@@ -2029,7 +2029,8 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         } else {
                             rss_gate_hard_limit_mb
                         };
-                        let resume_target = (cur_limit * 95 / 100).max(cur_limit.saturating_sub(256));
+                        let resume_target =
+                            (cur_limit * 95 / 100).max(cur_limit.saturating_sub(256));
                         if new_total < resume_target && !memory::host_oom_backstop_active() {
                             info!(
                                 "[RSS_HARD_GATE] resumed h={} anon={}MB swap={}MB total={}MB \
@@ -3005,7 +3006,10 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             pending_results.len(),
                         );
                         if valres_wait_start.elapsed() >= VALRES_STUCK_LIMIT {
-                            return match retire_thread_shutdown(&mut _retire_dispatcher, &retire_err) {
+                            return match retire_thread_shutdown(
+                                &mut _retire_dispatcher,
+                                &retire_err,
+                            ) {
                                 Ok(()) => Err(anyhow::anyhow!(
                                     "IBD validation stuck: no result for h={next_process_h} after {stuck_secs}s — \
                                      worker may have panicked or block was never delivered to feeder",

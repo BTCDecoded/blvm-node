@@ -580,7 +580,10 @@ fn cold_multi_segment_uring_matches_serial_newest_wins_and_tombstones() {
     .expect("multi lookup");
     let (_, _, _, cands, segs_touched) = take_disk_io_stats();
 
-    assert_eq!(multi_ids, serial_ids, "multi-seg must match serial bit-for-bit");
+    assert_eq!(
+        multi_ids, serial_ids,
+        "multi-seg must match serial bit-for-bit"
+    );
     assert_eq!(multi_ids[0], 10_005); // old seg hit
     assert_eq!(multi_ids[1], 99_999); // newest seg wins over old seg
     assert_eq!(multi_ids[2], OUTPUT_ID_DELETED); // mid seg delete shadows old seg add
@@ -591,7 +594,10 @@ fn cold_multi_segment_uring_matches_serial_newest_wins_and_tombstones() {
     assert_eq!(multi_ids[7], 31_005); // new seg hit
     assert_eq!(multi_ids[8], 31_499); // new seg hit
     assert_eq!(multi_ids[9], OutputId::MAX); // miss
-    assert!(segs_touched >= 3, "expected all 3 segments touched, got {segs_touched}");
+    assert!(
+        segs_touched >= 3,
+        "expected all 3 segments touched, got {segs_touched}"
+    );
     assert!(cands >= 9, "expected >= 9 candidates, got {cands}");
     std::mem::forget(tmp);
 }

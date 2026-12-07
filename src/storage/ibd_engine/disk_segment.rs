@@ -1425,7 +1425,8 @@ impl DiskSegment {
         let t_dir = std::time::Instant::now();
         let (directory, filter, pass2_mmap) = {
             let file = OpenOptions::new().read(true).open(&tmp_path)?;
-            let map_len = HEADER_SIZE as usize + (entry_count as usize).saturating_mul(OutputKV::SIZE);
+            let map_len =
+                HEADER_SIZE as usize + (entry_count as usize).saturating_mul(OutputKV::SIZE);
             if entry_count > 0
                 && let Some(mapped) = SegMmap::map_file_sequential(&file, map_len)
             {

@@ -143,13 +143,34 @@ fn r99_hard_trim_skips_reserved_far() {
 #[test]
 fn wave18_download_received_caps_scale_with_ram_and_pressure() {
     use crate::node::parallel_ibd::memory::PressureLevel;
-    assert_eq!(download_received_caps_for_ram(4 * 1024, PressureLevel::None), (32, 64));
-    assert_eq!(download_received_caps_for_ram(8 * 1024, PressureLevel::None), (48, 96));
-    assert_eq!(download_received_caps_for_ram(16 * 1024, PressureLevel::None), (80, 160));
-    assert_eq!(download_received_caps_for_ram(32 * 1024, PressureLevel::None), (128, 256));
-    assert_eq!(download_received_caps_for_ram(96 * 1024, PressureLevel::None), (160, 320));
-    assert_eq!(download_received_caps_for_ram(4 * 1024, PressureLevel::Critical), (16, 32));
-    assert_eq!(download_received_caps_for_ram(96 * 1024, PressureLevel::Emergency), (80, 160));
+    assert_eq!(
+        download_received_caps_for_ram(4 * 1024, PressureLevel::None),
+        (32, 64)
+    );
+    assert_eq!(
+        download_received_caps_for_ram(8 * 1024, PressureLevel::None),
+        (48, 96)
+    );
+    assert_eq!(
+        download_received_caps_for_ram(16 * 1024, PressureLevel::None),
+        (80, 160)
+    );
+    assert_eq!(
+        download_received_caps_for_ram(32 * 1024, PressureLevel::None),
+        (128, 256)
+    );
+    assert_eq!(
+        download_received_caps_for_ram(96 * 1024, PressureLevel::None),
+        (160, 320)
+    );
+    assert_eq!(
+        download_received_caps_for_ram(4 * 1024, PressureLevel::Critical),
+        (16, 32)
+    );
+    assert_eq!(
+        download_received_caps_for_ram(96 * 1024, PressureLevel::Emergency),
+        (80, 160)
+    );
 }
 
 #[serial_test::serial(ibd)]
