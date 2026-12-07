@@ -657,11 +657,16 @@ impl ChunkAssigner {
     /// Window-path `get_work`. Caller has already handled shutdown / blacklist.
     pub(crate) fn window_get_work(&self, peer_id: &str, max_ahead: u64) -> Option<(u64, u64)> {
         let next_needed = self.next_needed_height();
-        let mut deep_ahead = if max_ahead >= 1024 {
-            crate::node::parallel_ibd::deep_stage_ahead_cap()
-        } else {
-            0
-        };
+        // Deep disk-backed staging streams blocks beyond `wan_bulk_admit_window()` directly
+        // to `persist_lane` → `data.mdb` (0 heap RAM). Keep it active across `Elevated`
+        // `max_ahead` step-downs (e.g. 462 on a shared-RAM host) and only suppress it on
+        // `Emergency` memory pressure or tiny emergency/test windows (`max_ahead < 256`).
+        let mut deep_ahead =
+            if max_ahead >= 256 && !crate::node::parallel_ibd::memory::ibd_pressure_is_emergency() {
+                crate::node::parallel_ibd::deep_stage_ahead_cap()
+            } else {
+                0
+            };
         // Wave 10: pause far-ahead deep-stage expansion (> +max_ahead) when `next_needed`
         // is missing from `window_done` AND we already have >= 1024 pre-buffered blocks
         // ahead. Prevents 80+ peers from saturating the WAN downlink with blocks 5,000+

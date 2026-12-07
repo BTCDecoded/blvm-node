@@ -17180,3 +17180,65 @@ fn wave9_bench_cap_keeps_75pct_of_swarm_active_and_front_cools_overflow() {
     );
     ChunkAssigner::window_test_force(false);
 }
+
+#[serial_test::serial(ibd)]
+#[test]
+fn window_deep_stage_stays_active_under_elevated_max_ahead_and_pauses_on_emergency() {
+    use crate::node::parallel_ibd::memory::{PressureLevel, publish_ibd_pressure};
+
+    struct DeepStageEnvGuard(Option<String>);
+    impl Drop for DeepStageEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("BLVM_IBD_DEEP_STAGE_AHEAD", v),
+                    None => std::env::remove_var("BLVM_IBD_DEEP_STAGE_AHEAD"),
+                }
+            }
+            publish_ibd_pressure(PressureLevel::None);
+            ChunkAssigner::window_test_force(false);
+        }
+    }
+    let _env_guard = DeepStageEnvGuard(std::env::var("BLVM_IBD_DEEP_STAGE_AHEAD").ok());
+    unsafe {
+        std::env::set_var("BLVM_IBD_DEEP_STAGE_AHEAD", "16384");
+    }
+
+    ChunkAssigner::window_test_force(true);
+    publish_ibd_pressure(PressureLevel::Elevated);
+
+    let assigner = wan_tip_assigner(210_000, 209_900, 300_000, &["p0", "p1", "p2"]);
+    mark_peers_ibd_ready(&assigner, &["p0", "p1", "p2"]);
+    // Mark the entire `next_needed..=next_needed+500` span done so any assignment beyond +462
+    // requires `deep_stage_ahead_cap()` to remain active when `max_ahead == 462`.
+    {
+        let mut done = assigner.window_done.lock().unwrap();
+        let now = Instant::now();
+        for h in 210_001..=210_500 {
+            done.insert(h, now);
+        }
+    }
+
+    let deep = assigner
+        .get_work("p0", 462)
+        .expect("deep staging must remain active under Elevated max_ahead=462");
+    assert!(
+        deep.0 > 210_500,
+        "expected deep-stage assignment past +500 under Elevated max_ahead=462, got {deep:?}"
+    );
+
+    // Tiny windows (`max_ahead < 256`) still suppress deep staging.
+    assert_eq!(
+        assigner.get_work("p2", 128),
+        None,
+        "tiny window max_ahead=128 must keep deep staging off"
+    );
+
+    // Under Emergency memory pressure, deep staging must pause immediately.
+    publish_ibd_pressure(PressureLevel::Emergency);
+    assert_eq!(
+        assigner.get_work("p1", 462),
+        None,
+        "Emergency memory pressure must suppress deep-stage expansion past +462"
+    );
+}

@@ -3136,7 +3136,7 @@ impl MemoryGuard {
         }
     }
 
-    fn adjust_max_ahead_live(&self, snap: &MemorySnapshot, live: &AtomicU64, nominal: u64) {
+    fn adjust_max_ahead_live(&mut self, snap: &MemorySnapshot, live: &AtomicU64, nominal: u64) {
         let cur = live.load(Ordering::Relaxed);
         let nominal = nominal.max(64);
         let level = self.pressure_level(snap);
@@ -3158,6 +3158,7 @@ impl MemoryGuard {
                         snap
                     );
                     live.store(target, Ordering::Relaxed);
+                    self.last_ahead_adjust = Instant::now();
                 }
             }
             PressureLevel::Critical => {
@@ -3175,12 +3176,17 @@ impl MemoryGuard {
                         snap
                     );
                     live.store(target, Ordering::Relaxed);
+                    self.last_ahead_adjust = Instant::now();
                 }
             }
             PressureLevel::Elevated => {
                 // Gradual step-down: jumping live max_ahead 4096→1024 while validation runs
-                // at 240 BPS drained the feeder in <1s (cliff at h≈482k). Reduce by 25% per
-                // tick until nominal/2 floor instead of an instant cut to nominal/2.
+                // at 240 BPS drained the feeder in <1s (cliff at h≈482k). Reduce by 25% at
+                // most once per second until the nominal/2 floor instead of collapsing in <1s.
+                let now = Instant::now();
+                if now.duration_since(self.last_ahead_adjust) < Duration::from_secs(1) {
+                    return;
+                }
                 let floor = (nominal / 2).max(128);
                 let target = (cur * 3 / 4).max(floor);
                 if cur > target {
@@ -3191,6 +3197,7 @@ impl MemoryGuard {
                         snap
                     );
                     live.store(target, Ordering::Relaxed);
+                    self.last_ahead_adjust = now;
                 }
             }
             PressureLevel::None => {
@@ -3222,6 +3229,7 @@ impl MemoryGuard {
                     // Small steps (16) to avoid sudden memory spikes from large blocks.
                     let nxt = cur.saturating_add(16).min(ceil);
                     live.store(nxt, Ordering::Relaxed);
+                    self.last_ahead_adjust = Instant::now();
                 }
             }
         }
@@ -4211,5 +4219,39 @@ Rss:              262144 kB
         // Smaller 16 GiB host still caps effective_avail to 40% and keeps 22% reserve (~3.5 GiB).
         let spare_16g = MemoryGuard::spare_mb_for_pipeline(16_384, 12_000);
         assert_eq!(spare_16g, (16_384 * 40 / 100) - (16_384 * 22 / 100));
+    }
+
+    #[test]
+    fn elevated_max_ahead_step_down_respects_1s_cooldown() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        let mut guard = MemoryGuard::new();
+        guard.last_ahead_adjust = Instant::now() - Duration::from_secs(2);
+        // Construct a snapshot guaranteed to classify as `Elevated` (just above 70% of rss_budget_mb
+        // with ample sys_avail_mb so it is Elevated, not Critical/Emergency).
+        let elevated_rss = (guard.rss_budget_mb * 75 / 100).max(1);
+        let snap = MemorySnapshot {
+            rss_mb: elevated_rss,
+            rss_anon_mb: elevated_rss,
+            mem_total_mb: guard.total_mb,
+            sys_avail_mb: guard.total_mb,
+            swap_total_mb: 16_384,
+            swap_free_mb: 16_384,
+            ..Default::default()
+        };
+        assert_eq!(guard.pressure_level(&snap), PressureLevel::Elevated);
+
+        let live = AtomicU64::new(2048);
+        guard.adjust_max_ahead_live(&snap, &live, 924);
+        assert_eq!(live.load(Ordering::Relaxed), 1536, "first Elevated tick steps down 25%");
+
+        // Immediate second call within 1s must not cascade-shrink `max_ahead` down to the floor.
+        guard.adjust_max_ahead_live(&snap, &live, 924);
+        assert_eq!(
+            live.load(Ordering::Relaxed),
+            1536,
+            "Elevated step-down must respect 1s cooldown instead of cascading in <1s"
+        );
     }
 }
