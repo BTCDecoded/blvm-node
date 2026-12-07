@@ -39,11 +39,11 @@ feature_no_longer_enables_feature = "allow"
 
 [dependencies]
 # Protocol / consensus from crates.io (monorepo: checkout siblings for local iteration).
-blvm-protocol = { version = ">=0.1, <1" }
-blvm-consensus = { version = ">=0.1, <1", optional = true }
+blvm-protocol = { version = "0.1" }
+blvm-consensus = { version = "0.1", optional = true }
 # crates.io releases use 0.1 semver; sibling [patch.crates-io] path for monorepo work.
 # Node requires current MuHash APIs (running-state serde, insert_mut/remove_mut hot path).
-blvm-muhash = { version = ">=0.1, <1" }
+blvm-muhash = { version = "0.1" }
 
 # Storage engines (heed3, redb, rocksdb) are dependencies of blvm-storage-fence.
 blvm-storage-fence = { version = "0.1.0", path = "crates/blvm-storage-fence", default-features = false }
@@ -93,7 +93,7 @@ bytes = "=1.11.1"  # RUSTSEC-2026-0007: Integer overflow in BytesMut::reserve (w
 toml = "=0.8.2"
 
 # Pure-Rust secp256k1 (same implementation as blvm-consensus/blvm-protocol)
-blvm-secp256k1 = { version = ">=0.1, <1" }
+blvm-secp256k1 = { version = "0.1" }
 sha2 = "=0.10.9"
 # UTC cron schedules. Off unless the timer-cron feature is enabled.
 cron = { version = "=0.17.0", optional = true }
@@ -327,8 +327,8 @@ blvm-secp256k1 = { path = "../blvm-secp256k1" }
 blvm-muhash = { path = "../blvm-muhash" }
 
 [dev-dependencies]
-blvm-protocol = { version = ">=0.1, <1", features = ["test-utils"] }
-blvm-consensus = { version = ">=0.1, <1", features = ["test-utils"] }
+blvm-protocol = { version = "0.1", features = ["test-utils"] }
+blvm-consensus = { version = "0.1", features = ["test-utils"] }
 tempfile = "=3.8.1"
 rand = "0.8"
 # For iroh SecretKey generation in iroh-gated tests (avoids RNG version conflicts)
