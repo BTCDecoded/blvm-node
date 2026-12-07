@@ -107,8 +107,16 @@ impl fmt::Display for LocalBlockMiss {
 /// `blockstore`) or pipeline admission, preventing a single corrupt or malicious peer from
 /// poisoning `data.mdb` with a valid header + invalid body and aborting IBD at validation.
 pub fn verify_block_merkle_root(block: &Block) -> bool {
+    if block.transactions.is_empty() {
+        return false;
+    }
+    // Compute txids serially via compute_block_tx_ids (reuses one thread-local scratch buffer
+    // per thread) instead of blvm_protocol::mining::calculate_merkle_root, which allocates a
+    // Vec<Vec<u8>> of 100 KiB prealloc_tx_buffer() slabs per tx (~344 MiB/block × N workers =
+    // 1.5–2.2 GiB of 114688B live heap at h=350k+ and oversubscribes the global Rayon pool).
+    let tx_ids = blvm_protocol::block::compute_block_tx_ids(block);
     matches!(
-        blvm_protocol::mining::calculate_merkle_root(&block.transactions),
+        blvm_protocol::mining::calculate_merkle_root_from_tx_ids(&tx_ids),
         Ok(root) if root == block.header.merkle_root
     )
 }

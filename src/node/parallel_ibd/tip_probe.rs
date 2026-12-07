@@ -290,10 +290,7 @@ pub(crate) fn verify_probe_body(
     }
     #[cfg(feature = "production")]
     {
-        matches!(
-            blvm_consensus::mining::calculate_merkle_root(&block.transactions),
-            Ok(root) if root == stored_merkle
-        )
+        crate::node::parallel_ibd::local_block::verify_block_merkle_root(block)
     }
     #[cfg(not(feature = "production"))]
     {

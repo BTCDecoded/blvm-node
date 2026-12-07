@@ -2008,7 +2008,14 @@ fn load_contiguous_store_batch_streams_prefix_and_stops_at_gap() {
 fn verify_block_merkle_root_accepts_valid_and_rejects_corrupt_or_mutated() {
     let mk_tx = |val: i64| Transaction {
         version: 1,
-        inputs: blvm_protocol::tx_inputs![],
+        inputs: blvm_protocol::tx_inputs![blvm_protocol::TransactionInput {
+            prevout: blvm_protocol::OutPoint {
+                hash: [0u8; 32],
+                index: 0xffff_ffff,
+            },
+            script_sig: vec![0x01, 0x01],
+            sequence: 0xffff_ffff,
+        }],
         outputs: blvm_protocol::tx_outputs![TransactionOutput {
             value: val,
             script_pubkey: vec![0x51],
@@ -2056,4 +2063,27 @@ fn verify_block_merkle_root_accepts_valid_and_rejects_corrupt_or_mutated() {
         transactions: vec![tx0, tx1, tx2.clone(), tx2].into(),
     };
     assert!(!verify_block_merkle_root(&mutated));
+
+    // Parity with calculate_merkle_root across odd/even/power-of-two transaction counts
+    // (verifies compute_block_tx_ids + calculate_merkle_root_from_tx_ids matches exactly).
+    for count in [1usize, 2, 3, 4, 5, 7, 16] {
+        let txs: Vec<Transaction> = (0..count)
+            .map(|i| mk_tx(1000 + i as i64))
+            .collect();
+        let expected_root =
+            blvm_protocol::mining::calculate_merkle_root(&txs).expect("expected root");
+        let blk = Block {
+            header: BlockHeader {
+                version: 4,
+                merkle_root: expected_root,
+                timestamp: 1_600_000_000,
+                ..Default::default()
+            },
+            transactions: txs.into(),
+        };
+        assert!(
+            verify_block_merkle_root(&blk),
+            "verify_block_merkle_root must accept valid {count}-tx block"
+        );
+    }
 }

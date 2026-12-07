@@ -1509,6 +1509,9 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                                     ) {
                                         in_section = true; continue;
                                     }
+                                    if in_merged && in_section && line.trim_start().starts_with("extents:") {
+                                        in_section = false; continue;
+                                    }
                                     if in_merged && in_section {
                                         let parts: Vec<&str> = line.split_whitespace().collect();
                                         if parts.len() >= 3 && parts[0].bytes().all(|b| b.is_ascii_digit())

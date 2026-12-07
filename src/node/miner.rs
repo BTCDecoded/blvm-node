@@ -1149,7 +1149,10 @@ impl MiningCoordinator {
         let mut all_transactions = vec![coinbase_tx];
         all_transactions.extend(transactions);
 
-        use blvm_protocol::mining::{append_witness_commitment_from_nested, calculate_merkle_root};
+        use blvm_protocol::block::calculate_tx_id;
+        use blvm_protocol::mining::{
+            append_witness_commitment_from_nested, calculate_merkle_root_from_tx_ids,
+        };
         let mut coinbase = all_transactions[0].clone();
         let probe = Block {
             header: BlockHeader {
@@ -1167,7 +1170,8 @@ impl MiningCoordinator {
             .map_err(|e| anyhow::anyhow!("mempool witnesses unavailable: {e}"))?;
         append_witness_commitment_from_nested(&mut coinbase, &mut all_transactions, Some(&nested))
             .map_err(|e| anyhow::anyhow!("Failed to append witness commitment: {e}"))?;
-        let merkle_root = calculate_merkle_root(&all_transactions)
+        let tx_ids: Vec<_> = all_transactions.iter().map(calculate_tx_id).collect();
+        let merkle_root = calculate_merkle_root_from_tx_ids(&tx_ids)
             .map_err(|e| anyhow::anyhow!("Failed to calculate merkle root: {e}"))?;
 
         let clock = current_timestamp();

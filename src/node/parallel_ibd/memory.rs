@@ -218,41 +218,65 @@ pub(crate) fn configure_jemalloc_for_ram(total_mb: u64) {
         let mut rc_dirty = -1i32;
         let mut rc_muzzy = -1i32;
         let mut rc_bg = -1i32;
+        let mut tuned_arenas = 0u32;
         unsafe {
             let sz_isize = std::mem::size_of::<isize>();
+            let mut narenas: u32 = 0;
+            let mut sz_u32 = std::mem::size_of::<u32>();
+            let _ = _rjem_mallctl(
+                c"arenas.narenas".as_ptr(),
+                &mut narenas as *mut u32 as *mut c_void,
+                &mut sz_u32,
+                std::ptr::null_mut(),
+                0,
+            );
+            let max_arenas = narenas.min(256);
+            // Note: jemalloc's `arena_i_decay_ms_ctl_impl` does NOT support `MALLCTL_ARENAS_ALL`
+            // (4096) — unlike `arena.4096.{decay,purge}`, passing 4096 to `dirty_decay_ms` /
+            // `muzzy_decay_ms` returns EFAULT or segfaults under `prof:true`. Set the global
+            // default via `arenas.*` and iterate existing arenas `0..narenas` instead.
             if !malloc_conf_has_key(&env_conf, "dirty_decay_ms") {
                 let mut v = dirty_ms;
-                let _ = _rjem_mallctl(
+                rc_dirty = _rjem_mallctl(
                     c"arenas.dirty_decay_ms".as_ptr(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     &mut v as *mut isize as *mut c_void,
                     sz_isize,
                 );
-                rc_dirty = _rjem_mallctl(
-                    c"arena.4096.dirty_decay_ms".as_ptr(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    &mut v as *mut isize as *mut c_void,
-                    sz_isize,
-                );
+                for i in 0..max_arenas {
+                    let key = format!("arena.{i}.dirty_decay_ms\0");
+                    if _rjem_mallctl(
+                        key.as_ptr() as *const std::ffi::c_char,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut v as *mut isize as *mut c_void,
+                        sz_isize,
+                    ) == 0
+                    {
+                        tuned_arenas += 1;
+                    }
+                }
             }
             if !malloc_conf_has_key(&env_conf, "muzzy_decay_ms") {
                 let mut v = muzzy_ms;
-                let _ = _rjem_mallctl(
+                rc_muzzy = _rjem_mallctl(
                     c"arenas.muzzy_decay_ms".as_ptr(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     &mut v as *mut isize as *mut c_void,
                     sz_isize,
                 );
-                rc_muzzy = _rjem_mallctl(
-                    c"arena.4096.muzzy_decay_ms".as_ptr(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    &mut v as *mut isize as *mut c_void,
-                    sz_isize,
-                );
+                for i in 0..max_arenas {
+                    let key = format!("arena.{i}.muzzy_decay_ms\0");
+                    let _ = _rjem_mallctl(
+                        key.as_ptr() as *const std::ffi::c_char,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut v as *mut isize as *mut c_void,
+                        sz_isize,
+                    );
+                }
             }
             if !malloc_conf_has_key(&env_conf, "background_thread") {
                 let mut bg: bool = true;
@@ -266,13 +290,14 @@ pub(crate) fn configure_jemalloc_for_ram(total_mb: u64) {
             }
         }
         tracing::info!(
-            "[IBD_JEMALLOC_TUNED] total_ram_mb={} dirty_decay_ms={} muzzy_decay_ms={} rc_dirty={} rc_muzzy={} rc_bg={}",
+            "[IBD_JEMALLOC_TUNED] total_ram_mb={} dirty_decay_ms={} muzzy_decay_ms={} rc_dirty={} rc_muzzy={} rc_bg={} tuned_arenas={}",
             total_mb,
             dirty_ms,
             muzzy_ms,
             rc_dirty,
             rc_muzzy,
             rc_bg,
+            tuned_arenas,
         );
     }
     #[cfg(not(all(feature = "jemalloc", not(test), not(target_os = "windows"))))]
@@ -4647,5 +4672,13 @@ Rss:              262144 kB
             "retain:false,narenas:16",
             "dirty_decay_ms"
         ));
+    }
+
+    #[test]
+    fn wave20_configure_jemalloc_for_ram_does_not_fault() {
+        // Exercises arenas.{dirty,muzzy}_decay_ms + per-arena 0..narenas loop (must never
+        // call arena.4096.{dirty,muzzy}_decay_ms, which returns EFAULT or segfaults under prof:true).
+        super::configure_jemalloc_for_ram(4 * 1024);
+        super::purge_jemalloc_arenas();
     }
 }
