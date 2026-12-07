@@ -120,6 +120,8 @@ pub mod cmd {
     pub const GETPAYMENTREQUEST: &str = "getpaymentrequest";
     pub const GETUTXOPROOF: &str = "getutxoproof";
     pub const GETUTXOSET: &str = "getutxoset";
+    pub const GETUTXOCHUNK: &str = "getutxochunk";
+    pub const GETUTXOTIP: &str = "getutxotip";
     pub const GETBLOCKS: &str = "getblocks";
     pub const HEADERS: &str = "headers";
     pub const INV: &str = "inv";
@@ -147,6 +149,8 @@ pub mod cmd {
     pub const TX: &str = "tx";
     pub const UTXOPROOF: &str = "utxoproof";
     pub const UTXOSET: &str = "utxoset";
+    pub const UTXOCHUNK: &str = "utxochunk";
+    pub const UTXOTIP: &str = "utxotip";
     pub const VERACK: &str = "verack";
     pub const VERSION: &str = "version";
     pub const SENDHEADERS: &str = "sendheaders";
@@ -256,6 +260,10 @@ pub enum ProtocolMessage {
     BlockTxn(BlockTxnMessage),
     // UTXO commitment protocol extensions
     GetUTXOSet(GetUTXOSetMessage),
+    GetUtxoTipCheck(blvm_protocol::GetUtxoTipCheckMessage),
+    UtxoTipCheck(blvm_protocol::UtxoTipCheckMessage),
+    GetUtxoChunk(blvm_protocol::GetUtxoChunkMessage),
+    UtxoChunk(blvm_protocol::UtxoChunkMessage),
     UTXOSet(UTXOSetMessage),
     GetUTXOProof(GetUTXOProofMessage),
     UTXOProof(UTXOProofMessage),
@@ -1237,6 +1245,16 @@ impl ProtocolParser {
             }
             // UTXO commitment protocol extensions
             cmd::GETUTXOSET => Ok(ProtocolMessage::GetUTXOSet(bincode::deserialize(payload)?)),
+            cmd::GETUTXOTIP => Ok(ProtocolMessage::GetUtxoTipCheck(bincode::deserialize(
+                payload,
+            )?)),
+            cmd::UTXOTIP => Ok(ProtocolMessage::UtxoTipCheck(bincode::deserialize(
+                payload,
+            )?)),
+            cmd::GETUTXOCHUNK => Ok(ProtocolMessage::GetUtxoChunk(bincode::deserialize(
+                payload,
+            )?)),
+            cmd::UTXOCHUNK => Ok(ProtocolMessage::UtxoChunk(bincode::deserialize(payload)?)),
             cmd::UTXOSET => Ok(ProtocolMessage::UTXOSet(bincode::deserialize(payload)?)),
             cmd::GETUTXOPROOF => Ok(ProtocolMessage::GetUTXOProof(bincode::deserialize(
                 payload,
@@ -1539,6 +1557,10 @@ impl ProtocolParser {
             }
             // UTXO commitment protocol extensions
             ProtocolMessage::GetUTXOSet(msg) => (cmd::GETUTXOSET, bincode::serialize(msg)?),
+            ProtocolMessage::GetUtxoTipCheck(msg) => (cmd::GETUTXOTIP, bincode::serialize(msg)?),
+            ProtocolMessage::UtxoTipCheck(msg) => (cmd::UTXOTIP, bincode::serialize(msg)?),
+            ProtocolMessage::GetUtxoChunk(msg) => (cmd::GETUTXOCHUNK, bincode::serialize(msg)?),
+            ProtocolMessage::UtxoChunk(msg) => (cmd::UTXOCHUNK, bincode::serialize(msg)?),
             ProtocolMessage::UTXOSet(msg) => (cmd::UTXOSET, bincode::serialize(msg)?),
             ProtocolMessage::GetUTXOProof(msg) => (cmd::GETUTXOPROOF, bincode::serialize(msg)?),
             ProtocolMessage::UTXOProof(msg) => (cmd::UTXOPROOF, bincode::serialize(msg)?),

@@ -22,15 +22,13 @@ use blvm_protocol::types::{BlockHeader, Hash, Natural};
 #[cfg(feature = "utxo-commitments")]
 use blvm_protocol::utxo_commitments::data_structures::UtxoCommitment;
 #[cfg(feature = "utxo-commitments")]
-use blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentResult;
+use blvm_protocol::utxo_commitments::data_structures::{UtxoCommitmentError, UtxoCommitmentResult};
 #[cfg(feature = "utxo-commitments")]
 use blvm_protocol::utxo_commitments::network_integration::{
     FilteredBlock, UtxoCommitmentsNetworkClient,
 };
 #[cfg(feature = "utxo-commitments")]
 use std::sync::Arc;
-#[cfg(feature = "utxo-commitments")]
-use tokio::sync::RwLock;
 
 /// Network client implementation for UTXO commitments
 ///
@@ -38,13 +36,13 @@ use tokio::sync::RwLock;
 /// Automatically uses the appropriate transport based on peer connection type.
 #[cfg(feature = "utxo-commitments")]
 pub struct UtxoCommitmentsClient {
-    network_manager: Arc<RwLock<NetworkManager>>,
+    network_manager: Arc<NetworkManager>,
 }
 
 /// Async body for [`UtxoCommitmentsClient::get_peer_ids`] (sync trait method).
 #[cfg(feature = "utxo-commitments")]
-async fn collect_utxo_peer_tcp_ids(nm: Arc<RwLock<NetworkManager>>) -> Vec<String> {
-    let network = nm.read().await;
+async fn collect_utxo_peer_tcp_ids(nm: Arc<NetworkManager>) -> Vec<String> {
+    let network = nm;
     let mut peer_addrs: Vec<String> = network
         .peer_states()
         .read()
@@ -129,9 +127,188 @@ pub(crate) fn parse_utxo_commitment_peer_id(
 }
 
 #[cfg(feature = "utxo-commitments")]
+struct SnapshotSink {
+    storage: std::sync::Arc<crate::storage::Storage>,
+    muhash: std::sync::Mutex<blvm_muhash::MuHash3072>,
+}
+
+#[cfg(feature = "utxo-commitments")]
+static SNAPSHOT_SINK: std::sync::Mutex<Option<SnapshotSink>> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "utxo-commitments")]
+pub fn begin_snapshot_capture(
+    storage: std::sync::Arc<crate::storage::Storage>,
+) -> UtxoCommitmentResult<()> {
+    let tree = storage
+        .open_tree(crate::node::sync::COMMITMENT_SNAPSHOT_TREE)
+        .map_err(|e| {
+            UtxoCommitmentError::VerificationFailed(format!(
+                "UTXO snapshot tree is not writable: {e}"
+            ))
+        })?;
+    tree.clear().map_err(|e| {
+        UtxoCommitmentError::VerificationFailed(format!("UTXO snapshot tree did not clear: {e}"))
+    })?;
+    *SNAPSHOT_SINK.lock().expect("snapshot sink") = Some(SnapshotSink {
+        storage,
+        muhash: std::sync::Mutex::new(blvm_muhash::MuHash3072::new()),
+    });
+    Ok(())
+}
+
+#[cfg(feature = "utxo-commitments")]
+pub fn finish_snapshot_capture() -> Option<[u8; 32]> {
+    let sink = SNAPSHOT_SINK.lock().expect("snapshot sink").take()?;
+    Some(
+        sink.muhash
+            .lock()
+            .expect("snapshot muhash")
+            .clone()
+            .finalize(),
+    )
+}
+
+#[cfg(feature = "utxo-commitments")]
+pub fn cancel_snapshot_capture() -> UtxoCommitmentResult<()> {
+    let Some(sink) = SNAPSHOT_SINK.lock().expect("snapshot sink").take() else {
+        return Ok(());
+    };
+    let tree = sink
+        .storage
+        .open_tree(crate::node::sync::COMMITMENT_SNAPSHOT_TREE)
+        .map_err(|e| {
+            UtxoCommitmentError::VerificationFailed(format!(
+                "UTXO snapshot tree is not writable: {e}"
+            ))
+        })?;
+    tree.clear().map_err(|e| {
+        UtxoCommitmentError::VerificationFailed(format!("UTXO snapshot tree did not clear: {e}"))
+    })?;
+    Ok(())
+}
+
+#[cfg(feature = "utxo-commitments")]
+fn reset_snapshot_attempt() -> UtxoCommitmentResult<()> {
+    let guard = SNAPSHOT_SINK.lock().expect("snapshot sink");
+    let Some(sink) = guard.as_ref() else {
+        return Ok(());
+    };
+    let tree = sink
+        .storage
+        .open_tree(crate::node::sync::COMMITMENT_SNAPSHOT_TREE)
+        .map_err(|e| {
+            UtxoCommitmentError::VerificationFailed(format!(
+                "UTXO snapshot tree is not writable: {e}"
+            ))
+        })?;
+    tree.clear().map_err(|e| {
+        UtxoCommitmentError::VerificationFailed(format!("UTXO snapshot tree did not clear: {e}"))
+    })?;
+    *sink.muhash.lock().expect("snapshot muhash") = blvm_muhash::MuHash3072::new();
+    Ok(())
+}
+
+#[cfg(feature = "utxo-commitments")]
+fn remember_snapshot_coins(
+    coins: &[blvm_protocol::utxo_commitments::network_integration::UtxoCoinRecord],
+) -> UtxoCommitmentResult<()> {
+    let guard = SNAPSHOT_SINK.lock().expect("snapshot sink");
+    let Some(sink) = guard.as_ref() else {
+        return Ok(());
+    };
+    let tree = sink
+        .storage
+        .open_tree(crate::node::sync::COMMITMENT_SNAPSHOT_TREE)
+        .map_err(|err| {
+            blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::VerificationFailed(
+                format!("UTXO snapshot tree is not writable: {err}"),
+            )
+        })?;
+    let codec = sink.storage.utxo_value_codec();
+    let mut muhash = sink.muhash.lock().expect("snapshot muhash");
+    for coin in coins {
+        let utxo = blvm_protocol::UTXO {
+            value: coin.amount,
+            script_pubkey: coin.script.clone().into(),
+            height: u64::from(coin.height),
+            is_coinbase: coin.coinbase,
+        };
+        let key = crate::storage::disk_utxo::outpoint_to_key(&blvm_protocol::OutPoint {
+            hash: coin.txid,
+            index: coin.vout,
+        });
+        let bytes = crate::storage::utxo_value_codec::encode_utxo_with_codec(codec, &utxo).map_err(
+            |err| {
+                blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::VerificationFailed(
+                    format!("UTXO snapshot coin could not be encoded: {err}"),
+                )
+            },
+        )?;
+        tree.insert(&key, &bytes).map_err(|err| {
+            blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::VerificationFailed(
+                format!("UTXO snapshot coin could not be stored: {err}"),
+            )
+        })?;
+        let preimage = blvm_muhash::serialize_coin_for_muhash(
+            &coin.txid,
+            coin.vout,
+            coin.height,
+            coin.coinbase,
+            coin.amount,
+            &coin.script,
+        );
+        muhash.insert_mut(&preimage);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "utxo-commitments")]
+async fn exchange(
+    network: std::sync::Arc<crate::network::NetworkManager>,
+    peer_id: &str,
+    message: crate::network::protocol::ProtocolMessage,
+) -> UtxoCommitmentResult<Vec<u8>> {
+    use crate::network::protocol::ProtocolParser;
+    let addr: std::net::SocketAddr = peer_id
+        .strip_prefix("tcp:")
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(|| {
+            blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
+                format!("UTXO set download uses a tcp peer id, got {peer_id}"),
+            )
+        })?;
+    let (_id, rx) = network.register_request(addr);
+    let bytes = ProtocolParser::serialize_message(&message).map_err(|e| {
+        blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
+            format!("Failed to serialize UTXO request: {e}"),
+        )
+    })?;
+    network.send_to_peer(addr, bytes).await.map_err(|e| {
+        blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
+            format!("Failed to send UTXO request to {addr}: {e}"),
+        )
+    })?;
+    let timeout_seconds = network
+        .request_timeout_config()
+        .utxo_commitment_request_timeout_seconds;
+    tokio::select! {
+        result = rx => result.map_err(|_| {
+            blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
+                "Response channel closed".to_string(),
+            )
+        }),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(timeout_seconds)) => {
+            Err(blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
+                format!("Request timeout: no response received within {timeout_seconds} seconds"),
+            ))
+        }
+    }
+}
+
+#[cfg(feature = "utxo-commitments")]
 impl UtxoCommitmentsClient {
     /// Create a new UTXO commitments client
-    pub fn new(network_manager: Arc<RwLock<NetworkManager>>) -> Self {
+    pub fn new(network_manager: Arc<NetworkManager>) -> Self {
         Self { network_manager }
     }
 
@@ -246,7 +423,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
             // Store TransportAddr mapping if Iroh - drop RwLock before Mutex lock
             if let Some(transport_addr) = transport_addr_opt {
                 let socket_to_transport = {
-                    let network = network_manager.read().await;
+                    let network = network_manager.clone();
                     // Clone the Arc to avoid holding RwLock while locking Mutex
                     Arc::clone(network.socket_to_transport())
                 };
@@ -260,7 +437,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
             // Check if peer supports UTXO commitments before sending request
             // Get peer_states Arc first, then drop RwLock before Mutex lock
             let peer_states_arc = {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 Arc::clone(network.peer_states())
             };
 
@@ -292,7 +469,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
 
             // Register pending request before sending - need to get network manager again
             let (request_id, response_rx) = {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network.register_request(peer_addr)
             }; // RwLock guard dropped here before async wait
 
@@ -307,7 +484,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
 
             // Send message to peer via NetworkManager
             {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network.send_to_peer(peer_addr, wire_format).await
                     .map_err(|e| blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
                         format!("Failed to send GetUTXOSet to peer {peer_addr}: {e}")
@@ -316,7 +493,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
 
             // Await response with timeout (from config)
             let timeout_seconds = {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network
                     .request_timeout_config()
                     .utxo_commitment_request_timeout_seconds
@@ -358,7 +535,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
                     // Timeout - cleanup request - drop RwLock before Mutex lock
                     {
                         let pending_requests_arc = {
-                            let network = network_manager.read().await;
+                            let network = network_manager.clone();
                             Arc::clone(network.pending_requests())
                         };
                         let mut pending = pending_requests_arc.lock().await;
@@ -368,6 +545,81 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
                         format!("Request timeout: no response received within {timeout_seconds} seconds")
                     ))
                 }
+            }
+        })
+    }
+
+    fn request_utxo_chunk(
+        &self,
+        peer_id: &str,
+        height: Natural,
+        block_hash: Hash,
+        chunk_index: u32,
+        chunk_size: u32,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = UtxoCommitmentResult<
+                        blvm_protocol::utxo_commitments::network_integration::UtxoCoinChunk,
+                    >,
+                > + Send
+                + '_,
+        >,
+    > {
+        let network_manager = self.network_manager.clone();
+        let peer_id = peer_id.to_string();
+        Box::pin(async move {
+            if chunk_index == 0 {
+                reset_snapshot_attempt()?;
+            }
+            let bytes = exchange(
+                network_manager,
+                &peer_id,
+                crate::network::protocol::ProtocolMessage::GetUtxoChunk(
+                    blvm_protocol::GetUtxoChunkMessage {
+                        height,
+                        block_hash,
+                        chunk_index,
+                        chunk_size,
+                    },
+                ),
+            )
+            .await?;
+            use crate::network::protocol::{ProtocolMessage, ProtocolParser};
+            match ProtocolParser::parse_message(&bytes).map_err(|e| {
+                blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
+                    format!("Failed to parse UTXO chunk: {e}"),
+                )
+            })? {
+                ProtocolMessage::UtxoChunk(msg) => {
+                    let coins = msg
+                        .coins
+                        .into_iter()
+                        .map(|coin| {
+                            blvm_protocol::utxo_commitments::network_integration::UtxoCoinRecord {
+                                txid: coin.txid,
+                                vout: coin.vout,
+                                height: coin.height,
+                                coinbase: coin.coinbase,
+                                amount: coin.amount,
+                                script: coin.script,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    remember_snapshot_coins(&coins)?;
+                    Ok(
+                        blvm_protocol::utxo_commitments::network_integration::UtxoCoinChunk {
+                            chunk_index: msg.chunk_index,
+                            chunk_count: msg.chunk_count,
+                            coins,
+                        },
+                    )
+                }
+                _ => Err(
+                    blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
+                        "Unexpected response type: expected UtxoChunk".to_string(),
+                    ),
+                ),
             }
         })
     }
@@ -460,7 +712,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
             // Store TransportAddr mapping if Iroh - drop RwLock before Mutex lock
             if let Some(transport_addr) = transport_addr_opt {
                 let socket_to_transport = {
-                    let network = network_manager.read().await;
+                    let network = network_manager.clone();
                     Arc::clone(network.socket_to_transport())
                 };
                 socket_to_transport
@@ -470,7 +722,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
             }
 
             // Register pending request before sending
-            let network = network_manager.read().await;
+            let network = network_manager.clone();
             let (request_id, response_rx) = network.register_request(peer_addr);
             drop(network); // Release read lock before async wait
 
@@ -496,7 +748,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
 
             // Send message to peer via NetworkManager
             {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network.send_to_peer(peer_addr, wire_format).await
                     .map_err(|e| blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
                         format!("Failed to send GetFilteredBlock to peer {peer_addr}: {e}")
@@ -505,7 +757,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
 
             // Await response with timeout (from config)
             let timeout_seconds = {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network
                     .request_timeout_config()
                     .utxo_commitment_request_timeout_seconds
@@ -582,7 +834,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
                     // Timeout - cleanup request - drop RwLock before Mutex lock
                     {
                         let pending_requests_arc = {
-                            let network = network_manager.read().await;
+                            let network = network_manager.clone();
                             Arc::clone(network.pending_requests())
                         };
                         let mut pending = pending_requests_arc.lock().await;
@@ -627,7 +879,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
 
             if let Some(transport_addr) = transport_addr_opt {
                 let socket_to_transport = {
-                    let network = network_manager.read().await;
+                    let network = network_manager.clone();
                     Arc::clone(network.socket_to_transport())
                 };
                 socket_to_transport
@@ -638,7 +890,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
 
             // Register block request before sending GetData
             let block_rx = {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network.register_block_request(peer_addr, block_hash)
             };
 
@@ -657,7 +909,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
                 ))?;
 
             {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network.send_to_peer(peer_addr, wire_format).await
                     .map_err(|e| blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
                         format!("Failed to send GetData to peer {peer_addr}: {e}")
@@ -666,7 +918,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
 
             // Await block response with timeout
             let timeout_seconds = {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network
                     .request_timeout_config()
                     .utxo_commitment_request_timeout_seconds
@@ -691,7 +943,7 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
                 _ = tokio::time::sleep(tokio::time::Duration::from_secs(timeout_seconds)) => {
                     // Timeout - cleanup request
                     {
-                        let network = network_manager.read().await;
+                        let network = network_manager.clone();
                         let mut pending = network.pending_block_requests().lock().await;
                         pending.remove(&(peer_addr.ip(), block_hash));
                     }
@@ -738,6 +990,47 @@ impl UtxoCommitmentsNetworkClient for UtxoCommitmentsClient {
 /// request_utxo_proof returns raw proof bytes - deserialize to MerkleProof in verification code.
 #[cfg(feature = "utxo-commitments")]
 impl UtxoCommitmentsClient {
+    pub fn request_tip_commitment(
+        &self,
+        peer_id: &str,
+        height: u64,
+        block_hash: Hash,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = UtxoCommitmentResult<UtxoCommitment>> + Send + '_>,
+    > {
+        let network_manager = self.network_manager.clone();
+        let peer_id = peer_id.to_string();
+        Box::pin(async move {
+            let bytes = exchange(
+                network_manager,
+                &peer_id,
+                crate::network::protocol::ProtocolMessage::GetUtxoTipCheck(
+                    blvm_protocol::GetUtxoTipCheckMessage { height, block_hash },
+                ),
+            )
+            .await?;
+            use crate::network::protocol::{ProtocolMessage, ProtocolParser};
+            match ProtocolParser::parse_message(&bytes).map_err(|e| {
+                blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
+                    format!("Failed to parse tip check: {e}"),
+                )
+            })? {
+                ProtocolMessage::UtxoTipCheck(msg) => Ok(UtxoCommitment {
+                    merkle_root: msg.commitment.merkle_root,
+                    total_supply: msg.commitment.total_supply,
+                    utxo_count: msg.commitment.utxo_count,
+                    block_height: msg.commitment.block_height,
+                    block_hash: msg.commitment.block_hash,
+                }),
+                _ => Err(
+                    blvm_protocol::utxo_commitments::data_structures::UtxoCommitmentError::SerializationError(
+                        "Unexpected response type: expected UtxoTipCheck".to_string(),
+                    ),
+                ),
+            }
+        })
+    }
+
     /// Request UTXO proof from a peer
     ///
     /// Sends GetUTXOProof message and awaits UTXOProof response.
@@ -805,7 +1098,7 @@ impl UtxoCommitmentsClient {
 
             // Register pending request
             let (request_id, response_rx) = {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network.register_request(peer_addr)
             };
 
@@ -823,7 +1116,7 @@ impl UtxoCommitmentsClient {
                 .map_err(|e| anyhow::anyhow!("Failed to serialize GetUTXOProof: {e}"))?;
 
             {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network
                     .send_to_peer(peer_addr, wire_format)
                     .await
@@ -834,7 +1127,7 @@ impl UtxoCommitmentsClient {
 
             // Await response
             let timeout_seconds = {
-                let network = network_manager.read().await;
+                let network = network_manager.clone();
                 network
                     .request_timeout_config()
                     .utxo_commitment_request_timeout_seconds
@@ -864,7 +1157,7 @@ impl UtxoCommitmentsClient {
                     // Cleanup on timeout
                     {
                         let pending_requests_arc = {
-                            let network = network_manager.read().await;
+                            let network = network_manager.clone();
                             Arc::clone(network.pending_requests())
                         };
                         let mut pending = pending_requests_arc.lock().await;
@@ -896,5 +1189,69 @@ mod parse_tests {
         {
             assert!(parse_utxo_commitment_peer_id(&peer_id).is_err());
         }
+    }
+}
+
+#[cfg(all(test, feature = "utxo-commitments"))]
+mod capture_tests {
+    use super::{
+        begin_snapshot_capture, finish_snapshot_capture, remember_snapshot_coins,
+        reset_snapshot_attempt,
+    };
+    use blvm_protocol::utxo_commitments::network_integration::UtxoCoinRecord;
+
+    fn coin(txid_byte: u8) -> UtxoCoinRecord {
+        UtxoCoinRecord {
+            txid: [txid_byte; 32],
+            vout: 0,
+            height: 1,
+            coinbase: true,
+            amount: 50_000,
+            script: vec![0x51],
+        }
+    }
+
+    #[test]
+    fn the_next_peer_replaces_a_failed_download() {
+        let dir = std::env::temp_dir().join(format!(
+            "blvm-utxo-snapshot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let storage = std::sync::Arc::new(crate::storage::Storage::new(&dir).expect("storage"));
+        begin_snapshot_capture(std::sync::Arc::clone(&storage)).expect("capture");
+        remember_snapshot_coins(&[coin(1)]).expect("failed peer coin");
+        reset_snapshot_attempt().expect("clear");
+        remember_snapshot_coins(&[coin(2)]).expect("next peer coin");
+        let digest = finish_snapshot_capture().expect("muhash");
+        let mut expected = blvm_muhash::MuHash3072::new();
+        let good = coin(2);
+        let preimage = blvm_muhash::serialize_coin_for_muhash(
+            &good.txid,
+            good.vout,
+            good.height,
+            good.coinbase,
+            good.amount,
+            &good.script,
+        );
+        expected.insert_mut(&preimage);
+        assert_eq!(digest, expected.finalize());
+        let tree = storage
+            .open_tree(crate::node::sync::COMMITMENT_SNAPSHOT_TREE)
+            .expect("tree");
+        let bad_key = crate::storage::disk_utxo::outpoint_to_key(&blvm_protocol::OutPoint {
+            hash: [1; 32],
+            index: 0,
+        });
+        let good_key = crate::storage::disk_utxo::outpoint_to_key(&blvm_protocol::OutPoint {
+            hash: [2; 32],
+            index: 0,
+        });
+        assert!(tree.get(&bad_key).expect("read").is_none());
+        assert!(tree.get(&good_key).expect("read").is_some());
     }
 }

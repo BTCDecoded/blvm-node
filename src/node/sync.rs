@@ -1166,52 +1166,535 @@ impl BlockProvider for MockBlockProvider {
     }
 }
 
-/// Run UTXO commitments initial sync
+/// Run UTXO commitments initial sync.
 ///
-/// Fetches the UTXO commitment from peers via consensus. Used when the node wants to
-/// verify its locally-generated commitment against network consensus, or when starting
-/// with an existing chain (non-IBD) and needs the current commitment.
-///
-/// **When to call:**
-/// - After IBD completes: spawn as background task to verify commitment matches peers
-/// - On startup with existing chain: if commitment store is empty, fetch from peers
-///
-/// **Requirements:**
-/// - `headers`: Header chain from genesis to tip (from storage blockstore/chain)
-/// - `peers`: Vec of (PeerInfo, peer_id) — build from `network.peer_socket_addresses()`
-///   with `PeerInfo { address: addr.ip(), asn: None, country: None, implementation: None,
-///   subnet: PeerInfo::extract_subnet(addr.ip()) }` and peer_id e.g. `format!("tcp:{}", addr)`
-///
-/// **Entry point:** No caller in this crate yet. Wire from node orchestration after IBD or on
-/// startup when the commitment store needs a network-fetched commitment (e.g. `node/mod.rs`).
+/// `peers` is `(ip, peer_id)`. ASN comes from `config.asn_map_path` when that file
+/// is set. `sync_mode` and `verification_level` come from `config`, not from
+/// `ConsensusConfig::default()`.
 #[cfg(feature = "utxo-commitments")]
 pub async fn run_utxo_commitments_initial_sync(
-    network_manager: std::sync::Arc<tokio::sync::RwLock<crate::network::NetworkManager>>,
+    network_manager: std::sync::Arc<crate::network::NetworkManager>,
     headers: &[blvm_protocol::BlockHeader],
-    peers: Vec<(
-        blvm_protocol::utxo_commitments::peer_consensus::PeerInfo,
-        String,
-    )>,
+    peers: Vec<(std::net::IpAddr, String)>,
+    config: &blvm_protocol::utxo_commitments::config::UtxoCommitmentsConfig,
+    network: blvm_consensus::types::Network,
+    storage: std::sync::Arc<crate::storage::Storage>,
 ) -> anyhow::Result<blvm_protocol::utxo_commitments::data_structures::UtxoCommitment> {
     use crate::network::utxo_commitments_client::UtxoCommitmentsClient;
     use blvm_protocol::utxo_commitments::initial_sync::InitialSync;
-    use blvm_protocol::utxo_commitments::peer_consensus::ConsensusConfig;
+    use blvm_protocol::utxo_commitments::peer_consensus::{AsnTable, PeerInfo};
+
+    let asn_table = match &config.asn_map_path {
+        Some(path) => AsnTable::load(path).map_err(anyhow::Error::msg)?,
+        None => AsnTable::default(),
+    };
+    let peers = peers
+        .into_iter()
+        .map(|(ip, peer_id)| (PeerInfo::from_address(ip, &asn_table), peer_id))
+        .collect::<Vec<_>>();
 
     let client = UtxoCommitmentsClient::new(std::sync::Arc::clone(&network_manager));
-    let config = ConsensusConfig::default();
-    let initial_sync = InitialSync::new(config);
-
-    let commitment = initial_sync
+    let initial_sync = InitialSync::from_config(config.clone(), network);
+    crate::network::utxo_commitments_client::begin_snapshot_capture(std::sync::Arc::clone(
+        &storage,
+    ))?;
+    let commitment = match initial_sync
         .execute_initial_sync(&peers, headers, &client)
-        .await?;
-
+        .await
+    {
+        Ok(commitment) => commitment,
+        Err(err) => {
+            if let Err(clear_err) =
+                crate::network::utxo_commitments_client::cancel_snapshot_capture()
+            {
+                tracing::error!("UTXO snapshot cancel did not clear the tree: {clear_err}");
+            }
+            return Err(err.into());
+        }
+    };
+    let muhash = crate::network::utxo_commitments_client::finish_snapshot_capture()
+        .ok_or_else(|| anyhow::anyhow!("UTXO snapshot capture produced no MuHash"))?;
+    record_accepted_snapshot(&commitment, muhash, config, &storage);
     Ok(commitment)
+}
+#[cfg(feature = "utxo-commitments")]
+/// Tree that holds the downloaded set while genesis replay is still running.
+pub const COMMITMENT_SNAPSHOT_TREE: &str = "utxo_commitment_snapshot";
+#[cfg(feature = "utxo-commitments")]
+static REPLAY_TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+#[cfg(feature = "utxo-commitments")]
+#[derive(Clone)]
+struct AcceptedSnapshot {
+    height: u64,
+    block_hash: [u8; 32],
+    merkle_root: [u8; 32],
+    muhash: [u8; 32],
+    total_supply: u64,
+    utxo_count: u64,
+}
+#[cfg(feature = "utxo-commitments")]
+static ACCEPTED_SNAPSHOT: std::sync::Mutex<Option<AcceptedSnapshot>> = std::sync::Mutex::new(None);
+#[cfg(feature = "utxo-commitments")]
+static SNAPSHOT_STORAGE: std::sync::Mutex<Option<std::sync::Arc<crate::storage::Storage>>> =
+    std::sync::Mutex::new(None);
+#[cfg(feature = "utxo-commitments")]
+static SNAPSHOT_OVERLAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "utxo-commitments")]
+fn clear_snapshot_tree() {
+    let storage = SNAPSHOT_STORAGE.lock().expect("snapshot storage").clone();
+    let Some(storage) = storage else {
+        return;
+    };
+    if let Ok(tree) = storage.open_tree(COMMITMENT_SNAPSHOT_TREE) {
+        let _ = tree.clear();
+    }
+}
+#[cfg(feature = "utxo-commitments")]
+fn record_accepted_snapshot(
+    commitment: &blvm_protocol::utxo_commitments::data_structures::UtxoCommitment,
+    muhash: [u8; 32],
+    config: &blvm_protocol::utxo_commitments::config::UtxoCommitmentsConfig,
+    storage: &std::sync::Arc<crate::storage::Storage>,
+) {
+    use blvm_protocol::utxo_commitments::config::{SyncMode, VerificationLevel};
+    let snap = AcceptedSnapshot {
+        height: commitment.block_height,
+        block_hash: commitment.block_hash,
+        merkle_root: commitment.merkle_root,
+        muhash,
+        total_supply: commitment.total_supply,
+        utxo_count: commitment.utxo_count,
+    };
+    let replay = config.sync_mode == SyncMode::Hybrid
+        || config.verification_level == VerificationLevel::Paranoid;
+    *SNAPSHOT_STORAGE.lock().expect("snapshot storage") = Some(std::sync::Arc::clone(storage));
+    let validated_through = storage
+        .chain()
+        .get_engine_validation_tip()
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    if replay && validated_through > snap.height {
+        tracing::error!(
+            "UTXO snapshot height {} is already behind engine validation tip {validated_through}; not serving the snapshot because genesis replay will not cross that height again",
+            snap.height
+        );
+        SNAPSHOT_OVERLAY.store(false, std::sync::atomic::Ordering::Relaxed);
+        clear_snapshot_tree();
+    } else {
+        if replay {
+            REPLAY_TARGET.store(snap.height, std::sync::atomic::Ordering::Relaxed);
+        }
+        SNAPSHOT_OVERLAY.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    *ACCEPTED_SNAPSHOT.lock().expect("accepted snapshot") = Some(snap);
+}
+#[cfg(feature = "utxo-commitments")]
+pub fn replay_height_pending(height: u64) -> bool {
+    REPLAY_TARGET.load(std::sync::atomic::Ordering::Relaxed) == height
+}
+#[cfg(feature = "utxo-commitments")]
+pub fn note_replay_muhash(height: u64, digest: &[u8; 32]) {
+    let snap = ACCEPTED_SNAPSHOT.lock().expect("accepted snapshot").clone();
+    let Some(snap) = snap else {
+        return;
+    };
+    if snap.height != height {
+        return;
+    }
+    REPLAY_TARGET.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+    let matched = compare_snapshot_with_replay(
+        snap.muhash.as_slice(),
+        digest,
+        &snap.merkle_root,
+        &snap.merkle_root,
+    );
+    SNAPSHOT_OVERLAY.store(false, std::sync::atomic::Ordering::Relaxed);
+    clear_snapshot_tree();
+    if !matched {
+        tracing::error!(
+            "genesis replay MuHash at height {height} disagrees with the UTXO snapshot; serving the validated chain"
+        );
+    }
+}
+#[cfg(feature = "utxo-commitments")]
+/// The engine fold moved past the snapshot without landing on it.
+pub fn note_replay_skipped(through: u64) {
+    let target = REPLAY_TARGET.load(std::sync::atomic::Ordering::Relaxed);
+    if target == u64::MAX || through <= target {
+        return;
+    }
+    REPLAY_TARGET.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+    SNAPSHOT_OVERLAY.store(false, std::sync::atomic::Ordering::Relaxed);
+    clear_snapshot_tree();
+    tracing::error!(
+        "genesis replay reached height {through} without a MuHash compare at snapshot height {target}; serving the validated chain"
+    );
+}
+#[cfg(feature = "utxo-commitments")]
+pub fn stored_commitment_at(
+    _storage: &crate::storage::Storage,
+    height: u64,
+    block_hash: [u8; 32],
+) -> anyhow::Result<Option<blvm_protocol::utxo_commitments::data_structures::UtxoCommitment>> {
+    let snap = ACCEPTED_SNAPSHOT.lock().expect("accepted snapshot");
+    Ok(snap.as_ref().and_then(|snap| {
+        if snap.height == height && snap.block_hash == block_hash {
+            Some(
+                blvm_protocol::utxo_commitments::data_structures::UtxoCommitment::new(
+                    snap.merkle_root,
+                    snap.total_supply,
+                    snap.utxo_count,
+                    snap.height,
+                    snap.block_hash,
+                ),
+            )
+        } else {
+            None
+        }
+    }))
+}
+#[cfg(feature = "utxo-commitments")]
+pub fn snapshot_coin_records(
+    storage: &crate::storage::Storage,
+    height: u64,
+    block_hash: [u8; 32],
+) -> Option<Vec<blvm_protocol::UtxoCoinWire>> {
+    let matches = ACCEPTED_SNAPSHOT
+        .lock()
+        .expect("accepted snapshot")
+        .as_ref()
+        .is_some_and(|snap| snap.height == height && snap.block_hash == block_hash);
+    if !matches || !SNAPSHOT_OVERLAY.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let tree = storage.open_tree(COMMITMENT_SNAPSHOT_TREE).ok()?;
+    let codec = storage.utxo_value_codec();
+    let mut coins = Vec::new();
+    for row in tree.iter() {
+        let (key, bytes) = row.ok()?;
+        if key.len() != 40 {
+            continue;
+        }
+        let mut key_bytes = [0u8; 40];
+        key_bytes.copy_from_slice(&key);
+        let outpoint = crate::storage::disk_utxo::key_to_outpoint(&key_bytes);
+        let utxo = crate::storage::utxo_value_codec::decode_utxo_with_codec(codec, &bytes).ok()?;
+        let coin_height = u32::try_from(utxo.height).ok()?;
+        coins.push(blvm_protocol::UtxoCoinWire {
+            txid: outpoint.hash,
+            vout: outpoint.index,
+            height: coin_height,
+            coinbase: utxo.is_coinbase,
+            amount: utxo.value,
+            script: utxo.script_pubkey.as_ref().to_vec(),
+        });
+    }
+    coins.sort_by(|left, right| left.txid.cmp(&right.txid).then(left.vout.cmp(&right.vout)));
+    if coins.is_empty() { None } else { Some(coins) }
+}
+#[cfg(feature = "utxo-commitments")]
+pub fn snapshot_is_current_tip(
+    snapshot_height: u64,
+    snapshot_hash: &[u8; 32],
+    tip_height: u64,
+    tip_hash: &[u8; 32],
+) -> bool {
+    snapshot_height == tip_height && snapshot_hash == tip_hash
+}
+
+#[cfg(feature = "utxo-commitments")]
+pub fn snapshot_confirmations(tip_height: u64, coin_height: u64) -> i64 {
+    if coin_height > tip_height {
+        0
+    } else {
+        (tip_height - coin_height + 1) as i64
+    }
+}
+
+#[cfg(feature = "utxo-commitments")]
+pub fn commitment_snapshot_utxo(
+    storage: &crate::storage::Storage,
+    outpoint: &blvm_protocol::OutPoint,
+) -> Option<blvm_protocol::UTXO> {
+    if !utxo_commitment_serving_allowed()
+        || !SNAPSHOT_OVERLAY.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
+    let (snapshot_height, snapshot_hash) = {
+        let snap = ACCEPTED_SNAPSHOT.lock().expect("accepted snapshot");
+        let snap = snap.as_ref()?;
+        (snap.height, snap.block_hash)
+    };
+    let tip_height = storage.chain().get_height().ok().flatten()?;
+    let header = storage
+        .blocks()
+        .get_header_at_height(tip_height)
+        .ok()
+        .flatten()?;
+    let tip_hash = blvm_consensus::block::block_header_hash(&header);
+    if !snapshot_is_current_tip(snapshot_height, &snapshot_hash, tip_height, &tip_hash) {
+        return None;
+    }
+    let tree = storage.open_tree(COMMITMENT_SNAPSHOT_TREE).ok()?;
+    let key = crate::storage::disk_utxo::outpoint_to_key(outpoint);
+    let bytes = tree.get(&key).ok().flatten()?;
+    crate::storage::utxo_value_codec::decode_utxo_with_codec(storage.utxo_value_codec(), &bytes)
+        .ok()
+}
+
+/// Wallet and RPC serving stay on until a background replay or a tip cross-check disagrees.
+#[cfg(feature = "utxo-commitments")]
+static UTXO_COMMITMENT_SERVING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(feature = "utxo-commitments")]
+pub fn utxo_commitment_serving_allowed() -> bool {
+    UTXO_COMMITMENT_SERVING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Compare the snapshot MuHash and Merkle root with the state a genesis replay
+/// produced at the snapshot height. A mismatch stops wallet and RPC serving.
+#[cfg(feature = "utxo-commitments")]
+pub fn compare_snapshot_with_replay(
+    snapshot_muhash: &[u8],
+    replay_muhash: &[u8],
+    snapshot_root: &[u8; 32],
+    replay_root: &[u8; 32],
+) -> bool {
+    if snapshot_muhash == replay_muhash && snapshot_root == replay_root {
+        return true;
+    }
+    tracing::error!(
+        "UTXO snapshot does not match genesis replay; stopping wallet and RPC serving of that state"
+    );
+    UTXO_COMMITMENT_SERVING.store(false, std::sync::atomic::Ordering::Relaxed);
+    false
+}
+
+/// A tip cross-check disagreed with one reachable peer. Stop serving the snapshot.
+#[cfg(feature = "utxo-commitments")]
+pub fn note_tip_cross_check_mismatch() {
+    tracing::error!(
+        "UTXO tip cross-check disagreed with a peer; stopping wallet and RPC serving of snapshot state"
+    );
+    UTXO_COMMITMENT_SERVING.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Start a UTXO commitment sync when `[utxo_commitments]` is present and the mode is not genesis.
+///
+/// Called from `Node::start` after components are up. Peer attestation is not a proof.
+#[cfg(feature = "utxo-commitments")]
+pub fn spawn_utxo_commitment_sync(
+    config: blvm_protocol::utxo_commitments::config::UtxoCommitmentsConfig,
+    network_manager: std::sync::Arc<crate::network::NetworkManager>,
+    storage: std::sync::Arc<crate::storage::Storage>,
+    network: blvm_consensus::types::Network,
+) {
+    use blvm_protocol::utxo_commitments::config::SyncMode;
+
+    if config.sync_mode == SyncMode::Genesis {
+        tracing::info!("UTXO commitment sync mode is genesis; not requesting a peer commitment");
+        return;
+    }
+    tokio::spawn(async move {
+        let height = storage.chain().get_height().ok().flatten().unwrap_or(0);
+        let blocks = storage.blocks();
+        let mut headers = Vec::new();
+        for h in 0..=height {
+            match blocks.get_header_at_height(h) {
+                Ok(Some(header)) => headers.push(header),
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::error!("UTXO commitment sync stopped loading headers at {h}: {e}");
+                    return;
+                }
+            }
+        }
+        let peers = network_manager
+            .peer_states()
+            .read()
+            .await
+            .keys()
+            .map(|addr| (addr.ip(), format!("tcp:{addr}")))
+            .collect::<Vec<_>>();
+        match run_utxo_commitments_initial_sync(
+            std::sync::Arc::clone(&network_manager),
+            &headers,
+            peers,
+            &config,
+            network,
+            std::sync::Arc::clone(&storage),
+        )
+        .await
+        {
+            Ok(commitment) => {
+                tracing::info!(
+                    "UTXO commitment peer sync returned height {} count {}",
+                    commitment.block_height,
+                    commitment.utxo_count
+                );
+                watch_tip_commitment(network_manager, storage, commitment).await;
+            }
+            Err(e) => tracing::error!("UTXO commitment peer sync failed: {e}"),
+        }
+    });
+}
+#[cfg(feature = "utxo-commitments")]
+async fn watch_tip_commitment(
+    network_manager: std::sync::Arc<crate::network::NetworkManager>,
+    storage: std::sync::Arc<crate::storage::Storage>,
+    commitment: blvm_protocol::utxo_commitments::data_structures::UtxoCommitment,
+) {
+    let client = crate::network::utxo_commitments_client::UtxoCommitmentsClient::new(
+        network_manager.clone(),
+    );
+    loop {
+        if !utxo_commitment_serving_allowed() {
+            break;
+        }
+        let Some(local) = accepted_commitment() else {
+            break;
+        };
+        let outcome = poll_commitment_replies(&client, &network_manager, &local).await;
+        if !SNAPSHOT_OVERLAY.load(std::sync::atomic::Ordering::Relaxed) {
+            match outcome {
+                InitialCrossCheck::Match => {
+                    SNAPSHOT_OVERLAY.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                InitialCrossCheck::Mismatch => {
+                    stop_snapshot_serving();
+                    return;
+                }
+                InitialCrossCheck::Silence => {
+                    tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                    continue;
+                }
+            }
+        } else if outcome == InitialCrossCheck::Mismatch {
+            stop_snapshot_serving();
+            return;
+        }
+        let tip = storage.chain().get_height().ok().flatten().unwrap_or(0);
+        let height = tip.saturating_sub(6);
+        if let Some(header) = storage.blocks().get_header_at_height(height).ok().flatten() {
+            let block_hash = blvm_consensus::block::block_header_hash(&header);
+            let same_snapshot = local.block_height == height && local.block_hash == block_hash;
+            if !same_snapshot {
+                let earlier = stored_commitment_at(&storage, height, block_hash)
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        if commitment.block_height == height && commitment.block_hash == block_hash
+                        {
+                            Some(commitment.clone())
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(earlier) = earlier
+                    && poll_commitment_replies(&client, &network_manager, &earlier).await
+                        == InitialCrossCheck::Mismatch
+                {
+                    stop_snapshot_serving();
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+    }
+}
+
+#[cfg(feature = "utxo-commitments")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InitialCrossCheck {
+    Match,
+    Mismatch,
+    Silence,
+}
+
+#[cfg(feature = "utxo-commitments")]
+fn apply_initial_cross_check(outcome: InitialCrossCheck) -> bool {
+    match outcome {
+        InitialCrossCheck::Match => {
+            SNAPSHOT_OVERLAY.store(true, std::sync::atomic::Ordering::Relaxed);
+            true
+        }
+        InitialCrossCheck::Mismatch => {
+            stop_snapshot_serving();
+            false
+        }
+        InitialCrossCheck::Silence => false,
+    }
+}
+
+#[cfg(feature = "utxo-commitments")]
+fn accepted_commitment() -> Option<blvm_protocol::utxo_commitments::data_structures::UtxoCommitment>
+{
+    let snap = ACCEPTED_SNAPSHOT.lock().expect("accepted snapshot");
+    snap.as_ref().map(|snap| {
+        blvm_protocol::utxo_commitments::data_structures::UtxoCommitment::new(
+            snap.merkle_root,
+            snap.total_supply,
+            snap.utxo_count,
+            snap.height,
+            snap.block_hash,
+        )
+    })
+}
+
+#[cfg(feature = "utxo-commitments")]
+fn stop_snapshot_serving() {
+    note_tip_cross_check_mismatch();
+    SNAPSHOT_OVERLAY.store(false, std::sync::atomic::Ordering::Relaxed);
+    clear_snapshot_tree();
+}
+
+#[cfg(feature = "utxo-commitments")]
+async fn poll_commitment_replies(
+    client: &crate::network::utxo_commitments_client::UtxoCommitmentsClient,
+    network_manager: &crate::network::NetworkManager,
+    local: &blvm_protocol::utxo_commitments::data_structures::UtxoCommitment,
+) -> InitialCrossCheck {
+    use blvm_protocol::utxo_commitments::verification::tip_cross_check_matches;
+    let peers: Vec<String> = network_manager
+        .peer_states()
+        .read()
+        .await
+        .keys()
+        .map(|addr| format!("tcp:{addr}"))
+        .take(10)
+        .collect();
+    let mut matched = false;
+    for peer in peers {
+        match client
+            .request_tip_commitment(&peer, local.block_height, local.block_hash)
+            .await
+        {
+            Ok(remote) => {
+                if !tip_cross_check_matches(local, &remote) {
+                    return InitialCrossCheck::Mismatch;
+                }
+                matched = true;
+            }
+            Err(_) => {}
+        }
+    }
+    if matched {
+        InitialCrossCheck::Match
+    } else {
+        InitialCrossCheck::Silence
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use blvm_protocol::{Block, BlockHeader, Transaction};
+
+    #[cfg(feature = "utxo-commitments")]
+    static SERVING_FLAG_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn memory_set_connect_does_not_move_the_tip_when_the_store_fails() {
@@ -1376,5 +1859,58 @@ mod tests {
             FORK_BODY_HOLD_LIMIT,
             "taking the held blocks has to free their slots"
         );
+    }
+
+    #[cfg(feature = "utxo-commitments")]
+    #[test]
+    fn snapshot_replay_mismatch_stops_serving() {
+        let _guard = SERVING_FLAG_TEST.lock().expect("serving tests");
+        let root = [9u8; 32];
+        assert!(compare_snapshot_with_replay(&[1, 2], &[1, 2], &root, &root));
+        assert!(utxo_commitment_serving_allowed());
+        assert!(!compare_snapshot_with_replay(&[1, 2], &[3], &root, &root));
+        assert!(!utxo_commitment_serving_allowed());
+        UTXO_COMMITMENT_SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "utxo-commitments")]
+    #[test]
+    fn tip_cross_check_mismatch_stops_serving() {
+        let _guard = SERVING_FLAG_TEST.lock().expect("serving tests");
+        UTXO_COMMITMENT_SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
+        note_tip_cross_check_mismatch();
+        assert!(!utxo_commitment_serving_allowed());
+        UTXO_COMMITMENT_SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "utxo-commitments")]
+    #[test]
+    fn snapshot_is_current_tip() {
+        let hash = [7u8; 32];
+        let other = [8u8; 32];
+        assert!(super::snapshot_is_current_tip(10, &hash, 10, &hash));
+        assert!(!super::snapshot_is_current_tip(10, &hash, 11, &hash));
+        assert!(!super::snapshot_is_current_tip(10, &hash, 10, &other));
+        assert_eq!(super::snapshot_confirmations(10, 10), 1);
+        assert_eq!(super::snapshot_confirmations(10, 8), 3);
+        assert_eq!(super::snapshot_confirmations(10, 11), 0);
+    }
+
+    #[cfg(feature = "utxo-commitments")]
+    #[test]
+    fn overlay_waits_for_one_matching_reply() {
+        let _guard = SERVING_FLAG_TEST.lock().expect("serving tests");
+        SNAPSHOT_OVERLAY.store(false, std::sync::atomic::Ordering::Relaxed);
+        UTXO_COMMITMENT_SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!apply_initial_cross_check(InitialCrossCheck::Silence));
+        assert!(!SNAPSHOT_OVERLAY.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(utxo_commitment_serving_allowed());
+        assert!(apply_initial_cross_check(InitialCrossCheck::Match));
+        assert!(SNAPSHOT_OVERLAY.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!apply_initial_cross_check(InitialCrossCheck::Mismatch));
+        assert!(!SNAPSHOT_OVERLAY.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!utxo_commitment_serving_allowed());
+        UTXO_COMMITMENT_SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
+        SNAPSHOT_OVERLAY.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }

@@ -1388,7 +1388,18 @@ fn muhash_fold_ready(
     }
     let us = {
         let mut g = acc.lock();
-        folder.fold_ready(&mut g)
+        let us = folder.fold_ready(&mut g);
+        #[cfg(feature = "utxo-commitments")]
+        {
+            let through = folder.folded_through();
+            if crate::node::sync::replay_height_pending(through) {
+                let digest = g.clone().finalize();
+                crate::node::sync::note_replay_muhash(through, &digest);
+            } else {
+                crate::node::sync::note_replay_skipped(through);
+            }
+        }
+        us
     };
     super::ms_breakdown::note_engine_muhash_us(us);
 }

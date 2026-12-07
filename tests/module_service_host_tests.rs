@@ -206,19 +206,23 @@ async fn tls_cert_refuses_plaintext_and_unset_listen_does_not_bind() {
         },
     );
     manager.set_service_configs(configs);
-    let declared = manifest(
+    let declared = manifest(concat!(
         r#"
 name = "idx"
 version = "0.1.0"
 entry_point = "idx"
 capabilities = ["host_service"]
-min_node_version = "0.1.*"
+min_node_version = ""#,
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        ".",
+        env!("CARGO_PKG_VERSION_MINOR"),
+        r#".*"
 
 [[services]]
 name = "esplora"
 kind = "http"
 "#,
-    );
+    ));
     manager.bind_declared_services(&declared).await.unwrap();
     assert!(manager.service_host().bound_addrs("idx").await.is_empty());
 }
@@ -263,13 +267,17 @@ http_wants = ["https://example.test"]
         ValidationResult::Invalid(_)
     ));
 
-    let ok = manifest(
+    let ok = manifest(concat!(
         r#"
 name = "idx"
 version = "0.1.0"
 entry_point = "idx"
 capabilities = ["host_service"]
-min_node_version = "0.1.*"
+min_node_version = ""#,
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        ".",
+        env!("CARGO_PKG_VERSION_MINOR"),
+        r#".*"
 replaces = ["previous-index"]
 provides_apis = ["blvm.upstream.v1"]
 requires_apis = ["blvm.upstream.v1"]
@@ -285,7 +293,7 @@ kind = "stream"
 [[fee_estimators]]
 name = "native"
 "#,
-    );
+    ));
     match validator.validate(&ok) {
         ValidationResult::Valid => {}
         ValidationResult::Invalid(errors) => panic!("{errors:?}"),

@@ -875,6 +875,11 @@ pub struct NodeConfig {
     #[serde(default)]
     pub assumeutxo_blockhash: Option<[u8; 32]>,
 
+    /// UTXO commitment fast sync. Absent means the node does not request a peer commitment.
+    #[cfg(feature = "utxo-commitments")]
+    #[serde(default)]
+    pub utxo_commitments: Option<blvm_protocol::utxo_commitments::config::UtxoCommitmentsConfig>,
+
     /// Transport preference
     pub transport_preference: TransportPreferenceConfig,
 
@@ -1087,6 +1092,8 @@ impl Default for NodeConfig {
             rpc_addr: None,
             block_validation: None,
             assumeutxo_blockhash: None,
+            #[cfg(feature = "utxo-commitments")]
+            utxo_commitments: None,
             transport_preference: TransportPreferenceConfig::TcpOnly,
             max_outbound_peers: Some(100),
             protocol_version: None,

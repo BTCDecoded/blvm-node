@@ -506,6 +506,27 @@ impl Node {
         self.start_components().await?;
         info!("[NODE] start_components() completed");
 
+        #[cfg(feature = "utxo-commitments")]
+        if let Some(config) = self
+            .config
+            .as_ref()
+            .and_then(|config| config.utxo_commitments.clone())
+        {
+            let network = match self.protocol.get_network_params().network_name.as_str() {
+                "main" | "mainnet" => blvm_consensus::types::Network::Mainnet,
+                "test" | "testnet" => blvm_consensus::types::Network::Testnet,
+                "testnet4" => blvm_consensus::types::Network::Testnet4,
+                "signet" => blvm_consensus::types::Network::Signet,
+                _ => blvm_consensus::types::Network::Regtest,
+            };
+            crate::node::sync::spawn_utxo_commitment_sync(
+                config,
+                std::sync::Arc::clone(&self.network),
+                std::sync::Arc::clone(&self.storage),
+                network,
+            );
+        }
+
         // Main node loop
         info!("[NODE] Starting main run loop...");
         self.run().await?;
