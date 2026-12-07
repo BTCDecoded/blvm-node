@@ -243,7 +243,7 @@ fn remember_snapshot_coins(
                 format!("UTXO snapshot coin could not be stored: {err}"),
             )
         })?;
-        muhash.insert_coin_mut(
+        let preimage = blvm_muhash::serialize_coin_for_muhash(
             &coin.txid,
             coin.vout,
             coin.height,
@@ -251,6 +251,7 @@ fn remember_snapshot_coins(
             coin.amount,
             &coin.script,
         );
+        muhash.insert_mut(&preimage);
     }
     Ok(())
 }
@@ -1223,7 +1224,7 @@ mod capture_tests {
         let digest = finish_snapshot_capture().expect("muhash");
         let mut expected = blvm_muhash::MuHash3072::new();
         let good = coin(2);
-        expected.insert_coin_mut(
+        let preimage = blvm_muhash::serialize_coin_for_muhash(
             &good.txid,
             good.vout,
             good.height,
@@ -1231,6 +1232,7 @@ mod capture_tests {
             good.amount,
             &good.script,
         );
+        expected.insert_mut(&preimage);
         assert_eq!(digest, expected.finalize());
         let tree = storage
             .open_tree(crate::node::sync::COMMITMENT_SNAPSHOT_TREE)
