@@ -814,6 +814,9 @@ fn consensus_checks_reject(
         MEMPOOL_POLICY_HEIGHT,
         Network::Mainnet,
     ) | SCRIPT_VERIFY_MINIMALDATA;
+    // calculate_script_flags_for_block does not set this bit. Script verification
+    // requires it together with the height gate, and this height is past Taproot.
+    flags |= blvm_protocol::script::flags::SCRIPT_VERIFY_TAPROOT;
     if require_standard {
         flags |= blvm_protocol::script::flags::SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS
             | blvm_protocol::script::flags::SCRIPT_VERIFY_MINIMALIF

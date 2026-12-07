@@ -636,7 +636,7 @@ mod tests {
     }
 
     #[cfg(feature = "utxo-commitments")]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn utxo_commitment_messages_smoke() {
         let nm = manager();
         let addr: SocketAddr = "127.0.0.1:18337".parse().unwrap();

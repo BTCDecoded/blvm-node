@@ -1293,25 +1293,25 @@ impl RawTxRpc {
                     "coinbase": utxo.is_coinbase
                 }));
             }
-            if include_mempool && let Some(ref mempool) = self.mempool {
-                if let Some(tx) = mempool.get_transaction(&txid_array)
-                    && (n as usize) < tx.outputs.len()
-                {
-                    let output = &tx.outputs[n as usize];
-                    let (best_hash, _) = storage.chain().get_tip_hash_and_height()?;
-                    return settled(json!({
-                                "bestblock": Self::rpc_txid(&best_hash),
-                                "confirmations": 0,
-                                "value": output.value as f64 / 100_000_000.0,
-                                "scriptPubKey": {
-                                    "asm": "",
-                                    "hex": hex::encode(&output.script_pubkey),
-                                    "type": script_pubkey_type(output.script_pubkey.as_ref()),
-                    "desc": script_pubkey_desc(output.script_pubkey.as_ref())
-                                },
-                                "coinbase": false
-                            }));
-                }
+            if include_mempool
+                && let Some(ref mempool) = self.mempool
+                && let Some(tx) = mempool.get_transaction(&txid_array)
+                && (n as usize) < tx.outputs.len()
+            {
+                let output = &tx.outputs[n as usize];
+                let (best_hash, _) = storage.chain().get_tip_hash_and_height()?;
+                return settled(json!({
+                            "bestblock": Self::rpc_txid(&best_hash),
+                            "confirmations": 0,
+                            "value": output.value as f64 / 100_000_000.0,
+                            "scriptPubKey": {
+                                "asm": "",
+                                "hex": hex::encode(&output.script_pubkey),
+                                "type": script_pubkey_type(output.script_pubkey.as_ref()),
+                "desc": script_pubkey_desc(output.script_pubkey.as_ref())
+                            },
+                            "coinbase": false
+                        }));
             }
 
             // Check storage with timeout to prevent hanging (wrap sync operations)

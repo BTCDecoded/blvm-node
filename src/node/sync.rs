@@ -1218,11 +1218,9 @@ pub async fn run_utxo_commitments_initial_sync(
     Ok(commitment)
 }
 #[cfg(feature = "utxo-commitments")]
-
 /// Tree that holds the downloaded set while genesis replay is still running.
 pub const COMMITMENT_SNAPSHOT_TREE: &str = "utxo_commitment_snapshot";
 #[cfg(feature = "utxo-commitments")]
-
 static REPLAY_TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 #[cfg(feature = "utxo-commitments")]
 #[derive(Clone)]
@@ -1235,7 +1233,6 @@ struct AcceptedSnapshot {
     utxo_count: u64,
 }
 #[cfg(feature = "utxo-commitments")]
-
 static ACCEPTED_SNAPSHOT: std::sync::Mutex<Option<AcceptedSnapshot>> = std::sync::Mutex::new(None);
 #[cfg(feature = "utxo-commitments")]
 static SNAPSHOT_STORAGE: std::sync::Mutex<Option<std::sync::Arc<crate::storage::Storage>>> =
@@ -1243,7 +1240,6 @@ static SNAPSHOT_STORAGE: std::sync::Mutex<Option<std::sync::Arc<crate::storage::
 #[cfg(feature = "utxo-commitments")]
 static SNAPSHOT_OVERLAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(feature = "utxo-commitments")]
-
 fn clear_snapshot_tree() {
     let storage = SNAPSHOT_STORAGE.lock().expect("snapshot storage").clone();
     let Some(storage) = storage else {
@@ -1254,7 +1250,6 @@ fn clear_snapshot_tree() {
     }
 }
 #[cfg(feature = "utxo-commitments")]
-
 fn record_accepted_snapshot(
     commitment: &blvm_protocol::utxo_commitments::data_structures::UtxoCommitment,
     muhash: [u8; 32],
@@ -1295,12 +1290,10 @@ fn record_accepted_snapshot(
     *ACCEPTED_SNAPSHOT.lock().expect("accepted snapshot") = Some(snap);
 }
 #[cfg(feature = "utxo-commitments")]
-
 pub fn replay_height_pending(height: u64) -> bool {
     REPLAY_TARGET.load(std::sync::atomic::Ordering::Relaxed) == height
 }
 #[cfg(feature = "utxo-commitments")]
-
 pub fn note_replay_muhash(height: u64, digest: &[u8; 32]) {
     let snap = ACCEPTED_SNAPSHOT.lock().expect("accepted snapshot").clone();
     let Some(snap) = snap else {
@@ -1325,7 +1318,6 @@ pub fn note_replay_muhash(height: u64, digest: &[u8; 32]) {
     }
 }
 #[cfg(feature = "utxo-commitments")]
-
 /// The engine fold moved past the snapshot without landing on it.
 pub fn note_replay_skipped(through: u64) {
     let target = REPLAY_TARGET.load(std::sync::atomic::Ordering::Relaxed);
@@ -1340,7 +1332,6 @@ pub fn note_replay_skipped(through: u64) {
     );
 }
 #[cfg(feature = "utxo-commitments")]
-
 pub fn stored_commitment_at(
     _storage: &crate::storage::Storage,
     height: u64,
@@ -1364,7 +1355,6 @@ pub fn stored_commitment_at(
     }))
 }
 #[cfg(feature = "utxo-commitments")]
-
 pub fn snapshot_coin_records(
     storage: &crate::storage::Storage,
     height: u64,
@@ -1404,7 +1394,6 @@ pub fn snapshot_coin_records(
     if coins.is_empty() { None } else { Some(coins) }
 }
 #[cfg(feature = "utxo-commitments")]
-
 pub fn snapshot_is_current_tip(
     snapshot_height: u64,
     snapshot_hash: &[u8; 32],
@@ -1553,7 +1542,6 @@ pub fn spawn_utxo_commitment_sync(
     });
 }
 #[cfg(feature = "utxo-commitments")]
-
 async fn watch_tip_commitment(
     network_manager: std::sync::Arc<crate::network::NetworkManager>,
     storage: std::sync::Arc<crate::storage::Storage>,
