@@ -68,9 +68,12 @@ const EXPORT_CHUNK_SIZE: usize = 500_000;
 const E3C_SORT_RAM_ENTRIES_MAX: usize = 8_000_000;
 
 /// Adaptive sort batch size (entries) scaled from live anonymous-RSS ceiling so
-/// low-RAM / container / shared hosts do not spike +448 MiB during checkpoint export.
+/// low-RAM / container / shared hosts do not spike during checkpoint export, while
+/// 48 GiB+ hosts cut Phase 3 external sort runs by 4×.
 fn e3c_sort_ram_entries_for_limit_mb(limit_mb: u64) -> usize {
-    if limit_mb == 0 || limit_mb >= 16_384 {
+    if limit_mb >= 49_152 {
+        32_000_000 // ~1.79 GiB on 48 GiB+ hosts
+    } else if limit_mb == 0 || limit_mb >= 16_384 {
         E3C_SORT_RAM_ENTRIES_MAX
     } else if limit_mb >= 8_192 {
         4_000_000 // ~224 MiB
@@ -312,7 +315,7 @@ impl<'a> CheckpointChunkWriter<'a> {
     fn absorb_live_add(&mut self, kv: OutputKV) -> Result<()> {
         if !kv.is_add()
             || kv.id == 0
-            || kv.height > self.checkpoint_height
+            || kv.height() > self.checkpoint_height
             || self.mem_deletes.contains(&kv.key)
         {
             return Ok(());
@@ -942,7 +945,7 @@ fn partition_memory_overlay(
         while i < mem.len() && mem[i].key == key {
             let entry = mem[i];
             i += 1;
-            if entry.height > checkpoint_height {
+            if entry.height() > checkpoint_height {
                 continue;
             }
             if decided {
@@ -1963,6 +1966,7 @@ mod tests {
         assert!(291_220_850 > E3C_SORT_RAM_ENTRIES_MAX);
         assert!(E3C_SORT_RAM_ENTRIES_MAX * OutputKV::SIZE <= 512 * 1024 * 1024);
         assert_eq!(e3c_sort_ram_entries_for_limit_mb(0), 8_000_000);
+        assert_eq!(e3c_sort_ram_entries_for_limit_mb(65_536), 32_000_000);
         assert_eq!(e3c_sort_ram_entries_for_limit_mb(32_768), 8_000_000);
         assert_eq!(e3c_sort_ram_entries_for_limit_mb(9_534), 4_000_000);
         assert_eq!(e3c_sort_ram_entries_for_limit_mb(5_000), 2_000_000);

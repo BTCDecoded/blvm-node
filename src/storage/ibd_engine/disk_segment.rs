@@ -106,7 +106,7 @@ fn note_pread(byte_count: usize) {
     });
 }
 
-const DISK_SEG_MAGIC: u64 = 0xD15C_DEAD_B10C_0001;
+const DISK_SEG_MAGIC: u64 = 0xD15C_DEAD_B10C_0002;
 const HEADER_SIZE: u64 = 24; // magic(8) + count(4) + min_h(4) + max_h(4) + pad(4)
 pub(super) const HEADER_SIZE_USIZE: usize = HEADER_SIZE as usize;
 
@@ -542,6 +542,34 @@ pub(super) fn hot_pin_eligible(entry_count: usize) -> bool {
         && entry_count <= hot_pin_max_entries()
 }
 
+/// Whether `DiskSegment` hot bodies use zero-copy read-only file `mmap` (`HotBody::Mmap`)
+/// instead of anonymous `Vec<OutputKV>` heap copies (`HotBody::Heap`).
+///
+/// Default **off** (`HotBody::Heap`): live mainnet genesis testing at `h=450k–519k` showed
+/// Linux `kswapd` aggressively evicts clean file-backed `HotBody::Mmap` pages down to
+/// `1%–16%` residency under `data.mdb` + `utxo_table.bin` streaming write pressure, turning
+/// `batch_lookup_hot` into serial QD=1 major page faults (`158k majflt/s`, `eng_view_sum`
+/// `113–204 ms/blk` vs `11.7–15.2 ms/blk` with `HotBody::Heap` + batched `io_uring`).
+/// Anonymous `HotBody::Heap` stays 100% resident inside `view_ram_budget_bytes` (immune to
+/// file-cache reclaim), while overflow cold segments use cross-segment batched `io_uring`.
+/// Set `BLVM_IBD_HOT_BODY_MMAP=1` to opt into file-backed `HotBody::Mmap`.
+pub(super) fn hot_body_mmap_from_env() -> bool {
+    #[cfg(all(unix, feature = "libc"))]
+    {
+        matches!(
+            std::env::var("BLVM_IBD_HOT_BODY_MMAP")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1") | Some("true") | Some("yes") | Some("on")
+        )
+    }
+    #[cfg(not(all(unix, feature = "libc")))]
+    {
+        false
+    }
+}
+
 /// Read-only `mmap` of a segment file (header + entries).
 struct SegMmap {
     ptr: *mut u8,
@@ -554,7 +582,7 @@ unsafe impl Sync for SegMmap {}
 
 impl SegMmap {
     #[cfg(all(unix, feature = "libc"))]
-    fn map_file(file: &File, len: usize) -> Option<Arc<Self>> {
+    fn map_file_with_advice(file: &File, len: usize, advice: libc::c_int) -> Option<Arc<Self>> {
         if len == 0 {
             return None;
         }
@@ -571,10 +599,13 @@ impl SegMmap {
         };
         if ptr == libc::MAP_FAILED {
             tracing::warn!(
-                "DiskSegment: mmap failed len={} — falling back to pread",
+                "DiskSegment: mmap failed len={} — falling back to pread/heap",
                 len
             );
             return None;
+        }
+        unsafe {
+            libc::madvise(ptr, len, advice);
         }
         Some(Arc::new(Self {
             ptr: ptr as *mut u8,
@@ -582,13 +613,77 @@ impl SegMmap {
         }))
     }
 
+    #[cfg(all(unix, feature = "libc"))]
+    fn map_file(file: &File, len: usize) -> Option<Arc<Self>> {
+        // Directory bucket lookups are random 4 KiB probes; disable sequential readahead
+        // amplification so cold page faults only pull the touched pages.
+        Self::map_file_with_advice(file, len, libc::MADV_RANDOM)
+    }
+
+    #[cfg(all(unix, feature = "libc"))]
+    fn map_file_sequential(file: &File, len: usize) -> Option<Arc<Self>> {
+        Self::map_file_with_advice(file, len, libc::MADV_SEQUENTIAL)
+    }
+
     #[cfg(not(all(unix, feature = "libc")))]
     fn map_file(_file: &File, _len: usize) -> Option<Arc<Self>> {
         None
     }
 
+    #[cfg(not(all(unix, feature = "libc")))]
+    fn map_file_sequential(_file: &File, _len: usize) -> Option<Arc<Self>> {
+        None
+    }
+
+    fn advise_random(&self) {
+        #[cfg(all(unix, feature = "libc"))]
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::madvise(self.ptr as *mut libc::c_void, self.len, libc::MADV_RANDOM);
+            }
+        }
+    }
+
+    fn advise_willneed(&self) {
+        #[cfg(all(unix, feature = "libc"))]
+        if !self.ptr.is_null() && self.len > 0 && self.len <= 2 * 1024 * 1024 * 1024 {
+            unsafe {
+                libc::madvise(self.ptr as *mut libc::c_void, self.len, libc::MADV_WILLNEED);
+            }
+        }
+    }
+
+    #[inline]
     fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    /// Zero-copy slice of all `entry_count` `OutputKV` records after the 24-byte header.
+    ///
+    /// Header is 24 bytes (8-aligned) and `OutputKV` is 48 bytes (8-aligned), so
+    /// `ptr + HEADER_SIZE` is always aligned for `OutputKV`.
+    #[inline]
+    fn entries_slice(&self, entry_count: usize) -> &[OutputKV] {
+        if entry_count == 0 {
+            return &[];
+        }
+        let byte_offset = HEADER_SIZE as usize;
+        let byte_count = entry_count * OutputKV::SIZE;
+        let end = byte_offset + byte_count;
+        debug_assert!(end <= self.len);
+        let raw = &self.as_slice()[byte_offset..end];
+        debug_assert_eq!(raw.as_ptr() as usize % std::mem::align_of::<OutputKV>(), 0);
+        // Safety: aligned repr(C) 48-byte OutputKV image written by this crate.
+        unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const OutputKV, entry_count) }
+    }
+
+    fn advise_dontneed(&self) {
+        #[cfg(all(unix, feature = "libc"))]
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::madvise(self.ptr as *mut libc::c_void, self.len, libc::MADV_DONTNEED);
+            }
+        }
     }
 }
 
@@ -599,6 +694,40 @@ impl Drop for SegMmap {
             unsafe {
                 libc::munmap(self.ptr as *mut libc::c_void, self.len);
             }
+        }
+    }
+}
+
+fn hot_body_willneed_from_env() -> bool {
+    !matches!(
+        std::env::var("BLVM_IBD_HOT_BODY_WILLNEED").as_deref(),
+        Ok("0") | Ok("false") | Ok("FALSE") | Ok("off") | Ok("no")
+    )
+}
+
+/// Backing store for a hot `DiskSegment` body.
+///
+/// `Mmap` maps `seg_*.bin` read-only with zero `RssAnon` duplication; `Heap` retains an
+/// anonymous `Vec<OutputKV>` copy (fallback when `BLVM_IBD_HOT_BODY_MMAP=0` or non-Unix).
+enum HotBody {
+    Heap(Arc<Vec<OutputKV>>),
+    Mmap(Arc<SegMmap>),
+}
+
+impl HotBody {
+    #[inline]
+    fn as_slice(&self, entry_count: usize) -> &[OutputKV] {
+        match self {
+            Self::Heap(v) => v.as_slice(),
+            Self::Mmap(m) => m.entries_slice(entry_count),
+        }
+    }
+
+    #[inline]
+    fn anon_bytes(&self) -> usize {
+        match self {
+            Self::Heap(v) => v.len() * OutputKV::SIZE,
+            Self::Mmap(_) => 0,
         }
     }
 }
@@ -636,9 +765,14 @@ pub struct DiskSegment {
     file: Arc<File>,
     /// Optional file-backed mmap of header+entries (`BLVM_IBD_DISK_MMAP=1`).
     mmap: Option<Arc<SegMmap>>,
-    /// F10: optional pinned body for RAM `batch_lookup` (newest mega seg only).
+    /// Warm `SegMmap` retained from `write_from_iter` Pass 2 so immediate promotion
+    /// via `attach_hot_body_from_disk` reuses populated PTEs without affecting cold `pread`s.
+    warm_mmap: parking_lot::Mutex<Option<Arc<SegMmap>>>,
+    /// F10 / view-RAM: optional hot body for zero-syscall `batch_lookup_hot`.
+    /// Backed by zero-copy file `mmap` by default (`HotBody::Mmap`), or anonymous
+    /// `Vec<OutputKV>` (`HotBody::Heap`) when `BLVM_IBD_HOT_BODY_MMAP=0`.
     /// Interior mutability so `DiskIndex` can clear under memory pressure.
-    hot_body: parking_lot::RwLock<Option<Arc<Vec<OutputKV>>>>,
+    hot_body: parking_lot::RwLock<Option<HotBody>>,
 }
 
 impl DiskSegment {
@@ -705,12 +839,31 @@ impl DiskSegment {
             .zip(entries.last())
             .map(|(a, b)| (a.key, b.key));
         let hot_body = if pin {
-            tracing::info!(
-                "DiskSegment: hot-pin install entries={} (~{} MiB)",
-                entry_count,
-                (entry_count * OutputKV::SIZE) / (1024 * 1024)
-            );
-            Some(Arc::new(entries))
+            let map_len = HEADER_SIZE as usize + entry_count.saturating_mul(OutputKV::SIZE);
+            let mapped = if hot_body_mmap_from_env() && entry_count > 0 {
+                mmap.clone().or_else(|| SegMmap::map_file(&file, map_len))
+            } else {
+                None
+            };
+            if let Some(m) = mapped {
+                if hot_body_willneed_from_env() {
+                    m.advise_willneed();
+                }
+                drop(entries);
+                tracing::info!(
+                    "DiskSegment: hot-body mmap install entries={} (~{} MiB, anon=0 MiB)",
+                    entry_count,
+                    (entry_count * OutputKV::SIZE) / (1024 * 1024)
+                );
+                Some(HotBody::Mmap(m))
+            } else {
+                tracing::info!(
+                    "DiskSegment: hot-pin install entries={} (~{} MiB)",
+                    entry_count,
+                    (entry_count * OutputKV::SIZE) / (1024 * 1024)
+                );
+                Some(HotBody::Heap(Arc::new(entries)))
+            }
         } else {
             drop(entries);
             None
@@ -725,12 +878,19 @@ impl DiskSegment {
             directory,
             file: Arc::new(file),
             mmap,
+            warm_mmap: parking_lot::Mutex::new(None),
             hot_body: parking_lot::RwLock::new(hot_body),
         })
     }
 
     pub(super) fn clear_hot_body(&self) {
-        if self.hot_body.write().take().is_some() {
+        if let Some(warm) = self.warm_mmap.lock().take() {
+            warm.advise_dontneed();
+        }
+        if let Some(old) = self.hot_body.write().take() {
+            if let HotBody::Mmap(ref m) = old {
+                m.advise_dontneed();
+            }
             tracing::info!("DiskSegment: hot-pin cleared path={}", self.path.display());
         }
     }
@@ -739,11 +899,18 @@ impl DiskSegment {
         self.hot_body.read().is_some()
     }
 
+    /// True when this segment has neither an in-RAM hot body nor a full-file mmap, so
+    /// cold lookups can be merged with adjacent cold segments into one cross-segment
+    /// `io_uring` batch.
+    pub(super) fn is_cold_uring_eligible(&self) -> bool {
+        !self.has_hot_body() && self.mmap.is_none()
+    }
+
     pub(super) fn body_bytes(&self) -> usize {
         self.entry_count.saturating_mul(OutputKV::SIZE)
     }
 
-    /// Attach a HotPin body after an async spill wrote the file without pinning
+    /// Attach a HotPin heap body after an async spill wrote the file without pinning
     /// (entries stayed queryable in a pending `MemoryRun` during the write).
     pub(super) fn attach_hot_pin(&self, entries: Vec<OutputKV>) {
         let entry_count = entries.len();
@@ -752,7 +919,40 @@ impl DiskSegment {
             entry_count,
             (entry_count * OutputKV::SIZE) / (1024 * 1024)
         );
-        *self.hot_body.write() = Some(Arc::new(entries));
+        *self.hot_body.write() = Some(HotBody::Heap(Arc::new(entries)));
+    }
+
+    /// Install a hot body from the on-disk segment file.
+    ///
+    /// Uses zero-copy read-only `mmap` (`HotBody::Mmap`, ~10 µs, 0 bytes `RssAnon`) when
+    /// `hot_body_mmap_from_env()` is enabled; otherwise streams entries via `load_all_entries()`
+    /// into `HotBody::Heap`.
+    pub(super) fn attach_hot_body_from_disk(&self) -> anyhow::Result<()> {
+        if self.entry_count == 0 {
+            *self.hot_body.write() = Some(HotBody::Heap(Arc::new(Vec::new())));
+            return Ok(());
+        }
+        if hot_body_mmap_from_env() {
+            let map_len = HEADER_SIZE as usize + self.entry_count.saturating_mul(OutputKV::SIZE);
+            let warm = self.warm_mmap.lock().take();
+            let reused = warm.is_some() || self.mmap.is_some();
+            if let Some(m) = warm
+                .or_else(|| self.mmap.clone())
+                .or_else(|| SegMmap::map_file(&self.file, map_len))
+            {
+                // Freshly mapped segments (e.g. reopened/re-promoted from cold disk) get
+                // background MADV_WILLNEED so lookups do not take 100k/s major faults.
+                // Segments whose mapping came straight from Pass 2 already have warm PTEs.
+                if !reused && hot_body_willneed_from_env() {
+                    m.advise_willneed();
+                }
+                *self.hot_body.write() = Some(HotBody::Mmap(m));
+                return Ok(());
+            }
+        }
+        let entries = self.load_all_entries()?;
+        self.attach_hot_pin(entries);
+        Ok(())
     }
 
     /// Bulk-load all segment entries (used to HotPin a streaming seed segment that
@@ -837,6 +1037,7 @@ impl DiskSegment {
             directory,
             file: Arc::new(file),
             mmap,
+            warm_mmap: parking_lot::Mutex::new(None),
             hot_body: parking_lot::RwLock::new(None),
         })
     }
@@ -909,6 +1110,7 @@ impl DiskSegment {
             directory,
             file,
             mmap,
+            warm_mmap: parking_lot::Mutex::new(None),
             hot_body: parking_lot::RwLock::new(None),
         })
     }
@@ -916,6 +1118,10 @@ impl DiskSegment {
     /// Height range of entries in this segment (inclusive).
     pub fn height_range(&self) -> (i32, i32) {
         self.height_range
+    }
+
+    pub(super) fn key_range(&self) -> Option<([u8; 36], [u8; 36])> {
+        self.key_range
     }
 
     /// Zero-copy view of `[lo, hi)` entries in the segment mmap.
@@ -1045,7 +1251,7 @@ impl DiskSegment {
         let hot_guard = self.hot_body.read();
         let disk_bucket;
         let bucket: &[OutputKV] = if let Some(body) = hot_guard.as_ref() {
-            &body[lo..hi]
+            &body.as_slice(self.entry_count)[lo..hi]
         } else {
             drop(hot_guard);
             note_pread((hi - lo) * OutputKV::SIZE);
@@ -1060,7 +1266,7 @@ impl DiskSegment {
             if e.key != *key {
                 break;
             }
-            if e.height < since || e.height >= before {
+            if e.height() < since || e.height() >= before {
                 i += 1;
                 continue;
             }
@@ -1068,7 +1274,7 @@ impl DiskSegment {
                 let next = bucket.get(i + 1);
                 if let Some(n) = next
                     && n.key == *key
-                    && n.height == e.height
+                    && n.height() == e.height()
                     && n.is_delete()
                 {
                     i += 2; // same-height create+spend: cancelled
@@ -1175,11 +1381,12 @@ impl DiskSegment {
                     first_key = Some(entry.key);
                 }
                 last_key = entry.key;
-                if entry.height < min_height {
-                    min_height = entry.height;
+                let h = entry.height();
+                if h < min_height {
+                    min_height = h;
                 }
-                if entry.height > max_height {
-                    max_height = entry.height;
+                if h > max_height {
+                    max_height = h;
                 }
                 entry_count += 1;
                 // Safety: OutputKV is repr(C); writing raw bytes is correct.
@@ -1210,17 +1417,39 @@ impl DiskSegment {
         ACC_WRITE_PASS1_MS.with(|c| c.set(t_pass1.elapsed().as_millis() as u64));
 
         // ── Pass 2: directory + bloom sized to actual n (not caller capacity) ─
+        // Map `tmp_path` sequentially so Pass 2 builds `Directory` and parallel
+        // `BloomFilter` zero-copy straight from OS page cache, then flip to
+        // `MADV_RANDOM` and retain the already-populated `SegMmap` across rename
+        // (POSIX inodes keep valid PTEs across `rename`) so `attach_hot_body_from_disk`
+        // reuses warm PTEs with zero cold page-fault rebuild.
         let t_dir = std::time::Instant::now();
-        let (directory, filter) = {
+        let (directory, filter, pass2_mmap) = {
             let file = OpenOptions::new().read(true).open(&tmp_path)?;
-            let mut reader = SegmentReader {
-                file: Arc::new(file),
-                buf: vec![],
-                buf_pos: 0,
-                file_offset: HEADER_SIZE,
-                file_end: HEADER_SIZE + entry_count * OutputKV::SIZE as u64,
-            };
-            Directory::build_streaming_with_bloom(&mut reader, entry_count as usize, key_range)?
+            let map_len =
+                HEADER_SIZE as usize + (entry_count as usize).saturating_mul(OutputKV::SIZE);
+            if entry_count > 0
+                && let Some(mapped) = SegMmap::map_file_sequential(&file, map_len)
+            {
+                let entries = mapped.entries_slice(entry_count as usize);
+                let dir = Directory::build(entries);
+                let flt = BloomFilter::build(entries);
+                mapped.advise_random();
+                (dir, flt, Some(mapped))
+            } else {
+                let mut reader = SegmentReader {
+                    file: Arc::new(file),
+                    buf: vec![],
+                    buf_pos: 0,
+                    file_offset: HEADER_SIZE,
+                    file_end: HEADER_SIZE + entry_count * OutputKV::SIZE as u64,
+                };
+                let (dir, flt) = Directory::build_streaming_with_bloom(
+                    &mut reader,
+                    entry_count as usize,
+                    key_range,
+                )?;
+                (dir, flt, None)
+            }
         };
         ACC_WRITE_DIR_MS.with(|c| c.set(t_dir.elapsed().as_millis() as u64));
 
@@ -1230,6 +1459,11 @@ impl DiskSegment {
         let file = OpenOptions::new().read(true).open(&final_path)?;
         maybe_warm_segment_pages(&file, entry_count as usize);
         let mmap = maybe_mmap_segment(&file, entry_count as usize);
+        let warm_mmap = if hot_body_mmap_from_env() {
+            pass2_mmap
+        } else {
+            None
+        };
         Ok(Self {
             path: final_path,
             height_range: (min_height, max_height),
@@ -1239,17 +1473,19 @@ impl DiskSegment {
             directory,
             file: Arc::new(file),
             mmap,
+            warm_mmap: parking_lot::Mutex::new(warm_mmap),
             hot_body: parking_lot::RwLock::new(None),
         })
     }
 
-    /// Approximate resident bytes for this segment's in-RAM structures (bloom + directory + pin).
+    /// Approximate resident anonymous bytes for this segment's in-RAM structures (bloom + directory + heap pin).
+    /// File-backed `HotBody::Mmap` uses OS page cache (`RssFile`), contributing 0 `RssAnon`.
     pub(super) fn ram_bytes(&self) -> usize {
         let pin = self
             .hot_body
             .read()
             .as_ref()
-            .map(|b| b.len() * OutputKV::SIZE)
+            .map(HotBody::anon_bytes)
             .unwrap_or(0);
         self.filter.mem_bytes() + self.directory.mem_bytes() + pin
     }
@@ -1285,11 +1521,17 @@ impl DiskSegment {
             return Ok(());
         }
 
-        // F10: pinned body — hold read guard (no Arc clone per lookup).
+        // F10 / view-RAM: hot body (zero-copy mmap or heap pin) — hold read guard.
         {
             let guard = self.hot_body.read();
             if let Some(body) = guard.as_ref() {
-                return self.batch_lookup_hot(body.as_ref(), keys, ids, since, before);
+                return self.batch_lookup_hot(
+                    body.as_slice(self.entry_count),
+                    keys,
+                    ids,
+                    since,
+                    before,
+                );
             }
         }
 
@@ -1516,6 +1758,256 @@ impl DiskSegment {
         })
     }
 
+    /// Batch lookup across a contiguous run of cold segments (`segs` in newest-to-oldest order)
+    /// using a single cross-segment `io_uring` batch so N cold segments execute in one
+    /// concurrent NVMe wave instead of N sequential round-trips.
+    ///
+    /// Preserves exact newest-to-oldest visibility (`OUTPUT_ID_DELETED`, `since`/`before`,
+    /// same-height add+delete cancellation, and R-342/R-345 fat-bucket probes).
+    pub(super) fn batch_lookup_cold_multi(
+        segs: &[&DiskSegment],
+        keys: &[[u8; 36]],
+        ids: &mut [OutputId],
+        since: i32,
+        before: i32,
+    ) -> anyhow::Result<()> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            for seg in segs {
+                if !ids.contains(&OutputId::MAX) {
+                    break;
+                }
+                seg.batch_lookup(keys, ids, since, before)?;
+            }
+            return Ok(());
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+
+            if segs.len() < 2 || disk_parallel_pread_from_env() {
+                for seg in segs {
+                    if !ids.contains(&OutputId::MAX) {
+                        break;
+                    }
+                    seg.batch_lookup(keys, ids, since, before)?;
+                }
+                return Ok(());
+            }
+
+            struct SegPlan {
+                seg_idx: usize,
+                candidates: Vec<Candidate>,
+                ranges: Vec<Range>,
+                probe_flags: Vec<bool>,
+                slab_slots: Vec<Option<(usize, usize)>>,
+            }
+
+            let max_entries = disk_pread_max_entries();
+            let probe_min = disk_probe_min_entries();
+            let willneed = bucket_willneed_from_env();
+
+            let mut plans: Vec<SegPlan> = Vec::with_capacity(segs.len());
+            let mut uring_spans: Vec<MultiUringSpan> = Vec::new();
+
+            // Phase 1 (pure RAM): collect bloom+directory candidates across all cold
+            // segments in the run and coalesce adjacent bucket spans per segment.
+            for (seg_idx, seg) in segs.iter().enumerate() {
+                if seg.height_range.1 < since || seg.height_range.0 >= before {
+                    continue;
+                }
+                let mut candidates: Vec<Candidate> = Vec::new();
+                for (idx, (key, id)) in keys.iter().zip(ids.iter()).enumerate() {
+                    if *id != OutputId::MAX {
+                        continue;
+                    }
+                    if let Some((min_k, max_k)) = &seg.key_range
+                        && (key < min_k || key > max_k)
+                    {
+                        continue;
+                    }
+                    if !seg.filter.may_contain(key) {
+                        continue;
+                    }
+                    let (lo, hi) = seg.directory.lookup_range(key);
+                    if lo >= hi || hi > seg.entry_count {
+                        continue;
+                    }
+                    candidates.push(Candidate {
+                        lo,
+                        hi,
+                        idx,
+                        key: *key,
+                    });
+                }
+                if candidates.is_empty() {
+                    continue;
+                }
+                ACC_DISK_SEGS.with(|c| c.set(c.get() + 1));
+                ACC_DISK_CANDS.with(|c| c.set(c.get() + candidates.len() as u64));
+
+                candidates.sort_unstable_by_key(|c| c.lo);
+
+                let mut ranges: Vec<Range> = Vec::new();
+                coalesce_sorted_spans(
+                    candidates.len(),
+                    |i| (candidates[i].lo, candidates[i].hi),
+                    max_entries,
+                    |read_lo, read_hi, span_ci, span_cj| {
+                        ranges.push(Range {
+                            lo: read_lo,
+                            hi: read_hi.min(seg.entry_count),
+                            ci: span_ci,
+                            cj: span_cj,
+                        });
+                    },
+                );
+                if willneed {
+                    for r in &ranges {
+                        let byte_offset = HEADER_SIZE + (r.lo * OutputKV::SIZE) as u64;
+                        let byte_count = (r.hi - r.lo) * OutputKV::SIZE;
+                        advise_willneed_range(&seg.file, byte_offset, byte_count);
+                    }
+                }
+
+                let plan_idx = plans.len();
+                let mut probe_flags = Vec::with_capacity(ranges.len());
+                let fd = seg.file.as_raw_fd();
+                for (ri, r) in ranges.iter().enumerate() {
+                    let k = r.cj - r.ci;
+                    let is_probe = r.hi - r.lo > probe_min
+                        && (k == 1 || probe_cheaper_than_span(k, r.hi - r.lo, PROBE_PAGE_ENTRIES));
+                    probe_flags.push(is_probe);
+                    if !is_probe && r.hi > r.lo {
+                        note_pread((r.hi - r.lo) * OutputKV::SIZE);
+                        uring_spans.push(MultiUringSpan {
+                            plan_idx,
+                            range_idx: ri,
+                            fd,
+                            lo: r.lo,
+                            hi: r.hi.min(seg.entry_count),
+                        });
+                    }
+                }
+                let slab_slots = vec![None; ranges.len()];
+                plans.push(SegPlan {
+                    seg_idx,
+                    candidates,
+                    ranges,
+                    probe_flags,
+                    slab_slots,
+                });
+            }
+
+            if plans.is_empty() {
+                return Ok(());
+            }
+
+            // Phase 2 (ONE concurrent io_uring wave across all segment fds) +
+            // Phase 3 (pure RAM resolve in exact newest-to-oldest order).
+            TLS_BUCKET.with(|bucket_cell| {
+                let mut bucket = bucket_cell.borrow_mut();
+                TLS_URING_SLAB.with(|slab_cell| -> anyhow::Result<()> {
+                    let mut slab = slab_cell.borrow_mut();
+                    if uring_spans.len() >= 2
+                        && let Ok(offsets) =
+                            uring_read_multi_buckets_into_slab(&uring_spans, &mut slab)
+                    {
+                        for (span, off_len) in uring_spans.iter().zip(offsets) {
+                            plans[span.plan_idx].slab_slots[span.range_idx] = Some(off_len);
+                        }
+                    }
+
+                    for plan in &plans {
+                        let seg = segs[plan.seg_idx];
+                        for (ri, r) in plan.ranges.iter().enumerate() {
+                            if plan.probe_flags[ri] {
+                                for c in &plan.candidates[r.ci..r.cj] {
+                                    if ids[c.idx] != OutputId::MAX {
+                                        continue;
+                                    }
+                                    let (clo, chi) = (c.lo.max(r.lo), c.hi.min(r.hi));
+                                    if clo >= chi {
+                                        continue;
+                                    }
+                                    let (nlo, nhi) = probe_narrow(
+                                        clo,
+                                        chi,
+                                        PROBE_PAGE_ENTRIES,
+                                        &c.key,
+                                        |a, b| {
+                                            seg.read_bucket_into(a, b, &mut bucket)?;
+                                            note_pread((b - a) * OutputKV::SIZE);
+                                            let first = bucket.first().map(|e| e.key);
+                                            let last = bucket.last().map(|e| e.key);
+                                            match (first, last) {
+                                                (Some(f), Some(l)) => Ok((f, l)),
+                                                _ => anyhow::bail!(
+                                                    "DiskSegment probe: empty page {a}..{b}"
+                                                ),
+                                            }
+                                        },
+                                    )?;
+                                    seg.read_bucket_into(nlo, nhi, &mut bucket)?;
+                                    note_pread((nhi - nlo) * OutputKV::SIZE);
+                                    resolve_key_in_slice(
+                                        &bucket, &c.key, c.idx, ids, since, before,
+                                    );
+                                }
+                                continue;
+                            }
+                            if let Some((slab_off, slab_len)) = plan.slab_slots[ri] {
+                                let entries = &slab[slab_off..slab_off + slab_len];
+                                for c in &plan.candidates[r.ci..r.cj] {
+                                    if ids[c.idx] != OutputId::MAX {
+                                        continue;
+                                    }
+                                    let sub_lo = c.lo.saturating_sub(r.lo);
+                                    let sub_hi = (c.hi.min(seg.entry_count)).saturating_sub(r.lo);
+                                    if sub_lo >= sub_hi || sub_lo >= entries.len() {
+                                        continue;
+                                    }
+                                    let slice = &entries[sub_lo..sub_hi.min(entries.len())];
+                                    resolve_key_in_slice(slice, &c.key, c.idx, ids, since, before);
+                                }
+                                continue;
+                            }
+                            // Fallback pread (single span across all segments or io_uring error):
+                            // skip I/O completely if a newer segment already resolved every candidate.
+                            if !plan.candidates[r.ci..r.cj]
+                                .iter()
+                                .any(|c| ids[c.idx] == OutputId::MAX)
+                            {
+                                continue;
+                            }
+                            seg.read_bucket_into(r.lo, r.hi, &mut bucket)?;
+                            for c in &plan.candidates[r.ci..r.cj] {
+                                if ids[c.idx] != OutputId::MAX {
+                                    continue;
+                                }
+                                let sub_lo = c.lo.saturating_sub(r.lo);
+                                let sub_hi = (c.hi.min(seg.entry_count)).saturating_sub(r.lo);
+                                if sub_lo >= sub_hi || sub_lo >= bucket.len() {
+                                    continue;
+                                }
+                                let slice = &bucket[sub_lo..sub_hi.min(bucket.len())];
+                                resolve_key_in_slice(slice, &c.key, c.idx, ids, since, before);
+                            }
+                        }
+                    }
+
+                    const MAX_RETAINED_SLAB_ENTRIES: usize = (4 * 1024 * 1024) / OutputKV::SIZE;
+                    if slab.capacity() > MAX_RETAINED_SLAB_ENTRIES {
+                        slab.clear();
+                        slab.shrink_to(MAX_RETAINED_SLAB_ENTRIES);
+                    }
+                    Ok(())
+                })
+            })
+        }
+    }
+
     /// Hot-pin path: bloom + directory, then binary search in pinned `OutputKV` body.
     fn batch_lookup_hot(
         &self,
@@ -1563,6 +2055,113 @@ thread_local! {
     static TLS_URING_SLAB: RefCell<Vec<OutputKV>> = const { RefCell::new(Vec::new()) };
 }
 
+#[cfg(target_os = "linux")]
+thread_local! {
+    static TLS_URING: RefCell<Option<io_uring::IoUring>> = const { RefCell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+struct MultiUringSpan {
+    plan_idx: usize,
+    range_idx: usize,
+    fd: std::os::unix::io::RawFd,
+    lo: usize,
+    hi: usize,
+}
+
+/// Submit bucket reads across multiple segment fds in one zero-copy `io_uring` batch
+/// directly into `slab`.
+#[cfg(target_os = "linux")]
+fn uring_read_multi_buckets_into_slab(
+    spans: &[MultiUringSpan],
+    slab: &mut Vec<OutputKV>,
+) -> anyhow::Result<Vec<(usize, usize)>> {
+    use io_uring::{IoUring, opcode, types};
+
+    if spans.len() < 2 {
+        anyhow::bail!("uring batch needs two buckets");
+    }
+    let mut layout: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    let mut total_entries = 0usize;
+    for s in spans {
+        if s.hi <= s.lo {
+            anyhow::bail!("empty bucket");
+        }
+        let count = s.hi - s.lo;
+        let byte_len = count.saturating_mul(OutputKV::SIZE);
+        if byte_len == 0 || byte_len > u32::MAX as usize {
+            anyhow::bail!("bucket length {byte_len}");
+        }
+        layout.push((total_entries, count));
+        total_entries = total_entries
+            .checked_add(count)
+            .ok_or_else(|| anyhow::anyhow!("uring slab entry overflow"))?;
+    }
+
+    slab.clear();
+    slab.reserve(total_entries);
+    let base_ptr = slab.as_mut_ptr();
+
+    let io_res = TLS_URING.with(|cell| -> anyhow::Result<()> {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(IoUring::new(256)?);
+        }
+        let ring = slot.as_mut().unwrap();
+        let mut i = 0usize;
+        while i < spans.len() {
+            let end = (i + 256).min(spans.len());
+            {
+                let mut sq = ring.submission();
+                for j in i..end {
+                    let s = &spans[j];
+                    let (slab_off, count) = layout[j];
+                    let byte_len = (count * OutputKV::SIZE) as u32;
+                    // Safety: `slab` has capacity >= `total_entries`, spans are disjoint
+                    // inside `[0..total_entries)`, every `s.fd` is backed by a live
+                    // `Arc<File>` borrowed for the duration of `batch_lookup_cold_multi`,
+                    // and `OutputKV` is `#[repr(C)]` POD.
+                    let ptr = unsafe { base_ptr.add(slab_off) as *mut u8 };
+                    let sqe = opcode::Read::new(types::Fd(s.fd), ptr, byte_len)
+                        .offset(HEADER_SIZE + (s.lo as u64) * (OutputKV::SIZE as u64))
+                        .build()
+                        .user_data(j as u64);
+                    unsafe {
+                        sq.push(&sqe)
+                            .map_err(|_| anyhow::anyhow!("io_uring sq full"))?;
+                    }
+                }
+            }
+            ring.submit_and_wait(end - i)?;
+            let mut bad = false;
+            for cqe in ring.completion() {
+                let j = cqe.user_data() as usize;
+                if j >= layout.len() || cqe.result() != (layout[j].1 * OutputKV::SIZE) as i32 {
+                    bad = true;
+                }
+            }
+            if bad {
+                anyhow::bail!("io_uring multi-seg bucket short read");
+            }
+            i = end;
+        }
+        Ok(())
+    });
+
+    match io_res {
+        Ok(()) => {
+            unsafe {
+                slab.set_len(total_entries);
+            }
+            Ok(layout)
+        }
+        Err(e) => {
+            slab.clear();
+            Err(e)
+        }
+    }
+}
+
 /// Submit every non-probe bucket in one zero-copy `io_uring` batch directly into `slab`.
 ///
 /// Returns `(slab_offset, entry_count)` per span. A short or failed read returns `Err`
@@ -1575,10 +2174,6 @@ fn uring_read_buckets_into_slab(
 ) -> anyhow::Result<Vec<(usize, usize)>> {
     use io_uring::{IoUring, opcode, types};
     use std::os::unix::io::AsRawFd;
-
-    thread_local! {
-        static RING: RefCell<Option<IoUring>> = const { RefCell::new(None) };
-    }
 
     if spans.len() < 2 {
         anyhow::bail!("uring batch needs two buckets");
@@ -1604,7 +2199,7 @@ fn uring_read_buckets_into_slab(
     slab.reserve(total_entries);
     let base_ptr = slab.as_mut_ptr();
 
-    let io_res = RING.with(|cell| -> anyhow::Result<()> {
+    let io_res = TLS_URING.with(|cell| -> anyhow::Result<()> {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
             *slot = Some(IoUring::new(256)?);
@@ -1690,7 +2285,7 @@ fn resolve_key_in_slice(
         if e.key != *key {
             break;
         }
-        if e.height < since || e.height >= before {
+        if e.height() < since || e.height() >= before {
             i += 1;
             continue;
         }
@@ -1698,7 +2293,7 @@ fn resolve_key_in_slice(
             let next = slice.get(i + 1);
             if let Some(n) = next
                 && n.key == e.key
-                && n.height == e.height
+                && n.height() == e.height()
                 && n.is_delete()
             {
                 i += 2;

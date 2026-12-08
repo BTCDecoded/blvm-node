@@ -75,6 +75,7 @@ pub fn cached_feature_registry(protocol_version: ProtocolVersion) -> &'static Fe
 pub enum LocalBlockMiss {
     NotInStore,
     HashMismatch { computed: Hash },
+    MerkleMismatch,
     WitnessMissing,
     WitnessEmptyStale,
     HeightHashUnavailable,
@@ -91,11 +92,33 @@ impl fmt::Display for LocalBlockMiss {
                     hex::encode(computed)
                 )
             }
+            Self::MerkleMismatch => write!(f, "block merkle root does not match transactions"),
             Self::WitnessMissing => write!(f, "witness missing for segwit height"),
             Self::WitnessEmptyStale => write!(f, "witness blob all-empty (stale MSG_BLOCK fetch)"),
             Self::HeightHashUnavailable => write!(f, "height→hash index missing"),
         }
     }
+}
+
+/// Verify that a block's transactions hash to `block.header.merkle_root` and contain
+/// no CVE-2012-2459 duplicate-tail merkle tree mutation.
+///
+/// Security boundary: runs on every untrusted WAN block before persistence (`persist_lane` /
+/// `blockstore`) or pipeline admission, preventing a single corrupt or malicious peer from
+/// poisoning `data.mdb` with a valid header + invalid body and aborting IBD at validation.
+pub fn verify_block_merkle_root(block: &Block) -> bool {
+    if block.transactions.is_empty() {
+        return false;
+    }
+    // Compute txids serially via compute_block_tx_ids (reuses one thread-local scratch buffer
+    // per thread) instead of blvm_protocol::mining::calculate_merkle_root, which allocates a
+    // Vec<Vec<u8>> of 100 KiB prealloc_tx_buffer() slabs per tx (~344 MiB/block × N workers =
+    // 1.5–2.2 GiB of 114688B live heap at h=350k+ and oversubscribes the global Rayon pool).
+    let tx_ids = blvm_protocol::block::compute_block_tx_ids(block);
+    matches!(
+        blvm_protocol::mining::calculate_merkle_root_from_tx_ids(&tx_ids),
+        Ok(root) if root == block.header.merkle_root
+    )
 }
 
 /// Highest height with a stored block body (binary search over height index).
@@ -1228,6 +1251,10 @@ fn accept_loaded_block(
     if computed != expected_hash {
         return Err(LocalBlockMiss::HashMismatch { computed });
     }
+    #[cfg(not(test))]
+    if !verify_block_merkle_root(&block) {
+        return Err(LocalBlockMiss::MerkleMismatch);
+    }
     blockstore.cache_canonical_header_at_height(height, expected_hash, &block.header);
     let registry = cached_feature_registry(protocol_version);
     let segwit_on = registry.is_feature_active("segwit", height, block.header.timestamp);
@@ -1596,7 +1623,7 @@ pub fn coordinator_inject_local_gap(
     // Copying the whole lookahead (128) before return left the feeder empty for
     // the copy (live chain gap median 2.3s). One height per call made the
     // validation thread do the per-key read instead.
-    const NEW_LOADS_PER_CALL: u64 = 16;
+    const NEW_LOADS_PER_CALL: u64 = 64;
     // Cursor only heights this pass will actually load. Already queued or dispatched
     // heights are stepped over without a disk read; including them would re-fault
     // a full lookahead on every coordinator loop once the reorder buffer is full.
@@ -1604,11 +1631,19 @@ pub fn coordinator_inject_local_gap(
     let mut prefetch_lo: Option<u64> = None;
     let mut prefetch_hi = height;
     let mut projected_len = reorder_buffer.len();
+    let mut evictable_far_ahead: usize = reorder_buffer
+        .range(height.saturating_add(NEW_LOADS_PER_CALL).saturating_add(1)..)
+        .count();
     let mut scheduled_loads = 0u64;
     for i in 0..lookahead {
         let h = height + i;
         if !reorder_buffer.contains_key(&h) && projected_len >= reorder_limit {
-            break;
+            if i < NEW_LOADS_PER_CALL && evictable_far_ahead > 0 {
+                evictable_far_ahead -= 1;
+                projected_len = projected_len.saturating_sub(1);
+            } else {
+                break;
+            }
         }
         let reload_if_dispatched = i == 0 && !tip_in_pipeline;
         let skip = reorder_buffer.contains_key(&h)
@@ -1667,10 +1702,21 @@ pub fn coordinator_inject_local_gap(
     for i in 0..lookahead {
         let h = height + i;
         let had_in_reorder = reorder_buffer.contains_key(&h);
-        // F72: the reorder cap is the memory bound. A height already in the buffer
-        // can still be stepped over so a chain can pass it. A new height stops.
+        // F72 + Wave 10: the reorder cap is the memory bound. A height already in the buffer
+        // can still be stepped over so a chain can pass it. When the tip window (`i < 64`)
+        // is already persisted on local disk while `reorder_buffer` is full of far-ahead
+        // blocks (`hi > h + 64`), evict the highest-height ahead block so `next_needed..+64`
+        // loads immediately without exceeding `reorder_limit`.
         if !had_in_reorder && reorder_buffer.len() >= reorder_limit {
-            break;
+            if i < NEW_LOADS_PER_CALL
+                && reorder_buffer
+                    .last_key_value()
+                    .is_some_and(|(&hi, _)| hi > h.saturating_add(NEW_LOADS_PER_CALL))
+            {
+                reorder_buffer.pop_last();
+            } else {
+                break;
+            }
         }
         // Tip only: reload when not confirmed in-pipeline. Lookahead heights keep skip-on-dispatched.
         let reload_if_dispatched = i == 0 && !tip_in_pipeline;
@@ -1732,7 +1778,7 @@ pub fn coordinator_inject_local_gap(
     }
     super::feeder_miss::note_inject(newly_injected, height, tip_in_pipeline);
     if newly_injected > 1 {
-        info!(
+        debug!(
             "[IBD_INJECT_CHAIN] from {} chained {} height(s) (lookahead={}, stopped_at={})",
             height,
             newly_injected,
@@ -1741,6 +1787,108 @@ pub fn coordinator_inject_local_gap(
         );
     }
     Ok(any_success)
+}
+
+/// Load a contiguous run of up to `max_count` blocks starting at `start_height` directly
+/// from `blockstore` (skipping heights where `already_have(h)` returns `true`), decoding
+/// the batch in parallel across Rayon workers.
+///
+/// Stops at the first eligible height that is absent from `blockstore` so callers never
+/// skip over a missing WAN gap or fill the feeder with unreachable out-of-order blocks.
+pub(crate) fn load_contiguous_store_batch<F>(
+    blockstore: &BlockStore,
+    start_height: u64,
+    max_height: u64,
+    max_count: usize,
+    confirmed_body_height_at_start: u64,
+    protocol_version: ProtocolVersion,
+    mut already_have: F,
+) -> Result<Vec<(u64, SharedBlock, SharedWitnesses)>>
+where
+    F: FnMut(u64) -> bool,
+{
+    if max_count == 0 || start_height == 0 || start_height > max_height {
+        return Ok(Vec::new());
+    }
+    if !ibd_local_gap_fill_enabled() {
+        return Ok(Vec::new());
+    }
+    let scan_cap = (max_count as u64).saturating_mul(4).clamp(256, 512);
+    let mut missing: Vec<u64> = Vec::with_capacity(max_count);
+    let mut scan_lo: Option<u64> = None;
+    let mut scan_hi = start_height;
+    let mut h = start_height;
+    let end_scan = start_height
+        .saturating_add(scan_cap)
+        .min(max_height.saturating_add(1));
+    while h < end_scan && missing.len() < max_count {
+        if already_have(h) {
+            h = h.saturating_add(1);
+            continue;
+        }
+        if !height_eligible_for_local_gap_fill(h, confirmed_body_height_at_start) {
+            break;
+        }
+        if scan_lo.is_none() {
+            scan_lo = Some(h);
+        }
+        scan_hi = h.saturating_add(1);
+        missing.push(h);
+        h = h.saturating_add(1);
+    }
+    let Some(lo) = scan_lo else {
+        return Ok(Vec::new());
+    };
+    let Some(gap_rows) = blockstore.read_gap_rows(lo, scan_hi)? else {
+        return Ok(Vec::new());
+    };
+
+    // Only decode the contiguous prefix actually present in `gap_rows.bodies`.
+    let mut present: Vec<u64> = Vec::with_capacity(missing.len());
+    for &mh in &missing {
+        if gap_rows.bodies.contains_key(&mh) && gap_rows.hashes.contains_key(&mh) {
+            present.push(mh);
+        } else {
+            break;
+        }
+    }
+    if present.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let decoded: Vec<(u64, Result<(Block, Vec<Vec<Witness>>), LocalBlockMiss>)> =
+        if present.len() >= 4 {
+            use rayon::prelude::*;
+            let res: Result<Vec<_>> = present
+                .par_iter()
+                .map(|&mh| {
+                    let dec = decode_from_gap_rows(blockstore, &gap_rows, mh, protocol_version)?;
+                    Ok((mh, dec))
+                })
+                .collect();
+            res?
+        } else {
+            let mut out = Vec::with_capacity(present.len());
+            for &mh in &present {
+                let dec = decode_from_gap_rows(blockstore, &gap_rows, mh, protocol_version)?;
+                out.push((mh, dec));
+            }
+            out
+        };
+
+    let mut out = Vec::with_capacity(decoded.len());
+    for (mh, accepted) in decoded {
+        match finish_disk_load(accepted, mh)? {
+            Ok((block, witnesses)) => {
+                ARC_BLOCK_CREATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(not(test))]
+                note_disk_loaded_height(mh);
+                out.push((mh, Arc::new(block), Arc::new(witnesses)));
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -478,6 +478,32 @@ impl BloomFilter {
         let num_blocks = bits_needed.div_ceil(512).max(1);
         let mut data = vec![0u64; num_blocks * BLOOM_WORDS_PER_BLOCK];
 
+        #[cfg(feature = "rayon")]
+        if entries.len() >= 65_536 {
+            use rayon::prelude::*;
+            use std::sync::atomic::{AtomicU64, Ordering};
+            // SAFETY: AtomicU64 has identical size and alignment to u64; `&mut data` is
+            // exclusively owned here and only accessed via Relaxed atomic ORs until the
+            // parallel scope completes.
+            let atomic_data: &[AtomicU64] = unsafe {
+                std::slice::from_raw_parts(data.as_ptr() as *const AtomicU64, data.len())
+            };
+            entries.par_chunks(16_384).for_each(|chunk| {
+                for kv in chunk {
+                    let (block_idx, word_bits) = Self::hash_key(&kv.key, num_blocks);
+                    let base = block_idx * BLOOM_WORDS_PER_BLOCK;
+                    for probe in 0..7usize {
+                        let bit = ((word_bits >> (probe * 9)) & 0x1FF) as usize;
+                        let word = bit / 64;
+                        let shift = bit % 64;
+                        atomic_data[base + word % BLOOM_WORDS_PER_BLOCK]
+                            .fetch_or(1u64 << shift, Ordering::Relaxed);
+                    }
+                }
+            });
+            return Self { data, num_blocks };
+        }
+
         for kv in entries {
             let (block_idx, word_bits) = Self::hash_key(&kv.key, num_blocks);
             let base = block_idx * BLOOM_WORDS_PER_BLOCK;
@@ -704,6 +730,37 @@ impl MemoryRun {
         }
     }
 
+    /// Build a frozen `MemoryRun` from pre-sorted single-height entries whose
+    /// `Directory` and `BloomFilter` were already built off the serial append thread
+    /// (both structures depend only on `kv.key` and sort order, never on `kv.id`).
+    pub fn build_presorted_with_accel(
+        entries: Vec<OutputKV>,
+        height: i32,
+        directory: Directory,
+        filter: BloomFilter,
+    ) -> Self {
+        debug_assert!(
+            entries.windows(2).all(|w| w[0] <= w[1]),
+            "build_presorted_with_accel: entries must be sorted"
+        );
+        let height_range = if entries.is_empty() {
+            (i32::MAX, i32::MIN)
+        } else {
+            (height, height)
+        };
+        MEMORY_RUN_LIVE.fetch_add(1, Ordering::Relaxed);
+        MEMORY_RUN_TOTAL.fetch_add(1, Ordering::Relaxed);
+        Self {
+            entries,
+            batch_scratch: Vec::new(),
+            merge_scratch: Vec::new(),
+            height_range,
+            directory,
+            filter,
+            is_mutable: false,
+        }
+    }
+
     /// Build an empty mutable run for the tip age (block-by-block append target).
     pub fn new_mutable() -> Self {
         MEMORY_RUN_LIVE.fetch_add(1, Ordering::Relaxed);
@@ -738,6 +795,54 @@ impl MemoryRun {
             + self.merge_scratch.capacity())
             * super::types::OutputKV::SIZE;
         entries_bytes + self.filter.mem_bytes() + self.directory.mem_bytes()
+    }
+
+    /// Build a mutable run initialized from entries that are already sorted.
+    pub fn new_mutable_from_presorted(entries: Vec<OutputKV>, height: i32) -> Self {
+        debug_assert!(
+            entries.windows(2).all(|w| w[0] <= w[1]),
+            "new_mutable_from_presorted: entries must be sorted"
+        );
+        let height_range = if entries.is_empty() {
+            (i32::MAX, i32::MIN)
+        } else {
+            (height, height)
+        };
+        MEMORY_RUN_LIVE.fetch_add(1, Ordering::Relaxed);
+        MEMORY_RUN_TOTAL.fetch_add(1, Ordering::Relaxed);
+        Self {
+            entries,
+            batch_scratch: Vec::new(),
+            merge_scratch: Vec::new(),
+            height_range,
+            directory: Directory::build(&[]),
+            filter: BloomFilter::build(&[]),
+            is_mutable: true,
+        }
+    }
+
+    /// Append already-sorted entries for a single height into the mutable tip run.
+    ///
+    /// Skips both `batch_scratch` copy and `sort_unstable()`, and updates `height_range`
+    /// in O(1) instead of re-scanning `self.entries`.
+    pub fn append_and_rebuild_presorted(&mut self, sorted_entries: &[OutputKV], height: i32) {
+        debug_assert!(self.is_mutable, "cannot append to frozen run");
+        debug_assert!(
+            sorted_entries.windows(2).all(|w| w[0] <= w[1]),
+            "append_and_rebuild_presorted: entries must be sorted"
+        );
+        if sorted_entries.is_empty() {
+            return;
+        }
+        if self.entries.is_empty() {
+            self.entries.extend_from_slice(sorted_entries);
+        } else {
+            merge_presorted_output_kvs(&mut self.entries, &mut self.merge_scratch, sorted_entries);
+        }
+        self.height_range = (
+            self.height_range.0.min(height),
+            self.height_range.1.max(height),
+        );
     }
 
     /// Append entries (for the mutable tip run only). Sorts in place and rebuilds acceleration structures.
@@ -814,7 +919,7 @@ impl MemoryRun {
             if e.key != *key {
                 break;
             }
-            if e.height < since || e.height >= before {
+            if e.height() < since || e.height() >= before {
                 i += 1;
                 continue;
             }
@@ -823,7 +928,7 @@ impl MemoryRun {
                 let next = slice.get(i + 1);
                 if let Some(n) = next
                     && n.key == *key
-                    && n.height == e.height
+                    && n.height() == e.height()
                     && n.is_delete()
                 {
                     i += 2; // skip both (same-height create+spend)
@@ -948,7 +1053,7 @@ impl MemoryRun {
             if e.key != *key {
                 break;
             }
-            if e.height < since || e.height >= before {
+            if e.height() < since || e.height() >= before {
                 i += 1;
                 continue;
             }
@@ -956,7 +1061,7 @@ impl MemoryRun {
                 let next = slice.get(i + 1);
                 if let Some(n) = next
                     && n.key == *key
-                    && n.height == e.height
+                    && n.height() == e.height()
                     && n.is_delete()
                 {
                     i += 2;
@@ -1084,7 +1189,7 @@ impl MemoryRun {
                 // Case 1 (same-height): Add was already pushed to gc last.
                 if let Some(last) = gc.last()
                     && last.key == e.key
-                    && last.height == e.height
+                    && last.height() == e.height()
                     && last.is_add()
                 {
                     // Same-height Add+Delete: always dead (spent in the same block).
@@ -1096,16 +1201,16 @@ impl MemoryRun {
             } else {
                 // Add entry.
                 if let Some(d) = pending_del.take() {
-                    if d.key == e.key && d.height > e.height {
-                        // Cross-height cancel: created at e.height, spent at d.height.
+                    if d.key == e.key && d.height() > e.height() {
+                        // Cross-height cancel: created at e.height(), spent at d.height().
                         //
-                        // Safety check: if d.height > CHECKPOINT_GC_FENCE we must NOT
+                        // Safety check: if d.height() > CHECKPOINT_GC_FENCE we must NOT
                         // cancel. A concurrent `scan_live_at_height(fence)` needs to see
                         // the Add (e) because the UTXO was alive at the checkpoint height.
                         // Cancelling here would make it invisible, producing an incomplete
                         // checkpoint and "UTXO not found" errors on resume.
                         let fence = CHECKPOINT_GC_FENCE.load(Ordering::Acquire);
-                        if delete_is_at_or_below_fence(d.height, fence) {
+                        if delete_is_at_or_below_fence(d.height(), fence) {
                             continue; // drop both (spent at or before a stored checkpoint)
                         }
                         // Delete is after fence — keep both to preserve checkpoint correctness.
@@ -1140,7 +1245,7 @@ impl MemoryRun {
     /// Rebuilds directory and filter after removal.
     pub fn erase_since(&mut self, since: i32) {
         debug_assert!(self.is_mutable, "erase_since on frozen run");
-        self.entries.retain(|e| e.height < since);
+        self.entries.retain(|e| e.height() < since);
         self.height_range = height_range_of(&self.entries);
         self.directory = Directory::build(&self.entries);
         self.filter = BloomFilter::build(&self.entries);
@@ -1188,12 +1293,47 @@ fn merge_sorted_output_kvs(
     std::mem::swap(base, merge_scratch);
 }
 
+/// Merge already-sorted `sorted_new` into sorted `base` without copying into `batch_scratch`
+/// or sorting `sorted_new`.
+fn merge_presorted_output_kvs(
+    base: &mut Vec<OutputKV>,
+    merge_scratch: &mut Vec<OutputKV>,
+    sorted_new: &[OutputKV],
+) {
+    if sorted_new.is_empty() {
+        return;
+    }
+    if base.is_empty() {
+        base.extend_from_slice(sorted_new);
+        return;
+    }
+    merge_scratch.clear();
+    merge_scratch.reserve(base.len() + sorted_new.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < base.len() && j < sorted_new.len() {
+        if base[i] <= sorted_new[j] {
+            merge_scratch.push(base[i]);
+            i += 1;
+        } else {
+            merge_scratch.push(sorted_new[j]);
+            j += 1;
+        }
+    }
+    if i < base.len() {
+        merge_scratch.extend_from_slice(&base[i..]);
+    }
+    if j < sorted_new.len() {
+        merge_scratch.extend_from_slice(&sorted_new[j..]);
+    }
+    std::mem::swap(base, merge_scratch);
+}
+
 fn height_range_of(entries: &[OutputKV]) -> (i32, i32) {
     if entries.is_empty() {
         return (i32::MAX, i32::MIN);
     }
-    let min = entries.iter().map(|e| e.height).min().unwrap_or(i32::MAX);
-    let max = entries.iter().map(|e| e.height).max().unwrap_or(i32::MIN);
+    let min = entries.iter().map(|e| e.height()).min().unwrap_or(i32::MAX);
+    let max = entries.iter().map(|e| e.height()).max().unwrap_or(i32::MIN);
     (min, max)
 }
 
@@ -1522,12 +1662,12 @@ mod tests {
         assert!(
             kept.entries
                 .iter()
-                .any(|e| e.is_add() && e.height == 100_000)
+                .any(|e| e.is_add() && e.height() == 100_000)
         );
         assert!(
             kept.entries
                 .iter()
-                .any(|e| e.is_delete() && e.height == 200_100)
+                .any(|e| e.is_delete() && e.height() == 200_100)
         );
     }
 
@@ -1568,7 +1708,7 @@ mod tests {
             "expected 1 live entry, got {:?}",
             merged.entries
         );
-        assert_eq!(merged.entries[0].height, 300);
+        assert_eq!(merged.entries[0].height(), 300);
         assert_eq!(merged.entries[0].id, 99);
         assert!(merged.entries[0].is_add());
     }
@@ -1683,5 +1823,40 @@ mod tests {
             }
         }
         assert_eq!(unresolved, expected_unresolved);
+    }
+
+    #[test]
+    fn test_bloom_large_parallel_no_false_negatives() {
+        // >= 65_536 entries exercises the parallel atomic Rayon build path when `rayon` is enabled.
+        let n = 70_000u32;
+        let entries: Vec<OutputKV> = (0..n)
+            .map(|i| {
+                let mut k = [0u8; 36];
+                k[0..4].copy_from_slice(&i.to_le_bytes());
+                k[32..36].copy_from_slice(&(i.wrapping_mul(2654435761)).to_le_bytes());
+                OutputKV::new_add(k, 1, u64::from(i))
+            })
+            .collect();
+        let bloom = BloomFilter::build(&entries);
+        for e in &entries {
+            assert!(
+                bloom.may_contain(&e.key),
+                "false negative in parallel bloom"
+            );
+        }
+        // Spot-check false positive rate stays well below 2%.
+        let mut fps = 0u32;
+        for i in n..(n + 5_000) {
+            let mut k = [0u8; 36];
+            k[0..4].copy_from_slice(&i.to_le_bytes());
+            k[32..36].copy_from_slice(&(i.wrapping_mul(2654435761)).to_le_bytes());
+            if bloom.may_contain(&k) {
+                fps += 1;
+            }
+        }
+        assert!(
+            fps < 150,
+            "unexpectedly high FPR in parallel bloom: {fps}/5000"
+        );
     }
 }

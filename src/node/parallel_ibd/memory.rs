@@ -85,6 +85,28 @@ static IBD_RSS_ANON_MB: AtomicU64 = AtomicU64::new(0);
 /// live host `MemAvailable` headroom. `0` = not initialized yet (tests / non-IBD callers).
 static IBD_LIVE_RSS_LIMIT_MB: AtomicU64 = AtomicU64::new(0);
 
+/// Latest `swap_is_constrained` snapshot from `MemoryGuard::pressure_level`.
+/// Used by `DiskIndex::view_ram_headroom_allows` so view-RAM growth stays below the
+/// active `elev_line` (`65%` when swap-constrained, `82%` otherwise) and cannot
+/// self-trigger a `Critical` hot-pin wipe / re-promotion sawtooth loop.
+static IBD_SWAP_CONSTRAINED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Process-level host total RAM (MiB) published once at IBD start (`0` = unset / test default).
+/// Shared across `persist_lane`, `late_body`, `download_parts::admit`, and coordinator byte caps
+/// so weak-hardware (4–16 GiB) boxes keep total live block-pipeline RAM strictly bounded.
+static IBD_HOST_TOTAL_RAM_MB: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn set_ibd_host_total_ram_mb(total_mb: u64) {
+    IBD_HOST_TOTAL_RAM_MB.store(total_mb, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn ibd_host_total_ram_mb() -> u64 {
+    IBD_HOST_TOTAL_RAM_MB.load(Ordering::Relaxed)
+}
+
 /// Process-level workload class latch (0xff = not yet set, 0 = Shared, 1 = Dedicated).
 ///
 /// Once the first `MemoryGuard::new_for_ibd` call determines the workload class, it stores
@@ -122,11 +144,170 @@ pub(crate) fn live_rss_limit_mb_snapshot() -> u64 {
 }
 
 #[inline]
+pub(crate) fn publish_ibd_swap_constrained(constrained: bool) {
+    IBD_SWAP_CONSTRAINED.store(constrained, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn ibd_swap_constrained_snapshot() -> bool {
+    IBD_SWAP_CONSTRAINED.load(Ordering::Relaxed)
+}
+
+#[inline]
 pub(crate) fn host_oom_backstop_active() -> bool {
     LAST_PRESSURE_SOURCE.load(Ordering::Relaxed) == 1
 }
 
+/// jemalloc `MALLCTL_ARENAS_ALL` (`jemalloc_macros.h.in`: `#define MALLCTL_ARENAS_ALL 4096`).
+///
+/// Prior code passed `4294967295` (`u32::MAX`), which always returned `EINVAL` (rc=2) — turning
+/// every `purge_jemalloc_arenas()` and 10s watchdog purge into a silent no-op and leaving up to
+/// 1.8 GiB of freed dirty pages resident inside 4 GiB cgroups.
+pub(crate) const JEMALLOC_MALLCTL_ARENAS_ALL: u32 = 4096;
+
+/// RAM-tiered `(dirty_decay_ms, muzzy_decay_ms)` for jemalloc arenas during IBD (Wave 19).
+///
+/// jemalloc's built-in 10,000 ms decay timer hoards 1.5–1.8 GiB of already-freed pages on
+/// weak hardware (observed live at `h=212k` in a 4 GiB / 0-swap cgroup: `allocated=1024MB`,
+/// `resident=2878MB`). Tighter decay timers + `background_thread=true` return freed pages
+/// within 0.25–0.5s on weak hardware without requiring operators to set `MALLOC_CONF`.
+#[inline]
+pub(crate) fn jemalloc_decay_ms_for_ram(total_mb: u64) -> (isize, isize) {
+    if total_mb > 0 && total_mb <= 9_216 {
+        (250, 500)
+    } else if total_mb > 0 && total_mb <= MemoryGuard::EXTENDED_SIXTEEN_CLASS_MB {
+        (500, 1_000)
+    } else if total_mb > 0 && total_mb <= 32 * 1024 {
+        (1_000, 2_000)
+    } else {
+        (2_000, 5_000)
+    }
+}
+
+/// True when `MALLOC_CONF` / `_RJEM_MALLOC_CONF` already explicitly sets `key:`.
+pub(crate) fn malloc_conf_has_key(conf: &str, key: &str) -> bool {
+    conf.split(',').any(|tok| {
+        tok.trim()
+            .split_once(':')
+            .is_some_and(|(k, _)| k.trim() == key)
+    })
+}
+
+/// Tune jemalloc decay timers and background purge thread once at IBD startup based on host RAM.
+/// Preserves explicit `dirty_decay_ms` / `muzzy_decay_ms` / `background_thread` settings from
+/// `MALLOC_CONF` or `_RJEM_MALLOC_CONF`.
+pub(crate) fn configure_jemalloc_for_ram(total_mb: u64) {
+    #[cfg(all(feature = "jemalloc", not(test), not(target_os = "windows")))]
+    {
+        use std::os::raw::c_void;
+        unsafe extern "C" {
+            fn _rjem_mallctl(
+                name: *const std::ffi::c_char,
+                oldp: *mut c_void,
+                oldlenp: *mut usize,
+                newp: *mut c_void,
+                newlen: usize,
+            ) -> i32;
+        }
+        let env_conf = format!(
+            "{},{}",
+            std::env::var("MALLOC_CONF").unwrap_or_default(),
+            std::env::var("_RJEM_MALLOC_CONF").unwrap_or_default()
+        );
+        let (dirty_ms, muzzy_ms) = jemalloc_decay_ms_for_ram(total_mb);
+        let mut rc_dirty = -1i32;
+        let mut rc_muzzy = -1i32;
+        let mut rc_bg = -1i32;
+        let mut tuned_arenas = 0u32;
+        unsafe {
+            let sz_isize = std::mem::size_of::<isize>();
+            let mut narenas: u32 = 0;
+            let mut sz_u32 = std::mem::size_of::<u32>();
+            let _ = _rjem_mallctl(
+                c"arenas.narenas".as_ptr(),
+                &mut narenas as *mut u32 as *mut c_void,
+                &mut sz_u32,
+                std::ptr::null_mut(),
+                0,
+            );
+            let max_arenas = narenas.min(256);
+            // Note: jemalloc's `arena_i_decay_ms_ctl_impl` does NOT support `MALLCTL_ARENAS_ALL`
+            // (4096) — unlike `arena.4096.{decay,purge}`, passing 4096 to `dirty_decay_ms` /
+            // `muzzy_decay_ms` returns EFAULT or segfaults under `prof:true`. Set the global
+            // default via `arenas.*` and iterate existing arenas `0..narenas` instead.
+            if !malloc_conf_has_key(&env_conf, "dirty_decay_ms") {
+                let mut v = dirty_ms;
+                rc_dirty = _rjem_mallctl(
+                    c"arenas.dirty_decay_ms".as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut v as *mut isize as *mut c_void,
+                    sz_isize,
+                );
+                for i in 0..max_arenas {
+                    let key = format!("arena.{i}.dirty_decay_ms\0");
+                    if _rjem_mallctl(
+                        key.as_ptr() as *const std::ffi::c_char,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut v as *mut isize as *mut c_void,
+                        sz_isize,
+                    ) == 0
+                    {
+                        tuned_arenas += 1;
+                    }
+                }
+            }
+            if !malloc_conf_has_key(&env_conf, "muzzy_decay_ms") {
+                let mut v = muzzy_ms;
+                rc_muzzy = _rjem_mallctl(
+                    c"arenas.muzzy_decay_ms".as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut v as *mut isize as *mut c_void,
+                    sz_isize,
+                );
+                for i in 0..max_arenas {
+                    let key = format!("arena.{i}.muzzy_decay_ms\0");
+                    let _ = _rjem_mallctl(
+                        key.as_ptr() as *const std::ffi::c_char,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut v as *mut isize as *mut c_void,
+                        sz_isize,
+                    );
+                }
+            }
+            if !malloc_conf_has_key(&env_conf, "background_thread") {
+                let mut bg: bool = true;
+                rc_bg = _rjem_mallctl(
+                    c"background_thread".as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut bg as *mut bool as *mut c_void,
+                    std::mem::size_of::<bool>(),
+                );
+            }
+        }
+        tracing::info!(
+            "[IBD_JEMALLOC_TUNED] total_ram_mb={} dirty_decay_ms={} muzzy_decay_ms={} rc_dirty={} rc_muzzy={} rc_bg={} tuned_arenas={}",
+            total_mb,
+            dirty_ms,
+            muzzy_ms,
+            rc_dirty,
+            rc_muzzy,
+            rc_bg,
+            tuned_arenas,
+        );
+    }
+    #[cfg(not(all(feature = "jemalloc", not(test), not(target_os = "windows"))))]
+    let _ = total_mb;
+}
+
 /// Purge jemalloc dirty pages back to the OS on Linux/macOS release builds.
+///
+/// Uses `MALLCTL_ARENAS_ALL` (`4096`: `arena.4096.decay` + `arena.4096.purge`), falling back
+/// to per-arena purge (`0..narenas`) if `arena.4096.purge` ever returns non-zero.
 pub(crate) fn purge_jemalloc_arenas() {
     #[cfg(all(feature = "jemalloc", not(test), not(target_os = "windows")))]
     {
@@ -141,13 +322,41 @@ pub(crate) fn purge_jemalloc_arenas() {
             ) -> i32;
         }
         unsafe {
-            _rjem_mallctl(
-                c"arena.4294967295.purge".as_ptr(),
+            let _ = _rjem_mallctl(
+                c"arena.4096.decay".as_ptr(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 0,
             );
+            let rc = _rjem_mallctl(
+                c"arena.4096.purge".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            );
+            if rc != 0 {
+                let mut narenas: u32 = 0;
+                let mut sz = std::mem::size_of::<u32>();
+                let _ = _rjem_mallctl(
+                    c"arenas.narenas".as_ptr(),
+                    &mut narenas as *mut u32 as *mut c_void,
+                    &mut sz,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                for i in 0..narenas.min(256) {
+                    let purge = format!("arena.{i}.purge\0");
+                    let _ = _rjem_mallctl(
+                        purge.as_ptr() as *const std::ffi::c_char,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        0,
+                    );
+                }
+            }
         }
     }
 }
@@ -199,6 +408,7 @@ pub(crate) fn reset_ibd_pressure_on_session_end() {
     IBD_PRESSURE_LEVEL.store(PressureLevel::None as u8, Ordering::Release);
     IBD_RSS_ANON_MB.store(0, Ordering::Release);
     IBD_LIVE_RSS_LIMIT_MB.store(0, Ordering::Release);
+    IBD_SWAP_CONSTRAINED.store(false, Ordering::Release);
     LAST_PRESSURE_SOURCE.store(0, Ordering::Release);
 }
 
@@ -959,8 +1169,8 @@ pub(crate) fn maybe_purge_jemalloc_retained(reason: &str) -> bool {
                 ),
             ));
         }
-        // Still try ALL once (some jemalloc builds accept it); ignore EINVAL.
-        let all = u32::MAX;
+        // Use jemalloc's `MALLCTL_ARENAS_ALL` (`4096`) to decay and purge all arenas at once.
+        let all = JEMALLOC_MALLCTL_ARENAS_ALL;
         let decay_all = format!("arena.{all}.decay\0");
         let purge_all = format!("arena.{all}.purge\0");
         rcs.push((
@@ -1079,77 +1289,100 @@ const MDB_KEEP_TAIL_MADVISE_MIN_INTERVAL_MS: u64 = 60_000;
 /// Live 2026-07-15 10:50: `MADVISE_KEEP_TAIL` count=0 — default threshold **12 GiB**
 /// skipped while process `file_backed=8495MB`, and default keep_tail **24 GiB** would
 /// no-op on an 8.5 GiB mapping (`len <= keep`). Defaults: threshold **4 GiB**, keep **4 GiB**.
+/// Parse `/proc/self/smaps` text and return `(data_mdb_rss_mb, ranges)` for `data.mdb`
+/// mappings only, ignoring hot `DiskSegment` (`seg_*.bin`) and `utxo_table.bin` mmaps.
+#[cfg(any(all(target_os = "linux", feature = "libc"), test))]
+pub(crate) fn parse_smaps_data_mdb_rss_and_ranges<R: std::io::BufRead>(
+    reader: R,
+) -> (u64, Vec<(usize, usize)>) {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut rss_kb: u64 = 0;
+    let mut in_data_mdb = false;
+    for line in reader.lines().map_while(Result::ok) {
+        // VMA header lines start with hex address range `start-end perms ...`.
+        if let Some(first_tok) = line.split_whitespace().next()
+            && first_tok.contains('-')
+            && first_tok
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b'-')
+        {
+            in_data_mdb = line.contains("data.mdb");
+            if in_data_mdb {
+                let mut parts = first_tok.splitn(2, '-');
+                if let (Some(s), Some(e)) = (parts.next(), parts.next())
+                    && let (Ok(start), Ok(end)) =
+                        (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
+                    && end > start
+                {
+                    ranges.push((start, end));
+                }
+            }
+        } else if in_data_mdb
+            && let Some(rest) = line.strip_prefix("Rss:")
+            && let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+        {
+            rss_kb = rss_kb.saturating_add(kb);
+        }
+    }
+    (rss_kb / 1024, ranges)
+}
+
 #[cfg(all(target_os = "linux", feature = "libc"))]
 pub(crate) fn maybe_madvise_data_mdb_keep_tail(file_backed_mb: u64, reason: &str) -> bool {
     let threshold_mb: u64 = std::env::var("BLVM_IBD_MDB_FILE_RSS_MADVISE_MB")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(4 * 1024);
+    // Fast path: `data.mdb` resident RSS can never exceed total process `file_backed_mb`.
     if file_backed_mb < threshold_mb {
         return false;
     }
     let now_ms = crate::utils::time::current_timestamp_millis();
-    loop {
-        let prev = LAST_MDB_KEEP_TAIL_MADVISE_MS.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(prev) < MDB_KEEP_TAIL_MADVISE_MIN_INTERVAL_MS {
-            return false;
-        }
-        if LAST_MDB_KEEP_TAIL_MADVISE_MS
-            .compare_exchange_weak(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        {
-            break;
-        }
+    let prev = LAST_MDB_KEEP_TAIL_MADVISE_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < MDB_KEEP_TAIL_MADVISE_MIN_INTERVAL_MS {
+        return false;
+    }
+    // Measure `data.mdb`'s OWN resident RSS so file-backed `HotBody::Mmap` segments
+    // (`seg_*.bin`, 5–15+ GiB) never trigger false `MADV_DONTNEED` evictions of `data.mdb`.
+    let Ok(smaps) = std::fs::File::open("/proc/self/smaps") else {
+        return false;
+    };
+    let (data_mdb_rss_mb, ranges) =
+        parse_smaps_data_mdb_rss_and_ranges(std::io::BufReader::new(smaps));
+    if ranges.is_empty() || data_mdb_rss_mb < threshold_mb {
+        return false;
     }
     let keep_gb: u64 = std::env::var("BLVM_IBD_MDB_KEEP_TAIL_GB")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(4);
     let keep_bytes = (keep_gb.max(1) as usize).saturating_mul(1024 * 1024 * 1024);
-    // Live 2026-07-15 ~h670k: VMA is the **whole file** (~451 GiB). Advising len−keep
-    // (≈447 GiB) every MEM_REPORT caused UTXO fault storms (~11 blk/s). Cap DONTNEED to
-    // excess file RSS and a per-cycle max (default **8 GiB**).
-    // Live 2026-07-16: skipping huge VMAs entirely (`skipped_huge_vma=1`) left
-    // file_backed growing to **45 GiB** → MemoryHigh thrash (high≈15k) → WAN ~8 blk/s.
-    // Always include the huge VMA; budget caps how much prefix we drop.
     let keep_mb = keep_gb.saturating_mul(1024);
     let cycle_cap_gb: usize = std::env::var("BLVM_IBD_MDB_MADVISE_MAX_GB")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(8)
         .clamp(1, 64);
-    let max_advise_bytes = (file_backed_mb.saturating_sub(keep_mb) as usize)
+    let max_advise_bytes = (data_mdb_rss_mb.saturating_sub(keep_mb) as usize)
         .saturating_mul(1024 * 1024)
         .min(cycle_cap_gb.saturating_mul(1024 * 1024 * 1024));
     if max_advise_bytes == 0 {
         return false;
     }
-    let Ok(maps) = std::fs::File::open("/proc/self/maps") else {
-        return false;
-    };
-    use std::io::BufRead;
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for line in std::io::BufReader::new(maps).lines().map_while(Result::ok) {
-        if !line.contains("data.mdb") {
-            continue;
+    loop {
+        let cur = LAST_MDB_KEEP_TAIL_MADVISE_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(cur) < MDB_KEEP_TAIL_MADVISE_MIN_INTERVAL_MS {
+            return false;
         }
-        let Some(range) = line.split_whitespace().next() else {
-            continue;
-        };
-        let mut parts = range.splitn(2, '-');
-        let (Some(s), Some(e)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let (Ok(start), Ok(end)) = (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
-        else {
-            continue;
-        };
-        if end > start {
-            ranges.push((start, end));
+        if LAST_MDB_KEEP_TAIL_MADVISE_MS
+            .compare_exchange_weak(cur, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            break;
         }
-    }
-    if ranges.is_empty() {
-        return false;
     }
     let rss_before = {
         std::fs::read_to_string("/proc/self/status")
@@ -1163,6 +1396,9 @@ pub(crate) fn maybe_madvise_data_mdb_keep_tail(file_backed_mb: u64, reason: &str
             .unwrap_or(0)
             / 1024
     };
+    // Preserve the first 2 MiB of `data.mdb` (LMDB meta pages & upper B-tree internal
+    // nodes) so prefix DONTNEED never forces meta/root re-faults on every lookup.
+    const META_PROTECT_BYTES: usize = 2 * 1024 * 1024;
     let mut advised_bytes: u64 = 0;
     let mut ranges_touched = 0usize;
     let mut budget = max_advise_bytes;
@@ -1171,12 +1407,17 @@ pub(crate) fn maybe_madvise_data_mdb_keep_tail(file_backed_mb: u64, reason: &str
             break;
         }
         let len = end.saturating_sub(start);
-        if len <= keep_bytes {
+        if len <= keep_bytes.saturating_add(META_PROTECT_BYTES) {
             continue;
         }
-        let drop_len = (len - keep_bytes).min(budget);
+        let drop_start = start.saturating_add(META_PROTECT_BYTES);
+        let drop_len = (len - keep_bytes - META_PROTECT_BYTES).min(budget);
         unsafe {
-            libc::madvise(start as *mut libc::c_void, drop_len, libc::MADV_DONTNEED);
+            libc::madvise(
+                drop_start as *mut libc::c_void,
+                drop_len,
+                libc::MADV_DONTNEED,
+            );
         }
         advised_bytes += drop_len as u64;
         budget = budget.saturating_sub(drop_len);
@@ -1195,9 +1436,9 @@ pub(crate) fn maybe_madvise_data_mdb_keep_tail(file_backed_mb: u64, reason: &str
             / 1024
     };
     tracing::info!(
-        "[MADVISE_KEEP_TAIL] reason={reason} file_backed_mb={file_backed_mb} \
-         threshold_mb={threshold_mb} keep_gb={keep_gb} cycle_cap_gb={cycle_cap_gb} \
-         ranges={ranges_touched} advised_gb={:.1} rss {}MB → {}MB",
+        "[MADVISE_KEEP_TAIL] reason={reason} data_mdb_rss_mb={data_mdb_rss_mb} \
+         file_backed_mb={file_backed_mb} threshold_mb={threshold_mb} keep_gb={keep_gb} \
+         cycle_cap_gb={cycle_cap_gb} ranges={ranges_touched} advised_gb={:.1} rss {}MB → {}MB",
         advised_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         rss_before,
         rss_after
@@ -1336,6 +1577,33 @@ pub(crate) fn read_proc_anon_rss_mb() -> u64 {
 /// of whether pages are resident or swapped. This is the right metric for an
 /// OOM gate on no-swap hosts: even if the process's in-RAM RSS looks healthy,
 /// heavy swapping means the kernel is already under fatal memory pressure.
+/// Read live `(MemTotal, MemAvailable, SwapTotal, SwapFree, RssAnon, VmSwap)` directly
+/// from `/proc/meminfo` and `/proc/self/status` (~15 µs). Used by background engine
+/// allocators and the 1s host-OOM reactor so memory protection stays active even when
+/// `validation_loop` is stalled on a network gap.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_proc_live_memory_snapshot() -> MemorySnapshot {
+    let mut snap = MemorySnapshot::default();
+    if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
+        proc_parse_meminfo_into(&s, &mut snap);
+    }
+    let (anon, swap) = read_proc_anon_and_swap_mb();
+    snap.rss_anon_mb = anon;
+    snap.rss_mb = anon;
+    snap.vm_swap_mb = swap;
+    snap
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn read_proc_live_memory_snapshot() -> MemorySnapshot {
+    let mut snap = MemorySnapshot::default();
+    let (anon, swap) = read_proc_anon_and_swap_mb();
+    snap.rss_anon_mb = anon;
+    snap.rss_mb = anon;
+    snap.vm_swap_mb = swap;
+    snap
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn read_proc_anon_and_swap_mb() -> (u64, u64) {
     if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
@@ -1822,6 +2090,22 @@ impl MemoryGuard {
         )
     }
 
+    /// Spare RAM available for IBD download/prefetch pipeline sizing.
+    ///
+    /// On ≤16 GiB hosts, caps effective available RAM to 40% of total.
+    /// Caps OS reserve at 8 GiB (matching `no_swap_cap`) so large hosts (e.g. 96 GiB)
+    /// with 20–30 GiB available alongside co-tenants do not subtract 22% of MemTotal
+    /// (~21 GiB) and collapse `max_ahead` / `prefetch_queue` to 1/4 of their tier cap.
+    pub(crate) fn spare_mb_for_pipeline(total_mb: u64, available_mb: u64) -> u64 {
+        let effective_avail = if total_mb <= Self::EXTENDED_SIXTEEN_CLASS_MB {
+            available_mb.min(total_mb * 40 / 100)
+        } else {
+            available_mb
+        };
+        let os_reserve_mb = (total_mb * 22 / 100).clamp(2816, 8192);
+        effective_avail.saturating_sub(os_reserve_mb).max(256)
+    }
+
     pub(crate) fn new() -> Self {
         Self::new_for_ibd(IbdTuningContext::default())
     }
@@ -1930,15 +2214,7 @@ impl MemoryGuard {
             (total_mb * 28 / 100).min(available_mb * 45 / 100).max(512)
         };
 
-        // Spare: how much room we have for pipeline depth. On <=16 GB, cap to 15%
-        // of total regardless of what MemAvailable says at boot.
-        let effective_avail = if total_mb <= Self::EXTENDED_SIXTEEN_CLASS_MB {
-            available_mb.min(total_mb * 40 / 100)
-        } else {
-            available_mb
-        };
-        let os_reserve_mb = (total_mb * 22 / 100).max(2816);
-        let spare_mb = effective_avail.saturating_sub(os_reserve_mb).max(256);
+        let spare_mb = Self::spare_mb_for_pipeline(total_mb, available_mb);
 
         // Workload class latch: determine the class once per process, then lock it in.
         // Each catch-up cycle calls new_for_ibd again; without the latch, transient dips in
@@ -2677,6 +2953,7 @@ impl MemoryGuard {
         let limit = effective_live_limit_mb(base_limit, snap);
         publish_live_rss_limit_mb(limit);
         let swap_tight = swap_is_constrained(self.no_swap_at_boot, snap);
+        publish_ibd_swap_constrained(swap_tight);
         let node = classify_node_pressure(limit, swap_tight, current, snap);
         if let Some(host) = classify_host_oom_backstop(snap) {
             LAST_PRESSURE_SOURCE.store(1, Ordering::Relaxed);
@@ -3101,7 +3378,7 @@ impl MemoryGuard {
         }
     }
 
-    fn adjust_max_ahead_live(&self, snap: &MemorySnapshot, live: &AtomicU64, nominal: u64) {
+    fn adjust_max_ahead_live(&mut self, snap: &MemorySnapshot, live: &AtomicU64, nominal: u64) {
         let cur = live.load(Ordering::Relaxed);
         let nominal = nominal.max(64);
         let level = self.pressure_level(snap);
@@ -3123,6 +3400,7 @@ impl MemoryGuard {
                         snap
                     );
                     live.store(target, Ordering::Relaxed);
+                    self.last_ahead_adjust = Instant::now();
                 }
             }
             PressureLevel::Critical => {
@@ -3140,12 +3418,17 @@ impl MemoryGuard {
                         snap
                     );
                     live.store(target, Ordering::Relaxed);
+                    self.last_ahead_adjust = Instant::now();
                 }
             }
             PressureLevel::Elevated => {
                 // Gradual step-down: jumping live max_ahead 4096→1024 while validation runs
-                // at 240 BPS drained the feeder in <1s (cliff at h≈482k). Reduce by 25% per
-                // tick until nominal/2 floor instead of an instant cut to nominal/2.
+                // at 240 BPS drained the feeder in <1s (cliff at h≈482k). Reduce by 25% at
+                // most once per second until the nominal/2 floor instead of collapsing in <1s.
+                let now = Instant::now();
+                if now.duration_since(self.last_ahead_adjust) < Duration::from_secs(1) {
+                    return;
+                }
                 let floor = (nominal / 2).max(128);
                 let target = (cur * 3 / 4).max(floor);
                 if cur > target {
@@ -3156,6 +3439,7 @@ impl MemoryGuard {
                         snap
                     );
                     live.store(target, Ordering::Relaxed);
+                    self.last_ahead_adjust = now;
                 }
             }
             PressureLevel::None => {
@@ -3173,13 +3457,21 @@ impl MemoryGuard {
                         nominal
                     }
                 } else {
-                    // Larger hosts: allow up to 2x nominal freely.
-                    nominal.saturating_mul(2)
+                    // Larger hosts: allow up to 2x nominal freely, and recover up to
+                    // `tier_cap` whenever ample RAM (>=16 GiB) is available so a transient
+                    // boot-time MemAvailable dip never traps the download window.
+                    let base_ceil = nominal.saturating_mul(2);
+                    if snap.sys_avail_mb >= 16_384 {
+                        base_ceil.max(tier_cap)
+                    } else {
+                        base_ceil
+                    }
                 };
                 if cur < ceil {
                     // Small steps (16) to avoid sudden memory spikes from large blocks.
                     let nxt = cur.saturating_add(16).min(ceil);
                     live.store(nxt, Ordering::Relaxed);
+                    self.last_ahead_adjust = Instant::now();
                 }
             }
         }
@@ -3534,6 +3826,92 @@ impl MemoryGuard {
         }
         #[cfg(not(feature = "sysinfo"))]
         None
+    }
+}
+
+/// Wave 18: RAM-tiered reorder-buffer byte cap (bytes).
+///
+/// Prevents 2–4 MB Ordinals/Runes blocks (`h >= 700k`) from filling a count-only `2,000`-block
+/// reorder buffer to `6–8 GiB` during tip holes or checkpoint pauses, especially on 4–16 GiB hosts.
+/// Override: `BLVM_IBD_REORDER_MAX_MB` (`32..=8192`).
+pub(crate) fn reorder_buffer_bytes_cap(total_mb: u64) -> u64 {
+    let default_mb: u64 = if total_mb == 0 {
+        512
+    } else if total_mb <= 4_608 {
+        96
+    } else if total_mb <= 9_216 {
+        192
+    } else if total_mb <= MemoryGuard::EXTENDED_SIXTEEN_CLASS_MB {
+        384
+    } else if total_mb <= 32 * 1024 {
+        768
+    } else {
+        1_536
+    };
+    let mb = std::env::var("BLVM_IBD_REORDER_MAX_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(32, 8_192))
+        .unwrap_or(default_mb);
+    mb * 1024 * 1024
+}
+
+/// Wave 18: height- and pressure-aware dynamic block cap for `reorder_buffer`.
+///
+/// Combines the boot count cap `coord_buffer_limit` with a live byte budget (`reorder_bytes_cap`)
+/// scaled down under `Elevated` (`75%`), `Critical` (`40%`), and `Emergency` (`20%`). Never drops
+/// below `32` blocks so the validation tip runway always fits.
+pub(crate) fn effective_reorder_block_cap(
+    coord_buffer_limit: usize,
+    reorder_bytes_cap: u64,
+    current_height: u64,
+    reorder_len: usize,
+    reorder_bytes: u64,
+    pressure: PressureLevel,
+) -> usize {
+    if coord_buffer_limit <= 32 {
+        return coord_buffer_limit.max(1);
+    }
+    let pressure_pct: u64 = match pressure {
+        PressureLevel::None => 100,
+        PressureLevel::Elevated => 75,
+        PressureLevel::Critical => 40,
+        PressureLevel::Emergency => 20,
+    };
+    let effective_bytes =
+        (reorder_bytes_cap.saturating_mul(pressure_pct) / 100).max(32 * 1024 * 1024);
+    let height_fallback_bytes: u64 = match current_height {
+        0..=250_000 => 64 * 1024,
+        250_001..=480_000 => 640 * 1024,
+        480_001..=750_000 => 1_500 * 1024,
+        _ => 2_800 * 1024,
+    };
+    let avg_block_bytes = if reorder_len >= 16 && reorder_bytes > 0 {
+        // Blend live measured bytes with height fallback (guards against 16 tiny blocks).
+        (reorder_bytes / reorder_len as u64).max(height_fallback_bytes / 2)
+    } else {
+        height_fallback_bytes
+    }
+    .max(32 * 1024);
+    let by_bytes = (effective_bytes / avg_block_bytes) as usize;
+    by_bytes.clamp(32, coord_buffer_limit)
+}
+
+/// Wave 18: RAM-tiered `(floor, ceiling)` for the bounded download→coordinator `block_tx` channel.
+///
+/// Previously lumped all `<= 18 GiB` hosts into a `1,024`-block ceiling (~3.5 GiB at `h >= 800k`,
+/// which alone exceeds a 4 GiB machine's total RAM).
+pub(crate) fn download_block_queue_ceiling_for_ram(total_mb: u64) -> (usize, usize) {
+    if total_mb > 0 && total_mb <= 4_608 {
+        (64, 128)
+    } else if total_mb > 0 && total_mb <= 9_216 {
+        (64, 256)
+    } else if total_mb <= MemoryGuard::EXTENDED_SIXTEEN_CLASS_MB {
+        (128, 512)
+    } else if total_mb <= 32 * 1024 {
+        (256, 2_048)
+    } else {
+        (256, 4_096)
     }
 }
 
@@ -4132,5 +4510,190 @@ mod memory_tier_tests {
         assert_eq!(parse_cgroup_limit_mb("9223372036854771712\n"), None);
         assert_eq!(parse_cgroup_limit_mb("4294967296\n"), Some(4096));
         assert_eq!(parse_cgroup_limit_mb("536870912"), Some(512));
+    }
+
+    #[test]
+    fn parse_smaps_isolates_data_mdb_rss_from_hot_segments() {
+        let sample = "\
+7f0000000000-7f0040000000 r--p 00000000 08:01 123 /home/josh/blvm-mainnet/ibd_engine/utxo_table.bin.segs/seg_000017.bin
+Size:            1048576 kB
+Rss:              900000 kB
+7f0100000000-7f0200000000 rw-s 00000000 08:01 456 /home/josh/blvm-mainnet/heed3/data.mdb
+Size:            4194304 kB
+Rss:              512000 kB
+7f0300000000-7f0310000000 r--p 00000000 08:01 789 /home/josh/blvm-mainnet/ibd_engine/utxo_table.bin
+Size:             262144 kB
+Rss:              262144 kB
+";
+        let (mdb_mb, ranges) = super::parse_smaps_data_mdb_rss_and_ranges(sample.as_bytes());
+        assert_eq!(
+            mdb_mb, 500,
+            "must count only data.mdb RSS, ignoring seg_*.bin"
+        );
+        assert_eq!(ranges, vec![(0x7f01_0000_0000, 0x7f02_0000_0000)]);
+    }
+
+    #[test]
+    fn large_host_capped_os_reserve_preserves_full_max_ahead_at_25gb_avail() {
+        // 94 GiB host with 25 GiB MemAvailable (e.g. tmpfs/IDE co-tenants):
+        // os_reserve_mb must cap at 8,192 MiB rather than 22% (20.7 GiB),
+        // keeping spare_mb = 16,764 MiB so max_ahead = (spare/8).min(2048) = 2048
+        // and prefetch_queue = (spare/10).min(2048) = 1676 (not 530 / 424).
+        let spare = MemoryGuard::spare_mb_for_pipeline(94_161, 24_956);
+        assert_eq!(spare, 24_956 - 8_192);
+        let tier_cap = MemoryGuard::tier_max_download_ahead_blocks(94_161);
+        let max_ahead = (spare / 8).clamp(64, 8192).min(tier_cap);
+        assert_eq!(
+            max_ahead, 2048,
+            "94 GiB host with 25 GiB avail must keep full 2048 window"
+        );
+        let prefetch_q = (spare / 10).clamp(16, 2048);
+        assert!(
+            prefetch_q >= 1600,
+            "prefetch_queue must stay deep, got {prefetch_q}"
+        );
+
+        // Smaller 16 GiB host still caps effective_avail to 40% and keeps 22% reserve (~3.5 GiB).
+        let spare_16g = MemoryGuard::spare_mb_for_pipeline(16_384, 12_000);
+        assert_eq!(spare_16g, (16_384 * 40 / 100) - (16_384 * 22 / 100));
+    }
+
+    #[test]
+    fn elevated_max_ahead_step_down_respects_1s_cooldown() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        let mut guard = MemoryGuard::new();
+        guard.no_swap_at_boot = false;
+        guard.last_ahead_adjust = Instant::now() - Duration::from_secs(2);
+        // Construct a snapshot guaranteed to classify as `Elevated` (between 82% and 92% of
+        // footprint_limit_mb with ample sys_avail_mb so it is Elevated, not Critical/Emergency,
+        // regardless of the host's live MemAvailable at test time).
+        let limit = super::footprint_limit_mb(guard.rss_budget_mb).max(100);
+        let elevated_rss = limit * 86 / 100;
+        let snap = MemorySnapshot {
+            rss_mb: elevated_rss,
+            rss_anon_mb: elevated_rss,
+            mem_total_mb: guard.total_mb,
+            sys_avail_mb: guard.total_mb,
+            swap_total_mb: 16_384,
+            swap_free_mb: 16_384,
+            ..Default::default()
+        };
+        assert_eq!(guard.pressure_level(&snap), PressureLevel::Elevated);
+
+        let live = AtomicU64::new(2048);
+        guard.adjust_max_ahead_live(&snap, &live, 924);
+        assert_eq!(
+            live.load(Ordering::Relaxed),
+            1536,
+            "first Elevated tick steps down 25%"
+        );
+
+        // Immediate second call within 1s must not cascade-shrink `max_ahead` down to the floor.
+        guard.adjust_max_ahead_live(&snap, &live, 924);
+        assert_eq!(
+            live.load(Ordering::Relaxed),
+            1536,
+            "Elevated step-down must respect 1s cooldown instead of cascading in <1s"
+        );
+    }
+
+    #[test]
+    fn wave18_reorder_and_download_queue_caps_bound_weak_hardware() {
+        use super::{
+            download_block_queue_ceiling_for_ram, effective_reorder_block_cap,
+            reorder_buffer_bytes_cap,
+        };
+        // Weak-hardware download queue ceilings stay strictly bounded.
+        assert_eq!(download_block_queue_ceiling_for_ram(4 * 1024), (64, 128));
+        assert_eq!(download_block_queue_ceiling_for_ram(8 * 1024), (64, 256));
+        assert_eq!(download_block_queue_ceiling_for_ram(16 * 1024), (128, 512));
+        assert_eq!(
+            download_block_queue_ceiling_for_ram(32 * 1024),
+            (256, 2_048)
+        );
+        assert_eq!(
+            download_block_queue_ceiling_for_ram(96 * 1024),
+            (256, 4_096)
+        );
+
+        // 4 GiB host at h=850k (3 MiB Ordinals blocks): reorder shrinks to ~32–34 blocks (~96 MiB).
+        let cap4 = reorder_buffer_bytes_cap(4 * 1024);
+        assert_eq!(cap4, 96 * 1024 * 1024);
+        let eff4_none = effective_reorder_block_cap(
+            2000,
+            cap4,
+            850_000,
+            100,
+            300 * 1024 * 1024,
+            PressureLevel::None,
+        );
+        assert_eq!(eff4_none, 32);
+
+        // 96 GiB host at h=850k (3 MiB blocks): None => ~512 blocks (1.5 GiB vs old 6+ GiB),
+        // Critical => ~204 blocks (~614 MiB), Emergency => ~102 blocks (~307 MiB).
+        let cap96 = reorder_buffer_bytes_cap(96 * 1024);
+        assert_eq!(cap96, 1_536 * 1024 * 1024);
+        let eff96_none = effective_reorder_block_cap(
+            2000,
+            cap96,
+            850_000,
+            500,
+            1_500 * 1024 * 1024,
+            PressureLevel::None,
+        );
+        let eff96_crit = effective_reorder_block_cap(
+            2000,
+            cap96,
+            850_000,
+            500,
+            1_500 * 1024 * 1024,
+            PressureLevel::Critical,
+        );
+        let eff96_em = effective_reorder_block_cap(
+            2000,
+            cap96,
+            850_000,
+            500,
+            1_500 * 1024 * 1024,
+            PressureLevel::Emergency,
+        );
+        assert_eq!(eff96_none, 512);
+        assert_eq!(eff96_crit, 204);
+        assert_eq!(eff96_em, 102);
+
+        // Early small blocks (h=100k, ~64 KiB): 96 GiB still gets full coord_buffer_limit.
+        let eff96_early =
+            effective_reorder_block_cap(2000, cap96, 100_000, 0, 0, PressureLevel::None);
+        assert_eq!(eff96_early, 2000);
+    }
+
+    #[test]
+    fn wave19_jemalloc_arenas_all_and_ram_tiered_decay() {
+        use super::{JEMALLOC_MALLCTL_ARENAS_ALL, jemalloc_decay_ms_for_ram, malloc_conf_has_key};
+        // tikv-jemalloc-sys jemalloc_macros.h.in: `#define MALLCTL_ARENAS_ALL 4096`.
+        assert_eq!(JEMALLOC_MALLCTL_ARENAS_ALL, 4096);
+        assert_eq!(jemalloc_decay_ms_for_ram(4 * 1024), (250, 500));
+        assert_eq!(jemalloc_decay_ms_for_ram(8 * 1024), (250, 500));
+        assert_eq!(jemalloc_decay_ms_for_ram(16 * 1024), (500, 1_000));
+        assert_eq!(jemalloc_decay_ms_for_ram(32 * 1024), (1_000, 2_000));
+        assert_eq!(jemalloc_decay_ms_for_ram(96 * 1024), (2_000, 5_000));
+        assert!(malloc_conf_has_key(
+            "retain:false,dirty_decay_ms:100,narenas:16",
+            "dirty_decay_ms"
+        ));
+        assert!(!malloc_conf_has_key(
+            "retain:false,narenas:16",
+            "dirty_decay_ms"
+        ));
+    }
+
+    #[test]
+    fn wave20_configure_jemalloc_for_ram_does_not_fault() {
+        // Exercises arenas.{dirty,muzzy}_decay_ms + per-arena 0..narenas loop (must never
+        // call arena.4096.{dirty,muzzy}_decay_ms, which returns EFAULT or segfaults under prof:true).
+        super::configure_jemalloc_for_ram(4 * 1024);
+        super::purge_jemalloc_arenas();
     }
 }

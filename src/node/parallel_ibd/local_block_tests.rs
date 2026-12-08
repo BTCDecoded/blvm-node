@@ -1775,7 +1775,7 @@ fn inject_loads_a_pipeline_run_then_stops() {
         }]
         .into(),
     };
-    for h in 500u64..=520 {
+    for h in 500u64..=568 {
         let block = mk(1_600_000_000 + h);
         let hash = blockstore.get_block_hash(&block);
         blockstore.store_height(h, &hash).unwrap();
@@ -1799,11 +1799,11 @@ fn inject_loads_a_pipeline_run_then_stops() {
         )
         .unwrap()
     );
-    for h in 500..=515 {
+    for h in 500..=563 {
         assert!(reorder_buffer.contains_key(&h), "pipeline run includes {h}");
     }
     assert!(
-        !reorder_buffer.contains_key(&516),
+        !reorder_buffer.contains_key(&564),
         "the next body waits so dispatch can run before another read"
     );
     assert!(
@@ -1821,7 +1821,7 @@ fn inject_loads_a_pipeline_run_then_stops() {
         )
         .unwrap()
     );
-    for h in 516..=520 {
+    for h in 564..=568 {
         assert!(
             reorder_buffer.contains_key(&h),
             "second call continues at {h}"
@@ -1959,4 +1959,130 @@ fn ibd_undo_horizon_defaults_and_overrides() {
     // Explicit `all` (`None`) persists from height 1.
     assert_eq!(ibd_undo_floor(978_000, 978_000, None), 0);
     assert!(should_persist_ibd_undo(1, 0));
+}
+
+#[test]
+fn load_contiguous_store_batch_streams_prefix_and_stops_at_gap() {
+    let blockstore = temp_blockstore();
+    let mk = |ts| Block {
+        header: BlockHeader {
+            version: 4,
+            timestamp: ts,
+            ..Default::default()
+        },
+        transactions: vec![Transaction {
+            version: 1,
+            inputs: blvm_protocol::tx_inputs![],
+            outputs: blvm_protocol::tx_outputs![TransactionOutput {
+                value: 50_0000_0000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+        }]
+        .into(),
+    };
+    // Store heights 100, 101, 102 and leave 103 missing, plus 104 present after the gap.
+    for h in [100u64, 101, 102, 104] {
+        let b = mk(1_600_000_000 + h);
+        let hash = blockstore.get_block_hash(&b);
+        blockstore.store_height(h, &hash).unwrap();
+        blockstore.store_block_with_witness(&b, &[], h).unwrap();
+    }
+
+    // Height 100 already in feeder; expect 101 and 102 loaded and stop at missing 103 (no 104).
+    let loaded = load_contiguous_store_batch(
+        &blockstore,
+        100,
+        200,
+        16,
+        0,
+        ProtocolVersion::BitcoinV1,
+        |h| h == 100,
+    )
+    .expect("load_contiguous_store_batch");
+    let heights: Vec<u64> = loaded.iter().map(|(h, _, _)| *h).collect();
+    assert_eq!(heights, vec![101, 102]);
+}
+
+#[test]
+fn verify_block_merkle_root_accepts_valid_and_rejects_corrupt_or_mutated() {
+    let mk_tx = |val: i64| Transaction {
+        version: 1,
+        inputs: blvm_protocol::tx_inputs![blvm_protocol::TransactionInput {
+            prevout: blvm_protocol::OutPoint {
+                hash: [0u8; 32],
+                index: 0xffff_ffff,
+            },
+            script_sig: vec![0x01, 0x01],
+            sequence: 0xffff_ffff,
+        }],
+        outputs: blvm_protocol::tx_outputs![TransactionOutput {
+            value: val,
+            script_pubkey: vec![0x51],
+        }],
+        lock_time: 0,
+    };
+    let tx0 = mk_tx(50_0000_0000);
+    let tx1 = mk_tx(25_0000_0000);
+    let valid_root = blvm_protocol::mining::calculate_merkle_root(&[tx0.clone(), tx1.clone()])
+        .expect("valid root");
+
+    let valid_block = Block {
+        header: BlockHeader {
+            version: 4,
+            merkle_root: valid_root,
+            timestamp: 1_600_000_000,
+            ..Default::default()
+        },
+        transactions: vec![tx0.clone(), tx1.clone()].into(),
+    };
+    assert!(verify_block_merkle_root(&valid_block));
+
+    // Corrupted transaction body with the original header merkle_root must be rejected.
+    let mut corrupt = valid_block.clone();
+    corrupt.transactions = vec![tx0.clone(), mk_tx(1_0000_0000)].into();
+    assert!(!verify_block_merkle_root(&corrupt));
+
+    // Empty transaction list must be rejected.
+    let mut empty = valid_block.clone();
+    empty.transactions = vec![].into();
+    assert!(!verify_block_merkle_root(&empty));
+
+    // CVE-2012-2459 duplicate-tail mutation ([tx0, tx1, tx1] shares root with [tx0, tx1]
+    // for 3-tx tree? For 2 vs 3: [tx0, tx1] -> H(tx0,tx1), [tx0, tx1, tx1, tx1] -> duplicate pair).
+    let tx2 = mk_tx(10_0000_0000);
+    let root3 =
+        blvm_protocol::mining::calculate_merkle_root(&[tx0.clone(), tx1.clone(), tx2.clone()])
+            .expect("root3");
+    let mutated = Block {
+        header: BlockHeader {
+            version: 4,
+            merkle_root: root3,
+            timestamp: 1_600_000_000,
+            ..Default::default()
+        },
+        transactions: vec![tx0, tx1, tx2.clone(), tx2].into(),
+    };
+    assert!(!verify_block_merkle_root(&mutated));
+
+    // Parity with calculate_merkle_root across odd/even/power-of-two transaction counts
+    // (verifies compute_block_tx_ids + calculate_merkle_root_from_tx_ids matches exactly).
+    for count in [1usize, 2, 3, 4, 5, 7, 16] {
+        let txs: Vec<Transaction> = (0..count).map(|i| mk_tx(1000 + i as i64)).collect();
+        let expected_root =
+            blvm_protocol::mining::calculate_merkle_root(&txs).expect("expected root");
+        let blk = Block {
+            header: BlockHeader {
+                version: 4,
+                merkle_root: expected_root,
+                timestamp: 1_600_000_000,
+                ..Default::default()
+            },
+            transactions: txs.into(),
+        };
+        assert!(
+            verify_block_merkle_root(&blk),
+            "verify_block_merkle_root must accept valid {count}-tx block"
+        );
+    }
 }

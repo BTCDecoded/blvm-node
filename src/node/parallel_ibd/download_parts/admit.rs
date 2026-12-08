@@ -70,26 +70,64 @@ pub(crate) fn is_snapshot_sourced_peer(peer_id: &str) -> bool {
 /// Default **160** (≥ tip-owner pipe 128). Live W65 genesis: cap=96 + tip pipe 128 +
 /// persist lookahead 64 → continuous trim of tip+65.. without successful persist →
 /// **106M** drops / 1.6M log lines → ~60–90s coordinator silence plateaus (~0 blk/s).
+/// Wave 18: RAM-tiered & pressure-aware `(soft, hard)` per-worker `received` caps.
+///
+/// Previously fixed at `160 / 320` per worker regardless of host RAM (even on 4–8 GiB weak
+/// hardware where 8–16 workers × 160 × 3 MB = 3.8–7.7 GiB!). Keeps `160 / 320` on `> 32 GiB`
+/// under `None`/`Elevated` pressure and preserves explicit env overrides.
+pub(crate) fn download_received_caps_for_ram(
+    total_mb: u64,
+    pressure: super::memory::PressureLevel,
+) -> (usize, usize) {
+    let (base_soft, base_hard) = if total_mb == 0 || total_mb > 32 * 1024 {
+        (160usize, 320usize)
+    } else if total_mb <= 4_608 {
+        (32, 64)
+    } else if total_mb <= 9_216 {
+        (48, 96)
+    } else if total_mb <= super::memory::MemoryGuard::EXTENDED_SIXTEEN_CLASS_MB {
+        (80, 160)
+    } else {
+        (128, 256)
+    };
+    let soft_env = std::env::var("BLVM_IBD_DOWNLOAD_RECEIVED_CAP")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|v| v.clamp(16, 512))
+        .unwrap_or(base_soft);
+    let hard_env = std::env::var("BLVM_IBD_DOWNLOAD_RECEIVED_HARD_CAP")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|v| v.clamp(32, 1024))
+        .unwrap_or(base_hard)
+        .max(soft_env);
+    match pressure {
+        super::memory::PressureLevel::Critical | super::memory::PressureLevel::Emergency => {
+            let s = (soft_env / 2).max(16);
+            let h = (hard_env / 2).max(32).max(s);
+            (s, h)
+        }
+        super::memory::PressureLevel::None | super::memory::PressureLevel::Elevated => {
+            (soft_env, hard_env)
+        }
+    }
+}
+
 fn download_received_soft_cap() -> usize {
-    latch_env!(usize, {
-        std::env::var("BLVM_IBD_DOWNLOAD_RECEIVED_CAP")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(160)
-            .clamp(64, 512)
-    })
+    download_received_caps_for_ram(
+        super::memory::ibd_host_total_ram_mb(),
+        super::memory::ibd_pressure_level_snapshot(),
+    )
+    .0
 }
 
 /// Hard ceiling: drop even without persist to protect RAM (per worker).
 fn download_received_hard_cap() -> usize {
-    latch_env!(usize, {
-        std::env::var("BLVM_IBD_DOWNLOAD_RECEIVED_HARD_CAP")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(320)
-            .clamp(128, 1024)
-            .max(download_received_soft_cap())
-    })
+    download_received_caps_for_ram(
+        super::memory::ibd_host_total_ram_mb(),
+        super::memory::ibd_pressure_level_snapshot(),
+    )
+    .1
 }
 
 fn note_received_insert(n: u64) {
@@ -219,7 +257,12 @@ fn trim_download_received(
     // (2) Soft trim: persist-then-drop unreserved only. Persist-ahead writes
     // farm / LEAD tiles (no apply-window refuse); reserved heights still skip
     // this trim so the warehouse stays in `received` until apply needs them.
-    while received.len() > soft {
+    // Wave 18: skip inline LMDB persist while `persist_lane` is backpressured or
+    // memory pressure is Critical/Emergency so trim never stalls Tokio workers on
+    // a checkpoint LMDB write lock; fall straight through to hard-cap eviction.
+    let skip_inline_persist = super::persist_lane::is_backpressured()
+        || super::memory::ibd_pressure_is_critical_or_worse();
+    while !skip_inline_persist && received.len() > soft {
         let Some(h) = received
             .iter()
             .rev()

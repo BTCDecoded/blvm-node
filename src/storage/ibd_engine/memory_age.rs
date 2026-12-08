@@ -343,6 +343,39 @@ impl MemoryAge {
         self.maybe_notify_compacter();
     }
 
+    /// Fast-path append for entries already sorted for a single `height` (e.g. from
+    /// parallel `UtxoDatabase::prepare_append`). Avoids re-sorting on the serial
+    /// `ibd-engine-append` thread and shrinks the `runs.write()` critical section.
+    pub fn append_presorted(&self, entries: Vec<OutputKV>, height: i32) {
+        debug_assert!(!entries.is_empty());
+        debug_assert!(self.is_mutable, "use push_frozen_run for frozen ages");
+        debug_assert!(
+            entries.windows(2).all(|w| w[0] <= w[1]),
+            "append_presorted: entries must be sorted"
+        );
+
+        match self.try_append_in_place_presorted(&entries, height) {
+            Ok(()) => {
+                self.try_merge_dispatch_staging();
+                self.maybe_notify_compacter();
+            }
+            Err(miss) => {
+                // If staging is empty (normal case), run the lock-free slow path directly
+                // on the already-sorted `entries` so we never re-sort them.
+                let staging_empty = self.dispatch_staging.lock().is_empty();
+                if staging_empty {
+                    self.append_slow_path_presorted(entries, height, miss);
+                    self.maybe_notify_compacter();
+                } else {
+                    self.dispatch_staging.lock().extend(entries);
+                    self.bump_index_epoch();
+                    self.try_merge_dispatch_staging();
+                    self.maybe_notify_compacter();
+                }
+            }
+        }
+    }
+
     fn notify_threshold(&self) -> usize {
         let early = self.spill_early_take.load(Ordering::Relaxed);
         if early > 0 {
@@ -394,6 +427,35 @@ impl MemoryAge {
         Ok(())
     }
 
+    fn try_append_in_place_presorted(
+        &self,
+        sorted_entries: &[OutputKV],
+        height: i32,
+    ) -> Result<(), InPlaceMiss> {
+        let mut w = self.runs.write();
+        if Arc::strong_count(&*w) != 1 {
+            return Err(InPlaceMiss::Contention);
+        }
+        let runs = Arc::get_mut(&mut *w).expect("strong_count==1");
+        let Some(last) = runs.last_mut() else {
+            return Err(InPlaceMiss::Structural);
+        };
+        if !last.is_mutable || last.len() + sorted_entries.len() > Self::mutable_run_max_entries() {
+            return Err(InPlaceMiss::Structural);
+        }
+        if Arc::strong_count(last) != 1 {
+            return Err(InPlaceMiss::Contention);
+        }
+        let run = Arc::get_mut(last).expect("strong_count==1");
+        run.append_and_rebuild_presorted(sorted_entries, height);
+        drop(w);
+        self.bump_index_epoch();
+        #[cfg(test)]
+        let _diag = append_diag_lock().lock();
+        APPEND_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Copy all `OutputKV` entries under a short `runs.read()` — does **not** return
     /// `Arc<MemoryRun>` handles. Prefer this over `snapshot_runs()` for long scans
     /// (watermark export): holding tip Arcs across multi-second disk work blocks in-place append.
@@ -413,7 +475,7 @@ impl MemoryAge {
         let guard = self.runs.read();
         for run in guard.iter() {
             for &entry in &run.entries {
-                if entry.height <= max_height {
+                if entry.height() <= max_height {
                     out.push(entry);
                 }
             }
@@ -518,6 +580,113 @@ impl MemoryAge {
             }
             let _ = current_len;
             *w = Arc::new(new_runs);
+        }
+        self.bump_index_epoch();
+        self.maybe_notify_compacter();
+    }
+
+    fn append_slow_path_presorted(&self, entries: Vec<OutputKV>, height: i32, miss: InPlaceMiss) {
+        #[cfg(test)]
+        let _diag = append_diag_lock().lock();
+        APPEND_SLOW_PATH.fetch_add(1, Ordering::Relaxed);
+        if miss == InPlaceMiss::Contention {
+            APPEND_SLOW_CONTENTION.fetch_add(1, Ordering::Relaxed);
+        }
+        let tip_snapshot: Option<Arc<MemoryRun>> = {
+            let r = self.runs.read();
+            r.last().cloned()
+        };
+
+        enum NewState {
+            Replace(Arc<MemoryRun>),
+            FreezeAndNew {
+                frozen: Arc<MemoryRun>,
+                new_tip: Arc<MemoryRun>,
+            },
+        }
+
+        let new_state = match tip_snapshot {
+            Some(ref last)
+                if last.is_mutable
+                    && last.len() + entries.len() <= Self::mutable_run_max_entries() =>
+            {
+                let mut run = (**last).clone();
+                run.append_and_rebuild_presorted(&entries, height);
+                NewState::Replace(Arc::new(run))
+            }
+            Some(ref last) if last.is_mutable => {
+                let mut frozen = (**last).clone();
+                frozen.freeze();
+                let new_run = MemoryRun::new_mutable_from_presorted(entries, height);
+                NewState::FreezeAndNew {
+                    frozen: Arc::new(frozen),
+                    new_tip: Arc::new(new_run),
+                }
+            }
+            _ => {
+                let new_run = MemoryRun::new_mutable_from_presorted(entries, height);
+                NewState::Replace(Arc::new(new_run))
+            }
+        };
+
+        {
+            let mut w = self.runs.write();
+            let mut new_runs: Vec<Arc<MemoryRun>> = (**w).clone();
+            match new_state {
+                NewState::Replace(new_tip) => {
+                    if new_runs.last().map(|r| r.is_mutable).unwrap_or(false) {
+                        *new_runs.last_mut().unwrap() = new_tip;
+                    } else {
+                        new_runs.push(new_tip);
+                    }
+                }
+                NewState::FreezeAndNew { frozen, new_tip } => {
+                    if new_runs.last().map(|r| r.is_mutable).unwrap_or(false) {
+                        *new_runs.last_mut().unwrap() = frozen;
+                    } else {
+                        new_runs.push(frozen);
+                    }
+                    new_runs.push(new_tip);
+                }
+            }
+            *w = Arc::new(new_runs);
+        }
+        self.bump_index_epoch();
+        self.maybe_notify_compacter();
+    }
+
+    /// Push an already-built `MemoryRun` directly into this mutable tip age.
+    ///
+    /// Used for dense blocks (`>= DIRECT_FROZEN_MIN_ENTRIES`) whose `Directory` and
+    /// `BloomFilter` were already built in parallel on `ibd-engine-prep` threads.
+    /// Avoids cloning + re-merging a 35k mutable run and avoids running `freeze()`
+    /// synchronously on the serial `ibd-engine-append` thread.
+    pub fn append_prebuilt_frozen(&self, run: Arc<MemoryRun>) {
+        debug_assert!(
+            !run.is_mutable,
+            "append_prebuilt_frozen: run must be frozen"
+        );
+        self.try_merge_dispatch_staging();
+        // If a smaller preceding mutable tip exists, freeze it once so all runs remain
+        // strictly ordered by height and immutable before pushing `run`.
+        let needs_freeze = self
+            .runs
+            .read()
+            .last()
+            .map(|r| r.is_mutable)
+            .unwrap_or(false);
+        if needs_freeze {
+            self.freeze_tip();
+        }
+        {
+            let mut w = self.runs.write();
+            if Arc::strong_count(&*w) == 1 {
+                Arc::get_mut(&mut *w).expect("strong_count==1").push(run);
+            } else {
+                let mut new_runs = (**w).clone();
+                new_runs.push(run);
+                *w = Arc::new(new_runs);
+            }
         }
         self.bump_index_epoch();
         self.maybe_notify_compacter();
@@ -708,6 +877,16 @@ impl MemoryAge {
         fan_in: usize,
         spill_early: usize,
     ) -> Option<usize> {
+        Self::merge_take_count_for(run_count, mergeable, fan_in, spill_early, false)
+    }
+
+    fn merge_take_count_for(
+        run_count: usize,
+        mergeable: usize,
+        fan_in: usize,
+        spill_early: usize,
+        is_mutable: bool,
+    ) -> Option<usize> {
         if mergeable == 0 {
             return None;
         }
@@ -715,8 +894,14 @@ impl MemoryAge {
         if spill_early > 0 && mergeable >= spill_early {
             return Some(mergeable.min(spill_early).min(fan_in));
         }
-        // Heavy backlog: prefer small, frequent merges over one giant 8-way disk write.
-        if run_count >= fan_in.saturating_mul(2) && mergeable >= Self::MIN_PARTIAL_MERGE {
+        // Heavy backlog on older / spill tiers: prefer small, frequent merges over one
+        // giant 8-way multi-GB disk write. On the mutable tip age (age 0), runs are small
+        // in-memory blocks (often 1-block prebuilt frozen runs under pipeline_depth=56), so
+        // taking a full `fan_in` batch keeps age-0 run count compact in a single fast merge.
+        if !is_mutable
+            && run_count >= fan_in.saturating_mul(2)
+            && mergeable >= Self::MIN_PARTIAL_MERGE
+        {
             return Some(mergeable.min(2).min(fan_in));
         }
         if mergeable >= fan_in {
@@ -738,7 +923,15 @@ impl MemoryAge {
         let run_count = guard.len();
         let mergeable = Self::mergeable_prefix_len(&guard, min_pin);
         let spill_early = self.spill_early_take.load(Ordering::Relaxed);
-        if Self::merge_take_count(run_count, mergeable, self.merge_fan_in, spill_early).is_some() {
+        if Self::merge_take_count_for(
+            run_count,
+            mergeable,
+            self.merge_fan_in,
+            spill_early,
+            self.is_mutable,
+        )
+        .is_some()
+        {
             return true;
         }
         if log_blocked && run_count >= self.merge_fan_in {
@@ -795,9 +988,13 @@ impl MemoryAge {
         let run_count = guard.len();
         let mergeable = Self::mergeable_prefix_len(&guard, min_pin);
         let spill_early = self.spill_early_take.load(Ordering::Relaxed);
-        let Some(take_n) =
-            Self::merge_take_count(run_count, mergeable, self.merge_fan_in, spill_early)
-        else {
+        let Some(take_n) = Self::merge_take_count_for(
+            run_count,
+            mergeable,
+            self.merge_fan_in,
+            spill_early,
+            self.is_mutable,
+        ) else {
             drop(guard);
             self.is_merging.store(false, Ordering::Release);
             return None;
@@ -913,9 +1110,35 @@ mod tests {
         // 16 runs, all mergeable, fan_in=8 → take 2 (not 8) so spill-tier drains faster.
         assert_eq!(MemoryAge::merge_take_count(16, 16, 8, 0), Some(2));
         assert_eq!(MemoryAge::merge_take_count(16, 1, 8, 0), Some(1));
+        // Mutable age-0 (small in-memory runs under deep pipeline) takes full fan-in
+        // instead of 2-way micro-merges when >= fan_in runs are mergeable.
+        assert_eq!(MemoryAge::merge_take_count_for(32, 8, 8, 0, true), Some(8));
         // Not yet 2× fan_in: full fan-in when mergeable.
         assert_eq!(MemoryAge::merge_take_count(8, 8, 8, 0), Some(8));
         assert_eq!(MemoryAge::merge_take_count(10, 8, 8, 0), Some(8));
+    }
+
+    #[test]
+    fn append_prebuilt_frozen_preserves_lookup_and_freezes_prior_mutable_tip() {
+        let age = MemoryAge::new(true, 8);
+        let k1 = make_key(1);
+        let k2 = make_key(2);
+        age.append_presorted(vec![OutputKV::new_add(k1, 10, 100)], 10);
+        let mut entries = vec![OutputKV::new_add(k2, 11, 200)];
+        entries.sort_unstable();
+        let dir = super::super::memory_run::Directory::build(&entries);
+        let filter = super::super::memory_run::BloomFilter::build(&entries);
+        let frozen = Arc::new(MemoryRun::build_presorted_with_accel(
+            entries, 11, dir, filter,
+        ));
+        age.append_prebuilt_frozen(frozen);
+
+        assert_eq!(age.run_count(), 2);
+        let runs = age.snapshot_runs();
+        assert!(!runs[0].is_mutable, "prior mutable tip must be frozen");
+        assert!(!runs[1].is_mutable, "prebuilt run must be frozen");
+        assert_eq!(age.lookup_key(&k1, 0, i32::MAX), Some(100));
+        assert_eq!(age.lookup_key(&k2, 0, i32::MAX), Some(200));
     }
 
     #[test]
@@ -1103,5 +1326,44 @@ mod tests {
             APPEND_WINDOW_MIN_SAMPLES,
         );
         assert_eq!(memory_age_throttle_slow_pct(), 100);
+    }
+
+    #[test]
+    fn append_presorted_matches_in_place_and_slow_path() {
+        let _diag = lock_append_diagnostics_for_test();
+        let age = MemoryAge::new(true, 8);
+        let mut batch1 = vec![
+            OutputKV::new_add(make_key(30), 10, 300),
+            OutputKV::new_add(make_key(10), 10, 100),
+            OutputKV::new_add(make_key(20), 10, 200),
+        ];
+        batch1.sort_unstable();
+        age.append_presorted(batch1, 10);
+
+        let mut batch2 = vec![
+            OutputKV::new_add(make_key(25), 11, 250),
+            OutputKV::new_delete(make_key(10), 11),
+        ];
+        batch2.sort_unstable();
+        // Force slow-path contention with a live snapshot, then release for in-place.
+        let _held = age.snapshot_runs();
+        age.append_presorted(batch2, 11);
+        drop(_held);
+
+        let mut batch3 = vec![OutputKV::new_add(make_key(5), 12, 50)];
+        batch3.sort_unstable();
+        age.append_presorted(batch3, 12);
+
+        assert_eq!(age.lookup_key(&make_key(10), 0, 11), Some(100));
+        assert_eq!(
+            age.lookup_key(&make_key(10), 0, 12),
+            Some(super::super::types::OUTPUT_ID_DELETED)
+        );
+        assert_eq!(age.lookup_key(&make_key(25), 0, 13), Some(250));
+        assert_eq!(age.lookup_key(&make_key(5), 0, 13), Some(50));
+        let runs = age.snapshot_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].height_range(), (10, 12));
+        assert!(runs[0].entries.windows(2).all(|w| w[0] <= w[1]));
     }
 }

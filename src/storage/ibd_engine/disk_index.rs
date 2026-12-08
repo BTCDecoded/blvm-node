@@ -222,8 +222,9 @@ fn height_range_of_entries(entries: &[OutputKV]) -> Option<(i32, i32)> {
     let mut min_h = i32::MAX;
     let mut max_h = i32::MIN;
     for e in entries {
-        min_h = min_h.min(e.height);
-        max_h = max_h.max(e.height);
+        let h = e.height();
+        min_h = min_h.min(h);
+        max_h = max_h.max(h);
     }
     if min_h == i32::MAX {
         None
@@ -275,6 +276,12 @@ pub struct DiskIndex {
     /// Anonymous-RAM budget (`BLVM_IBD_VIEW_RAM_MB` slice) for keeping on-disk
     /// segment bodies resident in `hot_body` across `kswapd0` reclaim and fresh spills.
     view_ram_budget_bytes: AtomicUsize,
+    /// True while a checkpoint export is waiting for (or running) compaction so
+    /// background multi-pass `run_fanin_and_stall_split` yields after its current pass.
+    checkpoint_waiting: AtomicBool,
+    /// True once IBD shutdown is requested: halts background compaction, skips
+    /// hot-pin re-promotion, and routes shutdown checkpoint export through TeeScan.
+    shutdown_requested: AtomicBool,
 }
 
 /// RAII: holds `spill_write_busy` for the duration of a segment file write.
@@ -388,9 +395,24 @@ impl DiskIndex {
                 last_checkpoint_compact_fence: AtomicI32::new(-1),
                 last_fanin_gc_fence: AtomicI32::new(i32::MIN),
                 view_ram_budget_bytes: AtomicUsize::new(0),
+                checkpoint_waiting: AtomicBool::new(false),
+                shutdown_requested: AtomicBool::new(false),
             },
             max_height,
         ))
+    }
+
+    /// Signal IBD shutdown: background compactions yield after their current pass,
+    /// post-compaction hot-pin re-promotion is skipped, and shutdown checkpoint export
+    /// streams via read-only `TeeScan` instead of writing throwaway disk segments.
+    pub fn request_shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn should_yield_background_compact(&self) -> bool {
+        self.checkpoint_waiting.load(Ordering::Acquire)
+            || self.shutdown_requested.load(Ordering::Acquire)
     }
 
     fn begin_spill_write(&self) -> SpillWriteGuard<'_> {
@@ -421,8 +443,9 @@ impl DiskIndex {
         let mut min_h = i32::MAX;
         let mut max_h = i32::MIN;
         for e in &entries {
-            min_h = min_h.min(e.height);
-            max_h = max_h.max(e.height);
+            let h = e.height();
+            min_h = min_h.min(h);
+            max_h = max_h.max(h);
         }
         let height_range = (min_h, max_h);
         let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
@@ -465,17 +488,17 @@ impl DiskIndex {
             return;
         }
         let t0 = std::time::Instant::now();
-        match seg.load_all_entries() {
-            Ok(entries) => {
-                if hot_pin {
-                    self.trim_hot_pins_for_new(super::disk_segment::hot_pin_max_segs());
-                }
-                seg.attach_hot_pin(entries);
+        if hot_pin {
+            self.trim_hot_pins_for_new(super::disk_segment::hot_pin_max_segs());
+        }
+        match seg.attach_hot_body_from_disk() {
+            Ok(()) => {
                 tracing::info!(
-                    "DiskIndex: seed {} loaded entries={} in {:.1}s",
+                    "DiskIndex: seed {} attached entries={} in {:.1}s (mmap={})",
                     if hot_pin { "HotPin" } else { "view-RAM" },
                     seg.entry_count,
-                    t0.elapsed().as_secs_f64()
+                    t0.elapsed().as_secs_f64(),
+                    super::disk_segment::hot_body_mmap_from_env(),
                 );
             }
             Err(e) => {
@@ -683,16 +706,25 @@ impl DiskIndex {
                         }
                         // HotPin after publish (pread path already serves the segment).
                         if pin {
-                            match Arc::try_unwrap(run) {
-                                Ok(mut owned) => {
-                                    let entries = std::mem::take(&mut owned.entries);
-                                    seg.attach_hot_pin(entries);
-                                }
-                                Err(shared) => {
+                            if super::disk_segment::hot_body_mmap_from_env() {
+                                drop(run);
+                                if let Err(e) = seg.attach_hot_body_from_disk() {
                                     tracing::warn!(
-                                        "DiskIndex: async spill hot-pin skipped (run still shared, strong={})",
-                                        Arc::strong_count(&shared)
+                                        "DiskIndex: async spill mmap hot-body failed: {e:#}"
                                     );
+                                }
+                            } else {
+                                match Arc::try_unwrap(run) {
+                                    Ok(mut owned) => {
+                                        let entries = std::mem::take(&mut owned.entries);
+                                        seg.attach_hot_pin(entries);
+                                    }
+                                    Err(shared) => {
+                                        tracing::warn!(
+                                            "DiskIndex: async spill hot-pin skipped (run still shared, strong={})",
+                                            Arc::strong_count(&shared)
+                                        );
+                                    }
                                 }
                             }
                         } else {
@@ -802,22 +834,84 @@ impl DiskIndex {
         self.reserve_view_ram_for_segment(new_bytes, None)
     }
 
-    /// True when the process is under memory pressure or lacks anonymous-RSS headroom
-    /// for an optional `new_bytes` view-RAM allocation.
+    /// View-RAM anon-RSS ceiling percentage of `live_limit_mb`, strictly below the
+    /// active `elev_line` (`65%` when swap-constrained, `82%` otherwise) so view-RAM
+    /// allocations and cold re-promotions never self-trigger `Critical` hot-pin trims.
+    #[inline]
+    pub(super) fn view_ram_headroom_pct(swap_constrained: bool) -> u64 {
+        if swap_constrained { 62 } else { 78 }
+    }
+
+    /// Pure decision helper for [`Self::view_ram_headroom_allows`] — takes an explicit
+    /// live `/proc` snapshot so weak-hardware (4–16 GiB) and tight-co-tenant scenarios
+    /// can be unit-tested deterministically.
+    pub(super) fn view_ram_headroom_allows_with_snap(
+        new_bytes: usize,
+        evicted_bytes: usize,
+        live_limit_mb: u64,
+        swap_constrained_hint: bool,
+        pressure_u8: u8,
+        mmap_hot_body: bool,
+        snap: &crate::node::parallel_ibd::memory::MemorySnapshot,
+    ) -> bool {
+        if pressure_u8 >= 1 {
+            return false;
+        }
+        let net_add_bytes = new_bytes.saturating_sub(evicted_bytes);
+        let net_add_mb = (net_add_bytes as u64).div_ceil(1024 * 1024);
+
+        // Hard live host-MemAvailable floor: even if `validation_loop` is stalled on a
+        // network gap and `IBD_PRESSURE_LEVEL` / `IBD_LIVE_RSS_LIMIT_MB` are stale,
+        // never allocate optional view-RAM into the host OOM reserve safety band
+        // (`2 × host_oom_reserve_mb`: 1 GiB on 4–8 GiB hosts, ~2 GiB on 16 GiB, 8 GiB on 96 GiB).
+        if snap.sys_avail_mb > 0 {
+            let reserve_mb =
+                crate::node::parallel_ibd::memory::host_oom_reserve_mb(snap.mem_total_mb);
+            let min_avail_mb = reserve_mb.saturating_mul(2).saturating_add(net_add_mb);
+            if snap.sys_avail_mb < min_avail_mb {
+                return false;
+            }
+        }
+
+        // File-backed read-only mmap (`HotBody::Mmap`) uses OS page cache (`RssFile`)
+        // and adds 0 bytes of `RssAnon`, so anon-RSS headroom does not constrain it.
+        if mmap_hot_body {
+            return true;
+        }
+        if live_limit_mb == 0 {
+            return true;
+        }
+        let dynamic_limit_mb =
+            crate::node::parallel_ibd::memory::effective_live_limit_mb(live_limit_mb, snap);
+        let swap_tight = swap_constrained_hint
+            || crate::node::parallel_ibd::memory::swap_is_constrained(false, snap);
+        let pct = Self::view_ram_headroom_pct(swap_tight);
+        let headroom_limit_mb = dynamic_limit_mb.saturating_mul(pct) / 100;
+        snap.rss_anon_mb
+            .saturating_add(snap.vm_swap_mb)
+            .saturating_add(net_add_mb)
+            <= headroom_limit_mb
+    }
+
+    /// True when the process is under memory pressure or lacks anonymous-RSS / host
+    /// `MemAvailable` headroom for an optional `new_bytes` view-RAM allocation.
     fn view_ram_headroom_allows(new_bytes: usize, evicted_bytes: usize) -> bool {
         let pressure = crate::node::parallel_ibd::memory::ibd_pressure_level_snapshot() as u8;
         if pressure >= 1 {
             return false;
         }
         let live_limit_mb = crate::node::parallel_ibd::memory::live_rss_limit_mb_snapshot();
-        if live_limit_mb == 0 {
-            return true;
-        }
-        let (anon_mb, swap_mb) = crate::node::parallel_ibd::memory::read_proc_anon_and_swap_mb();
-        let net_add_bytes = new_bytes.saturating_sub(evicted_bytes);
-        let net_add_mb = (net_add_bytes as u64).div_ceil(1024 * 1024);
-        let headroom_limit_mb = live_limit_mb.saturating_mul(82) / 100;
-        anon_mb.saturating_add(swap_mb).saturating_add(net_add_mb) <= headroom_limit_mb
+        let swap_hint = crate::node::parallel_ibd::memory::ibd_swap_constrained_snapshot();
+        let snap = crate::node::parallel_ibd::memory::read_proc_live_memory_snapshot();
+        Self::view_ram_headroom_allows_with_snap(
+            new_bytes,
+            evicted_bytes,
+            live_limit_mb,
+            swap_hint,
+            pressure,
+            super::disk_segment::hot_body_mmap_from_env(),
+            &snap,
+        )
     }
 
     /// Reserve view-RAM headroom for `new_bytes` ONLY if free budget remains without
@@ -826,6 +920,10 @@ impl DiskIndex {
     /// Used after background cold compaction (`checkpoint_height < 0`): older compacted
     /// cold segments must never evict newer, hotter spilled segments out of view-RAM
     /// (which previously caused a 30s `FanInYoung` + 5 GiB `load_all_entries()` thrash).
+    ///
+    /// Wave 17: on real hosts (`budget >= 512 MiB`), keep a `min(budget/8, 256 MiB)`
+    /// headroom cushion so background compacted / re-promoted segments do not consume
+    /// the last bytes before `headroom_limit_mb` and starve upcoming hot spills.
     fn reserve_view_ram_without_evicting(&self, new_bytes: usize, freed_hot_bytes: usize) -> bool {
         let budget = self.view_ram_budget_bytes.load(Ordering::Relaxed);
         if budget == 0 || new_bytes == 0 || new_bytes > budget {
@@ -841,14 +939,36 @@ impl DiskIndex {
             .filter(|s| s.has_hot_body())
             .map(|s| s.body_bytes())
             .sum();
+        let spill_cushion = if budget >= 512 * 1024 * 1024 {
+            (budget / 8).min(256 * 1024 * 1024)
+        } else {
+            0
+        };
         pinned_bytes.saturating_add(new_bytes) <= budget
-            && Self::view_ram_headroom_allows(new_bytes, freed_hot_bytes)
+            && Self::view_ram_headroom_allows(
+                new_bytes.saturating_add(spill_cushion),
+                freed_hot_bytes,
+            )
     }
 
-    fn reserve_view_ram_for_segment(
+    /// Pure-snapshot core of [`Self::reserve_view_ram_for_segment`] (Wave 17).
+    ///
+    /// When a brand-new hot segment spills out of `MemoryAge`, rotates out oldest
+    /// non-seed hot-pins (`index 1` forward) if needed to satisfy **both**
+    /// `view_ram_budget_bytes` AND the live `/proc/meminfo` + `RssAnon` headroom
+    /// ceiling. That guarantees zero net RAM growth when operating at the anon
+    /// headroom ceiling on weak (4–16 GiB) or tight shared hosts, while keeping
+    /// the newest, hottest UTXO segments pinned in RAM instead of writing them cold.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn reserve_view_ram_for_segment_with_snap(
         &self,
         new_bytes: usize,
         skip_ptr: Option<*const DiskSegment>,
+        live_limit_mb: u64,
+        swap_constrained_hint: bool,
+        pressure_u8: u8,
+        mmap_hot_body: bool,
+        snap: &crate::node::parallel_ibd::memory::MemorySnapshot,
     ) -> bool {
         let budget = self.view_ram_budget_bytes.load(Ordering::Relaxed);
         if budget == 0 || new_bytes == 0 || new_bytes > budget {
@@ -856,19 +976,79 @@ impl DiskIndex {
         }
         // Never fight MemoryGuard by installing optional view-RAM bodies under
         // Elevated/Critical/Emergency pressure.
-        if crate::node::parallel_ibd::memory::ibd_pressure_level_snapshot() as u8 >= 1 {
+        if pressure_u8 >= 1 {
             return false;
         }
+        let reserve_mb = if snap.sys_avail_mb > 0 {
+            crate::node::parallel_ibd::memory::host_oom_reserve_mb(snap.mem_total_mb)
+        } else {
+            0
+        };
+        let min_host_avail_mb = reserve_mb.saturating_mul(2);
+        if snap.sys_avail_mb > 0 && snap.sys_avail_mb < min_host_avail_mb {
+            return false;
+        }
+
         let snapshot = Arc::clone(&*self.segments.read());
         let mut pinned_bytes: usize = snapshot
             .iter()
             .filter(|s| s.has_hot_body() && skip_ptr != Some(Arc::as_ptr(s)))
             .map(|s| s.body_bytes())
             .sum();
+        let new_mb = (new_bytes as u64).div_ceil(1024 * 1024);
+
+        let headroom_limit_mb = if !mmap_hot_body && live_limit_mb > 0 {
+            let dynamic_limit_mb =
+                crate::node::parallel_ibd::memory::effective_live_limit_mb(live_limit_mb, snap);
+            let swap_tight = swap_constrained_hint
+                || crate::node::parallel_ibd::memory::swap_is_constrained(false, snap);
+            let pct = Self::view_ram_headroom_pct(swap_tight);
+            dynamic_limit_mb.saturating_mul(pct) / 100
+        } else {
+            u64::MAX
+        };
+
+        let budget_excess = pinned_bytes
+            .saturating_add(new_bytes)
+            .saturating_sub(budget);
+        let anon_excess_bytes: usize = if !mmap_hot_body && live_limit_mb > 0 {
+            let excess_mb = snap
+                .rss_anon_mb
+                .saturating_add(snap.vm_swap_mb)
+                .saturating_add(new_mb)
+                .saturating_sub(headroom_limit_mb);
+            usize::try_from(excess_mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX)
+        } else {
+            0
+        };
+        let host_avail_excess_bytes: usize = if snap.sys_avail_mb > 0 {
+            let avail_headroom_mb = snap.sys_avail_mb.saturating_sub(min_host_avail_mb);
+            let excess_mb = new_mb.saturating_sub(avail_headroom_mb);
+            usize::try_from(excess_mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX)
+        } else {
+            0
+        };
+        let headroom_evict_bytes = anon_excess_bytes.max(host_avail_excess_bytes);
+        let need_evict_bytes = budget_excess.max(headroom_evict_bytes);
+
+        if headroom_evict_bytes > 0 {
+            // Pre-flight check: never evict seed [0] or destructively clear hot pins
+            // unless non-seed hot pins alone can satisfy the live anon/host headroom.
+            let non_seed_evictable: usize = snapshot
+                .iter()
+                .skip(1)
+                .filter(|s| s.has_hot_body() && skip_ptr != Some(Arc::as_ptr(s)))
+                .map(|s| s.body_bytes())
+                .sum();
+            if headroom_evict_bytes > non_seed_evictable {
+                return false;
+            }
+        }
+
         let mut evicted_bytes: usize = 0;
-        if pinned_bytes.saturating_add(new_bytes) > budget {
-            // Pass 1: evict pinned segments starting from index 1 so the oldest
-            // base/compacted segment (index 0) stays hot while keeping cold
+        if need_evict_bytes > 0 {
+            // Pass 1: evict oldest non-seed pinned segments starting from index 1 so the
+            // oldest base/compacted segment (index 0) stays hot while keeping cold
             // segments in a single contiguous run [1..k].
             for seg in snapshot.iter().skip(1) {
                 if !seg.has_hot_body() || skip_ptr == Some(Arc::as_ptr(seg)) {
@@ -878,7 +1058,9 @@ impl DiskIndex {
                 seg.clear_hot_body();
                 pinned_bytes = pinned_bytes.saturating_sub(sz);
                 evicted_bytes = evicted_bytes.saturating_add(sz);
-                if pinned_bytes.saturating_add(new_bytes) <= budget {
+                if evicted_bytes >= need_evict_bytes
+                    && pinned_bytes.saturating_add(new_bytes) <= budget
+                {
                     break;
                 }
             }
@@ -895,8 +1077,49 @@ impl DiskIndex {
                 evicted_bytes = evicted_bytes.saturating_add(sz);
             }
         }
-        pinned_bytes.saturating_add(new_bytes) <= budget
-            && Self::view_ram_headroom_allows(new_bytes, evicted_bytes)
+        if pinned_bytes.saturating_add(new_bytes) > budget {
+            return false;
+        }
+        let net_add_mb = (new_bytes.saturating_sub(evicted_bytes) as u64).div_ceil(1024 * 1024);
+        if snap.sys_avail_mb > 0 && snap.sys_avail_mb < min_host_avail_mb.saturating_add(net_add_mb)
+        {
+            return false;
+        }
+        if !mmap_hot_body && live_limit_mb > 0 {
+            let evicted_mb = (evicted_bytes as u64) / (1024 * 1024);
+            let projected_anon_mb = snap
+                .rss_anon_mb
+                .saturating_add(snap.vm_swap_mb)
+                .saturating_add(new_mb)
+                .saturating_sub(evicted_mb);
+            if projected_anon_mb > headroom_limit_mb {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn reserve_view_ram_for_segment(
+        &self,
+        new_bytes: usize,
+        skip_ptr: Option<*const DiskSegment>,
+    ) -> bool {
+        let pressure = crate::node::parallel_ibd::memory::ibd_pressure_level_snapshot() as u8;
+        if pressure >= 1 {
+            return false;
+        }
+        let live_limit_mb = crate::node::parallel_ibd::memory::live_rss_limit_mb_snapshot();
+        let swap_hint = crate::node::parallel_ibd::memory::ibd_swap_constrained_snapshot();
+        let snap = crate::node::parallel_ibd::memory::read_proc_live_memory_snapshot();
+        self.reserve_view_ram_for_segment_with_snap(
+            new_bytes,
+            skip_ptr,
+            live_limit_mb,
+            swap_hint,
+            pressure,
+            super::disk_segment::hot_body_mmap_from_env(),
+            &snap,
+        )
     }
 
     pub fn cache_segments_in_ram(&self, budget_bytes: usize) -> (u32, u64) {
@@ -923,9 +1146,8 @@ impl DiskIndex {
             if !Self::view_ram_headroom_allows(sz, 0) {
                 break;
             }
-            match seg.load_all_entries() {
-                Ok(entries) => {
-                    seg.attach_hot_pin(entries);
+            match seg.attach_hot_body_from_disk() {
+                Ok(()) => {
                     files += 1;
                     used = used.saturating_add(sz);
                 }
@@ -958,6 +1180,67 @@ impl DiskIndex {
         for seg in snapshot.iter().skip(1) {
             seg.clear_hot_body();
         }
+    }
+
+    /// Wave 16: incremental `Critical`-pressure view-RAM trim that sheds only the
+    /// oldest non-seed `hot_body` segments (`index 1..`) until ~25% of pinned
+    /// non-seed bytes (clamped to `[min_free_bytes, max_free_bytes]`) are released.
+    ///
+    /// Preserves both the seed base (`index 0`) and the newest/hottest spilled
+    /// segments at the tail, keeps cold segments in a single contiguous prefix
+    /// `[1..=k]` for compaction, and avoids the nuclear wipe -> cold pread storm ->
+    /// 553x re-promotion sawtooth loop observed on `Critical` flickers.
+    pub(super) fn trim_hot_pins_for_critical_with_bounds(
+        &self,
+        min_free_bytes: usize,
+        max_free_bytes: usize,
+    ) -> (usize, usize) {
+        let snapshot = Arc::clone(&*self.segments.read());
+        let non_seed_pinned: usize = snapshot
+            .iter()
+            .skip(1)
+            .filter(|s| s.has_hot_body())
+            .map(|s| s.body_bytes())
+            .sum();
+        if non_seed_pinned == 0 {
+            return (0, 0);
+        }
+        let target_free = (non_seed_pinned / 4)
+            .clamp(min_free_bytes, max_free_bytes)
+            .min(non_seed_pinned);
+        let mut cleared = 0usize;
+        let mut freed = 0usize;
+        for seg in snapshot.iter().skip(1) {
+            if !seg.has_hot_body() {
+                continue;
+            }
+            let sz = seg.body_bytes();
+            seg.clear_hot_body();
+            cleared += 1;
+            freed = freed.saturating_add(sz);
+            if freed >= target_free {
+                break;
+            }
+        }
+        if cleared > 0 {
+            let remaining = non_seed_pinned.saturating_sub(freed);
+            tracing::info!(
+                "DiskIndex: Critical incremental hot-pin trim cleared {} segment(s) ({:.1} MiB freed, {:.1} MiB non-seed remaining)",
+                cleared,
+                freed as f64 / (1024.0 * 1024.0),
+                remaining as f64 / (1024.0 * 1024.0),
+            );
+        }
+        (cleared, freed)
+    }
+
+    /// Production `Critical` hot-pin trim: 25% of non-seed pinned view-RAM, clamped to
+    /// `128 MiB..=2 GiB` so both 4–8 GiB weak hosts and 96 GiB servers shed smoothly.
+    /// Emergency pressure still calls [`Self::clear_hot_pins_keep_seed`].
+    pub fn trim_hot_pins_for_critical(&self) -> (usize, usize) {
+        const MIN_FREE: usize = 128 * 1024 * 1024;
+        const MAX_FREE: usize = 2 * 1024 * 1024 * 1024;
+        self.trim_hot_pins_for_critical_with_bounds(MIN_FREE, MAX_FREE)
     }
 
     /// Evict `run` to disk and kick async segment compaction (legacy combined path).
@@ -1261,19 +1544,22 @@ impl DiskIndex {
         pinned_bytes >= budget.saturating_mul(3) / 4
     }
 
-    /// Locate a contiguous run of `fan_in` hot-pinned segments (`[start..start+fan_in]`) to
-    /// compact. To avoid write-amplification loops that re-copy full `cap`-sized base segments
-    /// every ~60s after a 4-chunk split, skip leading near-full base segments (`>= 75%` of
-    /// `cap`) whenever fewer than `fan_in + full_base` hot segments exist and view RAM is not
-    /// under budget pressure, compacting young uncompacted spills first; once enough segments
-    /// accumulate (`>= fan_in + 4`) OR view RAM hits 75% of budget (`budget_pressure`),
-    /// include the oldest base segments immediately so spent Adds GC before FIFO eviction.
-    fn oldest_hot_run_start(
+    /// Locate a contiguous hot-pinned range `[start..end)` to compact.
+    ///
+    /// To avoid write-amplification loops that re-copy full `cap`-sized base segments
+    /// (`>= 75%` of `cap`), compact young uncompacted spills first while view RAM is not
+    /// under pressure. Never select a slice of ONLY full base segments (zero young Delete
+    /// segments): once live UTXOs exceed `fan_in` 20M-entry base chunks (~height 830k),
+    /// picking `r[0..fan_in]` photocopies disjoint base segments (`GC'd 0`) in a loop while
+    /// young tombstones pile up to 28+ segments / 496M entries. When base GC is needed
+    /// (`budget_pressure` or many segments accumulated), include all leading full base
+    /// segments TOGETHER WITH young Delete segments so tombstones cancel in one pass.
+    fn oldest_hot_run_range(
         segs: &[Arc<DiskSegment>],
         fan_in: usize,
         cap: usize,
         budget_pressure: bool,
-    ) -> Option<usize> {
+    ) -> Option<(usize, usize)> {
         if fan_in == 0 || segs.len() < fan_in {
             return None;
         }
@@ -1297,45 +1583,99 @@ impl DiskIndex {
             if run_len < fan_in {
                 continue;
             }
-            let leading_full = segs[run_start..i]
-                .iter()
-                .take_while(|s| s.entry_count >= full_thresh)
-                .count();
-            if leading_full == 0 || budget_pressure {
-                return Some(run_start);
+            // Count the leading prefix of disjoint base chunks (e.g. a 20M-entry key-range
+            // split from an earlier compaction, including its final `< full_thresh` tail
+            // chunk when strictly higher in key range). A segment whose key range overlaps
+            // the previous chunk's max_key belongs to a newer era (carrying Deletes against
+            // those base chunks) even if it is itself near-full.
+            let mut leading_full = 0usize;
+            let mut prev_max_key: Option<[u8; 36]> = None;
+            for seg in &segs[run_start..i] {
+                let strictly_disjoint = match (prev_max_key, seg.key_range()) {
+                    (Some(prev_max), Some((min_k, _))) => min_k > prev_max,
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                };
+                if !strictly_disjoint {
+                    break;
+                }
+                if seg.entry_count < full_thresh {
+                    if leading_full == 0 {
+                        break;
+                    }
+                    // Final tail chunk of a key-split base compaction (`min_k > prev_max`).
+                    // Include it in the base prefix so `young_len` does not treat it as a
+                    // young spill, then stop so subsequent small spills are not absorbed.
+                    leading_full += 1;
+                    break;
+                }
+                prev_max_key = seg.key_range().map(|(_, max_k)| max_k);
+                leading_full += 1;
             }
             let young_len = run_len - leading_full;
-            if young_len >= fan_in {
-                // Compact the `fan_in` youngest spills without re-copying full base segs.
-                return Some(run_start + leading_full);
+            if young_len == 0 {
+                // All segments in this hot run are already near-full base chunks with no
+                // young Delete segments to cancel against them.
+                continue;
             }
-            if run_len >= fan_in.saturating_add(4) {
+            if leading_full == 0 {
+                return Some((run_start, run_start + fan_in));
+            }
+            if budget_pressure {
+                if leading_full < fan_in {
+                    // `fan_in` already spans the base segments plus >=1 young Delete segment.
+                    return Some((run_start, run_start + fan_in));
+                }
+                // `leading_full >= fan_in`: include the full base prefix plus young Delete
+                // segments so spent Adds actually GC instead of photocopying base-only chunks.
+                if young_len >= 2 {
+                    let take_young = young_len.min(fan_in);
+                    return Some((run_start, run_start + leading_full + take_young));
+                }
+                continue;
+            }
+            let young_fan = fan_in.min(6);
+            if young_len >= young_fan {
+                // Compact young spills promptly without re-copying full base segs.
+                return Some((
+                    run_start + leading_full,
+                    run_start + leading_full + young_fan,
+                ));
+            }
+            if leading_full < fan_in && run_len >= fan_in.saturating_add(4) {
                 // Enough spills accumulated on top of base segs: fold oldest to GC old Adds.
-                return Some(run_start);
+                return Some((run_start, run_start + fan_in));
+            }
+            if leading_full >= fan_in && run_len >= leading_full.saturating_add(4) && run_len >= 12
+            {
+                // Even when view RAM is ample, periodically fold young Deletes into the
+                // base segments once total segment count grows so tombstones don't pile up
+                // until Phase 3.
+                return Some((run_start, i));
             }
         }
         None
     }
 
-    /// True when view-RAM hot-pinning has accumulated a contiguous run of ≥ `fan_in`
-    /// hot-pinned segments that can genuinely shrink (either fewer output chunks or GC
-    /// below the current fence). Without this, hot-pinned segments never trigger cold-only
-    /// `FanIn`, causing 24–30 uncompacted segments (4–8× spent-pair RAM bloat) to pile up
-    /// until they overflow RAM.
+    /// True when view-RAM hot-pinning has accumulated a contiguous run of hot-pinned
+    /// segments that can genuinely shrink (either fewer output chunks or GC below the
+    /// current fence). Without this, hot-pinned segments never trigger cold-only `FanIn`,
+    /// causing 24–30 uncompacted segments (4–8× spent-pair RAM bloat) to pile up until
+    /// they overflow RAM.
     fn hot_compact_ready(&self, fan_in: usize, max: usize) -> bool {
         if self.view_ram_budget_bytes.load(Ordering::Relaxed) == 0 {
             return false;
         }
         let r = self.segments.read();
         let pressured = self.hot_view_ram_pressured(&r);
-        if Self::oldest_hot_run_start(&r, fan_in, max, pressured).is_none() {
+        if Self::oldest_hot_run_range(&r, fan_in, max, pressured).is_none() {
             return false;
         }
         drop(r);
         self.hot_run_photocopy_skip(fan_in, max).is_none()
     }
 
-    /// Photocopy check on the selected contiguous run of `fan_in` hot-pinned segments.
+    /// Photocopy check on the selected contiguous hot-pinned range.
     fn hot_run_photocopy_skip(&self, fan_in: usize, cap: usize) -> Option<FaninPhotocopySkip> {
         if cap == 0 || fan_in == 0 {
             return None;
@@ -1344,8 +1684,8 @@ impl DiskIndex {
         let last = self.last_fanin_gc_fence.load(Ordering::Acquire);
         let r = self.segments.read();
         let pressured = self.hot_view_ram_pressured(&r);
-        let start = Self::oldest_hot_run_start(&r, fan_in, cap, pressured)?;
-        let inputs = &r[start..start + fan_in];
+        let (start, end) = Self::oldest_hot_run_range(&r, fan_in, cap, pressured)?;
+        let inputs = &r[start..end];
         let n_in = inputs.len();
         let entries: usize = inputs.iter().map(|s| s.entry_count).sum();
         let min_h = inputs
@@ -1354,12 +1694,20 @@ impl DiskIndex {
             .min()
             .unwrap_or(i32::MIN);
         let out_chunks = entries.div_ceil(cap);
-        if out_chunks < n_in {
-            return None;
-        }
         let fence_stuck = last != i32::MIN && fence == last;
         let journal_above_fence = min_h > fence;
         if !fence_stuck && !journal_above_fence {
+            return None;
+        }
+        // When no GC is possible (fence unchanged or all entries above fence), allow
+        // consolidating small spills (`out_chunks * 2 <= n_in` or `< 3 * cap` total entries)
+        // or forced consolidation under RAM pressure, but skip 40s 100M-entry rewrites
+        // that merely repack 8 large chunks into 6 chunks with `GC'd 0`.
+        if out_chunks < n_in
+            && (pressured
+                || entries < cap.saturating_mul(3)
+                || out_chunks.saturating_mul(2) <= n_in)
+        {
             return None;
         }
         Some(FaninPhotocopySkip {
@@ -1380,6 +1728,9 @@ impl DiskIndex {
     /// disk is two segs — take-all of dest-bc 144G would ENOSPC on 65G free.
     /// HP-M4: 1–3 stay.
     pub fn compact_oldest_async(self: &Arc<Self>) {
+        if self.should_yield_background_compact() {
+            return;
+        }
         let fan_in = disk_fan_in_from_env();
         let max = compact_max_entries_from_env();
         let len = self.compactable_count();
@@ -1489,6 +1840,15 @@ impl DiskIndex {
     where
         F: FnMut(super::types::OutputKV) -> anyhow::Result<()>,
     {
+        struct CheckpointWaitingGuard<'a>(&'a AtomicBool);
+        impl Drop for CheckpointWaitingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.checkpoint_waiting.store(true, Ordering::Release);
+        let _ckpt_wait_guard = CheckpointWaitingGuard(&self.checkpoint_waiting);
+
         self.wait_pending_spills();
         // Do not clear HotPin. The tee reads those files in place; dropping the
         // pin forces every lookup back to pread for the whole export wall.
@@ -1540,9 +1900,10 @@ impl DiskIndex {
             // hold the compact lock while stall pairs try to shrink it into AllCold.
             // AllCold omits HotPin segments, and those UTXOs are not in the memory
             // overlay, so a pin forces TeeScan.
+            let shutdown_req = self.shutdown_requested.load(Ordering::Acquire);
             let max = compact_max_entries_from_env();
             let fan = disk_fan_in_from_env();
-            let fits_allcold = {
+            let fits_allcold = !shutdown_req && {
                 let r = self.segments.read();
                 let any_hot = r.iter().any(|s| s.has_hot_body());
                 let cold: Vec<_> = r.iter().filter(|s| !s.has_hot_body()).collect();
@@ -1581,6 +1942,11 @@ impl DiskIndex {
                 let r = self.segments.read();
                 if r.is_empty() {
                     (CompactScope::TeeScan, Some(Vec::new()))
+                } else if shutdown_req && need_tee {
+                    // Shutdown snapshot marks the engine dirty after persisting — stream
+                    // directly via read-only TeeScan instead of writing throwaway disk
+                    // segments and hot-pinning hundreds of MiB right before exiting.
+                    (CompactScope::TeeScan, Some(r.iter().cloned().collect()))
                 } else {
                     let any_hot = r.iter().any(|s| s.has_hot_body());
                     let cold: Vec<_> = r.iter().filter(|s| !s.has_hot_body()).collect();
@@ -1646,6 +2012,9 @@ impl DiskIndex {
     /// fold dest-bc megas (oldest+last oversized GC) when compactable ≥ stall min (`7` @660k).
     /// Safe to call after releasing any memory-age `is_merging` lock.
     pub fn compact_oldest_if_needed(&self) -> anyhow::Result<()> {
+        if self.should_yield_background_compact() {
+            return Ok(());
+        }
         let fan_in = disk_fan_in_from_env();
         let max = compact_max_entries_from_env();
         let len = self.compactable_count();
@@ -1711,6 +2080,9 @@ impl DiskIndex {
         let mut passes = 0u32;
         let mut stall_alls = 0u32;
         for _ in 0..128 {
+            if self.should_yield_background_compact() {
+                break;
+            }
             if self.has_oversized_cold() {
                 let over = self
                     .segments
@@ -1795,9 +2167,12 @@ impl DiskIndex {
         // R-268 358k: 5 overlapping segs sat below fan_in=8 after export GC + re-spill.
         // dest-bc checkpoint compact had already collapsed to 1–2. HP-M4 1–3 stay.
         // Do not chain after a mega stall-pair drain (middle tinies must remain).
-        if stall_alls == 0 {
+        if stall_alls == 0 && !self.should_yield_background_compact() {
             let min = self.midband_min_compactable(fan_in);
             for _ in 0..8 {
+                if self.should_yield_background_compact() {
+                    break;
+                }
                 match self.select_cold_midband_slice(min, fan_in, max) {
                     Ok(slice) => {
                         let (n0, e0) = self.cold_len_and_entries();
@@ -1842,9 +2217,9 @@ impl DiskIndex {
         // Compact accumulated hot-pinned (or mixed hot+cold) segments when total_segs >= fan_in
         // so spent pairs GC promptly and view RAM stays compact (≤ fan_in segs) instead of
         // piling 24–30 uncompacted spills until RAM overflows to cold disk.
-        if stall_alls == 0 {
+        if stall_alls == 0 && !self.should_yield_background_compact() {
             for _ in 0..8 {
-                if !self.hot_compact_ready(fan_in, max) {
+                if self.should_yield_background_compact() || !self.hot_compact_ready(fan_in, max) {
                     break;
                 }
                 let (n0, e0) = self.total_len_and_entries();
@@ -2015,8 +2390,9 @@ impl DiskIndex {
                 CompactScope::OldestHotRun => {
                     let cap = compact_max_entries_from_env();
                     let pressured = self.hot_view_ram_pressured(&r);
-                    if let Some(start) = Self::oldest_hot_run_start(&r, fan, cap, pressured) {
-                        r[start..start + fan].to_vec()
+                    if let Some((start, end)) = Self::oldest_hot_run_range(&r, fan, cap, pressured)
+                    {
+                        r[start..end].to_vec()
                     } else {
                         Vec::new()
                     }
@@ -2141,17 +2517,20 @@ impl DiskIndex {
                         // Sort order: key ASC, height DESC, Add before Delete for same h.
                         // Case 1: same-height Add + Delete  →  [Add(h), Delete(h)]
                         // Case 2: cross-height Delete + Add  →  [Delete(hd), Add(ha)] hd>ha
-                        if a.is_add() && b.is_delete() && a.height == b.height {
+                        if a.is_add() && b.is_delete() && a.height() == b.height() {
                             // Created and spent in one block: dead at the end of that block.
                         } else if a.is_delete()
                             && b.is_add()
-                            && a.height > b.height
-                            && !super::memory_run::delete_is_at_or_below_fence(a.height, self.fence)
+                            && a.height() > b.height()
+                            && !super::memory_run::delete_is_at_or_below_fence(
+                                a.height(),
+                                self.fence,
+                            )
                         {
                             // Spend is after the stored fence, or no fence is stored yet.
                             self.out_buf.push_back(a);
                             self.out_buf.push_back(b);
-                        } else if !(a.is_delete() && b.is_add() && a.height > b.height) {
+                        } else if !(a.is_delete() && b.is_add() && a.height() > b.height()) {
                             // Unexpected ordering — keep both defensively.
                             self.out_buf.push_back(a);
                             self.out_buf.push_back(b);
@@ -2238,7 +2617,7 @@ impl DiskIndex {
                 let e = self.inner.next()?;
                 self.merge_ns
                     .fetch_add(t_merge.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                if e.is_add() && e.id != 0 && (self.ckpt < 0 || e.height <= self.ckpt) {
+                if e.is_add() && e.id != 0 && (self.ckpt < 0 || e.height() <= self.ckpt) {
                     let t_sink = std::time::Instant::now();
                     let sink_res = (self.on_live)(e);
                     self.sink_ns
@@ -2380,7 +2759,7 @@ impl DiskIndex {
 
         // Delete old segment files and drop `to_compact` before caching new
         // compacted bodies in view RAM so old handles/buffers are released first.
-        let mut freed_hot_bytes: usize = to_compact
+        let freed_hot_bytes: usize = to_compact
             .iter()
             .filter(|s| s.has_hot_body())
             .map(|s| s.body_bytes())
@@ -2394,8 +2773,19 @@ impl DiskIndex {
             }
         }
         drop(to_compact);
+        // Wave 17: purge jemalloc dirty pages when compaction drops ≥64 MiB of hot
+        // bodies so live `/proc/self/status` `RssAnon` reflects the true freed RAM
+        // before deciding whether to pin compacted segments — and pass `0` for
+        // `freed_hot_bytes` so already-dropped segments are never double-counted.
+        if freed_hot_bytes >= 64 * 1024 * 1024 {
+            crate::node::parallel_ibd::memory::purge_jemalloc_arenas();
+        }
 
-        let view_budget = self.view_ram_budget_bytes.load(Ordering::Relaxed);
+        let view_budget = if self.shutdown_requested.load(Ordering::Acquire) {
+            0
+        } else {
+            self.view_ram_budget_bytes.load(Ordering::Relaxed)
+        };
         let mut batch_cached_bytes = 0usize;
         for seg in &published_segs {
             if seg.entry_count == 0 || seg.has_hot_body() {
@@ -2410,22 +2800,21 @@ impl DiskIndex {
             let reserved = if checkpoint_height >= 0 {
                 self.reserve_view_ram_for_segment(seg_bytes, Some(Arc::as_ptr(seg)))
             } else {
-                self.reserve_view_ram_without_evicting(seg_bytes, freed_hot_bytes)
+                self.reserve_view_ram_without_evicting(seg_bytes, 0)
             };
             if !reserved {
                 break;
             }
             let t_load = std::time::Instant::now();
-            match seg.load_all_entries() {
-                Ok(entries) => {
-                    seg.attach_hot_pin(entries);
+            match seg.attach_hot_body_from_disk() {
+                Ok(()) => {
                     batch_cached_bytes = batch_cached_bytes.saturating_add(seg_bytes);
-                    freed_hot_bytes = freed_hot_bytes.saturating_sub(seg_bytes);
                     tracing::info!(
-                        "DiskIndex: compacted segment cached in view RAM (entries={}, mb={:.1}, load_ms={})",
+                        "DiskIndex: compacted segment cached in view RAM (entries={}, mb={:.1}, load_ms={}, mmap={})",
                         seg.entry_count,
                         seg_bytes as f64 / (1024.0 * 1024.0),
                         t_load.elapsed().as_millis(),
+                        super::disk_segment::hot_body_mmap_from_env(),
                     );
                 }
                 Err(e) => {
@@ -2438,33 +2827,48 @@ impl DiskIndex {
         }
         // Opportunistically re-promote any existing cold segments (newest-first) if GC
         // compaction freed view-RAM headroom, so transient spills never stay permanently cold.
+        // Wave 16: prioritize segment compaction when segment backlog is high (`> 16` total
+        // segments or another fan-in batch is already ready) and cap re-promotion per pass
+        // at 512 MiB so the single compaction thread cannot stall for minutes re-reading
+        // evicted segments while new spills pile up behind it.
+        const MAX_REPROMOTE_BYTES_PER_PASS: usize = 512 * 1024 * 1024;
         if view_budget > 0 {
             let current_segs = Arc::clone(&*self.segments.read());
-            for seg in current_segs.iter().rev() {
-                if seg.entry_count == 0 || seg.has_hot_body() {
-                    continue;
-                }
-                let seg_bytes = seg.body_bytes();
-                if !self.reserve_view_ram_without_evicting(seg_bytes, freed_hot_bytes) {
-                    continue;
-                }
-                let t_load = std::time::Instant::now();
-                match seg.load_all_entries() {
-                    Ok(entries) => {
-                        seg.attach_hot_pin(entries);
-                        freed_hot_bytes = freed_hot_bytes.saturating_sub(seg_bytes);
-                        tracing::info!(
-                            "DiskIndex: cold segment re-promoted to view RAM (entries={}, mb={:.1}, load_ms={})",
-                            seg.entry_count,
-                            seg_bytes as f64 / (1024.0 * 1024.0),
-                            t_load.elapsed().as_millis(),
-                        );
+            let backlog_high =
+                current_segs.len() > 16 || self.compactable_count() >= disk_fan_in_from_env();
+            if !backlog_high {
+                let mut repromoted_bytes = 0usize;
+                for seg in current_segs.iter().rev() {
+                    if seg.entry_count == 0 || seg.has_hot_body() {
+                        continue;
                     }
-                    Err(e) => {
-                        tracing::warn!(
-                            "DiskIndex: cold segment view-RAM re-promotion failed (entries={}): {e:#}",
-                            seg.entry_count,
-                        );
+                    let seg_bytes = seg.body_bytes();
+                    if repromoted_bytes > 0
+                        && repromoted_bytes.saturating_add(seg_bytes) > MAX_REPROMOTE_BYTES_PER_PASS
+                    {
+                        break;
+                    }
+                    if !self.reserve_view_ram_without_evicting(seg_bytes, 0) {
+                        continue;
+                    }
+                    let t_load = std::time::Instant::now();
+                    match seg.attach_hot_body_from_disk() {
+                        Ok(()) => {
+                            repromoted_bytes = repromoted_bytes.saturating_add(seg_bytes);
+                            tracing::info!(
+                                "DiskIndex: cold segment re-promoted to view RAM (entries={}, mb={:.1}, load_ms={}, mmap={})",
+                                seg.entry_count,
+                                seg_bytes as f64 / (1024.0 * 1024.0),
+                                t_load.elapsed().as_millis(),
+                                super::disk_segment::hot_body_mmap_from_env(),
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "DiskIndex: cold segment view-RAM re-promotion failed (entries={}): {e:#}",
+                                seg.entry_count,
+                            );
+                        }
                     }
                 }
             }
@@ -2525,14 +2929,39 @@ impl DiskIndex {
             let snapshot = Arc::clone(&*super::timed_segments_read(&self.segments));
 
             // Query newest-to-oldest: last segment first (most recent overflow data).
-            for seg in snapshot.iter().rev() {
+            // Hot segments resolve immediately in RAM (filtering out keys before cold I/O),
+            // while contiguous runs of >= 2 cold segments execute in ONE cross-segment
+            // `io_uring` batch instead of N sequential NVMe round-trips.
+            let rev_segs: Vec<&DiskSegment> = snapshot.iter().rev().map(Arc::as_ref).collect();
+            let mut i = 0usize;
+            while i < rev_segs.len() {
                 if !ids.contains(&OutputId::MAX) {
                     break;
                 }
-                if let Err(e) = seg.batch_lookup(keys, ids, 0, before) {
+                if rev_segs[i].is_cold_uring_eligible() {
+                    let start = i;
+                    while i < rev_segs.len() && rev_segs[i].is_cold_uring_eligible() {
+                        i += 1;
+                    }
+                    if i - start >= 2 {
+                        if let Err(e) = DiskSegment::batch_lookup_cold_multi(
+                            &rev_segs[start..i],
+                            keys,
+                            ids,
+                            0,
+                            before,
+                        ) {
+                            tracing::error!("DiskIndex: cross-segment read error: {}", e);
+                        }
+                        continue;
+                    }
+                    i = start;
+                }
+                if let Err(e) = rev_segs[i].batch_lookup(keys, ids, 0, before) {
                     tracing::error!("DiskIndex: segment read error: {}", e);
                     // Continue — partial results are better than none.
                 }
+                i += 1;
             }
         }
 

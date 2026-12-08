@@ -39,9 +39,12 @@ fn async_engine_append_enabled() -> bool {
 /// the R-359 behaviour (prep on the orchestrator). Default **2**, clamp 0–8.
 /// `BLVM_IBD_PREP_THREADS`.
 fn engine_prep_threads() -> usize {
+    let default = std::thread::available_parallelism()
+        .map(|n| (n.get() / 4).clamp(4, 8))
+        .unwrap_or(4);
     match std::env::var("BLVM_IBD_PREP_THREADS") {
-        Ok(v) => v.trim().parse::<usize>().unwrap_or(4).min(8),
-        Err(_) => 4,
+        Ok(v) => v.trim().parse::<usize>().unwrap_or(default).min(16),
+        Err(_) => default,
     }
 }
 

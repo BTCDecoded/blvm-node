@@ -296,6 +296,10 @@ pub(crate) struct ChunkAssigner {
     window_blk_ms_ema: AtomicU64,
     /// R-341: per-peer `(per-block ms EMA, completions)`.
     window_peer_blk_ms: Mutex<HashMap<String, (u64, u32)>>,
+    /// Wave 15: per-peer net unrecovered chunk failure count (incremented on fail, decremented
+    /// on net-block completion) so 0-block / chronic-failure peers are treated as slow and kept
+    /// off the front reserve and tip rescues.
+    window_peer_fails: Mutex<HashMap<String, u32>>,
     /// R-284: last `Ok(chunk)` per `(peer, start, end)`. Skip re-issue when
     /// `net_block_count==0` and `next_needed` is unchanged. Evict `end < next`.
     noprog_ok: Mutex<HashMap<(String, u64, u64), NoprogComplete>>,

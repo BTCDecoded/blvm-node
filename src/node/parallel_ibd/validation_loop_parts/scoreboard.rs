@@ -768,9 +768,14 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     // Secondary concern: deep pipelines increase same-batch ADD/DELETE dedup on the same key;
     // keeping depth modest still reduces `in_flight_insertions` edge cases (see pack_flush_package).
     //
-    // Engine mode default 16 (not 32): each in-flight height pins age-0; with 1-height
-    // frozen runs, depth 32 made mergeable_prefix 0–1 and stalled the compacter.
-    let engine_default_depth = 16;
+    // Decouple pipeline_depth from n_validate_workers on >=16 GiB hosts (2x workers,
+    // clamped 32..=64) so a single slow view-build or heavy script block at the head of
+    // the in-order retire queue does not idle the other workers. Keep 16 on <16 GiB hosts.
+    let engine_default_depth = if MemoryGuard::total_gb_rounded(system_total_ram_mb) >= 16 {
+        n_validate_workers.saturating_mul(2).clamp(32, 64)
+    } else {
+        16
+    };
     let n_pipeline_depth: usize = crate::node::parallel_ibd::clamped_pipeline_depth(
         std::env::var("BLVM_IBD_PIPELINE_DEPTH")
             .ok()
@@ -1167,21 +1172,9 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         unsafe { libmimalloc_sys::mi_collect(true); }
                     }
 
-                    // Every poll (10s): for jemalloc, purge all arenas to return dirty freed
-                    // pages to the OS via MADV_DONTNEED. The background thread does this
-                    // automatically after dirty_decay_ms, but an explicit purge here ensures
-                    // freed pages are returned promptly during the watchdog window.
-                    #[cfg(all(feature = "jemalloc", not(test), not(target_os = "windows")))]
-                    {
-                        use std::os::raw::c_void;
-                        unsafe extern "C" {
-                            fn _rjem_mallctl(name: *const std::ffi::c_char, oldp: *mut c_void, oldlenp: *mut usize, newp: *mut c_void, newlen: usize) -> i32;
-                        }
-                        unsafe {
-                            _rjem_mallctl(c"arena.4294967295.purge".as_ptr(),
-                                          std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0);
-                        }
-                    }
+                    // Every poll (10s): for jemalloc, purge all arenas via MALLCTL_ARENAS_ALL
+                    // (4096) to return dirty freed pages to the OS via MADV_DONTNEED promptly.
+                    memory::purge_jemalloc_arenas();
 
                     // Memory pressure diagnostics (every poll). Kill decisions are handled
                     // externally by scripts/ibd-mem-monitor.sh — not inside the binary.
@@ -1379,7 +1372,14 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         };
                         let gap_flush_on_abort =
                             memory::GAP_FLUSH_ON_ABORT_BLOCKS.load(Ordering::Relaxed);
-                        let pipeline_buffers_mb = reorder_bytes_mb + bridge_est_mb;
+                        let persist_q_count = crate::node::parallel_ibd::persist_lane::queued_count();
+                        let persist_q_mb = crate::node::parallel_ibd::persist_lane::queued_bytes()
+                            / (1024 * 1024);
+                        let late_q_count = crate::node::parallel_ibd::late_body::queued_count();
+                        let late_q_mb =
+                            crate::node::parallel_ibd::late_body::queued_bytes() / (1024 * 1024);
+                        let pipeline_buffers_mb =
+                            reorder_bytes_mb + bridge_est_mb + persist_q_mb + late_q_mb;
                         let adjusted_unexplained_mb =
                             unexplained_mb.saturating_sub(pipeline_buffers_mb);
                         let post_rayon_unexplained_mb =
@@ -1508,6 +1508,9 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                                         (line.contains("large:") && line.contains("curlextents"))
                                     ) {
                                         in_section = true; continue;
+                                    }
+                                    if in_merged && in_section && line.trim_start().starts_with("extents:") {
+                                        in_section = false; continue;
                                     }
                                     if in_merged && in_section {
                                         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -1658,7 +1661,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                              inflight len={inflight_n} cap={inflight_cap} table~{inflight_table_mb}MB arc~{inflight_arc_mb}MB | \
                              pending={pending_n} ~{pending_est_mb}MB recently_acc={recently_acc_n} | \
                              pending_blocks_flush={pb_count} ~{pb_bytes_mb}MB | \
-                             reorder={reorder_count} ~{reorder_bytes_mb}MB bridge_pending={bridge_pending} ~{bridge_est_mb}MB gap_flush_on_abort={} dl_received={} block_tx_len={} | \
+                             reorder={reorder_count} ~{reorder_bytes_mb}MB bridge_pending={bridge_pending} ~{bridge_est_mb}MB persist_q={persist_q_count}(~{persist_q_mb}MB) late_q={late_q_count}(~{late_q_mb}MB) gap_flush_on_abort={} dl_received={} block_tx_len={} | \
                              staged={staged_n} ~{staged_est_kb}KB feeder={feeder_n} ~{feeder_est_kb}KB | \
                              engine_append in_place={engine_in_place} slow={engine_slow} slow_pct={engine_slow_pct}% contention={engine_contention} contention_pct={engine_contention_pct}% | \
                              ENGINE_MEM index={}MB compacter_inflight={}MB tail={}MB total={}MB table_file={}MB | \
@@ -2026,7 +2029,8 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         } else {
                             rss_gate_hard_limit_mb
                         };
-                        let resume_target = (cur_limit * 95 / 100).max(cur_limit.saturating_sub(256));
+                        let resume_target =
+                            (cur_limit * 95 / 100).max(cur_limit.saturating_sub(256));
                         if new_total < resume_target && !memory::host_oom_backstop_active() {
                             info!(
                                 "[RSS_HARD_GATE] resumed h={} anon={}MB swap={}MB total={}MB \
@@ -2946,13 +2950,29 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             in_flight.len() >= pipeline_depth_live,
         );
         // Blocking wait until we have the result for the front-of-queue entry.
+        // When the dispatch pipeline has spare slots (`in_flight.len() < pipeline_depth_live`),
+        // wake every 2ms to check if `next_validation_height` arrived in `feeder` so we can
+        // keep all validation workers saturated instead of idling behind a slow head block.
         const VALRES_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+        const VALRES_DISPATCH_POLL: std::time::Duration = std::time::Duration::from_millis(2);
         const VALRES_STUCK_LIMIT: std::time::Duration = std::time::Duration::from_secs(600); // 10 min
         let mut valres_wait_start = std::time::Instant::now();
+        let mut last_stall_warn = std::time::Instant::now();
+        let mut break_to_dispatch = false;
         while !pending_results.contains_key(&next_process_h) {
-            match valres_rx.recv_timeout(VALRES_POLL_INTERVAL) {
+            let can_dispatch_more = !shutdown_now
+                && in_flight.len() < pipeline_depth_live
+                && next_validation_height <= effective_end_height()
+                && staged_count.load(Ordering::Relaxed) < staged_dispatch_cap;
+            let poll = if can_dispatch_more {
+                VALRES_DISPATCH_POLL
+            } else {
+                VALRES_POLL_INTERVAL
+            };
+            match valres_rx.recv_timeout(poll) {
                 Ok(vres) => {
                     valres_wait_start = std::time::Instant::now(); // reset on progress
+                    last_stall_warn = valres_wait_start;
                     if let Some(set) = spec_adds.remove(&vres.height) {
                         let freed = (set.len() as u64).saturating_mul(64);
                         spec_adds_bytes.fetch_sub(
@@ -2963,23 +2983,40 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     pending_results.insert(vres.height, vres);
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    let stuck_secs = valres_wait_start.elapsed().as_secs();
-                    warn!(
-                        "[IBD_VALRES_STALL] No validation result for h={} in {}s \
-                         (in_flight={}, pending_results={}, workers may be stuck or block was never dispatched)",
-                        next_process_h,
-                        stuck_secs,
-                        in_flight.len(),
-                        pending_results.len(),
-                    );
-                    if valres_wait_start.elapsed() >= VALRES_STUCK_LIMIT {
-                        return match retire_thread_shutdown(&mut _retire_dispatcher, &retire_err) {
-                            Ok(()) => Err(anyhow::anyhow!(
-                                "IBD validation stuck: no result for h={next_process_h} after {stuck_secs}s — \
-                                 worker may have panicked or block was never delivered to feeder",
-                            )),
-                            Err(e) => Err(e),
-                        };
+                    if can_dispatch_more
+                        && feeder_state
+                            .0
+                            .lock()
+                            .0
+                            .get(next_validation_height)
+                            .is_some()
+                    {
+                        break_to_dispatch = true;
+                        break;
+                    }
+                    if last_stall_warn.elapsed() >= VALRES_POLL_INTERVAL {
+                        last_stall_warn = std::time::Instant::now();
+                        let stuck_secs = valres_wait_start.elapsed().as_secs();
+                        warn!(
+                            "[IBD_VALRES_STALL] No validation result for h={} in {}s \
+                             (in_flight={}, pending_results={}, workers may be stuck or block was never dispatched)",
+                            next_process_h,
+                            stuck_secs,
+                            in_flight.len(),
+                            pending_results.len(),
+                        );
+                        if valres_wait_start.elapsed() >= VALRES_STUCK_LIMIT {
+                            return match retire_thread_shutdown(
+                                &mut _retire_dispatcher,
+                                &retire_err,
+                            ) {
+                                Ok(()) => Err(anyhow::anyhow!(
+                                    "IBD validation stuck: no result for h={next_process_h} after {stuck_secs}s — \
+                                     worker may have panicked or block was never delivered to feeder",
+                                )),
+                                Err(e) => Err(e),
+                            };
+                        }
                     }
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
@@ -2991,6 +3028,9 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     };
                 }
             }
+        }
+        if break_to_dispatch {
+            continue;
         }
 
         // Head result is available — end CollectWait here. Extract/BIP30/muhash below used to
@@ -3129,16 +3169,14 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             && next_height % dur.muhash_persist_interval == 0
         {
             let gap_replay = engine_gap_export_defer_until.is_some_and(|until| next_height < until);
-            if !gap_replay {
+            if !gap_replay && muhash_fold_active {
                 // R-359 barrier: the persisted running state must be exactly blocks ≤ h.
-                if muhash_fold_active
-                    && let Err(e) = muhash_fold_through(
-                        &mut muhash_folder,
-                        &muhash_rx,
-                        &ibd_muhash_accumulator,
-                        next_height,
-                    )
-                {
+                if let Err(e) = muhash_fold_through(
+                    &mut muhash_folder,
+                    &muhash_rx,
+                    &ibd_muhash_accumulator,
+                    next_height,
+                ) {
                     return match retire_thread_shutdown(&mut _retire_dispatcher, &retire_err) {
                         Ok(()) => Err(e),
                         Err(e2) => Err(e2),

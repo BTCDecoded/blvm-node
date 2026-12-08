@@ -35,9 +35,239 @@ type TailSnap = Arc<Vec<Arc<BlockOutputs>>>;
 /// `mutable_window` (512), old tail snapshots are being retained.
 pub static BLOCK_OUTPUTS_LIVE: AtomicU64 = AtomicU64::new(0);
 
+// ─── Compact UTXO table record codec ──────────────────────────────────────────
+
+const RECORD_HEIGHT_MASK: u32 = 0x0FFF_FFFF; // 28 bits (up to 268M blocks)
+const RECORD_COINBASE_BIT: u32 = 1 << 28;
+const RECORD_KIND_SHIFT: u32 = 29;
+const MAX_COMPACT_AMOUNT: u64 = 1_000_000_000_000_000_000; // 10B BTC (safe for CompressAmount)
+
+const KIND_RAW: u32 = 0;
+const KIND_P2PKH: u32 = 1;
+const KIND_P2SH: u32 = 2;
+const KIND_P2WPKH: u32 = 3;
+const KIND_P2WSH: u32 = 4;
+const KIND_P2TR: u32 = 5;
+const KIND_P2PK_COMP: u32 = 6;
+const KIND_ESCAPE_RAW: u32 = 7;
+
+/// Bitcoin Core `CompressAmount`: strips trailing base-10 zeros so round BTC amounts
+/// encode in 1–2 varint bytes. Caller guarantees `n <= MAX_COMPACT_AMOUNT`.
+#[inline]
+fn compress_amount(mut n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    let mut e: u64 = 0;
+    while n.is_multiple_of(10) && e < 9 {
+        n /= 10;
+        e += 1;
+    }
+    if e < 9 {
+        let d = n % 10;
+        n /= 10;
+        1 + (n * 9 + d - 1) * 10 + e
+    } else {
+        1 + (n - 1) * 10 + 9
+    }
+}
+
+#[inline]
+fn decompress_amount(mut x: u64) -> u64 {
+    if x == 0 {
+        return 0;
+    }
+    x -= 1;
+    let mut e = x % 10;
+    x /= 10;
+    let mut n = if e < 9 {
+        let d = (x % 9) + 1;
+        x /= 9;
+        x * 10 + d
+    } else {
+        x + 1
+    };
+    while e > 0 {
+        n *= 10;
+        e -= 1;
+    }
+    n
+}
+
+#[inline]
+fn push_varint(mut v: u64, out: &mut Vec<u8>) {
+    while v >= 0x80 {
+        out.push(((v as u8) & 0x7F) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+#[inline]
+fn read_varint(data: &[u8]) -> Option<(u64, usize)> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    for (i, &b) in data.iter().enumerate() {
+        val |= u64::from(b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            return Some((val, i + 1));
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Encode `(OutputHeader, script_pubkey)` into compact flat-table bytes (~30% smaller
+/// than raw `{OutputHeader (16B) || script}` via 4B height+flags tag, `CompressAmount`
+/// varint, and standard Bitcoin script compression).
+#[inline]
+fn encode_utxo_record(header: &OutputHeader, script: &[u8], out: &mut Vec<u8>) {
+    if header.height < 0
+        || (header.height as u32) > RECORD_HEIGHT_MASK
+        || header.flags > 1
+        || header.amount < 0
+        || (header.amount as u64) > MAX_COMPACT_AMOUNT
+    {
+        let tag = KIND_ESCAPE_RAW << RECORD_KIND_SHIFT;
+        out.extend_from_slice(&tag.to_le_bytes());
+        let header_bytes = unsafe {
+            std::slice::from_raw_parts(
+                header as *const OutputHeader as *const u8,
+                OutputHeader::SIZE,
+            )
+        };
+        out.extend_from_slice(header_bytes);
+        out.extend_from_slice(script);
+        return;
+    }
+
+    let (kind, payload): (u32, &[u8]) = if script.len() == 25
+        && script[0] == 0x76
+        && script[1] == 0xa9
+        && script[2] == 0x14
+        && script[23] == 0x88
+        && script[24] == 0xac
+    {
+        (KIND_P2PKH, &script[3..23])
+    } else if script.len() == 23 && script[0] == 0xa9 && script[1] == 0x14 && script[22] == 0x87 {
+        (KIND_P2SH, &script[2..22])
+    } else if script.len() == 22 && script[0] == 0x00 && script[1] == 0x14 {
+        (KIND_P2WPKH, &script[2..22])
+    } else if script.len() == 34 && script[0] == 0x00 && script[1] == 0x20 {
+        (KIND_P2WSH, &script[2..34])
+    } else if script.len() == 34 && script[0] == 0x51 && script[1] == 0x20 {
+        (KIND_P2TR, &script[2..34])
+    } else if script.len() == 35
+        && script[0] == 0x21
+        && (script[1] == 0x02 || script[1] == 0x03)
+        && script[34] == 0xac
+    {
+        (KIND_P2PK_COMP, &script[1..34])
+    } else {
+        (KIND_RAW, script)
+    };
+
+    let tag = (kind << RECORD_KIND_SHIFT)
+        | if header.is_coinbase() {
+            RECORD_COINBASE_BIT
+        } else {
+            0
+        }
+        | (header.height as u32 & RECORD_HEIGHT_MASK);
+    out.extend_from_slice(&tag.to_le_bytes());
+    push_varint(compress_amount(header.amount as u64), out);
+    out.extend_from_slice(payload);
+}
+
+/// Decode a compact flat-table record back into `(OutputHeader, SharedByteString)` with
+/// zero intermediate heap allocation for standard script types.
+#[inline]
+fn decode_utxo_record(data: &[u8]) -> Option<(OutputHeader, SharedByteString)> {
+    if data.len() < 4 {
+        return None;
+    }
+    let tag = u32::from_le_bytes(data[0..4].try_into().ok()?);
+    let kind = tag >> RECORD_KIND_SHIFT;
+    if kind == KIND_ESCAPE_RAW {
+        if data.len() < 4 + OutputHeader::SIZE {
+            return None;
+        }
+        let header = unsafe { std::ptr::read_unaligned(data[4..].as_ptr() as *const OutputHeader) };
+        return Some((
+            header,
+            SharedByteString::from(&data[4 + OutputHeader::SIZE..]),
+        ));
+    }
+
+    let height = (tag & RECORD_HEIGHT_MASK) as i32;
+    let flags = u32::from((tag & RECORD_COINBASE_BIT) != 0);
+    let (compressed_amt, vlen) = read_varint(&data[4..])?;
+    let amount = decompress_amount(compressed_amt) as i64;
+    let header = OutputHeader {
+        height,
+        flags,
+        amount,
+    };
+    let payload = &data[4 + vlen..];
+    let script = match kind {
+        KIND_RAW => SharedByteString::from(payload),
+        KIND_P2PKH if payload.len() == 20 => {
+            let mut buf = [0u8; 25];
+            buf[0] = 0x76;
+            buf[1] = 0xa9;
+            buf[2] = 0x14;
+            buf[3..23].copy_from_slice(payload);
+            buf[23] = 0x88;
+            buf[24] = 0xac;
+            SharedByteString::from(&buf[..])
+        }
+        KIND_P2SH if payload.len() == 20 => {
+            let mut buf = [0u8; 23];
+            buf[0] = 0xa9;
+            buf[1] = 0x14;
+            buf[2..22].copy_from_slice(payload);
+            buf[22] = 0x87;
+            SharedByteString::from(&buf[..])
+        }
+        KIND_P2WPKH if payload.len() == 20 => {
+            let mut buf = [0u8; 22];
+            buf[0] = 0x00;
+            buf[1] = 0x14;
+            buf[2..22].copy_from_slice(payload);
+            SharedByteString::from(&buf[..])
+        }
+        KIND_P2WSH if payload.len() == 32 => {
+            let mut buf = [0u8; 34];
+            buf[0] = 0x00;
+            buf[1] = 0x20;
+            buf[2..34].copy_from_slice(payload);
+            SharedByteString::from(&buf[..])
+        }
+        KIND_P2TR if payload.len() == 32 => {
+            let mut buf = [0u8; 34];
+            buf[0] = 0x51;
+            buf[1] = 0x20;
+            buf[2..34].copy_from_slice(payload);
+            SharedByteString::from(&buf[..])
+        }
+        KIND_P2PK_COMP if payload.len() == 33 => {
+            let mut buf = [0u8; 35];
+            buf[0] = 0x21;
+            buf[1..34].copy_from_slice(payload);
+            buf[34] = 0xac;
+            SharedByteString::from(&buf[..])
+        }
+        _ => return None,
+    };
+    Some((header, script))
+}
+
 // ─── BlockOutputs ─────────────────────────────────────────────────────────────
 
-/// In-memory block output buffer: raw `{OutputHeader || script_bytes}` for one block.
+/// In-memory block output buffer: compact encoded UTXO records for one block.
 #[derive(Debug, Clone)]
 pub(super) struct BlockOutputs {
     pub begin_offset: u64,
@@ -52,16 +282,13 @@ impl Drop for BlockOutputs {
 }
 
 impl BlockOutputs {
-    pub fn get(&self, offset: u64, length: usize) -> Option<(OutputHeader, &[u8])> {
+    pub fn get(&self, offset: u64, length: usize) -> Option<(OutputHeader, SharedByteString)> {
         let rel = offset.checked_sub(self.begin_offset)? as usize;
-        let end = rel + length;
-        if end > self.data.len() || length < OutputHeader::SIZE {
+        let end = rel.checked_add(length)?;
+        if end > self.data.len() {
             return None;
         }
-        // SAFETY: data contains valid `{OutputHeader || script}` bytes.
-        let header =
-            unsafe { std::ptr::read_unaligned(self.data[rel..].as_ptr() as *const OutputHeader) };
-        Some((header, &self.data[rel + OutputHeader::SIZE..rel + length]))
+        decode_utxo_record(&self.data[rel..end])
     }
 }
 
@@ -412,15 +639,8 @@ impl UtxoTable {
                     flags: if tx_idx == 0 { 1 } else { 0 },
                     amount: output.value,
                 };
-                let entry_len = OutputHeader::SIZE + script.len();
-                let header_bytes = unsafe {
-                    std::slice::from_raw_parts(
-                        &header as *const OutputHeader as *const u8,
-                        OutputHeader::SIZE,
-                    )
-                };
-                local_buf.extend_from_slice(header_bytes);
-                local_buf.extend_from_slice(script);
+                encode_utxo_record(&header, script, &mut local_buf);
+                let entry_len = local_buf.len() - rel_offset as usize;
 
                 let mut key: OutputKey = [0u8; 36];
                 key[..32].copy_from_slice(txid);
@@ -486,36 +706,26 @@ impl UtxoTable {
             return Ok(());
         }
 
-        let mut local_buf: Vec<u8> = Vec::with_capacity(items.len() * 64);
+        let mut local_buf: Vec<u8> = Vec::with_capacity(items.len() * 40);
         let first_entry_idx = entries.len();
 
         for (key, header, script) in items {
-            let entry_len = OutputHeader::SIZE + script.len();
-            let header_bytes = unsafe {
-                std::slice::from_raw_parts(
-                    header as *const OutputHeader as *const u8,
-                    OutputHeader::SIZE,
-                )
-            };
-            local_buf.extend_from_slice(header_bytes);
-            local_buf.extend_from_slice(script.as_slice());
+            let rel_offset = local_buf.len() as u64;
+            encode_utxo_record(header, script.as_slice(), &mut local_buf);
+            let entry_len = local_buf.len() - rel_offset as usize;
             entries.push(OutputKV::new_add(
                 *key,
                 tag_height,
-                IdCodec::encode(0, entry_len),
+                IdCodec::encode(rel_offset, entry_len),
             ));
         }
 
         let total = local_buf.len() as u64;
         let block_base = self.next_offset.fetch_add(total, Ordering::Relaxed);
 
-        let mut file_offset = block_base;
-        let mut entry_idx = first_entry_idx;
-        for (_, _header, script) in items {
-            let entry_len = OutputHeader::SIZE + script.len();
-            entries[entry_idx].id = IdCodec::encode(file_offset, entry_len);
-            file_offset += entry_len as u64;
-            entry_idx += 1;
+        for kv in &mut entries[first_entry_idx..] {
+            let (rel_offset, entry_len) = IdCodec::decode(kv.id);
+            kv.id = IdCodec::encode(block_base + rel_offset, entry_len);
         }
 
         {
@@ -573,10 +783,8 @@ impl UtxoTable {
                                     && let Some((hdr, script)) =
                                         tail_snap[pos - 1].get(offset, length)
                                 {
-                                    result_slots[slot] = Some(output_detail_from_parts(
-                                        hdr,
-                                        SharedByteString::from(script),
-                                    ));
+                                    result_slots[slot] =
+                                        Some(output_detail_from_parts(hdr, script));
                                     continue;
                                 }
                             }
@@ -584,16 +792,9 @@ impl UtxoTable {
                                 && let Ok(start) = usize::try_from(offset)
                                 && let Some(end) = start.checked_add(length)
                                 && end <= prefix.len()
-                                && length >= OutputHeader::SIZE
+                                && let Some((hdr, script)) = decode_utxo_record(&prefix[start..end])
                             {
-                                let data = &prefix[start..end];
-                                let hdr = unsafe {
-                                    std::ptr::read_unaligned(data.as_ptr() as *const OutputHeader)
-                                };
-                                result_slots[slot] = Some(output_detail_from_parts(
-                                    hdr,
-                                    SharedByteString::from(&data[OutputHeader::SIZE..]),
-                                ));
+                                result_slots[slot] = Some(output_detail_from_parts(hdr, script));
                                 continue;
                             }
                             if !ram_tail_snap.is_empty() {
@@ -603,10 +804,8 @@ impl UtxoTable {
                                     && let Some((hdr, script)) =
                                         ram_tail_snap[pos - 1].get(offset, length)
                                 {
-                                    result_slots[slot] = Some(output_detail_from_parts(
-                                        hdr,
-                                        SharedByteString::from(script),
-                                    ));
+                                    result_slots[slot] =
+                                        Some(output_detail_from_parts(hdr, script));
                                     continue;
                                 }
                             }
@@ -632,16 +831,9 @@ impl UtxoTable {
                             read_disk_batch(&self.read_file, &disk, &stage_offs, &mut staging)?;
                             for (e, &soff) in disk.iter().zip(stage_offs.iter()) {
                                 let data = &staging[soff..soff + e.length];
-                                if data.len() >= OutputHeader::SIZE {
-                                    let hdr = unsafe {
-                                        std::ptr::read_unaligned(
-                                            data.as_ptr() as *const OutputHeader
-                                        )
-                                    };
-                                    result_slots[e.slot] = Some(output_detail_from_parts(
-                                        hdr,
-                                        SharedByteString::from(&data[OutputHeader::SIZE..]),
-                                    ));
+                                if let Some((hdr, script)) = decode_utxo_record(data) {
+                                    result_slots[e.slot] =
+                                        Some(output_detail_from_parts(hdr, script));
                                 }
                             }
                         }
@@ -1309,5 +1501,83 @@ mod tests {
         assert_eq!(spans[1].entry_count, 1);
         assert_eq!(spans[1].file_offset, 10_000);
         assert_eq!(spans[1].byte_len, 60);
+    }
+
+    #[test]
+    fn compact_utxo_record_codec_roundtrips_all_script_kinds_and_amounts() {
+        let mut p2pkh = vec![0x76, 0xa9, 0x14];
+        p2pkh.extend_from_slice(&[0x11; 20]);
+        p2pkh.extend_from_slice(&[0x88, 0xac]);
+
+        let mut p2sh = vec![0xa9, 0x14];
+        p2sh.extend_from_slice(&[0x22; 20]);
+        p2sh.push(0x87);
+
+        let mut p2wpkh = vec![0x00, 0x14];
+        p2wpkh.extend_from_slice(&[0x33; 20]);
+
+        let mut p2wsh = vec![0x00, 0x20];
+        p2wsh.extend_from_slice(&[0x44; 32]);
+
+        let mut p2tr = vec![0x51, 0x20];
+        p2tr.extend_from_slice(&[0x55; 32]);
+
+        let mut p2pk = vec![0x21, 0x02];
+        p2pk.extend_from_slice(&[0x66; 32]);
+        p2pk.push(0xac);
+
+        let raw = vec![0x51, 0x21, 0x03, 0x99, 0xae];
+
+        let scripts = [&p2pkh, &p2sh, &p2wpkh, &p2wsh, &p2tr, &p2pk, &raw];
+        let amounts = [
+            0i64,
+            1,
+            10,
+            546,
+            123_456,
+            100_000_000,
+            5_000_000_000,
+            2_100_000_000_000_000,
+            i64::MAX,
+            -1,
+        ];
+        let heights = [0i32, 1, 488_000, 979_000, -1, i32::MAX];
+
+        let mut buf = Vec::new();
+        for &script in &scripts {
+            for &amount in &amounts {
+                for &height in &heights {
+                    for flags in [0u32, 1u32, 2u32] {
+                        buf.clear();
+                        let hdr = OutputHeader {
+                            height,
+                            flags,
+                            amount,
+                        };
+                        encode_utxo_record(&hdr, script, &mut buf);
+                        let (got_hdr, got_script) =
+                            decode_utxo_record(&buf).expect("decode_utxo_record");
+                        assert_eq!(got_hdr, hdr);
+                        assert_eq!(got_script.as_ref(), script.as_slice());
+                    }
+                }
+            }
+        }
+
+        // Verify real compression savings on standard P2PKH / P2WPKH / P2TR outputs.
+        let hdr = OutputHeader {
+            height: 850_000,
+            flags: 0,
+            amount: 100_000_000,
+        };
+        buf.clear();
+        encode_utxo_record(&hdr, &p2pkh, &mut buf);
+        assert_eq!(buf.len(), 25, "P2PKH + 1 BTC compresses from 41B -> 25B");
+        buf.clear();
+        encode_utxo_record(&hdr, &p2wpkh, &mut buf);
+        assert_eq!(buf.len(), 25, "P2WPKH + 1 BTC compresses from 38B -> 25B");
+        buf.clear();
+        encode_utxo_record(&hdr, &p2tr, &mut buf);
+        assert_eq!(buf.len(), 37, "P2TR + 1 BTC compresses from 50B -> 37B");
     }
 }

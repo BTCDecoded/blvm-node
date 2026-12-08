@@ -350,13 +350,14 @@ impl ChunkAssigner {
     }
 
     /// R-358: milliseconds of a peer's *own* measured throughput one tile should cover
-    /// (`BLVM_IBD_WINDOW_TILE_MS`, default 600, clamp 100–5000; 0 = off, byte tile only).
+    /// (`BLVM_IBD_WINDOW_TILE_MS`, default 1500, clamp 100–5000; 0 = off, byte tile only).
     /// R-357 300–340k: one peer served 34 % of the wire at 38 ms per 4-block tile
     /// (busy-frac 0.96), the next three ran 212–234 ms per tile at 0.99 busy — every one
     /// drains its pipe at each tile boundary and waits a round trip for the next getdata,
     /// so a fast peer is capped at ≈ 1 MB / RTT. Top-10 peers carried 64–72 % of the wire
-    /// from 250k. Sizing the tile to the peer's rate keeps its pipe full for `TILE_MS`
-    /// instead of one RTT; slow peers keep the byte tile (this only grows a tile).
+    /// from 250k. Sizing deep-runway tiles to 1500 ms of a fast peer's rate keeps its pipe
+    /// saturated across RTT boundaries (4–10 MB/s peers also scale above 4-block tiles);
+    /// slow peers keep the byte tile and immediate tip tiles (`<= next+64`) stay capped.
     fn window_tile_ms() -> u64 {
         latch_env!(u64, {
             match std::env::var("BLVM_IBD_WINDOW_TILE_MS")
@@ -365,7 +366,7 @@ impl ChunkAssigner {
             {
                 Some(0) => 0,
                 Some(v) => v.clamp(100, 5000),
-                None => 600,
+                None => 1500,
             }
         })
     }
@@ -401,32 +402,57 @@ impl ChunkAssigner {
         Self::window_tile_for_peer_rate(base_tile, ms, n, target_ms, Self::window_tile())
     }
 
-    /// R-338: stall threshold calibrated to observed tile latency: `max(WINDOW_STALL_SECS,
-    /// ceil(1.5 × EMA(tile ms)))`, capped at 30 s. Floor applies while no tile has completed.
+    /// Wave 9: roster-median per-block latency across peers with `>= 3` completions.
+    /// Returns 0 when fewer than 4 peers have been measured (small/bootstrap rosters
+    /// fall back to `window_blk_ms_ema`). Using the roster median instead of the
+    /// completion-weighted EMA prevents 2–6 ultra-fast peers from pulling the reference
+    /// down to 40–250 ms and falsely marking 80–85% of a healthy swarm as `slow` or
+    /// collapsing `stall_s` to 3 s on multi-megabyte tiles.
+    fn window_roster_median_blk_ms_locked(per: &HashMap<String, (u64, u32)>) -> u64 {
+        let mut samples: Vec<u64> = per
+            .values()
+            .filter_map(|&(ms, n)| (n >= 3).then_some(ms))
+            .collect();
+        if samples.len() < 4 {
+            return 0;
+        }
+        let mid = samples.len() / 2;
+        let (_, median, _) = samples.select_nth_unstable(mid);
+        *median
+    }
+
+    /// R-338 + Wave 10: stall threshold calibrated to observed tile latency:
+    /// `max(WINDOW_STALL_SECS, ceil(1.5 × EMA(tile ms)))`, capped at `max(floor, 8)` s.
+    /// Wave 9 proved that anchoring `stall_s` on `median_blk_ms * base_tile` let link
+    /// saturation inflate `stall_s` to 18–25 s and `dup_s` to 10–13 s, letting single
+    /// stalled front holders block validation for 18+ s. Keeping `stall_s` in `[floor, 8]`
+    /// and `dup_s` in `[dup_floor, 4]` bounds head-of-line stalls while `ready / 4` bench
+    /// cap + roster-median `window_peer_is_slow` keep >=75% of the swarm active.
     #[inline(never)]
     fn window_stall_dyn(&self) -> u64 {
         let floor = Self::window_stall_secs();
+        let cap = floor.max(8);
         let ema_ms = self.window_tile_ms_ema.load(Ordering::Relaxed);
         if ema_ms == 0 {
             return floor;
         }
-        // R-340: 2.5× drifted stall_s to 6 s at 340k (dup age median 7 s vs 3 s in R-338);
-        // 1.5× keeps the floor in charge until tiles genuinely slow down.
-        let calibrated = (ema_ms * 3 / 2).div_ceil(1000);
-        calibrated.clamp(floor, 30)
+        let calibrated = (ema_ms.saturating_mul(3) / 2).div_ceil(1000);
+        calibrated.clamp(floor, cap)
     }
 
-    /// R-356: age at which the front holder gets a duplicate: `round(1.5 × EMA(tile ms))`
-    /// clamped to `[WINDOW_DUP_SECS, stall]`. Never later than the strike threshold, so the
-    /// dup always precedes (or coincides with) the bench decision.
+    /// R-356 + Wave 10: age at which the front holder gets a duplicate:
+    /// `round(1.5 × EMA(tile ms))` clamped to `[WINDOW_DUP_SECS, min(stall, max(dup_floor, 4))]`.
+    /// Never later than the strike threshold and capped at 4 s (unless `dup_floor > 4`) so
+    /// link congestion cannot delay tip-hole duplication to 10–13 s.
     #[inline(never)]
     pub(crate) fn window_dup_after(dup_floor: u64, tile_ms_ema: u64, stall: u64) -> u64 {
         let floor = dup_floor.min(stall);
+        let cap = stall.min(dup_floor.max(4));
         if tile_ms_ema == 0 {
             return floor;
         }
         let calibrated = (tile_ms_ema * 3 / 2 + 500) / 1000;
-        calibrated.clamp(floor, stall)
+        calibrated.clamp(floor, cap)
     }
 
     #[inline(never)]
@@ -587,18 +613,50 @@ impl ChunkAssigner {
         })
     }
 
-    /// R-341: slow-peer predicate from per-peer vs roster per-block tile time.
-    /// R-340 340–370k: STALL_DUP age median 13 s with stall_s 3 — the front tile kept
-    /// landing on 0.5 MB/s peers because lowest-first hands it to whoever polls.
-    #[inline(never)]
-    fn window_peer_is_slow(&self, peer_id: &str) -> bool {
-        let global = self.window_blk_ms_ema.load(Ordering::Relaxed);
-        if global == 0 {
+    /// Wave 15: true when `peer_id` has an unrecovered chronic chunk-failure streak
+    /// (`>= 3` fails with `0` net completions, or `>= 5` net failure debt `>= ok_chunks`).
+    /// Unlike latency-slow peers (which still deliver blocks and may rescue a Resume26 stall),
+    /// chronic-failure zombie peers must never occupy `STALL_DUP` / `TIP_THIRD` / `TIP_FRESH`
+    /// / `IBD_TIP_SECOND` tip-rescue slots or the `+256` front reserve.
+    fn window_peer_is_chronic_fail(&self, peer_id: &str) -> bool {
+        let fails = self
+            .window_peer_fails
+            .lock()
+            .unwrap()
+            .get(peer_id)
+            .copied()
+            .unwrap_or(0);
+        if fails < 3 {
             return false;
         }
+        let ok_chunks = self
+            .window_peer_blk_ms
+            .lock()
+            .unwrap()
+            .get(peer_id)
+            .map(|&(_, n)| n)
+            .unwrap_or(0);
+        (fails >= 3 && ok_chunks == 0) || (fails >= 5 && fails >= ok_chunks)
+    }
+
+    /// R-341 + Wave 9 + Wave 15: slow-peer predicate from per-peer vs roster per-block tile time
+    /// and chronic chunk failures.
+    /// Uses `max(roster_median_blk_ms, window_blk_ms_ema)` once `>= 4` peers have been
+    /// measured so a handful of ultra-fast peers cannot label 80–85% of the swarm `slow`
+    /// and lock healthy peers out of the front reserve and surgical hole rescues.
+    #[inline(never)]
+    fn window_peer_is_slow(&self, peer_id: &str) -> bool {
+        if self.window_peer_is_chronic_fail(peer_id) {
+            return true;
+        }
         let per = self.window_peer_blk_ms.lock().unwrap();
+        let global = self.window_blk_ms_ema.load(Ordering::Relaxed);
+        let ref_ms = Self::window_roster_median_blk_ms_locked(&per).max(global);
+        if ref_ms == 0 {
+            return false;
+        }
         match per.get(peer_id) {
-            Some(&(ms, n)) if n >= 3 => ms * 100 > global * Self::window_slow_pct(),
+            Some(&(ms, n)) if n >= 3 => ms * 100 > ref_ms * Self::window_slow_pct(),
             _ => false,
         }
     }
@@ -629,7 +687,32 @@ impl ChunkAssigner {
     /// Window-path `get_work`. Caller has already handled shutdown / blacklist.
     pub(crate) fn window_get_work(&self, peer_id: &str, max_ahead: u64) -> Option<(u64, u64)> {
         let next_needed = self.next_needed_height();
-        let mut window_hi = next_needed.saturating_add(max_ahead.max(Self::window_tile()));
+        // Deep disk-backed staging streams blocks beyond `wan_bulk_admit_window()` directly
+        // to `persist_lane` → `data.mdb`. Keep it active across `Elevated` `max_ahead`
+        // step-downs (e.g. 462 on a shared-RAM host), and suppress it whenever:
+        // - `max_ahead < 256` (tiny emergency/test windows),
+        // - `IBD_PRESSURE_LEVEL >= Critical` (Wave 18: do not fill RAM while trimming), or
+        // - `persist_lane::is_backpressured()` (Wave 18: checkpoint LMDB write lock active).
+        let mut deep_ahead = if max_ahead >= 256
+            && !crate::node::parallel_ibd::memory::ibd_pressure_is_critical_or_worse()
+            && !crate::node::parallel_ibd::persist_lane::is_backpressured()
+        {
+            crate::node::parallel_ibd::deep_stage_ahead_cap()
+        } else {
+            0
+        };
+        // Wave 10: pause far-ahead deep-stage expansion (> +max_ahead) when `next_needed`
+        // is missing from `window_done` AND we already have >= 1024 pre-buffered blocks
+        // ahead. Prevents 80+ peers from saturating the WAN downlink with blocks 5,000+
+        // heights in the future while `next_needed` is actively stalled on a tip hole.
+        if deep_ahead > 0 {
+            let done = self.window_done.lock().unwrap();
+            if done.len() >= 1024 && !done.contains_key(&next_needed) {
+                deep_ahead = 0;
+            }
+        }
+        let mut window_hi =
+            next_needed.saturating_add(max_ahead.max(Self::window_tile()).max(deep_ahead));
         // Never past the stored headers or the IBD end height.
         let header_tip = self.header_tip();
         if header_tip > 0 {
@@ -644,7 +727,8 @@ impl ChunkAssigner {
         }
         // R-358: byte tile grown to TILE_MS of this peer's own measured rate (fast peers
         // take bigger tiles so their pipe does not drain at every tile boundary).
-        let tile = self.window_tile_for_peer(peer_id, self.window_tile_dyn());
+        let base_tile = self.window_tile_dyn();
+        let tile = self.window_tile_for_peer(peer_id, base_tile);
         let now = Instant::now();
 
         // Benched (front-staller) peers get no window work until their bench expires.
@@ -684,8 +768,9 @@ impl ChunkAssigner {
             c.retain(|_, until| *until > now);
             c.contains_key(peer_id)
         };
-        let slow =
-            Self::window_front_reserve() > 0 && (cooled || self.window_peer_is_slow(peer_id));
+        let chronic_fail = self.window_peer_is_chronic_fail(peer_id);
+        let slow = Self::window_front_reserve() > 0
+            && (cooled || chronic_fail || self.window_peer_is_slow(peer_id));
         let walk_from = if slow {
             slow_peer_walk_from(next_needed, Self::window_front_reserve(), window_hi)
         } else {
@@ -700,10 +785,19 @@ impl ChunkAssigner {
             // A slow peer at the byte cap used to return here, so the sole tip
             // holder stayed alone. Resume26: that holder was 287s old and the
             // next peer delivered the block in 772ms.
-            if !cooled {
+            // Also allow fast peers at cap to rescue an actively blocking head-of-line
+            // tip hole at adaptive sub-second latency (300–600 ms) instead of waiting
+            // for the 1 s integer floor or an idle peer.
+            if !cooled && !chronic_fail {
                 let floor = Self::window_dup_secs().max(1);
+                let gd_ewma_ms_cap: Option<u128> =
+                    super::tip_stage::getdata_body_ewma_ms().map(|(ms, _)| ms as u128);
+                let tip_cap_urgent_ms: u128 = gd_ewma_ms_cap
+                    .map(|e| (e / 2).clamp(300, 600))
+                    .unwrap_or(300);
                 let mut covers = 0usize;
                 let mut oldest = 0u64;
+                let mut oldest_ms = 0u128;
                 let mut holds = false;
                 {
                     let started = self.window_started.lock().unwrap();
@@ -715,30 +809,122 @@ impl ChunkAssigner {
                                     holds = true;
                                 }
                                 if let Some(t0) = started.get(&(p.clone(), s, e)) {
-                                    oldest =
-                                        oldest.max(now.saturating_duration_since(*t0).as_secs());
+                                    let d = now.saturating_duration_since(*t0);
+                                    oldest = oldest.max(d.as_secs());
+                                    oldest_ms = oldest_ms.max(d.as_millis());
                                 }
                             }
                         }
                     }
                 }
-                if !holds && covers == 1 && oldest >= floor {
-                    Self::insert_in_flight(&mut guard, peer_id, next_needed, next_needed);
-                    self.window_started
-                        .lock()
-                        .unwrap()
-                        .insert((peer_id.to_string(), next_needed, next_needed), now);
-                    self.note_tip_cover_claim(peer_id, next_needed, next_needed);
-                    crate::node::parallel_ibd::ms_breakdown::note_peers_inflight(
-                        guard.values().filter(|v| !v.is_empty()).count(),
-                    );
-                    tracing::warn!(
-                        "[IBD_TIP_SECOND] tip={} age_s={} dup_to={} — one block, holder kept, taker was at cap",
-                        next_needed,
-                        oldest,
-                        peer_id
-                    );
-                    return Some((next_needed, next_needed));
+                if !holds
+                    && covers == 1
+                    && (oldest >= floor || (!slow && oldest_ms >= tip_cap_urgent_ms))
+                {
+                    let (front_done, tip_done_ahead) = {
+                        let done = self.window_done.lock().unwrap();
+                        let done_ahead = done
+                            .range(next_needed.saturating_add(1)..=next_needed.saturating_add(16))
+                            .next()
+                            .is_some();
+                        (
+                            done.get(&next_needed).is_some_and(|&done_at| {
+                                self.window_done_covers_height(next_needed, next_needed)
+                                    || now.saturating_duration_since(done_at)
+                                        < Duration::from_millis(250)
+                            }),
+                            done_ahead,
+                        )
+                    };
+                    let tip_blocking =
+                        self.window_tip_uncovered.load(Ordering::Relaxed) || tip_done_ahead;
+                    if !front_done && (oldest >= floor || tip_blocking) {
+                        Self::insert_in_flight(&mut guard, peer_id, next_needed, next_needed);
+                        self.window_started
+                            .lock()
+                            .unwrap()
+                            .insert((peer_id.to_string(), next_needed, next_needed), now);
+                        self.note_tip_cover_claim(peer_id, next_needed, next_needed);
+                        crate::node::parallel_ibd::ms_breakdown::note_peers_inflight(
+                            guard.values().filter(|v| !v.is_empty()).count(),
+                        );
+                        tracing::warn!(
+                            "[IBD_TIP_SECOND] tip={} age_s={} dup_to={} — one block, holder kept, taker was at cap",
+                            next_needed,
+                            oldest,
+                            peer_id
+                        );
+                        return Some((next_needed, next_needed));
+                    }
+                }
+                // Wave 8: when a fast peer is at cap with `mine == 1`, allow at most ONE
+                // surgical single-block rescue for a proven behind-frontier hole
+                // (`hh < max_done_in_window`) inside `next_needed+1..=+128` BEFORE
+                // `next_needed` slams into it and drains all validation workers to 0.
+                if !slow && mine == 1 {
+                    let proven_near_hi = next_needed.saturating_add(128).min(window_hi);
+                    let proven_hole_age_ms: u128 = gd_ewma_ms_cap
+                        .map(|e| e.saturating_mul(3).saturating_div(2).clamp(900, 4_500))
+                        .unwrap_or(900);
+                    let done = self.window_done.lock().unwrap();
+                    let max_done = done
+                        .range(next_needed..=window_hi)
+                        .next_back()
+                        .map(|(&h, _)| h);
+                    if let Some(md) = max_done {
+                        let scan_hi = proven_near_hi.min(md.saturating_sub(1));
+                        if scan_hi > next_needed {
+                            let started = self.window_started.lock().unwrap();
+                            let mut found: Option<(u64, u128)> = None;
+                            for hh in next_needed.saturating_add(1)..=scan_hi {
+                                if done.contains_key(&hh) {
+                                    continue;
+                                }
+                                let mut c = 0usize;
+                                let mut held_by_me = false;
+                                let mut age_ms = 0u128;
+                                for (p, ranges) in guard.iter() {
+                                    for &(s, e) in ranges {
+                                        if s <= hh && hh <= e {
+                                            c += 1;
+                                            if p == peer_id {
+                                                held_by_me = true;
+                                            }
+                                            if let Some(t0) = started.get(&(p.clone(), s, e)) {
+                                                age_ms = age_ms.max(
+                                                    now.saturating_duration_since(*t0).as_millis(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                if !held_by_me && c == 1 && age_ms >= proven_hole_age_ms {
+                                    found = Some((hh, age_ms));
+                                    break;
+                                }
+                            }
+                            drop(started);
+                            drop(done);
+                            if let Some((hh, age_ms)) = found {
+                                Self::insert_in_flight(&mut guard, peer_id, hh, hh);
+                                self.window_started
+                                    .lock()
+                                    .unwrap()
+                                    .insert((peer_id.to_string(), hh, hh), now);
+                                crate::node::parallel_ibd::ms_breakdown::note_peers_inflight(
+                                    guard.values().filter(|v| !v.is_empty()).count(),
+                                );
+                                tracing::debug!(
+                                    "[IBD_PROVEN_HOLE_HEDGE] tip={} hole={} age_ms={} dup_to={} (mine=1)",
+                                    next_needed,
+                                    hh,
+                                    age_ms,
+                                    peer_id
+                                );
+                                return Some((hh, hh));
+                            }
+                        }
+                    }
                 }
             }
             return None;
@@ -786,7 +972,7 @@ impl ChunkAssigner {
                 }
             }
         }
-        {
+        let (front_done, tip_done_ahead) = {
             let mut done = self.window_done.lock().unwrap();
             // Drop delivered heights the validator has passed.
             while let Some((&h, _)) = done.iter().next() {
@@ -801,6 +987,17 @@ impl ChunkAssigner {
                     covered[idx(h)] = true;
                 }
             }
+            let tip_done_ahead = done
+                .range(next_needed.saturating_add(1)..=next_needed.saturating_add(16))
+                .next()
+                .is_some();
+            (
+                done.get(&next_needed).is_some_and(|&done_at| {
+                    self.window_done_covers_height(next_needed, next_needed)
+                        || now.saturating_duration_since(done_at) < Duration::from_millis(250)
+                }),
+                tip_done_ahead,
+            )
         };
         // Drop issue stamps for ranges no longer in flight (chunk_fail with no peer).
         self.window_started
@@ -819,26 +1016,43 @@ impl ChunkAssigner {
         // the GetData that finally soft-retried had waited 86 s against a 5 s
         // limit. A finished higher tile is not a reason to ignore the EMA cap.
         let mut oldest_age = 0u64;
+        let mut oldest_age_ms = 0u128;
         let mut oldest_holder: Option<(String, u64)> = None;
         for (holder, hold_end, t0) in front_holders.iter() {
             let Some(t0) = t0 else { continue };
-            let age = now.saturating_duration_since(*t0).as_secs();
-            if age > oldest_age || oldest_holder.is_none() {
+            let dur = now.saturating_duration_since(*t0);
+            let age = dur.as_secs();
+            let age_ms = dur.as_millis();
+            if age_ms > oldest_age_ms || oldest_holder.is_none() {
                 oldest_age = age;
+                oldest_age_ms = age_ms;
                 oldest_holder = Some((holder.clone(), *hold_end));
             }
         }
+        let tip_uncovered_now = self.window_tip_uncovered.load(Ordering::Relaxed);
+        let tip_blocking_front = tip_uncovered_now || tip_done_ahead;
+        let gd_ewma_ms_front: Option<u128> =
+            super::tip_stage::getdata_body_ewma_ms().map(|(ms, _)| ms as u128);
+        // Adaptive sub-second rescue threshold for an actively blocking head-of-line
+        // `next_needed` (never fires when `next_needed` is not blocking retirement).
+        let tip_front_urgent_ms: u128 = gd_ewma_ms_front
+            .map(|e| (e / 2).clamp(300, 600))
+            .unwrap_or(300);
+        let tip_third_urgent_ms: u128 = tip_front_urgent_ms.saturating_mul(3).max(1_500);
         let holds_front = front_holders.iter().any(|(p, _, _)| p == peer_id);
-        if front_covers > 0 && !holds_front {
+        if front_covers > 0 && !holds_front && !front_done {
             let stall = self.window_stall_dyn();
             // R-356: dup fires at `dup_after` (≤ stall); strikes/bench stay on `stall`.
             let dup_after = self.window_dup_dyn(stall);
             let mut evicted_any = false;
             for (holder, hold_end, t0) in front_holders.iter() {
                 let Some(t0) = t0 else { continue };
-                let age = now.saturating_duration_since(*t0).as_secs();
-                if age > oldest_age || oldest_holder.is_none() {
+                let dur = now.saturating_duration_since(*t0);
+                let age = dur.as_secs();
+                let age_ms = dur.as_millis();
+                if age_ms > oldest_age_ms || oldest_holder.is_none() {
                     oldest_age = age;
+                    oldest_age_ms = age_ms;
                     oldest_holder = Some((holder.clone(), *hold_end));
                 }
                 if age < stall {
@@ -899,17 +1113,18 @@ impl ChunkAssigner {
                             b.retain(|_, until| *until > now);
                             b.len()
                         };
-                        // R-345: release the front tile(s) and bench the holder off the window
-                        // (escalating 15 / 60 / 300 s), never more than half the roster.
-                        // R-343 (bench only slow) and R-344 (release + front cooldown) both
-                        // left non-delivering holders on the front: age medians 13–24 s vs
-                        // R-341's 4–7 s with bench-all.
-                        let bench = benched_now < ready / 2;
+                        // R-345 + Wave 9: release the front tile(s) and bench the holder off the
+                        // window (escalating 15 / 60 / 300 s), capped at 25% of the roster
+                        // (`ready / 4`) so at least 75% of the swarm remains active downloading
+                        // runway. Overflow offenders get a short 15 s front-only cooldown so
+                        // they stay off `next_needed` while still pulling bulk tiles ahead.
+                        let bench = benched_now < ready / 4;
                         let bench_secs = if bench {
                             self.window_note_offense(holder, now)
                         } else {
                             0
                         };
+                        let overflow_cool_secs = Self::window_front_cool_secs().max(15);
                         let released = guard.remove(holder).map(|v| v.len()).unwrap_or(0);
                         self.window_started
                             .lock()
@@ -920,10 +1135,10 @@ impl ChunkAssigner {
                                 .lock()
                                 .unwrap()
                                 .insert(holder.clone(), now + Duration::from_secs(bench_secs));
-                        } else if Self::window_front_cool_secs() > 0 {
+                        } else {
                             self.window_front_cool.lock().unwrap().insert(
                                 holder.clone(),
-                                now + Duration::from_secs(Self::window_front_cool_secs()),
+                                now + Duration::from_secs(overflow_cool_secs),
                             );
                         }
                         self.window_strikes.lock().unwrap().remove(holder);
@@ -938,7 +1153,7 @@ impl ChunkAssigner {
                             if bench {
                                 format!("benched {bench_secs}s")
                             } else {
-                                format!("front cooldown {}s", Self::window_front_cool_secs())
+                                format!("front cooldown {overflow_cool_secs}s")
                             },
                             benched_now + usize::from(bench),
                             ready
@@ -971,13 +1186,21 @@ impl ChunkAssigner {
                         covered[idx(h)] = true;
                     }
                 }
-            } else if Self::uncovered_tip_third_cover(
-                self.window_tip_uncovered.load(Ordering::Relaxed),
-                mine == 0,
-                front_covers,
-                oldest_age,
-                Self::window_dup_secs(),
-            ) {
+            } else if !any_young
+                && !chronic_fail
+                && !cooled
+                && (Self::uncovered_tip_third_cover(
+                    tip_uncovered_now,
+                    mine == 0,
+                    front_covers,
+                    oldest_age,
+                    Self::window_dup_secs().max(3),
+                ) || (tip_uncovered_now
+                    && !slow
+                    && mine == 0
+                    && front_covers == 2
+                    && oldest_age_ms >= tip_third_urgent_ms))
+            {
                 Self::insert_in_flight(&mut guard, peer_id, next_needed, next_needed);
                 self.window_started
                     .lock()
@@ -996,7 +1219,17 @@ impl ChunkAssigner {
                 );
                 return Some((next_needed, next_needed));
             } else if front_covers < 2
-                && (Self::window_covered_front_dup_ok(mine == 0, covered.iter().all(|c| *c))
+                && !chronic_fail
+                && ((tip_blocking_front
+                    && !slow
+                    && !cooled
+                    && mine <= 1
+                    && oldest_age_ms >= tip_front_urgent_ms)
+                    || (oldest_age_ms >= 500
+                        && Self::window_covered_front_dup_ok(
+                            mine == 0,
+                            covered.iter().all(|c| *c),
+                        ))
                     || Self::window_front_dup_ok(
                         mine == 0,
                         slow,
@@ -1007,8 +1240,11 @@ impl ChunkAssigner {
                         stall,
                     ))
             {
-                if let Some((holder, hold_end)) = oldest_holder {
-                    let end = hold_end.min(next_needed + tile - 1);
+                if let Some((holder, _hold_end)) = oldest_holder {
+                    // Single-block tip rescue: duplicating trailing heights of a multi-block
+                    // tile wasted 42.7k extra blocks (~55 GB) on 1 Gbps genesis IBD while only
+                    // `next_needed` blocks validation.
+                    let end = next_needed;
                     Self::insert_in_flight(&mut guard, peer_id, next_needed, end);
                     self.window_started
                         .lock()
@@ -1032,7 +1268,7 @@ impl ChunkAssigner {
             } else if Self::tip_needs_fresh_cover(
                 self.window_tip_uncovered.load(Ordering::Relaxed),
                 holds_front,
-                cooled,
+                cooled || chronic_fail,
                 mine == 0,
                 any_young,
                 dedicated,
@@ -1084,9 +1320,16 @@ impl ChunkAssigner {
                 continue;
             }
             let start = h;
+            // Keep immediate tip tiles compact (`<= max(base_tile, 8)`) so a fast peer's
+            // deep-runway tile size never increases front-of-window tail risk.
+            let span_tile = if start <= next_needed.saturating_add(64) && tile > base_tile {
+                tile.min(base_tile.max(8))
+            } else {
+                tile
+            };
             let mut end = h;
             while end < assign_hi
-                && end + 1 - start < tile
+                && end + 1 - start < span_tile
                 && !covered[idx(end + 1)]
                 && !failed_by_me(end + 1)
             {
@@ -1097,23 +1340,17 @@ impl ChunkAssigner {
         }
 
         // Proactive near-tip + out-of-order straggler hole hedge:
-        // Tier 1 (`next_needed ..= next_needed + 32`): ms-resolution hedge (`250 ms`, `150 ms`
-        // when tip-blocking) plus a 3rd cover when both existing covers on `next_needed..=+8`
-        // have aged past `1_000 ms`. Fast peers with `mine <= 1` may rescue a tip-blocking
-        // `next_needed` even if no peer is completely idle.
-        // Tier 2 (`next_needed + 33 ..= next_needed + 512`): out-of-order straggler holes —
-        // heights where at least one strictly higher block has ALREADY landed in `window_done`
-        // and the single holder is `>= 2_000 ms` old (scaled with WAN EWMA up to `3_500 ms`),
-        // ONLY once the 512-block forward runway itself is already covered (`free_span` past
-        // `+512` or window full). Live 400k–620k telemetry showed 95.9% of tip-hole stall time
-        // came from slow-peer tiles assigned 2–8s earlier (`63.1%` in the 2–5s band); hedging
-        // up to 4 contiguous blocks of the same stalled tile clears the whole tile in one RTT
-        // instead of stalling validation 4 separate times.
-        const NEAR_TIP_HEDGE_SPAN: u64 = 32;
-        const OOO_HEDGE_SPAN: u64 = 512;
-        const MAX_HEDGE_TILE_SPAN: u64 = 4;
-        const THIRD_COVER_NEAR_SPAN: u64 = 8;
-        const THIRD_COVER_MIN_AGE_MS: u128 = 1_000;
+        // Keep hedging surgical (single-block) and calibrated above normal saturated-WAN
+        // delivery times so we rescue straggler holes 2–4 s *before* `next_needed` reaches
+        // them and drains the validation pipeline, without flooding the NIC with multi-block
+        // duplicates (4-block hedging wasted 15.9% wire; 1-block surgical hedging keeps dups ~2%).
+        const FRONT_RUNWAY_GATE: u64 = 32;
+        const OOO_RUNWAY_GATE: u64 = 128;
+        const NEAR_TIP_HEDGE_SPAN: u64 = 64;
+        const PROVEN_HOLE_NEAR_SPAN: u64 = 128;
+        const OOO_HEDGE_SPAN: u64 = 1024;
+        const THIRD_COVER_NEAR_SPAN: u64 = 0;
+        const THIRD_COVER_MIN_AGE_MS: u128 = 3_000;
         let (base_near_tip_ms, near_tip_env_override): (u128, bool) = {
             #[cfg(not(test))]
             {
@@ -1123,8 +1360,8 @@ impl ChunkAssigner {
                         .ok()
                         .and_then(|v| v.trim().parse::<u128>().ok())
                     {
-                        Some(ms) => (ms.clamp(50, 5_000), true),
-                        None => (250, false),
+                        Some(ms) => (ms.clamp(50, 10_000), true),
+                        None => (500, false),
                     }
                 })
             }
@@ -1134,8 +1371,8 @@ impl ChunkAssigner {
                     .ok()
                     .and_then(|v| v.trim().parse::<u128>().ok())
                 {
-                    Some(ms) => (ms.clamp(50, 5_000), true),
-                    None => (250, false),
+                    Some(ms) => (ms.clamp(50, 10_000), true),
+                    None => (500, false),
                 }
             }
         };
@@ -1148,8 +1385,8 @@ impl ChunkAssigner {
                         .ok()
                         .and_then(|v| v.trim().parse::<u128>().ok())
                     {
-                        Some(ms) => (ms.clamp(500, 15_000), true),
-                        None => (2_000, false),
+                        Some(ms) => (ms.clamp(500, 30_000), true),
+                        None => (2_500, false),
                     }
                 })
             }
@@ -1159,74 +1396,95 @@ impl ChunkAssigner {
                     .ok()
                     .and_then(|v| v.trim().parse::<u128>().ok())
                 {
-                    Some(ms) => (ms.clamp(500, 15_000), true),
-                    None => (2_000, false),
+                    Some(ms) => (ms.clamp(500, 30_000), true),
+                    None => (2_500, false),
                 }
             }
         };
-        // Scale non-blocking hedge thresholds to measured WAN `getdata -> body` delivery latency.
-        // Without this, a fixed 250 ms near-tip threshold fires below normal 400–1500 ms WAN
-        // chunk latency, flooding peers with 1-block duplicate hedges and starving forward
-        // 16-block prefetch (`gd_slow` regression). Keep `tip_urgent_age_ms` aggressive ONLY
-        // when `next_needed` is actively blocking retirement (`tip_blocking_ready`).
+        // Scale non-blocking hedge thresholds above measured WAN `getdata -> body` latency.
+        // Keep `tip_urgent_age_ms` aggressive ONLY when `next_needed` is actively blocking
+        // retirement (`tip_blocking_ready`).
         let gd_ewma_ms: Option<u128> =
             super::tip_stage::getdata_body_ewma_ms().map(|(ms, _)| ms as u128);
         let near_tip_hedge_age_ms: u128 = if near_tip_env_override {
             base_near_tip_ms
         } else if let Some(ewma) = gd_ewma_ms {
             base_near_tip_ms
-                .max(ewma.saturating_mul(3) / 2)
-                .clamp(base_near_tip_ms, 4_000)
+                .max(ewma.saturating_mul(2))
+                .clamp(base_near_tip_ms, 3_500)
         } else {
             base_near_tip_ms
+        };
+        // Proven behind-frontier holes (`hh < max_done_in_window`) inside `+1..=+128` are
+        // imminent head-of-line stalls (validation traverses 128 blocks in ~0.3–0.5s).
+        // Scale at 1.5x EWMA (floor 900ms, cap 4500ms) so live ~500–1000ms WAN hedges them
+        // at 900–1500ms before validation slams into them, while saturated 2500ms WAN stays
+        // at 3750ms and avoids spurious duplicate traffic.
+        let proven_near_hole_age_ms: u128 = if near_tip_env_override {
+            base_near_tip_ms
+        } else if let Some(ewma) = gd_ewma_ms {
+            ewma.saturating_mul(3).saturating_div(2).clamp(900, 4_500)
+        } else {
+            near_tip_hedge_age_ms.max(900)
         };
         let ooo_hedge_age_ms: u128 = if ooo_env_override {
             base_ooo_ms
         } else if let Some(ewma) = gd_ewma_ms {
             base_ooo_ms
-                .max(ewma.saturating_mul(2))
-                .clamp(base_ooo_ms, 3_500)
+                .max(ewma.saturating_mul(3))
+                .clamp(base_ooo_ms, 8_000)
         } else {
             base_ooo_ms
         };
         let third_cover_min_age_ms: u128 = THIRD_COVER_MIN_AGE_MS.max(near_tip_hedge_age_ms);
         let tip_urgent_age_ms: u128 = if near_tip_env_override {
-            (base_near_tip_ms * 3 / 5).max(100)
+            (base_near_tip_ms * 3 / 5).max(150)
         } else if let Some(ewma) = gd_ewma_ms {
-            (base_near_tip_ms * 3 / 5)
-                .max(100)
-                .max((ewma / 2).min(500))
+            (base_near_tip_ms * 3 / 5).max(200).max((ewma / 2).min(600))
         } else {
-            (base_near_tip_ms * 3 / 5).max(100)
+            (base_near_tip_ms * 3 / 5).max(200)
         };
         let front_runway_covered = match free_span {
             None => true,
-            Some((start, _)) => start > next_needed.saturating_add(NEAR_TIP_HEDGE_SPAN),
+            Some((start, _)) => start > next_needed.saturating_add(FRONT_RUNWAY_GATE),
         };
         let ooo_runway_covered = match free_span {
             None => true,
-            Some((start, _)) => start > next_needed.saturating_add(OOO_HEDGE_SPAN),
+            Some((start, _)) => start > next_needed.saturating_add(OOO_RUNWAY_GATE),
         };
         if front_runway_covered && !slow && !cooled && mine <= 1 {
             let near_hi = next_needed
                 .saturating_add(NEAR_TIP_HEDGE_SPAN)
                 .min(window_hi);
+            let proven_near_hi = next_needed
+                .saturating_add(PROVEN_HOLE_NEAR_SPAN)
+                .min(window_hi);
             let ooo_hi = next_needed.saturating_add(OOO_HEDGE_SPAN).min(window_hi);
             let done = self.window_done.lock().unwrap();
             let started = self.window_started.lock().unwrap();
             let tip_blocking_ready = self.window_tip_uncovered.load(Ordering::Relaxed)
-                || done.contains_key(&next_needed.saturating_add(1));
+                || done
+                    .range(next_needed.saturating_add(1)..=next_needed.saturating_add(16))
+                    .next()
+                    .is_some();
             // Highest delivered block inside the window: any missing height strictly below
             // `max_done_in_window` is a proven out-of-order hole left by a slower peer.
-            let max_done_in_window = done.range(next_needed..=window_hi).next_back().map(|(&h, _)| h);
+            let max_done_in_window = done
+                .range(next_needed..=window_hi)
+                .next_back()
+                .map(|(&h, _)| h);
             let scan_hi = if mine == 0 {
                 if ooo_runway_covered && max_done_in_window.is_some() {
                     ooo_hi
                 } else {
                     near_hi
                 }
+            } else if max_done_in_window.is_some() {
+                // Fast `mine == 1` peers (still below tile cap) proactively rescue both an
+                // urgent blocking `next_needed` AND proven behind-frontier holes inside +128
+                // before `next_needed` slams into them and drains all validation workers.
+                proven_near_hi
             } else {
-                // `mine == 1`: only rescue an urgent tip-blocking `next_needed`.
                 next_needed
             };
             let mut candidate: Option<(u64, u64, u128)> = None;
@@ -1234,8 +1492,12 @@ impl ChunkAssigner {
                 if done.contains_key(&hh) || failed_by_me(hh) {
                     continue;
                 }
+                let is_proven_hole = max_done_in_window.is_some_and(|md| hh < md);
                 let is_ooo_tier = hh > near_hi;
-                if is_ooo_tier && max_done_in_window.is_none_or(|md| hh >= md) {
+                if is_ooo_tier && !is_proven_hole {
+                    break;
+                }
+                if mine == 1 && hh > next_needed && !is_proven_hole {
                     break;
                 }
                 let mut covers = 0usize;
@@ -1268,59 +1530,40 @@ impl ChunkAssigner {
                     continue;
                 }
                 if mine == 1 {
-                    if hh == next_needed
-                        && tip_blocking_ready
-                        && covers == 1
-                        && max_age_ms >= tip_urgent_age_ms
-                    {
-                        candidate = Some((hh, hh, max_age_ms));
-                        break;
+                    if covers == 1 {
+                        let min_age = if hh == next_needed && tip_blocking_ready {
+                            tip_urgent_age_ms
+                        } else if hh > next_needed && is_proven_hole {
+                            proven_near_hole_age_ms
+                        } else {
+                            continue;
+                        };
+                        if max_age_ms >= min_age {
+                            candidate = Some((hh, hh, max_age_ms));
+                            break;
+                        }
                     }
                     continue;
                 }
                 if covers == 1 {
-                    let min_age = if is_ooo_tier {
-                        ooo_hedge_age_ms
-                    } else if hh == next_needed && tip_blocking_ready {
+                    let min_age = if hh == next_needed && tip_blocking_ready {
                         tip_urgent_age_ms
+                    } else if is_proven_hole && hh <= proven_near_hi {
+                        if hh <= near_hi {
+                            proven_near_hole_age_ms.min(near_tip_hedge_age_ms)
+                        } else {
+                            proven_near_hole_age_ms
+                        }
+                    } else if is_ooo_tier {
+                        ooo_hedge_age_ms
                     } else {
                         near_tip_hedge_age_ms
                     };
                     if max_age_ms >= min_age {
-                        // Extend across contiguous undelivered heights in the same stalled tile
-                        // (up to MAX_HEDGE_TILE_SPAN = 4) so one fast-peer RTT clears the whole
-                        // straggler tile instead of stalling validation block-by-block.
-                        let mut hedge_end = hh;
-                        if let Some(holder_e) = single_holder_end {
-                            let max_span_end = holder_e
-                                .min(hh.saturating_add(tile.min(MAX_HEDGE_TILE_SPAN) - 1))
-                                .min(scan_hi);
-                            for h2 in (hh + 1)..=max_span_end {
-                                if done.contains_key(&h2) || failed_by_me(h2) {
-                                    break;
-                                }
-                                if h2 > near_hi && max_done_in_window.is_none_or(|md| h2 >= md) {
-                                    break;
-                                }
-                                let mut h2_covers = 0usize;
-                                let mut h2_by_me = false;
-                                for (p, ranges) in guard.iter() {
-                                    for &(s, e) in ranges {
-                                        if s <= h2 && h2 <= e {
-                                            h2_covers += 1;
-                                            if p == peer_id {
-                                                h2_by_me = true;
-                                            }
-                                        }
-                                    }
-                                }
-                                if h2_by_me || h2_covers != 1 {
-                                    break;
-                                }
-                                hedge_end = h2;
-                            }
-                        }
-                        candidate = Some((hh, hedge_end, max_age_ms));
+                        // Single-block surgical hedge: avoids multiplying wire waste on a
+                        // saturated WAN link while still rescuing stalled heights.
+                        let _ = single_holder_end;
+                        candidate = Some((hh, hh, max_age_ms));
                         break;
                     }
                 } else if covers == 2
@@ -1426,6 +1669,16 @@ impl ChunkAssigner {
                 (e.0 * 3 + per_blk) / 4
             };
             e.1 = e.1.saturating_add(1);
+            // Wave 15: a net-block completion pays down chronic failure debt so recovered peers
+            // can re-enter the front reserve after proving delivery on deep-runway tiles.
+            let mut fails = self.window_peer_fails.lock().unwrap();
+            if let Some(f) = fails.get_mut(peer_id) {
+                if *f <= 1 {
+                    fails.remove(peer_id);
+                } else {
+                    *f -= 1;
+                }
+            }
         }
         let next = self.next_needed_height();
         if end < next {
@@ -1592,6 +1845,9 @@ impl ChunkAssigner {
                 .lock()
                 .unwrap()
                 .insert((start, end), (p.to_string(), Instant::now()));
+            let mut fails = self.window_peer_fails.lock().unwrap();
+            let entry = fails.entry(p.to_string()).or_insert(0);
+            *entry = entry.saturating_add(1);
         }
         true
     }
@@ -1622,12 +1878,21 @@ impl ChunkAssigner {
         let slow = {
             let g = self.window_blk_ms_ema.load(Ordering::Relaxed);
             let pct = Self::window_slow_pct();
-            self.window_peer_blk_ms
-                .lock()
-                .unwrap()
-                .values()
-                .filter(|&&(ms, n)| g > 0 && n >= 3 && ms * 100 > g * pct)
-                .count()
+            let per = self.window_peer_blk_ms.lock().unwrap();
+            let fails = self.window_peer_fails.lock().unwrap();
+            let ref_ms = Self::window_roster_median_blk_ms_locked(&per).max(g);
+            let mut slow_peers: std::collections::HashSet<&str> = per
+                .iter()
+                .filter(|&(_, &(ms, n))| ref_ms > 0 && n >= 3 && ms * 100 > ref_ms * pct)
+                .map(|(p, _)| p.as_str())
+                .collect();
+            for (p, &f) in fails.iter() {
+                let ok_chunks = per.get(p).map(|&(_, n)| n).unwrap_or(0);
+                if (f >= 3 && ok_chunks == 0) || (f >= 5 && f >= ok_chunks) {
+                    slow_peers.insert(p.as_str());
+                }
+            }
+            slow_peers.len()
         };
         Some(format!(
             "[IBD_WINDOW] next={} busy={} tiles={} frontier=+{} done_ahead={} benched={} ready={} tile={} fast_tile={}/{} blk_kb={} tile_ms={} stall_s={} dup_s={} blk_ms={} slow={}",
@@ -1685,5 +1950,78 @@ mod slow_walk_tests {
     #[test]
     fn long_window_keeps_the_reserve() {
         assert_eq!(slow_peer_walk_from(1_000, 256, 3_047), 1_256);
+    }
+
+    #[test]
+    fn front_done_suppresses_stall_dup_spin() {
+        use super::{ChunkAssigner, WINDOW_TEST_FORCE};
+        use std::time::{Duration, Instant};
+
+        let _guard = WINDOW_TEST_FORCE.with(|f| {
+            let prev = f.replace(true);
+            struct Reset(bool);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    WINDOW_TEST_FORCE.with(|f| f.set(self.0));
+                }
+            }
+            Reset(prev)
+        });
+
+        let val_h = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(999));
+        let a = ChunkAssigner::new(
+            vec![(1000, 10_000)],
+            vec!["peer-a".to_string(), "peer-b".to_string()],
+            val_h,
+            1000,
+            true,
+        );
+        a.set_header_tip(10_000);
+        // Peer A holds 1000..=1015 for 60s (past dup/stall thresholds).
+        {
+            let mut g = a.in_flight_per_peer.lock().unwrap();
+            ChunkAssigner::insert_in_flight(&mut g, "peer-a", 1000, 1015);
+        }
+        a.window_started.lock().unwrap().insert(
+            ("peer-a".to_string(), 1000, 1015),
+            Instant::now() - Duration::from_secs(60),
+        );
+        // Peer B already completed 1000 (recorded in window_done).
+        a.window_note_complete("peer-b", 1000, 1000, 1);
+
+        // Peer B asking for work must NOT get a STALL_DUP for 1000 while 1000 is already
+        // in window_done; it should advance past the covered range instead.
+        let got = a.window_get_work("peer-b", 256);
+        assert!(
+            got.is_some_and(|(s, _)| s > 1000),
+            "peer-b must not re-issue STALL_DUP on already-done tip 1000, got {got:?}"
+        );
+    }
+
+    #[test]
+    fn set_ibd_ready_peers_prunes_disconnected_peer_blk_ms() {
+        use super::ChunkAssigner;
+        use std::collections::HashSet;
+
+        let val_h = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let a = ChunkAssigner::new(
+            vec![(1000, 10_000)],
+            vec!["live".to_string(), "gone".to_string()],
+            val_h,
+            1000,
+            true,
+        );
+        {
+            let mut per = a.window_peer_blk_ms.lock().unwrap();
+            per.insert("live".to_string(), (80, 10));
+            per.insert("gone".to_string(), (900, 10));
+        }
+        a.set_ibd_ready_peers(HashSet::from(["live".to_string()]));
+        let per = a.window_peer_blk_ms.lock().unwrap();
+        assert!(per.contains_key("live"), "live peer timing must be kept");
+        assert!(
+            !per.contains_key("gone"),
+            "disconnected peer timing must be pruned"
+        );
     }
 }

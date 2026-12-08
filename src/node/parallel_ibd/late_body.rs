@@ -8,20 +8,58 @@
 
 use super::insert_reorder_gap_aware;
 use super::latch_env;
-use super::types::{SharedBlock, SharedWitnesses};
+use super::types::{SharedBlock, SharedWitnesses, estimate_block_bytes};
 use super::wire_hash_gate;
 use blvm_protocol::segwit::Witness;
 use blvm_protocol::{Block, Hash};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tracing::info;
 
-const QUEUE_CAP: usize = 8192;
+struct QueuedLateBody {
+    height: u64,
+    block: SharedBlock,
+    witnesses: SharedWitnesses,
+    est_bytes: u64,
+}
 
-static QUEUE: Mutex<VecDeque<(u64, SharedBlock, SharedWitnesses)>> = Mutex::new(VecDeque::new());
+static QUEUE: Mutex<VecDeque<QueuedLateBody>> = Mutex::new(VecDeque::new());
+static QUEUED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
 static MAX_AHEAD: OnceLock<Arc<AtomicU64>> = OnceLock::new();
+
+/// Wave 18: RAM-tiered `(max_blocks, max_bytes)` for `late_body::QUEUE`.
+///
+/// Previously hardcoded `QUEUE_CAP = 8192` with no byte cap and no pressure gate — up to
+/// ~24–32 GiB of deserialized `Arc<Block>`s even on a 4–8 GiB weak-hardware host.
+pub(crate) fn late_body_caps_for_ram(total_mb: u64) -> (usize, u64) {
+    let (blocks, mb): (usize, u64) = if total_mb == 0 {
+        (256, 128)
+    } else if total_mb <= 4_608 {
+        (64, 32)
+    } else if total_mb <= 9_216 {
+        (128, 64)
+    } else if total_mb <= super::memory::MemoryGuard::EXTENDED_SIXTEEN_CLASS_MB {
+        (256, 128)
+    } else if total_mb <= 32 * 1024 {
+        (512, 256)
+    } else {
+        (1_024, 512)
+    };
+    (blocks, mb * 1024 * 1024)
+}
+
+#[inline]
+pub(crate) fn queued_count() -> usize {
+    QUEUED_COUNT.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn queued_bytes() -> u64 {
+    QUEUED_BYTES.load(Ordering::Relaxed)
+}
 
 pub(crate) fn bind_max_ahead(ahead: Arc<AtomicU64>) {
     let _ = MAX_AHEAD.set(ahead);
@@ -104,11 +142,33 @@ pub(crate) fn try_admit(
     if h > next_needed.saturating_add(max_ahead()) {
         return false;
     }
-    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if q.len() >= QUEUE_CAP {
+    // Wave 18: always allow exact tip `h == next_needed` so late tip-gap arrivals can unblock
+    // validation; reject non-tip late admits under Critical/Emergency or over RAM-tier caps.
+    let is_exact_tip = h == next_needed;
+    if !is_exact_tip && super::memory::ibd_pressure_is_critical_or_worse() {
         return false;
     }
-    q.push_back((h, Arc::new(block), Arc::new(witnesses)));
+    let (max_blocks, max_bytes) = late_body_caps_for_ram(super::memory::ibd_host_total_ram_mb());
+    let est_bytes = (estimate_block_bytes(&block, &witnesses) as u64).max(4 * 1024);
+    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_exact_tip
+        && (q.len() >= max_blocks
+            || (!q.is_empty()
+                && QUEUED_BYTES
+                    .load(Ordering::Relaxed)
+                    .saturating_add(est_bytes)
+                    > max_bytes))
+    {
+        return false;
+    }
+    q.push_back(QueuedLateBody {
+        height: h,
+        block: Arc::new(block),
+        witnesses: Arc::new(witnesses),
+        est_bytes,
+    });
+    QUEUED_COUNT.store(q.len(), Ordering::Relaxed);
+    QUEUED_BYTES.fetch_add(est_bytes, Ordering::Relaxed);
     drop(q);
     log_admit(h, peer_addr, next_needed);
     true
@@ -122,16 +182,19 @@ pub(crate) fn drain_late_admits(
     window: u64,
     bridge_pending_max: usize,
 ) {
-    let batch: Vec<_> = {
+    let batch: Vec<QueuedLateBody> = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        q.drain(..).collect()
+        let drained: Vec<QueuedLateBody> = q.drain(..).collect();
+        QUEUED_COUNT.store(0, Ordering::Relaxed);
+        QUEUED_BYTES.store(0, Ordering::Relaxed);
+        drained
     };
-    for (h, block, witnesses) in batch {
+    for item in batch {
         let _ = insert_reorder_gap_aware(
             reorder_buffer,
-            h,
-            block,
-            witnesses,
+            item.height,
+            item.block,
+            item.witnesses,
             next_needed,
             buffer_limit,
             window,
@@ -143,6 +206,8 @@ pub(crate) fn drain_late_admits(
 #[cfg(test)]
 pub(crate) fn clear_queue_for_test() {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    QUEUED_COUNT.store(0, Ordering::Relaxed);
+    QUEUED_BYTES.store(0, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -238,5 +303,41 @@ mod tests {
         assert!(!try_admit(peer(), hash, dummy_block(), vec![], None));
         unsafe { std::env::remove_var("BLVM_IBD_LATE_BODY_ADMIT") };
         wire_hash_gate::forget_want(hash);
+    }
+
+    #[test]
+    fn wave18_late_body_pressure_and_ram_caps_keep_exact_tip() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(late_body_caps_for_ram(4 * 1024), (64, 32 * 1024 * 1024));
+        assert_eq!(late_body_caps_for_ram(8 * 1024), (128, 64 * 1024 * 1024));
+        assert_eq!(late_body_caps_for_ram(16 * 1024), (256, 128 * 1024 * 1024));
+        assert_eq!(
+            late_body_caps_for_ram(96 * 1024),
+            (1_024, 512 * 1024 * 1024)
+        );
+
+        // Under Critical pressure: ahead late body is rejected, exact tip h == next_needed is admitted.
+        let h_ahead = [0xB1u8; 32];
+        let h_tip = [0xB2u8; 32];
+        arm(h_ahead, 110, 99, 64);
+        wire_hash_gate::note_want(h_tip, 100);
+        super::super::memory::publish_ibd_pressure(super::super::memory::PressureLevel::Critical);
+        assert!(
+            !try_admit(peer(), h_ahead, dummy_block(), vec![], None),
+            "ahead late body must be rejected under Critical pressure"
+        );
+        assert!(
+            try_admit(peer(), h_tip, dummy_block(), vec![], None),
+            "exact tip h == next_needed must still be admitted under Critical pressure"
+        );
+        assert_eq!(queued_count(), 1);
+        assert!(queued_bytes() >= 4 * 1024);
+
+        super::super::memory::publish_ibd_pressure(super::super::memory::PressureLevel::None);
+        clear_queue_for_test();
+        assert_eq!(queued_count(), 0);
+        assert_eq!(queued_bytes(), 0);
+        wire_hash_gate::forget_want(h_ahead);
+        wire_hash_gate::forget_want(h_tip);
     }
 }

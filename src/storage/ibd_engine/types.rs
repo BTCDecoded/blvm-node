@@ -59,56 +59,79 @@ impl OutputHeader {
 
 /// One entry in a `MemoryRun`. Sorted by `(key, height desc, op)`.
 ///
-/// 52 bytes. `Add` entries carry a non-zero `id`; `Delete` entries carry `id = 0`.
+/// 48 bytes (`#[repr(C)]`, 8-byte aligned, zero padding).
+/// `height_op` packs `(height << 1) | is_add` into a single `u32`:
+/// - bits `1..=31`: block height (`0 ..= 1_073_741_823`)
+/// - bit `0`: `1` = `Add`, `0` = `Delete`
+///
+/// `Add` entries carry a non-zero `id`; `Delete` entries carry `id = 0`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputKV {
     /// 36-byte UTXO key.
     pub key: OutputKey,
-    /// Block height this entry was written at (signed to allow sentinel use of -1).
-    pub height: i32,
-    /// Operation: `Add = 0`, `Delete = -1`.
-    pub op: i8,
-    /// Fills the alignment gap before `id` so a raw byte copy has no uninitialized padding.
-    pub _pad: [u8; 7],
+    /// Packed `(height << 1) | is_add`. Descending `height_op` naturally orders
+    /// newer heights first and `Add` before `Delete` at the same height in one comparison.
+    pub height_op: u32,
     /// Table location for `Add` entries (`IdCodec::encode`). Zero for `Delete`.
     pub id: OutputId,
 }
 
-// key(36) + height(4) + op(1) + _pad(7) + id(8) = 56. `id` stays at offset 48.
+// key(36) + height_op(4) + id(8) = 48. `id` sits at offset 40 (8-aligned), zero padding.
 const _: () = assert!(std::mem::size_of::<OutputKey>() == 36);
-const _: () =
-    assert!(std::mem::size_of::<OutputKV>() == std::mem::size_of::<OutputKey>() + 4 + 1 + 7 + 8);
+const _: () = assert!(std::mem::size_of::<OutputKV>() == 48);
+const _: () = assert!(std::mem::align_of::<OutputKV>() == 8);
 
 impl OutputKV {
     pub const SIZE: usize = std::mem::size_of::<Self>();
+    pub const MAX_HEIGHT: i32 = (u32::MAX >> 1) as i32; // 2^31 - 1 >> 1 = 1_073_741_823
 
+    #[inline]
+    fn pack_height_op(height: i32, is_add: bool) -> u32 {
+        debug_assert!(
+            (0..=Self::MAX_HEIGHT).contains(&height),
+            "OutputKV height out of packed range: {height}"
+        );
+        let h = height.clamp(0, Self::MAX_HEIGHT) as u32;
+        (h << 1) | u32::from(is_add)
+    }
+
+    #[inline]
     pub fn new_add(key: OutputKey, height: i32, id: OutputId) -> Self {
         Self {
             key,
-            height,
-            op: 0,
-            _pad: [0; 7],
+            height_op: Self::pack_height_op(height, true),
             id,
         }
     }
 
+    #[inline]
     pub fn new_delete(key: OutputKey, height: i32) -> Self {
         Self {
             key,
-            height,
-            op: -1,
-            _pad: [0; 7],
+            height_op: Self::pack_height_op(height, false),
             id: 0,
         }
     }
 
-    pub fn is_add(self) -> bool {
-        self.op == 0
+    #[inline]
+    pub fn height(self) -> i32 {
+        (self.height_op >> 1) as i32
     }
 
+    #[inline]
+    pub fn op_i8(self) -> i8 {
+        if self.is_add() { 0 } else { -1 }
+    }
+
+    #[inline]
+    pub fn is_add(self) -> bool {
+        (self.height_op & 1) != 0
+    }
+
+    #[inline]
     pub fn is_delete(self) -> bool {
-        self.op == -1
+        (self.height_op & 1) == 0
     }
 }
 
@@ -124,15 +147,15 @@ pub(crate) fn is_provably_unspendable(script: &[u8]) -> bool {
 
 /// Ordering: key asc → height desc (newest first) → Add before Delete for same (key, height).
 ///
-/// `op` is reversed (`other.op.cmp(&self.op)`) so Add (op=0) < Delete (op=-1) in sorted order.
-/// This guarantees that in a k-way merge, an Add entry for (key, height) is emitted before
-/// its paired Delete, enabling the cancellation check in `MemoryRun::merge`.
+/// Because `height_op = (height << 1) | is_add`, `other.height_op.cmp(&self.height_op)`
+/// orders higher heights first and `Add` (bit 0 = 1) before `Delete` (bit 0 = 0) at equal
+/// height in a single `u32` comparison.
 impl Ord for OutputKV {
+    #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.key
             .cmp(&other.key)
-            .then_with(|| other.height.cmp(&self.height))
-            .then_with(|| other.op.cmp(&self.op)) // reversed: Add(0) > Delete(-1) → Add sorts first
+            .then_with(|| other.height_op.cmp(&self.height_op))
     }
 }
 
@@ -270,6 +293,29 @@ mod tests {
         assert!(a_h5 < d_h5, "Add should sort before Delete at same height");
         // Different key: key_a < key_b
         assert!(d_h3 < b_h1);
+    }
+
+    #[test]
+    fn test_output_kv_packed_48_bytes() {
+        assert_eq!(OutputKV::SIZE, 48);
+        assert_eq!(std::mem::align_of::<OutputKV>(), 8);
+        let key = [0x42u8; 36];
+        for h in [0, 1, 488_000, 979_000, OutputKV::MAX_HEIGHT] {
+            let add = OutputKV::new_add(key, h, 0xDEAD_BEEF);
+            assert!(add.is_add());
+            assert!(!add.is_delete());
+            assert_eq!(add.height(), h);
+            assert_eq!(add.op_i8(), 0);
+            assert_eq!(add.id, 0xDEAD_BEEF);
+
+            let del = OutputKV::new_delete(key, h);
+            assert!(del.is_delete());
+            assert!(!del.is_add());
+            assert_eq!(del.height(), h);
+            assert_eq!(del.op_i8(), -1);
+            assert_eq!(del.id, 0);
+            assert!(add < del, "Add must sort before Delete at height {h}");
+        }
     }
 
     #[test]

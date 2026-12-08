@@ -543,3 +543,57 @@ fn ordered_ready_bridge_wan_no_pending_zero_thrash() {
     assert_eq!(evicted, 0, "must not discard lone tip-pipe ReadyItem");
     assert_eq!(bridge.pending_len(), 1);
 }
+
+#[serial_test::serial(ibd)]
+#[test]
+fn bridge_direct_feeder_emit_does_not_leak_bytes_or_reinsert_consumed_heights() {
+    let (tx, _rx) = unbounded();
+    let bridge = OrderedReadyBridge::new(tx);
+    let feeder = super::super::feeder::new_feeder_state();
+    bridge.attach_feeder(Arc::clone(&feeder));
+    bridge.coordinator_will_send_height(50);
+
+    // Pre-populate height 50 and 51 (as `ibd-store-ahead` does) and simulate validation
+    // popping height 50 while 51 remains buffered.
+    {
+        let mut fg = feeder.0.lock();
+        let r50 = dummy_ready(50);
+        let e50 = super::super::types::estimate_block_bytes(r50.1.as_ref(), r50.2.as_ref());
+        fg.0.insert(50, (r50.1, r50.2, r50.3, r50.4, r50.5, r50.6, e50));
+        let r51 = dummy_ready(51);
+        let e51 = super::super::types::estimate_block_bytes(r51.1.as_ref(), r51.2.as_ref());
+        fg.0.insert(51, (r51.1, r51.2, r51.3, r51.4, r51.5, r51.6, e51));
+        let _ = fg.0.remove(50);
+        fg.2 = fg.0.total_bytes();
+    }
+
+    // Park 51 and 52 in bridge pending, then emit 50 via bridge — 50 is already consumed
+    // (must not be re-inserted), 51 is already buffered (must not leak fg.2), 52 is added.
+    {
+        let mut g = bridge.inner.lock().unwrap();
+        g.pending.insert(51, dummy_ready(51));
+        g.pending.insert(52, dummy_ready(52));
+        sync_bridge_pending_count(&g);
+    }
+    let _ = bridge.try_emit_in_order_to_feeder(50, dummy_ready(50), &feeder, 49);
+
+    let mut fg = feeder.0.lock();
+    assert!(
+        fg.0.get(50).is_none(),
+        "consumed height 50 must not be re-inserted"
+    );
+    assert!(fg.0.get(51).is_some(), "buffered height 51 preserved");
+    assert!(fg.0.get(52).is_some(), "new height 52 flushed");
+    assert_eq!(
+        fg.2,
+        fg.0.total_bytes(),
+        "fg.2 must stay exact without overwrite leak"
+    );
+
+    // Draining 51 and 52 must return fg.2 cleanly to 0.
+    let _ = fg.0.remove(51);
+    let _ = fg.0.remove(52);
+    fg.2 = fg.0.total_bytes();
+    assert!(fg.0.is_empty());
+    assert_eq!(fg.2, 0);
+}

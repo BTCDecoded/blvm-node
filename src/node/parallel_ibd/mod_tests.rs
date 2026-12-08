@@ -1276,6 +1276,21 @@ fn aligned_checkpoint_height_steps_from_last_exported() {
 }
 
 #[test]
+fn pre_tip_checkpoint_target_triggers_before_phase3() {
+    // Mainnet 979k IBD with 200k interval: after 800k export, schedule one pre-tip
+    // checkpoint at 964k so Phase 3 only flushes ~15k blocks instead of ~179k.
+    assert_eq!(
+        pre_tip_checkpoint_target(979_000, 800_000, 200_000),
+        Some(964_000)
+    );
+    // Once exported near tip (within 25k), do not trigger again.
+    assert_eq!(pre_tip_checkpoint_target(979_000, 964_000, 200_000), None);
+    // Small ranges or small intervals use the normal aligned schedule.
+    assert_eq!(pre_tip_checkpoint_target(20_000, 0, 200_000), None);
+    assert_eq!(pre_tip_checkpoint_target(979_000, 800_000, 10_000), None);
+}
+
+#[test]
 fn shutdown_checkpoint_writes_the_validated_height() {
     assert_eq!(
         shutdown_checkpoint_height(395_993, 395_993, 200_000, 403_000, 0),
@@ -4046,4 +4061,44 @@ fn deferred_flush_never_rewinds_chain_tip_backwards() {
     assert!(should_advance_tip_on_flush(961_641, 978_774));
     assert!(!should_advance_tip_on_flush(978_774, 978_774));
     assert!(!should_advance_tip_on_flush(978_774, 961_641));
+}
+
+#[test]
+fn wave18_evict_reorder_memory_pressure_preserves_tip_runway() {
+    use blvm_protocol::{Block, BlockHeader};
+    let blk: SharedBlock = Arc::new(Block {
+        header: BlockHeader::default(),
+        transactions: vec![].into(),
+    });
+    let w: SharedWitnesses = Arc::new(vec![]);
+    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let next_needed = 850_000u64;
+    // Populate stale (< next_needed), protected tip runway [0..=32], and far-ahead [33..=119].
+    for h in (next_needed - 5)..(next_needed + 120) {
+        reorder.insert(h, (Arc::clone(&blk), Arc::clone(&w)));
+    }
+    let evicted1 = evict_reorder_memory_pressure(&mut reorder, next_needed, 64);
+    assert!(evicted1 > 0);
+    // Stale heights below next_needed must be gone.
+    for h in (next_needed - 5)..next_needed {
+        assert!(!reorder.contains_key(&h));
+    }
+    // Drain down to cap (batch limit is 64/call); tip runway [next_needed..=next_needed+32] stays intact.
+    let _ = evict_reorder_memory_pressure(&mut reorder, next_needed, 64);
+    assert_eq!(reorder.len(), 64);
+    for h in next_needed..=(next_needed + 32) {
+        assert!(
+            reorder.contains_key(&h),
+            "tip runway h={h} must be protected"
+        );
+    }
+    // Even if cap < 33, protected runway [next_needed..=next_needed+32] is never evicted.
+    let _ = evict_reorder_memory_pressure(&mut reorder, next_needed, 10);
+    assert_eq!(reorder.len(), 33);
+    for h in next_needed..=(next_needed + 32) {
+        assert!(
+            reorder.contains_key(&h),
+            "tip runway h={h} must survive tight cap"
+        );
+    }
 }

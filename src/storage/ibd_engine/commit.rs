@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use super::types::OutputKV;
 
 pub const MAGIC: &[u8; 8] = b"BLVMC001";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const RECORD_SIZE: usize = 56;
 
 const HEADER_LEN: usize = 92;
@@ -247,8 +247,8 @@ pub fn publish(dir: &Path, mut rec: CommitRecord) -> anyhow::Result<CommitRecord
 pub fn encode_kv(kv: &OutputKV) -> [u8; RECORD_SIZE] {
     let mut out = [0u8; RECORD_SIZE];
     out[..36].copy_from_slice(&kv.key);
-    out[36..40].copy_from_slice(&kv.height.to_le_bytes());
-    out[40] = kv.op as u8;
+    out[36..40].copy_from_slice(&kv.height().to_le_bytes());
+    out[40] = kv.op_i8() as u8;
     out[48..56].copy_from_slice(&kv.id.to_le_bytes());
     out
 }
@@ -259,12 +259,10 @@ pub fn decode_kv(buf: &[u8; RECORD_SIZE]) -> OutputKV {
     let height = i32::from_le_bytes(buf[36..40].try_into().unwrap());
     let op = buf[40] as i8;
     let id = u64::from_le_bytes(buf[48..56].try_into().unwrap());
-    OutputKV {
-        key,
-        height,
-        op,
-        _pad: [0; 7],
-        id,
+    if op == 0 {
+        OutputKV::new_add(key, height, id)
+    } else {
+        OutputKV::new_delete(key, height)
     }
 }
 
@@ -499,7 +497,7 @@ mod tests {
         let kv = OutputKV::new_delete([1u8; 36], 12);
         let back = decode_kv(&encode_kv(&kv));
         assert!(back.is_delete());
-        assert_eq!(back.height, 12);
+        assert_eq!(back.height(), 12);
         assert_eq!(back.key, kv.key);
     }
 }

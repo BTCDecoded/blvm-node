@@ -1238,9 +1238,11 @@ impl BlockchainRpc {
 
                         // Check level 2+: Verify merkle root
                         if check_level >= 2 {
-                            use blvm_protocol::mining::calculate_merkle_root;
+                            use blvm_protocol::block::compute_block_tx_ids;
+                            use blvm_protocol::mining::calculate_merkle_root_from_tx_ids;
 
-                            if let Ok(calculated_root) = calculate_merkle_root(&block.transactions)
+                            let tx_ids = compute_block_tx_ids(&block);
+                            if let Ok(calculated_root) = calculate_merkle_root_from_tx_ids(&tx_ids)
                                 && calculated_root != block.header.merkle_root
                             {
                                 errors.push(format!(

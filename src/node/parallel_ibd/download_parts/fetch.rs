@@ -495,6 +495,9 @@ pub(crate) async fn download_chunk(
     let mut local_sourced_heights: HashSet<u64> = HashSet::new();
     // Heights that arrived via network GetData (for drain-path tip-stream credit).
     let mut network_body_heights: HashSet<u64> = HashSet::new();
+    // Wave 18: heights actually handed to `persist_lane` (or persisted inline). Deep-stage RAM
+    // drop must only fire for heights in this set so a backpressure-skipped body is never dropped.
+    let mut persisted_heights: HashSet<u64> = HashSet::new();
     let mut network_tip_streamed = false;
     // P1d: clock for PIPE_FILL mute — armed when network GetData is outstanding with no
     // network body yet; reset on any network-sourced body.
@@ -2103,6 +2106,41 @@ pub(crate) async fn download_chunk(
                         );
                     }
                 }
+                // Security boundary: verify merkle root (and CVE-2012-2459 mutation check)
+                // on every untrusted WAN block *before* scoring the peer, persisting to
+                // `data.mdb`, or admitting into the IBD pipeline. A malicious/corrupt peer
+                // can otherwise serve a valid 80-byte header with corrupt transactions,
+                // poisoning local storage and aborting validation (live h=379921).
+                if !from_local
+                    && !crate::node::parallel_ibd::local_block::verify_block_merkle_root(&block)
+                {
+                    warn!(
+                        "[IBD_BAD_MERKLE] height {}: peer {} sent block whose merkle root does not match transactions — rejecting, evicting peer, and aborting chunk",
+                        height, peer_id
+                    );
+                    peer_scorer.record_failure(peer_addr);
+                    peer_scorer.record_failure(peer_addr);
+                    peer_scorer.record_failure(peer_addr);
+                    let net_evict = Arc::clone(&network);
+                    tokio::task::spawn_blocking(move || net_evict.evict_ibd_peer(peer_addr));
+                    for &h in &in_flight_heights {
+                        if let Some(&h_hash) = block_hash_by_height.get(&h) {
+                            network.cancel_block_request(peer_addr, h_hash);
+                        }
+                    }
+                    flush_received_on_abort(
+                        &mut received,
+                        block_tx.as_ref(),
+                        start_height,
+                        end_height,
+                        next_to_send,
+                        validation_height.as_deref(),
+                    )
+                    .await;
+                    return Err(anyhow::anyhow!(
+                        "bad merkle root at height {height} from peer {peer_id} - chunk needs retry"
+                    ));
+                }
                 // Store hits carry no frame. Noting the approximation here widened
                 // the 1 MB tile (R-378: blk_kb 75, tile 13, wire still ~135 KB).
                 note_wire_frame_bytes(peer_id, wire_payload.as_deref());
@@ -2226,10 +2264,13 @@ pub(crate) async fn download_chunk(
                     Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
                 );
                 let t_persist = Instant::now();
-                // R-348: hand WAN bodies to the batched persist lane; local re-loads and a
-                // full/absent lane persist inline (R-347 behaviour).
-                let laned = !from_local
-                    && crate::node::parallel_ibd::persist_lane::submit(
+                // R-348 / Wave 18: hand WAN bodies to the RAM-bounded persist lane.
+                // Under `SkippedBackpressure` (lane byte cap full or Critical/Emergency pressure),
+                // skip best-effort gap-persist instead of stalling the Tokio download worker on
+                // the checkpoint LMDB writer lock; `persisted_heights` omits skipped heights so
+                // deep-stage drop never discards an unpersisted block.
+                let submit_outcome = if !from_local {
+                    crate::node::parallel_ibd::persist_lane::submit(
                         crate::node::parallel_ibd::persist_lane::PersistJob {
                             height,
                             hash: block_hash,
@@ -2245,24 +2286,42 @@ pub(crate) async fn download_chunk(
                                 },
                             bytes: block_size,
                         },
-                    );
-                if !laned {
-                    if let Err(e) = try_persist_gap_block_for_local_inject_with_wire(
-                        blockstore,
-                        validation_height.as_ref(),
-                        height,
-                        block_hash,
-                        block_arc.as_ref(),
-                        wit_arc.as_ref(),
-                        protocol_version,
-                        wire_payload.as_deref(),
-                    ) {
-                        warn!("[IBD_GAP_PERSIST] height {}: persist failed: {e}", height);
+                    )
+                } else {
+                    crate::node::parallel_ibd::persist_lane::PersistSubmitOutcome::FallbackInline
+                };
+                match submit_outcome {
+                    crate::node::parallel_ibd::persist_lane::PersistSubmitOutcome::Queued => {
+                        persisted_heights.insert(height);
                     }
-                    if !from_local {
-                        crate::node::parallel_ibd::ms_breakdown::note_gap_persist(
-                            t_persist.elapsed().as_millis() as u64,
-                        );
+                    crate::node::parallel_ibd::persist_lane::PersistSubmitOutcome::SkippedBackpressure => {
+                        // Intentionally skipped under memory/LMDB backpressure; block stays in RAM
+                        // along the normal `received` → `block_tx` → `reorder` path.
+                    }
+                    crate::node::parallel_ibd::persist_lane::PersistSubmitOutcome::FallbackInline => {
+                        match try_persist_gap_block_for_local_inject_with_wire(
+                            blockstore,
+                            validation_height.as_ref(),
+                            height,
+                            block_hash,
+                            block_arc.as_ref(),
+                            wit_arc.as_ref(),
+                            protocol_version,
+                            wire_payload.as_deref(),
+                        ) {
+                            Ok(true) => {
+                                persisted_heights.insert(height);
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                warn!("[IBD_GAP_PERSIST] height {}: persist failed: {e}", height);
+                            }
+                        }
+                        if !from_local {
+                            crate::node::parallel_ibd::ms_breakdown::note_gap_persist(
+                                t_persist.elapsed().as_millis() as u64,
+                            );
+                        }
                     }
                 }
                 if sync_log {
@@ -2720,6 +2779,25 @@ pub(crate) async fn download_chunk(
             }
             let tip_need = tip_need_from(validation_height.as_ref());
             if let Some(need) = tip_need
+                && super::deep_stage_ahead_cap() > 0
+                && crate::node::parallel_ibd::persist_lane::enabled()
+                && network_body_heights.contains(&next_to_send)
+                && persisted_heights.contains(&next_to_send)
+                && next_to_send > need.saturating_add(super::wan_bulk_admit_window())
+            {
+                // Already persisted to blockstore via `persist_lane` (or inline fallback)
+                // beyond the RAM reorder window. Drop the RAM body immediately so the
+                // tile completes and keeps the NIC saturated without bloating reorder RAM
+                // or triggering `IBD_GAP_ADMIT_DROP`; coordinator / store-apply will read
+                // it back from OS page cache when validation reaches `next_to_send`.
+                let _ = received_take(&mut received, next_to_send);
+                streamed_block_count += 1;
+                next_to_send += 1;
+                last_gap_at = std::time::Instant::now();
+                gap_soft_retries = 0;
+                continue;
+            }
+            if let Some(need) = tip_need
                 && next_to_send > need.saturating_add(super::local_body_ahead_cap())
             {
                 // Keep leftover cheese in `received` for GAP_STREAM when tip arrives
@@ -2859,6 +2937,18 @@ pub(crate) async fn download_chunk(
         }
         if let Some(ref tx) = block_tx {
             let tip_need = tip_need_from(validation_height.as_ref());
+            if let Some(need) = tip_need
+                && super::deep_stage_ahead_cap() > 0
+                && crate::node::parallel_ibd::persist_lane::enabled()
+                && network_body_heights.contains(&next_to_send)
+                && persisted_heights.contains(&next_to_send)
+                && next_to_send > need.saturating_add(super::wan_bulk_admit_window())
+            {
+                drop((block, block_witnesses));
+                streamed_block_count += 1;
+                next_to_send += 1;
+                continue;
+            }
             if await_block_tx_tip_reserve(tx, next_to_send, tip_need, tip_enter.as_ref()).await {
                 warn!(
                     "[IBD_LEFTOVER_DRAIN_ABORT] leftover-force broke exit reserve wait at {}",

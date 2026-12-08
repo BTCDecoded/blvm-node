@@ -484,11 +484,21 @@ impl OrderedReadyBridge {
         let wait_tip = super::IBD_FEEDER_WAIT_TIP.load(Ordering::Relaxed);
         let should_wake = {
             let mut fg = feeder.0.lock();
+            // Skip stale heights already popped by validation (e.g. already fed directly
+            // from local disk by `ibd-store-ahead`) so we don't trigger `IBD_FEEDER_PRUNE`.
+            if hh <= fg.0.max_removed_height() {
+                return;
+            }
+            // If already buffered (e.g. by `ibd-store-ahead`) and this item carries no
+            // prefetched UTXOs (engine mode), preserve the existing entry without churn.
+            if fg.0.get(hh).is_some() && u.is_empty() {
+                return;
+            }
             // In-order tip always bypasses feeder backpressure (same rule as feeder thread
             // when `h < min_buffered_height` or buffer empty).
             let was_empty = fg.0.is_empty();
             fg.0.insert(hh, (b, w, keys, u, tx_ids, spec_adds, est));
-            fg.2 = fg.2.saturating_add(est);
+            fg.2 = fg.0.total_bytes();
             super::IBD_FEEDER_BUFFER_BLOCKS.store(fg.0.len(), Ordering::Relaxed);
             super::tip_stage::mark_feeder(hh);
             super::feeder_miss::note_feeder_insert(hh);
@@ -537,18 +547,26 @@ impl OrderedReadyBridge {
         if flushed > 0 {
             let mut fg = feeder.0.lock();
             let was_empty = fg.0.is_empty();
+            let mut inserted_any = false;
             for (item, est) in prepared {
                 let (hh, b, w, keys, u, tx_ids, spec_adds) = item;
+                if hh <= fg.0.max_removed_height() {
+                    continue;
+                }
+                if fg.0.get(hh).is_some() && u.is_empty() {
+                    continue;
+                }
                 fg.0.insert(hh, (b, w, keys, u, tx_ids, spec_adds, est));
-                fg.2 = fg.2.saturating_add(est);
                 super::tip_stage::mark_feeder(hh);
                 super::feeder_miss::note_feeder_insert(hh);
+                inserted_any = true;
                 if hh == wait_tip {
                     should_wake = true;
                 }
             }
+            fg.2 = fg.0.total_bytes();
             super::IBD_FEEDER_BUFFER_BLOCKS.store(fg.0.len(), Ordering::Relaxed);
-            if was_empty || should_wake || wait_tip == 0 {
+            if inserted_any && (was_empty || should_wake || wait_tip == 0) {
                 should_wake = true;
             }
         }

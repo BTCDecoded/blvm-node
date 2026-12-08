@@ -2508,3 +2508,286 @@ fn orphaned_cold_run_behind_hot_segment_compacts_instead_of_stalling() {
     super::super::set_gc_fence(i32::MAX);
     std::mem::forget(tmp);
 }
+
+/// Regression test for live h=830k–978k zero-GC hot-run photocopy loop:
+/// When `leading_full >= fan_in` (all base chunks at cap, disjoint key ranges) and
+/// view RAM is under budget pressure, `OldestHotRun` MUST include the young Delete
+/// segments together with the leading base chunks instead of compacting `r[0..fan_in]`
+/// with 0 young segments (`GC'd 0`).
+#[serial_test::serial(ibd)]
+#[test]
+fn budget_pressured_hot_run_with_many_full_bases_includes_young_deletes_instead_of_photocopying() {
+    let _guard = hot_pin_env_lock();
+    unsafe {
+        std::env::remove_var("BLVM_IBD_HOT_PIN");
+        std::env::set_var("BLVM_IBD_DISK_FAN_IN", "3");
+        std::env::set_var("BLVM_IBD_COMPACT_MAX_ENTRIES", "10");
+    }
+    super::super::set_gc_fence(500);
+    LAST_COMPACT_FINISH.store(0, Ordering::Relaxed);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (disk, _) = DiskIndex::new_empty(tmp.path()).expect("DiskIndex");
+    let disk = Arc::new(disk);
+    // Budget holds 60 entries; 4 full base segs (40) + 2 young delete segs (14) = 54 >= 75%.
+    disk.cache_segments_in_ram(60 * OutputKV::SIZE);
+
+    let mk_key = |bucket: u8, i: u8| {
+        let mut k = [0u8; 36];
+        k[0] = bucket;
+        k[1] = i;
+        k
+    };
+    // 4 disjoint full base segments (leading_full = 4 > fan_in = 3).
+    for b in 0..4u8 {
+        let mut e = Vec::new();
+        for i in 0..10u8 {
+            e.push(OutputKV::new_add(
+                mk_key(b, i),
+                100,
+                u64::from(b) * 10 + u64::from(i) + 1,
+            ));
+        }
+        disk.push_run_no_compact(MemoryRun::build(e)).unwrap();
+    }
+    // 2 young segments cancelling 7 Adds in base 0 and 7 Adds in base 1.
+    let mut del0 = Vec::new();
+    for i in 0..7u8 {
+        del0.push(OutputKV::new_delete(mk_key(0, i), 200));
+    }
+    let mut del1 = Vec::new();
+    for i in 0..7u8 {
+        del1.push(OutputKV::new_delete(mk_key(1, i), 250));
+    }
+    disk.push_run_no_compact(MemoryRun::build(del0)).unwrap();
+    disk.push_run_no_compact(MemoryRun::build(del1)).unwrap();
+
+    assert!(
+        disk.hot_compact_ready(3, 10),
+        "leading_full >= fan_in with young Deletes under pressure must compact"
+    );
+    disk.compact_oldest_if_needed().unwrap();
+    let total_entries: usize = disk.segments.read().iter().map(|s| s.entry_count).sum();
+    assert_eq!(
+        total_entries, 26,
+        "all 14 spent pairs must GC (40 Adds - 14 Deletes = 26 live, not 54)"
+    );
+    // With only full base chunks and 0 young segments left, hot_compact_ready must be false.
+    assert!(
+        !disk.hot_compact_ready(3, 10),
+        "must not photocopy all-full base segments with zero young Delete segments"
+    );
+
+    unsafe {
+        std::env::remove_var("BLVM_IBD_DISK_FAN_IN");
+        std::env::remove_var("BLVM_IBD_COMPACT_MAX_ENTRIES");
+    }
+    super::super::set_gc_fence(i32::MAX);
+    std::mem::forget(tmp);
+}
+
+#[serial_test::serial(ibd)]
+#[test]
+fn hot_run_skips_disjoint_tail_and_zero_gc_repack() {
+    let _g = hot_pin_env_lock();
+    unsafe {
+        std::env::remove_var("BLVM_IBD_HOT_PIN");
+        std::env::set_var("BLVM_IBD_DISK_FAN_IN", "4");
+        std::env::set_var("BLVM_IBD_COMPACT_MAX_ENTRIES", "10");
+    }
+    super::super::set_gc_fence(500);
+    LAST_COMPACT_FINISH.store(0, Ordering::Relaxed);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (disk, _) = DiskIndex::new_empty(tmp.path()).expect("DiskIndex");
+    let disk = Arc::new(disk);
+    disk.cache_segments_in_ram(10_000 * OutputKV::SIZE);
+
+    let mk_key = |bucket: u8, i: u8| {
+        let mut k = [0u8; 36];
+        k[0] = bucket;
+        k[1] = i;
+        k
+    };
+    // Key-split base generation: [10, 10, 5] (third segment is a `< full_thresh`
+    // strictly key-disjoint tail chunk).
+    for (b, cnt) in [(0u8, 10u8), (1u8, 10u8), (2u8, 5u8)] {
+        let mut e = Vec::new();
+        for i in 0..cnt {
+            e.push(OutputKV::new_add(
+                mk_key(b, i),
+                100,
+                u64::from(b) * 100 + u64::from(i) + 1,
+            ));
+        }
+        disk.push_run_no_compact(MemoryRun::build(e)).unwrap();
+    }
+    // Add 3 young spills (< fan_in=4). Previously the 5-entry tail was counted as young,
+    // making young_len=4 and falsely triggering compaction of [tail, young0, young1, young2].
+    for s in 0..3u8 {
+        let mut e = Vec::new();
+        for i in 0..8u8 {
+            e.push(OutputKV::new_add(
+                mk_key(0, 50 + s * 10 + i),
+                200 + i32::from(s),
+                1000 + u64::from(s) * 10 + u64::from(i),
+            ));
+        }
+        disk.push_run_no_compact(MemoryRun::build(e)).unwrap();
+    }
+    {
+        let r = disk.segments.read();
+        assert_eq!(
+            DiskIndex::oldest_hot_run_range(&r, 4, 10, false),
+            None,
+            "disjoint <full_thresh tail chunk must count with leading base chunks"
+        );
+    }
+
+    // Add 1 more 8-entry young spill (4 young spills = 32 entries -> 4 chunks, fence stuck):
+    // entries >= 3 * cap (32 >= 30) and out_chunks * 2 > n_in (8 > 4) with stuck fence -> skip.
+    let mut e = Vec::new();
+    for i in 0..8u8 {
+        e.push(OutputKV::new_add(
+            mk_key(0, 90 + i),
+            205,
+            2000 + u64::from(i),
+        ));
+    }
+    disk.push_run_no_compact(MemoryRun::build(e)).unwrap();
+    disk.last_fanin_gc_fence.store(500, Ordering::Release);
+    assert!(
+        disk.hot_run_photocopy_skip(4, 10).is_some(),
+        "0-GC large-segment repack (out_chunks * 2 > n_in, fence stuck, !pressured) must skip"
+    );
+
+    unsafe {
+        std::env::remove_var("BLVM_IBD_DISK_FAN_IN");
+        std::env::remove_var("BLVM_IBD_COMPACT_MAX_ENTRIES");
+    }
+    super::super::set_gc_fence(i32::MAX);
+    std::mem::forget(tmp);
+}
+
+#[test]
+#[serial_test::serial(ibd)]
+fn wave21_shutdown_and_checkpoint_waiting_yield_background_compaction() {
+    let _guard = hot_pin_env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let (disk, _) = DiskIndex::new(tmp.path()).unwrap();
+    let mk_key = |seg: u8, i: u8| {
+        let mut k = [0u8; 36];
+        k[0] = seg;
+        k[1] = i;
+        k
+    };
+    // Push 10 small segments (above default fan_in=8).
+    for s in 0..10u8 {
+        let entries: Vec<OutputKV> = (0..4u8)
+            .map(|i| {
+                OutputKV::new_add(
+                    mk_key(s, i),
+                    100 + i32::from(s),
+                    u64::from(s) * 10 + u64::from(i) + 1,
+                )
+            })
+            .collect();
+        disk.push_run_no_compact_sync(MemoryRun::build(entries))
+            .unwrap();
+    }
+    assert_eq!(disk.segment_count(), 10);
+
+    // While a checkpoint export is waiting, background multi-pass compaction must yield immediately.
+    disk.checkpoint_waiting.store(true, Ordering::Release);
+    assert_eq!(disk.run_fanin_and_stall_split().unwrap(), (0, 0));
+    assert_eq!(disk.segment_count(), 10);
+    disk.checkpoint_waiting.store(false, Ordering::Release);
+
+    // Once IBD shutdown is requested, background compaction must also yield immediately.
+    disk.request_shutdown();
+    assert_eq!(disk.run_fanin_and_stall_split().unwrap(), (0, 0));
+    disk.compact_oldest_if_needed().unwrap();
+    assert_eq!(disk.segment_count(), 10);
+
+    std::mem::forget(tmp);
+}
+
+#[test]
+#[serial_test::serial(ibd)]
+fn wave21_shutdown_checkpoint_export_uses_teescan_without_rewriting_or_hotpinning() {
+    let _guard = hot_pin_env_lock();
+    super::super::set_gc_fence(500);
+    let tmp = tempfile::tempdir().unwrap();
+    let (disk, _) = DiskIndex::new(tmp.path()).unwrap();
+
+    let mk_key = |id: u8| {
+        let mut k = [0u8; 36];
+        k[0] = id;
+        k
+    };
+    // Seg 0: Add keys 1, 2 at h=100
+    disk.push_run_no_compact_sync(MemoryRun::build(vec![
+        OutputKV::new_add(mk_key(1), 100, 11),
+        OutputKV::new_add(mk_key(2), 100, 22),
+    ]))
+    .unwrap();
+    // Seg 1: Add key 3 at h=200, Delete key 2 at h=250
+    disk.push_run_no_compact_sync(MemoryRun::build(vec![
+        OutputKV::new_delete(mk_key(2), 250),
+        OutputKV::new_add(mk_key(3), 200, 33),
+    ]))
+    .unwrap();
+    // Seg 2: Add key 4 at h=300
+    disk.push_run_no_compact_sync(MemoryRun::build(vec![OutputKV::new_add(
+        mk_key(4),
+        300,
+        44,
+    )]))
+    .unwrap();
+
+    // Enable view-RAM budget after pushing cold segments: shutdown export must not hot-pin them.
+    disk.view_ram_budget_bytes
+        .store(64 * 1024 * 1024, Ordering::Release);
+    for seg in disk.segments.read().iter() {
+        assert!(!seg.has_hot_body());
+    }
+    let idx_before = disk.next_idx.load(Ordering::Acquire);
+    let segs_before = disk.segment_count();
+
+    disk.request_shutdown();
+    let mut seen: Vec<u8> = Vec::new();
+    let (tee_count, _cold) = disk
+        .compact_for_checkpoint_sync_with_sink(
+            500,
+            Some(|kv: OutputKV| {
+                seen.push(kv.key[0]);
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+    seen.sort();
+    assert_eq!(tee_count, 3);
+    assert_eq!(
+        seen,
+        vec![1, 3, 4],
+        "TeeScan must emit exact live Adds at ckpt=500"
+    );
+    assert_eq!(
+        disk.next_idx.load(Ordering::Acquire),
+        idx_before,
+        "shutdown TeeScan must not write throwaway disk segments"
+    );
+    assert_eq!(disk.segment_count(), segs_before);
+    for seg in disk.segments.read().iter() {
+        assert!(
+            !seg.has_hot_body(),
+            "shutdown export must not hot-pin cold segments back into RAM"
+        );
+    }
+    assert!(
+        !disk.checkpoint_waiting.load(Ordering::Acquire),
+        "CheckpointWaitingGuard must clear checkpoint_waiting on return"
+    );
+
+    super::super::set_gc_fence(i32::MAX);
+    std::mem::forget(tmp);
+}

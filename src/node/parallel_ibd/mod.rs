@@ -1785,6 +1785,42 @@ pub(crate) fn wan_bulk_ahead_cap() -> u64 {
     }
 }
 
+/// Deep disk-backed download staging horizon beyond `next_needed`.
+///
+/// Download workers already persist every WAN block to `blockstore` via `persist_lane`.
+/// Allowing the window assigner to assign up to `deep_stage_ahead_cap()` heights ahead
+/// while dropping `> next_needed + wan_bulk_admit_window()` bodies from RAM right after
+/// persist keeps the 1 Gbps NIC saturated through tip holes, heavy blocks, and early
+/// CPU-bound bands without growing `reorder_buffer` RAM. When validation catches up,
+/// `coordinator_inject_local_gap` / `leftover_stall_try_load` reads the staged blocks
+/// straight from the OS page cache.
+///
+/// Env `BLVM_IBD_DEEP_STAGE_AHEAD` (`0` disables; default `16384` in production when
+/// `persist_lane` is enabled, `0` under `#[cfg(test)]` unless explicitly set).
+pub(crate) fn deep_stage_ahead_cap() -> u64 {
+    if !persist_lane::enabled() {
+        return 0;
+    }
+    #[cfg(not(test))]
+    {
+        latch_env!(u64, {
+            std::env::var("BLVM_IBD_DEEP_STAGE_AHEAD")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(16_384)
+                .clamp(0, 65_536)
+        })
+    }
+    #[cfg(test)]
+    {
+        std::env::var("BLVM_IBD_DEEP_STAGE_AHEAD")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .clamp(0, 65_536)
+    }
+}
+
 /// R-305: raise [`wan_bulk_tip_gap_ahead_cap`] ceiling 2048→8192 (`RUNWAY_SPAN`).
 /// Default **off** — clamp stays 128..=2048 (arm A byte-identical). Opt in:
 /// `BLVM_IBD_WIDE_RUNWAY=1` then `BLVM_IBD_WAN_BULK_TIP_GAP_AHEAD=8192`.
@@ -2295,6 +2331,73 @@ pub(crate) fn evict_reorder_gap_pressure(
     evicted
 }
 
+/// Wave 18: byte- and RAM-pressure eviction for `reorder_buffer`.
+///
+/// Complements [`evict_reorder_gap_pressure`]: even when `gap_missing` and `bridge_full` are
+/// false (e.g. `validation_loop` paused on a checkpoint export while 3 MB Ordinals blocks fill
+/// `reorder_buffer`), evict farthest-ahead blocks above `dynamic_buffer_limit` so `reorder_buffer`
+/// stays inside its RAM-tier byte budget (`effective_reorder_block_cap`). Always protects the
+/// immediate tip runway `[next_needed, next_needed + 32]` so validation never starves.
+pub(crate) fn evict_reorder_memory_pressure(
+    reorder_buffer: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    next_needed: u64,
+    dynamic_buffer_limit: usize,
+) -> usize {
+    if reorder_buffer.len() <= dynamic_buffer_limit {
+        return 0;
+    }
+    let mut evicted = 0usize;
+    let stale: Vec<u64> = reorder_buffer
+        .keys()
+        .filter(|&&h| h < next_needed)
+        .copied()
+        .collect();
+    for h in stale {
+        body_dup::note_discard(body_dup::DiscardReason::ReorderEvict, Some(h), 0);
+        reorder_buffer.remove(&h);
+        evicted += 1;
+    }
+
+    let tip_protect_hi = next_needed.saturating_add(32);
+    const MEM_EVICT_BATCH_MAX: usize = 64;
+    let mut batch_evicted = 0usize;
+    // Pass 1: prefer evicting unreserved farthest-ahead entries.
+    while reorder_buffer.len() > dynamic_buffer_limit && batch_evicted < MEM_EVICT_BATCH_MAX {
+        let Some(max_h) = reorder_buffer
+            .keys()
+            .rev()
+            .copied()
+            .find(|&h| h > tip_protect_hi && !lookahead_height_reserved(h))
+        else {
+            break;
+        };
+        body_dup::note_discard(body_dup::DiscardReason::ReorderEvict, Some(max_h), 0);
+        reorder_buffer.remove(&max_h);
+        evicted += 1;
+        batch_evicted += 1;
+    }
+    // Pass 2: if still over the byte-derived cap, OOM protection beats speculative lookahead
+    // reservation (never touches `[next_needed, next_needed + 32]`).
+    while reorder_buffer.len() > dynamic_buffer_limit && batch_evicted < MEM_EVICT_BATCH_MAX {
+        let Some(max_h) = reorder_buffer
+            .keys()
+            .rev()
+            .copied()
+            .find(|&h| h > tip_protect_hi)
+        else {
+            break;
+        };
+        body_dup::note_discard(body_dup::DiscardReason::ReorderEvict, Some(max_h), 0);
+        reorder_buffer.remove(&max_h);
+        evicted += 1;
+        batch_evicted += 1;
+    }
+    if evicted > 0 {
+        memory::REORDER_EVICT_BLOCKS.fetch_add(evicted as u64, Ordering::Relaxed);
+    }
+    evicted
+}
+
 /// W34/W54: peel bridge + extract tip block for forced handoff when tip is stranded in reorder.
 ///
 /// **W54:** Do **not** gate on feeder depth. Live soft-resume (2026-07-16): feeder held ~383
@@ -2717,6 +2820,34 @@ pub(crate) const fn aligned_checkpoint_height(
         return last_exported;
     }
     last_exported.saturating_add(steps.saturating_mul(interval))
+}
+
+/// Optional pre-tip checkpoint target so Phase 3 does not synchronously export a
+/// ~150–200k-block tail when the periodic interval (e.g. 200k) lands far short of `end_h`.
+///
+/// Fires once near `end_h - 15_000` (aligned down to 1_000) when `last_exported` is still
+/// more than `25_000` blocks behind `end_h` and the regular schedule interval is `>= 50_000`.
+pub(crate) const fn pre_tip_checkpoint_target(
+    end_h: i32,
+    last_exported: i32,
+    interval: i32,
+) -> Option<i32> {
+    const PRE_TIP_LEAD: i32 = 15_000;
+    const PRE_TIP_MIN_GAP: i32 = 25_000;
+    const PRE_TIP_MIN_END: i32 = 50_000;
+    const PRE_TIP_MIN_INTERVAL: i32 = 50_000;
+    if end_h < PRE_TIP_MIN_END || interval < PRE_TIP_MIN_INTERVAL {
+        return None;
+    }
+    if last_exported >= end_h.saturating_sub(PRE_TIP_MIN_GAP) {
+        return None;
+    }
+    let target = (end_h.saturating_sub(PRE_TIP_LEAD) / 1000) * 1000;
+    if target > last_exported {
+        Some(target)
+    } else {
+        None
+    }
 }
 
 /// Snapshot height to write when IBD stops before the next aligned checkpoint.
@@ -4652,7 +4783,7 @@ where
                             next_needed, flushed, bridge_waiting, bnext
                         );
                     } else {
-                        info!(
+                        debug!(
                             "[IBD_TIP_HANDOFF] tip {} → bridge (flushed={}, bridge_next={:?})",
                             next_needed, flushed, bnext
                         );
@@ -5208,6 +5339,31 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
         feeder_buffer_bytes_limit,
         Arc::clone(&feeder_shutdown),
     );
+    let mut store_ahead_handle = if utxo_engine.is_some()
+        && local_block::ibd_local_gap_fill_enabled()
+        && feeder::store_ahead_feeder_enabled()
+    {
+        info!(
+            "[IBD_STORE_AHEAD] enabled (feeder_limit={}, feeder_bytes_mb={})",
+            feeder_buffer_limit,
+            feeder_buffer_bytes_limit / (1024 * 1024)
+        );
+        Some(feeder::run_store_ahead_feeder_thread(
+            feeder::StoreAheadFeederConfig {
+                blockstore: Arc::clone(&blockstore),
+                protocol_version: protocol.get_protocol_version(),
+                confirmed_body_height_at_start,
+                validation_height: Arc::clone(&validation_height),
+                effective_end_live: Arc::clone(&effective_end_live),
+                feeder_state: Arc::clone(&feeder_state),
+                feeder_buffer_limit,
+                feeder_buffer_bytes_limit,
+                shutdown: Arc::clone(&feeder_shutdown),
+            },
+        ))
+    } else {
+        None
+    };
 
     // Validation worker thread: reads shared buffer, waits on Condvar when empty.
     let storage_clone = Arc::clone(storage);
@@ -5509,18 +5665,28 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
                             // R-352: publish the next scheduled checkpoint so the scoreboard's
                             // between-export GC fence advance never passes it. The fence floor
                             // above keeps that target from sliding back under the high water.
+                            let pre_tip_target =
+                                pre_tip_checkpoint_target(end_h_now, last_exported, schedule_iv)
+                                    .filter(|&t| t >= fence_hw);
+                            let next_ckpt_target = match pre_tip_target {
+                                Some(pt) => last_exported.saturating_add(schedule_iv.max(0)).min(pt),
+                                None => last_exported.saturating_add(schedule_iv.max(0)),
+                            };
                             crate::storage::ibd_engine::set_next_checkpoint_target(
-                                last_exported.saturating_add(schedule_iv.max(0)),
+                                next_ckpt_target,
                             );
                             let stop_requested =
                                 CHECKPOINT_EXPORT_STOP.load(Ordering::Acquire);
+                            if stop_requested {
+                                engine_clone.request_shutdown();
+                            }
                             let range_done = checkpoint_export_thread_should_exit(
                                 vh_now,
                                 cl,
                                 end_h_now,
                                 last_exported,
                                 schedule_iv,
-                            );
+                            ) && pre_tip_target.is_none();
                             let vh_i32 = i32::try_from(vh_now).unwrap_or(i32::MAX);
                             let block_tip_i32 = i32::try_from(
                                 storage_ckpt
@@ -5598,7 +5764,17 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
                             let ckpt = if let Some(h) = shutdown_ckpt {
                                 h
                             } else {
-                                aligned_checkpoint_height(cl, last_exported, schedule_iv)
+                                let aligned =
+                                    aligned_checkpoint_height(cl, last_exported, schedule_iv);
+                                if aligned > last_exported {
+                                    aligned
+                                } else if let Some(pt) = pre_tip_target
+                                    && cl >= pt
+                                {
+                                    pt
+                                } else {
+                                    aligned
+                                }
                             };
                             if ckpt <= last_exported || ckpt <= 0 {
                                 if shutdown_ckpt.is_some() {
@@ -6031,6 +6207,9 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
         feeder_shutdown.store(true, std::sync::atomic::Ordering::Release);
         feeder_state.1.notify_all();
         let _ = feeder_handle.join();
+        if let Some(h) = store_ahead_handle.take() {
+            let _ = h.join();
+        }
         // Join all prefetch workers now that their input channels are closed (senders dropped
         // above). Workers detect channel closure and exit; joining here ensures the
         // Arc<IbdUtxoStore> → Arc<heed3::Env> chain is fully released before this function
@@ -7196,16 +7375,22 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 }
             }
         }
-        let dynamic_buffer_limit = coord_buffer_limit;
-        // W29: near-tip crawl uses tight admit (64); bulk catch-up uses deep admit;
-        // local/body uses 256. Genesis body_tip=0 is still WAN crawl (match assigner).
-        let wan_tip_crawl_now = validation_height_for_coord
-            .load(Ordering::Relaxed)
-            .saturating_add(1)
-            > live_body_tip_for_coord;
         let next_for_admit = validation_height_for_coord
             .load(Ordering::Relaxed)
             .saturating_add(1);
+        // Wave 18: live height-, byte-, and pressure-aware reorder cap so 3 MB Ordinals blocks
+        // (`h >= 700k`) or Critical/Emergency pressure cannot inflate `reorder_buffer` to 6+ GiB.
+        let dynamic_buffer_limit = memory::effective_reorder_block_cap(
+            coord_buffer_limit,
+            memory::reorder_buffer_bytes_cap(memory::ibd_host_total_ram_mb()),
+            next_for_admit,
+            reorder_buffer.len(),
+            memory::BLOCK_BUFFER_BYTES.load(Ordering::Relaxed),
+            memory::ibd_pressure_level_snapshot(),
+        );
+        // W29: near-tip crawl uses tight admit (64); bulk catch-up uses deep admit;
+        // local/body uses 256. Genesis body_tip=0 is still WAN crawl (match assigner).
+        let wan_tip_crawl_now = next_for_admit > live_body_tip_for_coord;
         let bulk_catchup_now = wan_bulk_catchup(
             assigner_for_coord
                 .header_tip()
@@ -7216,8 +7401,13 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
             next_for_admit,
             effective_gap_admit_window(wan_tip_crawl_now, bulk_catchup_now),
         );
-        let admit_window = if (raw_admit as usize) > coord_buffer_limit {
-            bound_bulk_windows(coord_buffer_limit, raw_admit as usize, coord_buffer_limit).0 as u64
+        let admit_window = if (raw_admit as usize) > dynamic_buffer_limit {
+            bound_bulk_windows(
+                dynamic_buffer_limit,
+                raw_admit as usize,
+                dynamic_buffer_limit,
+            )
+            .0 as u64
         } else {
             raw_admit
         };
@@ -7416,7 +7606,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                                 next_needed, flushed, bridge_waiting
                             );
                         } else {
-                            info!(
+                            debug!(
                                 "[IBD_TIP_HANDOFF] W34 tip {} → bridge (flushed={}, bridge_next={:?})",
                                 next_needed, flushed, bnext
                             );
@@ -7431,6 +7621,11 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 dynamic_buffer_limit,
                 admit_window,
                 bridge_pending_max,
+            );
+            let _ = evict_reorder_memory_pressure(
+                &mut reorder_buffer,
+                next_needed,
+                dynamic_buffer_limit,
             );
             // GAP-8 / B1 / W18: proactive bridge eviction + stale-below-floor purge.
             // W18: always invoke so stale purge runs even when tip is healthy
@@ -8413,7 +8608,8 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
             assigner_for_coord.set_tip_bridge_holes(holes);
             missing
         };
-        let next_needed_poll = validation_height_for_coord.load(Ordering::Relaxed) + 1;
+        let val_h_poll = validation_height_for_coord.load(Ordering::Relaxed);
+        let next_needed_poll = val_h_poll.saturating_add(1);
         // Tip is "in pipeline" only when the body is actually present for handoff:
         // bridge cursor AT tip **and** tip in pending, or **tip key** in feeder.
         // W75 (live 344348): `bridge_next==tip` with `pending=0` is a *hole*, not
@@ -8429,6 +8625,60 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
             let g = feeder_state_for_coord.0.lock();
             g.0.get(next_needed_poll).is_some()
         };
+        // Deep disk-backed staging: blocks downloaded beyond `wan_bulk_admit_window()` were
+        // persisted directly to `blockstore` via `persist_lane` and skipped `block_rx`.
+        // When `ibd-store-ahead` is active, it owns background local-store streaming
+        // directly into `feeder_state`; only invoke the coordinator's `try_inject_local_gap`
+        // on a genuine tip miss (`gap_poll && !tip_in_feeder_poll && feeder == 0`) so disk
+        // holes still trigger `note_disk_miss_height` / `pull_wan_body_tip_for_hole` without
+        // racing `ibd-store-ahead` on duplicate `read_gap_rows` I/O.
+        let store_ahead_active = feeder::store_ahead_feeder_enabled();
+        let need_local_gap_inject = if store_ahead_active {
+            gap_poll
+                && !tip_in_feeder_poll
+                && IBD_FEEDER_BUFFER_BLOCKS.load(Ordering::Relaxed) == 0
+                && !tip_stage::tip_taken_by_validation(next_needed_poll)
+        } else {
+            gap_poll
+                || (IBD_FEEDER_BUFFER_BLOCKS.load(Ordering::Relaxed) < 64
+                    && reorder_buffer.len() < dynamic_buffer_limit)
+        };
+        if deep_stage_ahead_cap() > 0
+            && ibd_local_gap_fill_enabled()
+            && !local_block::is_disk_miss_height(next_needed_poll)
+            && need_local_gap_inject
+        {
+            if gap_poll && !tip_in_feeder_poll {
+                dispatched.remove(&next_needed_poll);
+            }
+            let before_reorder = reorder_buffer.len();
+            if try_inject_local_gap(
+                &mut reorder_buffer,
+                val_h_poll,
+                &dispatched,
+                tip_in_feeder_poll,
+            ) && reorder_buffer.len() > before_reorder
+            {
+                while let Ok((h, block, witnesses)) = block_rx.try_recv() {
+                    total_received += 1;
+                    let nn = validation_height_for_coord.load(Ordering::Relaxed) + 1;
+                    if dispatched.contains(&h) {
+                        dispatched.remove(&h);
+                    }
+                    let _ = insert_reorder_gap_aware(
+                        &mut reorder_buffer,
+                        h,
+                        block,
+                        witnesses,
+                        nn,
+                        dynamic_buffer_limit,
+                        admit_window,
+                        bridge_pending_max,
+                    );
+                }
+                continue;
+            }
+        }
         // Resume17: a delivered mark with no body blocks get_work until the
         // 5s unmark, and that unmark only ran when an ahead chunk's 10s
         // deadline called stall requeue. Re-issue as soon as the gap poll
@@ -9425,6 +9675,8 @@ impl ParallelIBD {
             db_file_size_mb,
         };
         let mut mem_guard = MemoryGuard::new_for_ibd(ibd_tuning);
+        memory::set_ibd_host_total_ram_mb(mem_guard.system_total_ram_mb());
+        memory::configure_jemalloc_for_ram(mem_guard.system_total_ram_mb());
 
         // Drop extremely slow peers (>90s average latency); keep at least two peers when possible.
         const MAX_ACCEPTABLE_LATENCY_MS: f64 = 90_000.0; // 90 seconds
@@ -9807,22 +10059,9 @@ impl ParallelIBD {
             let h = pipeline.clamp(1, PIPELINE_HORIZON_FOR_CAP);
             let base = bl.saturating_mul(4);
             let parallel = total_download_workers.saturating_mul(h).saturating_mul(2);
-            let floor = if mem_guard.system_total_ram_mb()
-                <= memory::MemoryGuard::EXTENDED_SIXTEEN_CLASS_MB
-            {
-                128
-            } else {
-                256
-            };
+            let (floor, ram_ceiling) =
+                memory::download_block_queue_ceiling_for_ram(mem_guard.system_total_ram_mb());
             let raw = base.max(parallel).clamp(floor, 8192);
-            // Cap blocks buffered on the bounded tokio queue (≠ `MemoryGuard::max_ahead_blocks` /
-            // `tier_max_download_ahead_blocks`, which throttle download prefetch). Two separate knobs.
-            let ram_ceiling = match mem_guard.system_total_ram_mb() {
-                // ≤~18 GiB physical — keep worst‑case queued full blocks bounded on tight hosts.
-                m if m <= memory::MemoryGuard::EXTENDED_SIXTEEN_CLASS_MB => 1024,
-                m if m <= 32 * 1024 => 4096,
-                _ => 8192,
-            };
             let env_cap = std::env::var("BLVM_IBD_DOWNLOAD_QUEUE_MAX_BLOCKS")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
@@ -10947,11 +11186,11 @@ impl ParallelIBD {
         context.ibd_block_outputs = ibd_block_outputs;
         context.sequence_prev_mtp = Some(blockstore.sequence_prev_mtp_lookup());
         context.difficulty_ancestor = Some(blockstore.difficulty_ancestor_lookup());
-        let owned_utxo = if ibd_utxo_lookup.is_some() {
-            UtxoSet::default()
-        } else {
-            std::mem::take(utxo_set)
-        };
+        // Always preserve `utxo_set`: on the `SpendSessionLookup` fast path, callers
+        // populate `utxo_set` solely with the block's spent coinbase prevouts (typically
+        // 0–2 entries via `session_fill_coinbase_utxos`) so BIP30 coinbase-spend
+        // decrements work without filling every non-coinbase input into a HashMap.
+        let owned_utxo = std::mem::take(utxo_set);
         let pin_height = blvm_consensus::block::get_assume_valid_height();
         let hash_at_pin = blockstore.get_hash_by_height(pin_height).ok().flatten();
         let assume_valid_pin_connected = crate::config::assume_valid_pin_connected(hash_at_pin);

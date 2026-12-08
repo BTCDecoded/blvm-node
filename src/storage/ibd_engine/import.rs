@@ -114,26 +114,7 @@ fn release_seed_allocator() {
     unsafe {
         libmimalloc_sys::mi_collect(true);
     }
-    #[cfg(all(feature = "jemalloc", not(target_os = "windows"), not(test)))]
-    unsafe {
-        use std::os::raw::c_void;
-        unsafe extern "C" {
-            fn _rjem_mallctl(
-                name: *const std::ffi::c_char,
-                oldp: *mut c_void,
-                oldlenp: *mut usize,
-                newp: *mut c_void,
-                newlen: usize,
-            ) -> i32;
-        }
-        _rjem_mallctl(
-            c"arena.4294967295.purge".as_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
-        );
-    }
+    crate::node::parallel_ibd::memory::purge_jemalloc_arenas();
     #[cfg(target_os = "linux")]
     unsafe {
         libc::malloc_trim(0);

@@ -123,6 +123,7 @@ impl ChunkAssigner {
             window_tile_ms_ema: AtomicU64::new(0),
             window_blk_ms_ema: AtomicU64::new(0),
             window_peer_blk_ms: Mutex::new(HashMap::new()),
+            window_peer_fails: Mutex::new(HashMap::new()),
             noprog_ok: Mutex::new(HashMap::new()),
             validation_height,
             bootstrap_complete,
@@ -380,6 +381,12 @@ impl ChunkAssigner {
     /// P0-A: refresh from coordinator (async network poll → sync snapshot).
     pub(crate) fn set_ibd_ready_peers(&self, ready: HashSet<String>) {
         let n = ready.len();
+        if n > 0 {
+            self.window_peer_blk_ms
+                .lock()
+                .unwrap()
+                .retain(|p, _| ready.contains(p));
+        }
         *self.ibd_ready_peers.lock().unwrap() = ready;
         crate::node::parallel_ibd::ms_breakdown::note_peers_conn(n);
     }
@@ -1029,9 +1036,10 @@ impl ChunkAssigner {
         // (R-195). Empty recv cache: no top, R-195. dest-bc 298 lives.
         if next_needed >= 180_000
             && let Some((top, _)) = super::download::download_cached_fattest_other(&pref)
-                && top != peer_id {
-                    return false;
-                }
+            && top != peer_id
+        {
+            return false;
+        }
         self.peer_has_flight_capacity(peer_id, guard)
     }
 
@@ -1331,14 +1339,15 @@ impl ChunkAssigner {
             // W49b: ahead walk-in already covers tip in-flight — promote before assigning
             // a competing tip owner (closes race: promote only on abort tick after W28d).
             // W111: skip cooldown peers (mute residual in-flight must not re-sticky).
-            if wan_gap && effective_healthy == 0
+            if wan_gap
+                && effective_healthy == 0
                 && let Some((wp, ws, we)) = Self::find_inflight_deep_covering(&guard, next_needed)
-                    && !self.tip_owner_in_fail_cooldown(&wp) {
-                        self.promote_tip_walk_in(&wp, ws, we);
-                        tip_claims = self.snapshot_tip_cover_claims();
-                        effective_healthy =
-                            Self::deep_tip_cover_count_from(&tip_claims, next_needed);
-                    }
+                && !self.tip_owner_in_fail_cooldown(&wp)
+            {
+                self.promote_tip_walk_in(&wp, ws, we);
+                tip_claims = self.snapshot_tip_cover_claims();
+                effective_healthy = Self::deep_tip_cover_count_from(&tip_claims, next_needed);
+            }
             // W28c/W32/W35‴: WAN tip owner deep pipe in one download session.
             // Near tip: tip-owner batch must match GetData pipe depth (default 128).
             // Live 2026-07-15: `wan_bulk_catchup` is true for most of IBD (header tip ≫
@@ -1501,12 +1510,13 @@ impl ChunkAssigner {
                     .preferred_tip_owner()
                     .as_ref()
                     .is_some_and(|p| self.empty_band_should_sample(p));
-            if assign_wan_gap && disjoint_only
+            if assign_wan_gap
+                && disjoint_only
                 && let Some(range) =
                     self.try_assign_lookahead_stripe(peer_id, &mut guard, next_needed, raw_covering)
-                {
-                    return TipFillStep::Return(Some(range));
-                }
+            {
+                return TipFillStep::Return(Some(range));
+            }
             let tournament_open =
                 self.ignition_tournament_active(wan_gap, tip_missing, next_needed);
             let hole = self.first_missing_height();
@@ -1594,9 +1604,10 @@ impl ChunkAssigner {
                 // R-110 grew this to LEAD (512) in one GetData: 33–34k sat
                 // 46s on IBD_TIP_PROGRESSIVE_TIMEOUT 45s. Closed.
                 if let Some(farm_s) = self.first_reserved_start_after(assign_h)
-                    && farm_s > assign_h {
-                        preempt_end = preempt_end.min(farm_s.saturating_sub(1));
-                    }
+                    && farm_s > assign_h
+                {
+                    preempt_end = preempt_end.min(farm_s.saturating_sub(1));
+                }
                 // W35‴-h: never assign past stored headers (live: 912× "hash not found"
                 // for height 957742" → mass blacklist → tip deadlock for hours).
                 let tip_headers_ok = match self.clip_end_to_headers(assign_h, preempt_end) {
@@ -1874,31 +1885,24 @@ impl ChunkAssigner {
                 // not blocking C1g when frontier falls to tip-1.
                 if part_start <= band_end
                     && let Some((_, part_end)) = self.clip_end_to_headers(part_start, part_end_raw)
-                        && !(local_ahead && !assign_wan_gap && part_start > next_needed)
-                            && part_start <= max_start
-                            && part_end >= part_start
-                            && !Self::range_overlaps_inflight(&guard, part_start, part_end)
-                            && !self.chunk_range_in_flight(&guard, part_start, part_end)
-                            && self.try_insert_dynamic(&mut guard, peer_id, part_start, part_end)
-                        {
-                            Self::log_pipe_f(
-                                next_needed,
-                                assign_f,
-                                pipe_f,
-                                body_f,
-                                peer_id,
-                                "sticky",
-                            );
-                            tracing::warn!(
-                                "[IBD_STICKY_DUAL] peer={} {}-{} tip={} frontier={} — same-peer next stripe",
-                                peer_id,
-                                part_start,
-                                part_end,
-                                next_needed,
-                                frontier,
-                            );
-                            return TipFillStep::Return(Some((part_start, part_end)));
-                        }
+                    && !(local_ahead && !assign_wan_gap && part_start > next_needed)
+                    && part_start <= max_start
+                    && part_end >= part_start
+                    && !Self::range_overlaps_inflight(&guard, part_start, part_end)
+                    && !self.chunk_range_in_flight(&guard, part_start, part_end)
+                    && self.try_insert_dynamic(&mut guard, peer_id, part_start, part_end)
+                {
+                    Self::log_pipe_f(next_needed, assign_f, pipe_f, body_f, peer_id, "sticky");
+                    tracing::warn!(
+                        "[IBD_STICKY_DUAL] peer={} {}-{} tip={} frontier={} — same-peer next stripe",
+                        peer_id,
+                        part_start,
+                        part_end,
+                        next_needed,
+                        frontier,
+                    );
+                    return TipFillStep::Return(Some((part_start, part_end)));
+                }
             }
             // Dense-local (wan crawl with body_tip=0 / no headers): use LOCAL ahead
             // gating — WAN distress/contig freeze must not starve dens KEEP partitions.
@@ -2069,10 +2073,11 @@ impl ChunkAssigner {
                                     next_needed,
                                     &mut guard,
                                     "ahead_frontier",
-                                ) {
-                                    drop(guard);
-                                    return TipFillStep::Return(Some(range));
-                                }
+                                )
+                            {
+                                drop(guard);
+                                return TipFillStep::Return(Some(range));
+                            }
                         } else {
                             // C1u: far-local fill to body tip — allow up to 256 so two
                             // max_in_flight=1 peers can cover HANDOFF_PRIME without
@@ -2739,11 +2744,14 @@ impl ChunkAssigner {
                 assign_end = assign_end.min(stripe_end);
             }
         }
-        if assign_start <= next_needed && next_needed <= assign_end
+        if assign_start <= next_needed
+            && next_needed <= assign_end
             && let Some(pref) = self.preferred_tip_owner()
-                && pref != peer_id && self.unready_tournament_sticky_owns_h(&pref) {
-                    return None;
-                }
+            && pref != peer_id
+            && self.unready_tournament_sticky_owns_h(&pref)
+        {
+            return None;
+        }
         if self.chunk_range_in_flight(&guard, assign_start, assign_end) {
             return None;
         }
@@ -3298,19 +3306,20 @@ impl ChunkAssigner {
             let debounce = Self::stall_requeue_debounce();
             let mut last = self.last_stall_requeue.lock().unwrap();
             if let Some((h, t)) = *last
-                && t.elapsed() < debounce {
-                    // Dens parity (2026-08-03): debounce was same-height only, so tip
-                    // 400288→289→290 each got a fresh (H,H) force while covering flapped 0
-                    // (nudgegate FORCE×32 vs grow80 dens FORCE×0). Cross-height suppress
-                    // inside the window; true stall (same height after debounce) still arms.
-                    tracing::debug!(
-                        "stall recovery: debounced WAN force requeue for height {} (last={} within {}s)",
-                        height,
-                        h,
-                        debounce.as_secs()
-                    );
-                    return;
-                }
+                && t.elapsed() < debounce
+            {
+                // Dens parity (2026-08-03): debounce was same-height only, so tip
+                // 400288→289→290 each got a fresh (H,H) force while covering flapped 0
+                // (nudgegate FORCE×32 vs grow80 dens FORCE×0). Cross-height suppress
+                // inside the window; true stall (same height after debounce) still arms.
+                tracing::debug!(
+                    "stall recovery: debounced WAN force requeue for height {} (last={} within {}s)",
+                    height,
+                    h,
+                    debounce.as_secs()
+                );
+                return;
+            }
             *last = Some((height, Instant::now()));
             drop(last);
             // W73: covering=0 → single (H,H). Stripe-32 FORCE (2026-08) bypasses C1g
@@ -3329,14 +3338,16 @@ impl ChunkAssigner {
         let mut last = self.last_stall_requeue.lock().unwrap();
         if !force
             && let Some((h, t)) = *last
-                && h == height && t.elapsed() < debounce {
-                    tracing::debug!(
-                        "stall recovery: debounced requeue for height {} (within {}s)",
-                        height,
-                        debounce.as_secs()
-                    );
-                    return;
-                }
+            && h == height
+            && t.elapsed() < debounce
+        {
+            tracing::debug!(
+                "stall recovery: debounced requeue for height {} (within {}s)",
+                height,
+                debounce.as_secs()
+            );
+            return;
+        }
         *last = Some((height, Instant::now()));
         let containing = self
             .chunks
