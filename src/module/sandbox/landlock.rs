@@ -2,7 +2,7 @@
 //!
 //! The ruleset is built in the parent. After fork the child only runs syscalls:
 //! `PR_SET_NO_NEW_PRIVS`, `landlock_restrict_self`, a seccomp filter, then
-//! `close_range`. `close_range` drops inherited sockets, including a UDP socket
+//! `close_range`. The syscall drops inherited sockets, including a UDP socket
 //! the node already holds. The filesystem is an allow-list: the module data
 //! directory, the module binary, the IPC socket directory, and the system paths
 //! a dynamic loader needs. Path rules use `O_PATH`. `/dev/null`, `/dev/urandom`,
@@ -198,7 +198,16 @@ pub fn restrict_fd(fd: RawFd, allow_inet_stream: bool) -> io::Result<()> {
         }
         install_socket_filter(allow_inet_stream)?;
         // Drop inherited sockets after the Landlock fd has been used.
-        let rc = unsafe { libc::close_range(3, u32::MAX, 0) };
+        // The glibc wrapper is `close_range@GLIBC_2.34`. The aarch64 release
+        // links glibc 2.31, so use the syscall, as with landlock_restrict_self.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_long,
+                u32::MAX as libc::c_long,
+                0,
+            )
+        };
         if rc == 0 {
             Ok(())
         } else {
