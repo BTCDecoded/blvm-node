@@ -1229,6 +1229,9 @@ jobs:
     env:
       # Use release-fast for PRs, branches — full release only for push to main
       BLVM_FAST_BUILD: ${{ ((github.event_name != 'push' || github.ref != 'refs/heads/main') && (github.event_name != 'release')) && '1' || '' }}
+      # This host has 32 cores. An uncapped `cargo build --release` was SIGKILLed
+      # (exit 137) while publishing. Override with BLVM_CARGO_BUILD_JOBS.
+      CARGO_BUILD_JOBS: ${{ vars.BLVM_CARGO_BUILD_JOBS || '2' }}
     if: |
       always() &&
       needs.setup.result == 'success' &&
