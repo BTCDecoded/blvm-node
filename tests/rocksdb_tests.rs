@@ -5,22 +5,40 @@
 
 #[cfg(feature = "rocksdb")]
 mod rocksdb_tests {
+    use blvm_node::config::{RocksDBConfig, StorageConfig};
     use blvm_node::storage::database::{Database, DatabaseBackend, create_database};
+    use std::path::Path;
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    fn one_thread_rocks() -> StorageConfig {
+        StorageConfig {
+            rocksdb: Some(RocksDBConfig {
+                parallelism: Some(1),
+                max_background_compactions: Some(1),
+                max_background_flushes: Some(1),
+                ..RocksDBConfig::default()
+            }),
+            ..StorageConfig::default()
+        }
+    }
+
+    fn open_rocks(dir: &Path) -> anyhow::Result<Box<dyn Database>> {
+        let cfg = one_thread_rocks();
+        create_database(dir, DatabaseBackend::RocksDB, Some(&cfg))
+    }
 
     #[test]
     fn test_rocksdb_creation() {
         let temp_dir = TempDir::new().unwrap();
-        let db = create_database(temp_dir.path(), DatabaseBackend::RocksDB, None);
+        let db = open_rocks(temp_dir.path());
         assert!(db.is_ok());
     }
 
     #[test]
     fn test_rocksdb_tree_operations() {
         let temp_dir = TempDir::new().unwrap();
-        let db: Arc<dyn Database> =
-            Arc::from(create_database(temp_dir.path(), DatabaseBackend::RocksDB, None).unwrap());
+        let db: Arc<dyn Database> = Arc::from(open_rocks(temp_dir.path()).unwrap());
 
         let tree = db.open_tree("test_tree").unwrap();
 
@@ -55,8 +73,7 @@ mod rocksdb_tests {
     #[test]
     fn test_rocksdb_tree_isolation() {
         let temp_dir = TempDir::new().unwrap();
-        let db: Arc<dyn Database> =
-            Arc::from(create_database(temp_dir.path(), DatabaseBackend::RocksDB, None).unwrap());
+        let db: Arc<dyn Database> = Arc::from(open_rocks(temp_dir.path()).unwrap());
 
         let tree1 = db.open_tree("tree1").unwrap();
         let tree2 = db.open_tree("tree2").unwrap();
@@ -73,8 +90,7 @@ mod rocksdb_tests {
     #[test]
     fn test_rocksdb_iteration() {
         let temp_dir = TempDir::new().unwrap();
-        let db: Arc<dyn Database> =
-            Arc::from(create_database(temp_dir.path(), DatabaseBackend::RocksDB, None).unwrap());
+        let db: Arc<dyn Database> = Arc::from(open_rocks(temp_dir.path()).unwrap());
 
         let tree = db.open_tree("test_tree").unwrap();
 
@@ -105,8 +121,7 @@ mod rocksdb_tests {
     #[test]
     fn test_rocksdb_dynamic_tree_creation() {
         let temp_dir = TempDir::new().unwrap();
-        let db: Arc<dyn Database> =
-            Arc::from(create_database(temp_dir.path(), DatabaseBackend::RocksDB, None).unwrap());
+        let db: Arc<dyn Database> = Arc::from(open_rocks(temp_dir.path()).unwrap());
 
         // Create multiple trees dynamically
         for i in 0..10 {
@@ -126,8 +141,7 @@ mod rocksdb_tests {
     #[test]
     fn test_rocksdb_flush() {
         let temp_dir = TempDir::new().unwrap();
-        let db: Arc<dyn Database> =
-            Arc::from(create_database(temp_dir.path(), DatabaseBackend::RocksDB, None).unwrap());
+        let db: Arc<dyn Database> = Arc::from(open_rocks(temp_dir.path()).unwrap());
 
         let tree = db.open_tree("test_tree").unwrap();
         tree.insert(b"key", b"value").unwrap();
@@ -139,8 +153,7 @@ mod rocksdb_tests {
     #[test]
     fn test_rocksdb_large_data() {
         let temp_dir = TempDir::new().unwrap();
-        let db: Arc<dyn Database> =
-            Arc::from(create_database(temp_dir.path(), DatabaseBackend::RocksDB, None).unwrap());
+        let db: Arc<dyn Database> = Arc::from(open_rocks(temp_dir.path()).unwrap());
 
         let tree = db.open_tree("test_tree").unwrap();
 

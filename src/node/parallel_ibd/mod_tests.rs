@@ -2239,7 +2239,7 @@ fn r238_tip_follow_does_not_park_hungry_apply() {
 /// Ready refresh must not call blocking `peer_addresses_for_ibd()`.
 #[test]
 fn r241_ready_refresh_does_not_use_blocking_peer_scan() {
-    let src = include_str!("mod.rs");
+    let src = super::PARALLEL_IBD_MOD_SRC;
     assert!(
         src.contains("peer_addresses_for_ibd_connected().await"),
         "coordinator ready-refresh must await connected-only scan"

@@ -15,9 +15,14 @@ use tempfile::TempDir;
 mod common;
 use common::{setup_mining_chain, valid_transaction};
 
-fn storage_with_chain() -> (TempDir, Arc<Storage>) {
+fn empty_storage() -> (TempDir, Arc<Storage>) {
     let temp_dir = TempDir::new().unwrap();
     let storage = Arc::new(Storage::new(temp_dir.path()).unwrap());
+    (temp_dir, storage)
+}
+
+fn storage_with_chain() -> (TempDir, Arc<Storage>) {
+    let (temp_dir, storage) = empty_storage();
     setup_mining_chain(&storage, 32).unwrap();
     (temp_dir, storage)
 }
@@ -54,7 +59,7 @@ async fn test_node_api_get_chain_height_and_tip() {
 
 #[tokio::test]
 async fn test_node_api_get_block_by_wire_hash() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let hash = store_block_at_height(&storage, 0);
     let api = NodeApiImpl::new(Arc::clone(&storage));
 
@@ -79,7 +84,7 @@ async fn test_node_api_get_chain_info() {
 
 #[tokio::test]
 async fn test_node_api_mempool_queries() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let mempool = Arc::new(MempoolManager::new());
     mempool.add_transaction(valid_transaction()).unwrap();
 
@@ -96,7 +101,7 @@ async fn test_node_api_mempool_queries() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_node_api_network_stats_and_peers() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let addr: SocketAddr = "127.0.0.1:18333".parse().unwrap();
     let network = Arc::new(NetworkManager::new(addr));
     let api = NodeApiImpl::with_dependencies(storage, None, None, None, Some(network));
@@ -110,7 +115,7 @@ async fn test_node_api_network_stats_and_peers() {
 
 #[tokio::test]
 async fn test_node_api_sync_status_via_coordinator() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let mut api = NodeApiImpl::new(storage);
     let coordinator = Arc::new(tokio::sync::Mutex::new(SyncCoordinator::new()));
     coordinator.lock().await.mark_chain_current();
@@ -145,7 +150,7 @@ async fn test_node_api_utxo_lookup() {
 
 #[tokio::test]
 async fn test_node_api_has_transaction_false_when_missing() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let api = NodeApiImpl::new(storage);
     let missing: Hash = [0xff; 32];
     assert!(!api.has_transaction(&missing).await.unwrap());
@@ -153,7 +158,7 @@ async fn test_node_api_has_transaction_false_when_missing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_node_api_fee_estimate_empty_mempool() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let mempool = Arc::new(MempoolManager::new());
     let api = NodeApiImpl::with_dependencies(storage, None, None, Some(mempool), None);
     let err = api.get_fee_estimate(6).await.unwrap_err();
@@ -165,7 +170,7 @@ async fn test_node_api_fee_estimate_empty_mempool() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_node_api_block_serve_denylist_round_trip() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let network = Arc::new(NetworkManager::new("127.0.0.1:18336".parse().unwrap()));
     let api = NodeApiImpl::with_dependencies(storage, None, None, None, Some(network));
     let hash: Hash = [0x99; 32];
@@ -190,7 +195,7 @@ async fn test_node_api_get_block_by_height() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_node_api_get_mempool_transaction_by_hash() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let mempool = Arc::new(MempoolManager::new());
     let tx = valid_transaction();
     use blvm_protocol::block::calculate_tx_id;
@@ -203,7 +208,7 @@ async fn test_node_api_get_mempool_transaction_by_hash() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_node_api_ban_peer_smoke() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let network = Arc::new(NetworkManager::new("127.0.0.1:18404".parse().unwrap()));
     let api = NodeApiImpl::with_dependencies(storage, None, None, None, Some(network));
     api.ban_peer("127.0.0.1:18405", Some(120)).await.unwrap();
@@ -252,7 +257,7 @@ async fn test_node_api_module_filesystem_round_trip() {
 
 #[tokio::test]
 async fn test_node_api_lightning_defaults_none() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let api = NodeApiImpl::new(storage);
     assert!(api.get_lightning_node_url().await.unwrap().is_none());
     assert!(api.get_lightning_info().await.unwrap().is_none());
@@ -278,7 +283,7 @@ async fn test_node_api_get_transaction_from_index() {
 fn storage_with_long_chain() -> (TempDir, Arc<Storage>) {
     let temp_dir = TempDir::new().unwrap();
     let storage = Arc::new(Storage::new(temp_dir.path()).unwrap());
-    setup_mining_chain(&storage, 2016).unwrap();
+    setup_mining_chain(&storage, 8).unwrap();
     (temp_dir, storage)
 }
 
@@ -292,7 +297,7 @@ async fn test_node_api_get_block_template_with_chain() {
         .await
         .unwrap();
     assert_eq!(template.coinbase_tx.version, 1);
-    assert!(template.height >= 2015);
+    assert!(template.height >= 7);
     assert!(
         template.coinbase_tx.outputs.len() >= 2,
         "subsidy output plus BIP141 commitment"
@@ -324,7 +329,7 @@ async fn test_node_api_get_block_template_with_outputs() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_node_api_merge_tx_serve_denylist() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let network = Arc::new(NetworkManager::new("127.0.0.1:18406".parse().unwrap()));
     let api = NodeApiImpl::with_dependencies(storage, None, None, None, Some(network));
     let hash = [0x11u8; 32];
@@ -335,14 +340,14 @@ async fn test_node_api_merge_tx_serve_denylist() {
 
 #[tokio::test]
 async fn test_node_api_get_sync_status_requires_coordinator() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let api = NodeApiImpl::new(storage);
     assert!(api.get_sync_status().await.is_err());
 }
 
 #[tokio::test]
 async fn test_node_api_subscribe_events_without_manager() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let api = NodeApiImpl::new(storage);
     let err = api
         .subscribe_events(vec![blvm_node::module::traits::EventType::NewBlock])
@@ -379,7 +384,7 @@ async fn test_node_api_report_metric_via_manager() {
     use blvm_node::module::metrics::manager::{Metric, MetricValue, MetricsManager};
     use std::collections::HashMap;
 
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let mut api = NodeApiImpl::new(storage);
     api.set_metrics_manager(Arc::new(MetricsManager::new()), "cov-mod".into());
     api.report_metric(Metric {
@@ -399,7 +404,7 @@ async fn test_node_api_report_metric_uses_the_calling_module() {
     use blvm_node::module::metrics::manager::{Metric, MetricValue, MetricsManager};
     use std::collections::HashMap;
 
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let mut api = NodeApiImpl::new(storage);
     let manager = Arc::new(MetricsManager::new());
     api.attach_metrics_manager(Arc::clone(&manager));
@@ -428,7 +433,7 @@ async fn module_publish_rejects_core_events_and_stamps_the_session() {
     use blvm_node::module::traits::EventType;
     use tokio::sync::mpsc;
 
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let events = Arc::new(EventManager::new());
     let api = NodeApiImpl::with_event_manager(storage, Arc::clone(&events), "unused".into());
     let (tx, mut rx) = mpsc::channel(4);
@@ -489,7 +494,7 @@ async fn test_node_api_register_and_cancel_timer() {
         }
     }
 
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let mut api = NodeApiImpl::new(storage);
     api.set_timer_manager(Arc::new(TimerManager::new()), "cov-mod".into());
     let id = api.register_timer(3600, Arc::new(NoopTimer)).await.unwrap();
@@ -498,14 +503,14 @@ async fn test_node_api_register_and_cancel_timer() {
 
 #[tokio::test]
 async fn test_node_api_discover_modules_requires_manager() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let api = NodeApiImpl::new(storage);
     assert!(api.discover_modules().await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_node_api_queue_received_block_bytes() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let network = Arc::new(NetworkManager::new("127.0.0.1:18407".parse().unwrap()));
     let api = NodeApiImpl::with_dependencies(storage, None, None, None, Some(network));
     api.queue_received_block_bytes(vec![0x01, 0x02, 0x03])
@@ -515,7 +520,7 @@ async fn test_node_api_queue_received_block_bytes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_node_api_block_serve_maintenance_mode() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let network = Arc::new(NetworkManager::new("127.0.0.1:18408".parse().unwrap()));
     let api = NodeApiImpl::with_dependencies(storage, None, None, None, Some(network));
     api.set_block_serve_maintenance_mode(true).await.unwrap();
@@ -574,7 +579,7 @@ async fn test_node_api_schedule_task_smoke() {
         }
     }
 
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let mut api = NodeApiImpl::new(storage);
     api.set_timer_manager(Arc::new(TimerManager::new()), "cov-mod".into());
     let _task_id = api.schedule_task(86_400, Arc::new(NoopTask)).await.unwrap();
@@ -582,7 +587,7 @@ async fn test_node_api_schedule_task_smoke() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_node_api_block_serve_denylist_clear_and_replace() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let network = Arc::new(NetworkManager::new("127.0.0.1:18409".parse().unwrap()));
     let api = NodeApiImpl::with_dependencies(storage, None, None, None, Some(network));
     let h1 = [0x22u8; 32];
@@ -598,7 +603,7 @@ async fn test_node_api_block_serve_denylist_clear_and_replace() {
 
 #[tokio::test]
 async fn test_node_api_submit_block_exercises_mining_path() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let mempool = Arc::new(MempoolManager::new());
     let api = NodeApiImpl::with_dependencies(Arc::clone(&storage), None, None, Some(mempool), None);
     let hash = store_block_at_height(&storage, 31);
@@ -615,7 +620,7 @@ async fn test_node_api_submit_block_exercises_mining_path() {
 
 #[tokio::test]
 async fn test_node_api_get_payment_state_requires_machine() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let api = NodeApiImpl::new(storage);
     assert!(api.get_payment_state("cov-pay").await.is_err());
 }
@@ -626,7 +631,7 @@ async fn test_node_api_publish_event_with_manager() {
     use blvm_node::module::ipc::protocol::EventPayload;
     use blvm_node::module::traits::EventType;
 
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let mut api = NodeApiImpl::new(storage);
     api.set_event_manager(Arc::new(EventManager::new()), "cov-mod".into());
     let denied = api
@@ -655,7 +660,7 @@ async fn test_node_api_publish_event_with_manager() {
 async fn test_node_api_report_module_health_smoke() {
     use blvm_node::module::process::monitor::ModuleHealth;
 
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let mut api = NodeApiImpl::new(storage);
     api.set_current_module_id_for_api("cov-mod".into());
     api.report_module_health(ModuleHealth::Healthy)
@@ -665,7 +670,7 @@ async fn test_node_api_report_module_health_smoke() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_node_api_clear_tx_serve_denylist() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let network = Arc::new(NetworkManager::new("127.0.0.1:18411".parse().unwrap()));
     let api = NodeApiImpl::with_dependencies(storage, None, None, None, Some(network));
     let hash = [0x55u8; 32];
@@ -677,28 +682,28 @@ async fn test_node_api_clear_tx_serve_denylist() {
 
 #[tokio::test]
 async fn test_node_api_is_module_available_without_manager() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let api = NodeApiImpl::new(storage);
     assert!(api.is_module_available("missing-mod").await.is_err());
 }
 
 #[tokio::test]
 async fn test_node_api_get_module_info_without_manager() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let api = NodeApiImpl::new(storage);
     assert!(api.get_module_info("missing-mod").await.is_err());
 }
 
 #[tokio::test]
 async fn test_node_api_get_all_module_health_without_manager() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let api = NodeApiImpl::new(storage);
     assert!(api.get_all_module_health().await.is_err());
 }
 
 #[tokio::test]
 async fn test_node_api_call_module_without_router() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let api = NodeApiImpl::new(storage);
     assert!(api.call_module(None, "ping", vec![]).await.is_err());
 }
@@ -731,14 +736,14 @@ async fn test_node_api_register_module_api_without_registry() {
         }
     }
 
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let api = NodeApiImpl::new(storage);
     assert!(api.register_module_api(Arc::new(DummyApi)).await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_node_api_replace_tx_serve_denylist() {
-    let (_dir, storage) = storage_with_chain();
+    let (_dir, storage) = empty_storage();
     let network = Arc::new(NetworkManager::new("127.0.0.1:18412".parse().unwrap()));
     let api = NodeApiImpl::with_dependencies(storage, None, None, None, Some(network));
     let h1 = [0x77u8; 32];

@@ -5,7 +5,6 @@ use blvm_node::utils::timeout::{
     with_network_timeout, with_rpc_timeout, with_storage_timeout,
 };
 use std::time::Duration;
-use tokio::time::sleep;
 
 #[test]
 fn test_default_timeout_constants() {
@@ -22,18 +21,15 @@ async fn test_with_custom_timeout_success() {
     assert_eq!(result.unwrap(), 42);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_with_custom_timeout_timeout() {
-    let result = with_custom_timeout(
-        async {
-            sleep(Duration::from_secs(2)).await;
-            42
-        },
+    let task = tokio::spawn(with_custom_timeout(
+        std::future::pending::<i32>(),
         Duration::from_millis(100),
-    )
-    .await;
-
-    assert!(result.is_err()); // Should timeout
+    ));
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert!(task.await.unwrap().is_err());
 }
 
 #[tokio::test]
@@ -57,26 +53,20 @@ async fn test_with_rpc_timeout_success() {
     assert_eq!(result.unwrap(), 42);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_with_network_timeout_timeout() {
-    let result = with_network_timeout(async {
-        sleep(Duration::from_secs(31)).await; // Longer than DEFAULT_NETWORK_TIMEOUT
-        42
-    })
-    .await;
-
-    assert!(result.is_err()); // Should timeout
+    let task = tokio::spawn(with_network_timeout(std::future::pending::<i32>()));
+    tokio::task::yield_now().await;
+    tokio::time::advance(DEFAULT_NETWORK_TIMEOUT).await;
+    assert!(task.await.unwrap().is_err());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_with_storage_timeout_timeout() {
-    let result = with_storage_timeout(async {
-        sleep(Duration::from_secs(11)).await; // Longer than DEFAULT_STORAGE_TIMEOUT
-        42
-    })
-    .await;
-
-    assert!(result.is_err()); // Should timeout
+    let task = tokio::spawn(with_storage_timeout(std::future::pending::<i32>()));
+    tokio::task::yield_now().await;
+    tokio::time::advance(DEFAULT_STORAGE_TIMEOUT).await;
+    assert!(task.await.unwrap().is_err());
 }
 
 #[tokio::test]
@@ -104,13 +94,10 @@ async fn test_timeout_config_helpers() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_with_rpc_timeout_timeout() {
-    let result = with_rpc_timeout(async {
-        sleep(Duration::from_secs(61)).await;
-        42
-    })
-    .await;
-
-    assert!(result.is_err());
+    let task = tokio::spawn(with_rpc_timeout(std::future::pending::<i32>()));
+    tokio::task::yield_now().await;
+    tokio::time::advance(DEFAULT_RPC_TIMEOUT).await;
+    assert!(task.await.unwrap().is_err());
 }

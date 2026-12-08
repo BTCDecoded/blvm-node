@@ -697,3 +697,6 @@ async fn getblocktemplate_refuses_missing_mempool_witnesses() {
         err.message
     );
 }
+
+#[path = "bundled/mining/mining_rpc_implementation_tests.rs"]
+mod mining_rpc_implementation_tests;

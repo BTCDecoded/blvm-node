@@ -5,7 +5,7 @@
 mod ipc_harness;
 
 #[cfg(unix)]
-#[path = "stub_node_api.rs"]
+#[path = "support/stub_node_api.rs"]
 mod stub_node_api;
 
 #[cfg(unix)]

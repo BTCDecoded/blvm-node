@@ -4023,7 +4023,7 @@ fn a_download_worker_stops_when_shutdown_is_requested() {
     assert!(assigner.is_done());
     assert!(assigner.get_work("p1", 1000).is_none());
     super::super::tip_stage::clear_tip_failover();
-    let src = include_str!("mod.rs");
+    let src = super::super::PARALLEL_IBD_MOD_SRC;
     assert!(
         src.contains("join_download_handles_after_grace(download_handles).await;"),
         "an IBD error return drops the download workers"

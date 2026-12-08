@@ -2,7 +2,7 @@
 //!
 //! Additional edge cases for module API hub: concurrent requests, timeouts, error recovery.
 
-#[path = "stub_node_api.rs"]
+#[path = "../../support/stub_node_api.rs"]
 mod stub_node_api;
 
 use blvm_node::module::api::hub::ModuleApiHub;

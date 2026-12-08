@@ -44,6 +44,29 @@ impl IrohTransport {
         Self::with_max_message_length(crate::network::protocol::MAX_PROTOCOL_MESSAGE_LENGTH).await
     }
 
+    /// Bind a local endpoint with Number 0 relays and `iroh.link` DNS lookup off.
+    ///
+    /// Production `new` keeps preset `N0`. Tests use this so a bind does not
+    /// dial the public relay servers.
+    pub async fn without_relays() -> Result<Self> {
+        let max_message_length = crate::network::protocol::MAX_PROTOCOL_MESSAGE_LENGTH;
+        let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .alpns(vec![IROH_ALPN.to_vec()])
+            .bind()
+            .await?;
+        info!(
+            "Iroh transport initialized with endpoint ID: {}",
+            endpoint.id()
+        );
+        Ok(Self {
+            endpoint,
+            max_message_length: crate::network::protocol::clamp_protocol_message_length(
+                max_message_length,
+            ),
+        })
+    }
+
     /// Create with configurable max message length (for constrained networks).
     pub async fn with_max_message_length(max_message_length: usize) -> Result<Self> {
         let endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
