@@ -567,7 +567,7 @@ pub(crate) fn recover_snapshot_commit(storage: &Storage, blockstore: &BlockStore
             .get_header(&hash)?
             .with_context(|| format!("reorg journal tip {} has no header", hex::encode(hash)))?;
         storage.chain().update_tip(&hash, &header, height)?;
-        refresh_active_height_index(storage, blockstore, &hash)?;
+        refresh_active_height_index(storage, blockstore, &hash, None)?;
         info!("[REORG] finished committed snapshot journal at height {height}");
     }
     include_unrecorded_connects(storage, height)?;
@@ -794,6 +794,7 @@ fn refresh_active_height_index(
     storage: &Storage,
     blockstore: &BlockStore,
     tip: &Hash,
+    through_height: Option<u64>,
 ) -> Result<()> {
     let index = storage.chain().block_index();
     let mut current = *tip;
@@ -805,11 +806,20 @@ fn refresh_active_height_index(
         let Some(entry) = index.get(&current)? else {
             break;
         };
-        if blockstore.get_hash_by_height(entry.height)?.as_ref() == Some(&current) {
+        let matches = blockstore.get_hash_by_height(entry.height)?.as_ref() == Some(&current);
+        if !matches {
+            blockstore.store_height(entry.height, &current)?;
+            if let Ok(Some(header)) = blockstore.get_header(&current) {
+                let _ = blockstore.store_recent_header(entry.height, &header);
+            }
+        }
+        if entry.height == 0 {
             break;
         }
-        blockstore.store_height(entry.height, &current)?;
-        if entry.height == 0 {
+        let parent_matches =
+            blockstore.get_hash_by_height(entry.height - 1)?.as_ref() == Some(&entry.prev_hash);
+        let past_floor = through_height.is_none_or(|floor| entry.height <= floor);
+        if matches && parent_matches && past_floor {
             break;
         }
         current = entry.prev_hash;
@@ -1235,7 +1245,8 @@ pub fn try_activate_heavier_fork(
     storage
         .chain()
         .update_tip(&new_tip_hash, &new_tip_block.header, new_height)?;
-    refresh_active_height_index(storage, blockstore, &new_tip_hash)?;
+    let ancestor_height = new_height.saturating_sub(result.connected_blocks.len() as u64);
+    refresh_active_height_index(storage, blockstore, &new_tip_hash, Some(ancestor_height))?;
     let pin = blvm_consensus::block::get_assume_valid_height();
     if new_height < pin {
         let _ = blockstore.clear_height_index(pin);
@@ -1896,5 +1907,60 @@ mod snapshot_delta_tests {
         assert_eq!(storage.chain().get_engine_export_count_height().unwrap(), 8);
         assert_eq!(storage.chain().get_engine_ckpt_slot_height(0).unwrap(), 8);
         assert_eq!(storage.chain().get_engine_export_height().unwrap(), Some(8));
+    }
+
+    #[test]
+    fn refresh_active_height_index_rewrites_stale_sibling_below_matching_tip() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let (parent_hash, parent_header) = header_at(1);
+        let (stale_hash, stale_header) = header_at(2);
+        let winner_header = BlockHeader {
+            version: 4,
+            prev_block_hash: parent_hash,
+            merkle_root: [0x22; 32],
+            timestamp: 1_700_000_002,
+            bits: 0x207fffff,
+            nonce: 0,
+        };
+        let winner_hash = blvm_consensus::block::block_header_hash(&winner_header);
+        let child_header = BlockHeader {
+            version: 4,
+            prev_block_hash: winner_hash,
+            merkle_root: [0x33; 32],
+            timestamp: 1_700_000_003,
+            bits: 0x207fffff,
+            nonce: 0,
+        };
+        let child_hash = blvm_consensus::block::block_header_hash(&child_header);
+
+        let blocks = storage.blocks();
+        blocks.store_header(&parent_hash, &parent_header).unwrap();
+        blocks.store_header(&stale_hash, &stale_header).unwrap();
+        blocks.store_header(&winner_hash, &winner_header).unwrap();
+        blocks.store_header(&child_hash, &child_header).unwrap();
+        // Contradictory height index: height 2 still points to stale, height 3 already points to child.
+        blocks.store_height(1, &parent_hash).unwrap();
+        blocks.store_height(2, &stale_hash).unwrap();
+        blocks.store_height(3, &child_hash).unwrap();
+
+        storage
+            .chain()
+            .record_connected_block(&parent_hash, 1, &parent_header.prev_block_hash)
+            .unwrap();
+        storage
+            .chain()
+            .record_connected_block(&winner_hash, 2, &parent_hash)
+            .unwrap();
+        storage
+            .chain()
+            .record_connected_block(&child_hash, 3, &winner_hash)
+            .unwrap();
+
+        refresh_active_height_index(&storage, blocks.as_ref(), &child_hash, Some(1)).unwrap();
+
+        assert_eq!(blocks.get_hash_by_height(1).unwrap(), Some(parent_hash));
+        assert_eq!(blocks.get_hash_by_height(2).unwrap(), Some(winner_hash));
+        assert_eq!(blocks.get_hash_by_height(3).unwrap(), Some(child_hash));
     }
 }

@@ -2269,34 +2269,46 @@ impl Node {
                 .refresh_peer_tip_via_headers(synced_tip, tip_hash)
                 .await
         {
-            // A short heavier fork must not start parallel IBD at tip+1.
-            // That path reseeds the UTXO snapshot and downloads whatever hash
-            // already claimed the next height, which is the lighter chain.
-            if probed.heavier_than_tip && probed.forks_before_tip {
+            // A heavier fork — whether branching below the tip or colliding with a
+            // stale sibling header already indexed above the tip — must not start
+            // parallel IBD by height. That path downloads whatever hash claimed the
+            // next height, which is the losing chain.
+            if probed.needs_fork_body_sync() {
+                let divergence = if probed.forks_before_tip {
+                    format!("fork before {synced_tip}")
+                } else {
+                    format!(
+                        "diverge from height index at {}",
+                        probed
+                            .disconnect_from
+                            .unwrap_or_else(|| synced_tip.saturating_add(1))
+                    )
+                };
                 warn!(
-                    "[CATCH_UP] headers fork before {} and have more work ({} missing bodies) — not starting parallel IBD",
-                    synced_tip,
+                    "[CATCH_UP] headers {divergence} and have more work ({} missing bodies) — not starting parallel IBD",
                     probed.missing_bodies.len()
                 );
                 if probed.missing_bodies.is_empty() {
-                    let disconnect_from = probed.disconnect_from.unwrap_or(synced_tip);
-                    if let Err(e) = crate::node::undo_repair::repair_missing_active_undo(
-                        &self.network,
-                        &self.storage,
-                        synced_tip,
-                        disconnect_from,
-                    )
-                    .await
-                    {
-                        warn!("[UNDO_REPAIR] heavier fork not activated: {e:#}");
-                        CATCH_UP_FORK_RETRY_SECS.store(
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0),
-                            Ordering::Relaxed,
-                        );
-                        return Ok(());
+                    if probed.forks_before_tip {
+                        let disconnect_from = probed.disconnect_from.unwrap_or(synced_tip);
+                        if let Err(e) = crate::node::undo_repair::repair_missing_active_undo(
+                            &self.network,
+                            &self.storage,
+                            synced_tip,
+                            disconnect_from,
+                        )
+                        .await
+                        {
+                            warn!("[UNDO_REPAIR] heavier fork not activated: {e:#}");
+                            CATCH_UP_FORK_RETRY_SECS.store(
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0),
+                                Ordering::Relaxed,
+                            );
+                            return Ok(());
+                        }
                     }
                     if let Some(candidate) = probed.heavier_tip {
                         match crate::node::reorg_executor::try_activate_heavier_fork(

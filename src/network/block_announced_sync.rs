@@ -179,6 +179,16 @@ pub(crate) struct HeadersTipProbe {
     pub heavier_tip: Option<Hash>,
 }
 
+impl HeadersTipProbe {
+    /// True when the probed headers carry more work than the active tip and cannot
+    /// be downloaded by height through parallel IBD: either they branch below the
+    /// active tip, or an unconnected height above the tip is already claimed by a
+    /// sibling header.
+    pub(crate) fn needs_fork_body_sync(&self) -> bool {
+        self.heavier_than_tip && (self.forks_before_tip || self.disconnect_from.is_some())
+    }
+}
+
 struct StoredProbeHeaders {
     stored: usize,
     last_height: Option<u64>,
@@ -366,7 +376,7 @@ impl NetworkManager {
             {
                 Ok(Some(probed)) => {
                     let extends = probed.peer_height > local_height;
-                    let heavier_fork = probed.heavier_than_tip && probed.forks_before_tip;
+                    let heavier_fork = probed.needs_fork_body_sync();
                     if extends || heavier_fork {
                         return Ok(Some(probed));
                     }

@@ -868,3 +868,110 @@ async fn announcer_is_probed_and_still_receives_getdata() {
         .unwrap();
     assert!(getdata.inventory.iter().any(|item| item.hash == announced));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heavier_sibling_at_tip_plus_one_triggers_fork_body_sync() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(Storage::new(temp.path()).unwrap());
+    let tip_header = BlockHeader {
+        version: 4,
+        prev_block_hash: [0u8; 32],
+        merkle_root: [1u8; 32],
+        timestamp: 1_700_000_000,
+        bits: 0x207fffff,
+        nonce: 0,
+    };
+    let tip_hash = blvm_consensus::block::block_header_hash(&tip_header);
+    connect_tip(&storage, &tip_hash, &tip_header, 1);
+
+    // Losing sibling stored first at tip+1 (height 2) occupies the height index.
+    let stale = with_proof(BlockHeader {
+        version: 4,
+        prev_block_hash: tip_hash,
+        merkle_root: [7u8; 32],
+        timestamp: 1_700_000_001,
+        bits: 0x207fffff,
+        nonce: 0,
+    });
+    let stale_hash = blvm_consensus::block::block_header_hash(&stale);
+    storage
+        .blocks()
+        .store_headers_batch(&[(stale_hash, stale, 2)])
+        .unwrap();
+    assert_eq!(
+        storage.blocks().get_hash_by_height(2).unwrap(),
+        Some(stale_hash)
+    );
+
+    // Winning chain builds on the sibling at tip+1 and outworks the active tip.
+    let winner = with_proof(BlockHeader {
+        version: 4,
+        prev_block_hash: tip_hash,
+        merkle_root: [8u8; 32],
+        timestamp: 1_700_000_002,
+        bits: 0x207fffff,
+        nonce: 0,
+    });
+    let winner_hash = blvm_consensus::block::block_header_hash(&winner);
+    assert_ne!(winner_hash, stale_hash);
+    let child = with_proof(BlockHeader {
+        version: 4,
+        prev_block_hash: winner_hash,
+        merkle_root: [9u8; 32],
+        timestamp: 1_700_000_003,
+        bits: 0x207fffff,
+        nonce: 0,
+    });
+    let child_hash = blvm_consensus::block::block_header_hash(&child);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = listener.local_addr().unwrap();
+    let protocol = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap());
+    let nm = Arc::new(
+        NetworkManager::new("127.0.0.1:0".parse().unwrap()).with_dependencies(
+            protocol,
+            Arc::clone(&storage),
+            Arc::new(MempoolManager::new()),
+        ),
+    );
+    let nm_read = Arc::clone(&nm);
+    let reply = vec![winner, child];
+    let reader = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let frame = read_frame(&mut sock).await;
+        match ProtocolParser::parse_message(&frame).unwrap() {
+            ProtocolMessage::GetHeaders(_) => {
+                assert!(nm_read.complete_headers_request(peer_addr, reply));
+            }
+            other => panic!("expected getheaders, got {other:?}"),
+        }
+    });
+    nm.connect_to_peer(peer_addr).await.unwrap();
+    let probed = timeout(
+        Duration::from_secs(5),
+        nm.refresh_peer_tip_from(peer_addr, 1, tip_hash),
+    )
+    .await
+    .expect("probe")
+    .unwrap()
+    .expect("headers");
+    timeout(Duration::from_secs(5), reader)
+        .await
+        .expect("reader")
+        .unwrap();
+
+    assert!(!probed.forks_before_tip);
+    assert!(probed.heavier_than_tip);
+    assert_eq!(probed.heavier_tip, Some(child_hash));
+    assert_eq!(probed.disconnect_from, Some(2));
+    assert!(
+        probed.needs_fork_body_sync(),
+        "a heavier sibling chain at tip+1 must bypass parallel IBD height requests"
+    );
+    assert_eq!(probed.missing_bodies, vec![winner_hash, child_hash]);
+    // Headers alone do not mutate the height index before bodies connect.
+    assert_eq!(
+        storage.blocks().get_hash_by_height(2).unwrap(),
+        Some(stale_hash)
+    );
+}
