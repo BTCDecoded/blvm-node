@@ -397,6 +397,9 @@ jobs:
         with:
           operation: bind-env
           cache-key: ${{ needs.setup.outputs.cache-key }}
+          # /tmp is a tmpfs on Zeus. Copying the debug target there OOM-kills rsync
+          # and then the checkout post step, which fails a green Test suite.
+          cache-root: ${{ github.workspace }}/.build/runner-cache
 
       - name: Restore Cargo cache
         uses: BTCDecoded/rust-ci/runner-cargo-cache@main
@@ -517,7 +520,6 @@ jobs:
 
       - name: Save Cargo cache
         if: always()
-        # The debug target is larger than the free space left for a second copy.
         # A failed save must not fail the test job.
         continue-on-error: true
         uses: BTCDecoded/rust-ci/runner-cargo-cache@main
@@ -529,6 +531,7 @@ jobs:
         uses: BTCDecoded/rust-ci/runner-cargo-cache@main
         with:
           operation: prune
+          cache-root: ${{ github.workspace }}/.build/runner-cache
 
   clippy:
     name: Clippy
@@ -1089,6 +1092,8 @@ jobs:
         with:
           operation: bind-env
           cache-key: ${{ needs.setup.outputs.cache-key }}
+          # Keep the target cache on disk. /tmp is a tmpfs and OOM-kills a full copy.
+          cache-root: ${{ github.workspace }}/.build/runner-cache
 
       - name: Restore Cargo cache
         uses: BTCDecoded/rust-ci/runner-cargo-cache@main
@@ -1209,6 +1214,7 @@ jobs:
 
       - name: Save Cargo cache
         if: always()
+        continue-on-error: true
         uses: BTCDecoded/rust-ci/runner-cargo-cache@main
         with:
           operation: save
