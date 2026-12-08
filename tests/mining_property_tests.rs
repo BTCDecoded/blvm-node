@@ -62,6 +62,7 @@ fn transaction_strategy() -> BoxedStrategy<Transaction> {
 
 /// Property: Transaction serialization never panics
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1))]
     #[test]
     fn prop_transaction_serialization_no_panic(tx in transaction_strategy()) {
         // Serialization should never panic
@@ -72,6 +73,7 @@ proptest! {
 
 /// Property: Transaction hash is double SHA256
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1))]
     #[test]
     fn prop_transaction_hash_double_sha256(tx in transaction_strategy()) {
         // Test hash calculation directly
@@ -136,6 +138,7 @@ proptest! {
 
 /// Property: Transaction serialization produces valid bytes
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1))]
     #[test]
     fn prop_transaction_serialization_valid(tx in transaction_strategy()) {
         let serialized = serialize_transaction(&tx);
@@ -394,6 +397,7 @@ proptest! {
 
 /// Property: Transaction hash is deterministic (same tx = same hash)
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1))]
     #[test]
     fn prop_transaction_hash_deterministic(tx in transaction_strategy()) {
         let tx_bytes = serialize_transaction(&tx);

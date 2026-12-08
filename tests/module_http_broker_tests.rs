@@ -2,7 +2,7 @@
 //! origin is allowed, and is refused for an unlisted origin, an off-list
 //! redirect, and a private address.
 
-#[path = "stub_node_api.rs"]
+#[path = "support/stub_node_api.rs"]
 mod stub_node_api;
 
 use std::collections::HashMap;

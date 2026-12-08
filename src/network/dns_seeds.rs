@@ -210,6 +210,34 @@ mod tests {
     }
 
     #[test]
+    fn mainnet_and_testnet_dns_seeds_are_nonempty_hostnames() {
+        assert!(!MAINNET_DNS_SEEDS.is_empty());
+        assert!(!TESTNET_DNS_SEEDS.is_empty());
+        for seed in MAINNET_DNS_SEEDS.iter().chain(TESTNET_DNS_SEEDS.iter()) {
+            assert!(!seed.is_empty());
+            assert!(!seed.contains(' '));
+        }
+    }
+
+    #[test]
+    fn dns_seed_lists_have_no_duplicates() {
+        let mut seen = std::collections::HashSet::new();
+        for seed in MAINNET_DNS_SEEDS {
+            assert!(seen.insert(seed), "Duplicate DNS seed: {seed}");
+        }
+        seen.clear();
+        for seed in TESTNET_DNS_SEEDS {
+            assert!(seen.insert(seed), "Duplicate DNS seed: {seed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_dns_seeds_empty_list_does_not_lookup() {
+        let addresses = resolve_dns_seeds(&[], 8333, 10).await;
+        assert!(addresses.is_empty());
+    }
+
+    #[test]
     fn testnet4_archive_seeds_use_port_48333() {
         let (seeds, port) = archive_seed_set("testnet4");
         assert_eq!(port, 48333);

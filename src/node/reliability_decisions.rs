@@ -147,7 +147,7 @@ mod tests {
             stored_export_height_or_zero(Ok::<Option<u64>, &str>(Some(9))).unwrap(),
             9
         );
-        let src = include_str!("parallel_ibd/mod.rs");
+        let src = super::super::parallel_ibd::PARALLEL_IBD_MOD_SRC;
         assert_eq!(src.matches("stored_export_height_or_zero(").count(), 2);
         assert_eq!(src.matches("stored_export_height(").count(), 1);
         let mut rest = src;
@@ -274,7 +274,7 @@ mod tests {
             resume_seed_accepted(Ok::<Option<u64>, &str>(Some(6))).unwrap(),
             6
         );
-        let src = include_str!("parallel_ibd/mod.rs");
+        let src = super::super::parallel_ibd::PARALLEL_IBD_MOD_SRC;
         assert!(src.contains(
             "resume_seed_slot(\n                    storage.chain().get_engine_ckpt_slot(),\n                )?;"
         ));
@@ -291,7 +291,7 @@ mod tests {
         assert!(progress_task_should_stop(false, false));
         assert!(progress_task_should_stop(true, true));
         assert!(!progress_task_should_stop(true, false));
-        let src = include_str!("parallel_ibd/mod.rs");
+        let src = super::super::parallel_ibd::PARALLEL_IBD_MOD_SRC;
         assert!(src.contains("progress_task_should_stop("));
         assert_eq!(
             src.matches("h.abort();").count(),
@@ -327,7 +327,7 @@ mod tests {
         let (streak, action) = checkpoint_export_error(2);
         assert_eq!(streak, 3);
         assert_eq!(action, ExportRetry::Stop);
-        let src = include_str!("parallel_ibd/mod.rs");
+        let src = super::super::parallel_ibd::PARALLEL_IBD_MOD_SRC;
         assert!(src.contains("checkpoint_export_error("));
         assert!(src.contains("ExportRetry::Stop"));
     }
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn a_download_error_return_joins_workers_after_grace() {
-        let src = include_str!("parallel_ibd/mod.rs");
+        let src = super::super::parallel_ibd::PARALLEL_IBD_MOD_SRC;
         let closure = src
             .split_once("let mut ibd_pipeline_shutdown")
             .expect("shutdown closure")

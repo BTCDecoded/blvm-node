@@ -1,4 +1,3 @@
-#![cfg(feature = "dandelion")]
 use proptest::prelude::*;
 use rand::SeedableRng;
 use rand::rngs::StdRng;

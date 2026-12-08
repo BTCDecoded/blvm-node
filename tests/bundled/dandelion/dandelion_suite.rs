@@ -1,4 +1,3 @@
-#![cfg(feature = "dandelion")]
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use std::time::{Duration, Instant};

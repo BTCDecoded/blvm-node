@@ -1,6 +1,6 @@
 //! `getmoduleaudit` reads the hub audit log.
 
-#[path = "stub_node_api.rs"]
+#[path = "../../support/stub_node_api.rs"]
 mod stub_node_api;
 
 use std::sync::Arc;

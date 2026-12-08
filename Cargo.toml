@@ -299,6 +299,8 @@ wasm-modules = []
 # miniscript feature removed — see blvm-miniscript module
 # Coverage-suite integration tests (tarpaulin / local gates only; skipped in default CI).
 coverage-tests = []
+# Ignored multi-GB IBD snapshot bench. Not in default, so `cargo test` does not link it.
+snapshot-bench = []
 
 # Storage compression optimizations
 block-compression = ["dep:zstd"]
@@ -361,6 +363,10 @@ opt-level = 2
 
 [profile.release-fast.package."*"]
 opt-level = 2
+
+# Test binaries link a full debug blvm-node. Line tables stay; full debuginfo does not.
+[profile.test]
+debug = "line-tables-only"
 
 # Benchmark profile
 [profile.bench]
@@ -462,6 +468,23 @@ required-features = ["rocksdb"]
 name = "module_http_broker_tests"
 path = "tests/module_http_broker_tests.rs"
 required-features = ["module-http"]
+
+# Quinn is not a default feature. These files do not name blvm_node unless it is on.
+[[test]]
+name = "quinn_transport_tests"
+path = "tests/quinn_transport_tests.rs"
+required-features = ["quinn"]
+
+[[test]]
+name = "quic_rpc_smoke_tests"
+path = "tests/quic_rpc_smoke_tests.rs"
+required-features = ["quinn"]
+
+# Ignored snapshot bench still links blvm_node when Cargo schedules the file.
+[[test]]
+name = "ibd_snapshot_node_bench"
+path = "tests/ibd_snapshot_node_bench.rs"
+required-features = ["snapshot-bench"]
 
 # Coverage suites: explicit targets replace auto-discovery so CI skips them unless
 # `--features coverage-tests` (see COVERAGE_TEST_PLAN.md / tarpaulin gates).

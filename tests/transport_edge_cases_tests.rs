@@ -167,7 +167,7 @@ async fn test_quinn_transport_concurrent_connections() {
 async fn test_iroh_transport_error_recovery() {
     use blvm_node::network::iroh_transport::IrohTransport;
 
-    let transport = IrohTransport::new().await.unwrap();
+    let transport = IrohTransport::without_relays().await.unwrap();
 
     // Test connection with invalid key
     let invalid_key = vec![0u8; 32];
@@ -184,8 +184,8 @@ async fn test_iroh_transport_error_recovery() {
 async fn test_iroh_transport_concurrent_connections() {
     use blvm_node::network::iroh_transport::IrohTransport;
 
-    let transport1 = IrohTransport::new().await.unwrap();
-    let transport2 = IrohTransport::new().await.unwrap();
+    let transport1 = IrohTransport::without_relays().await.unwrap();
+    let transport2 = IrohTransport::without_relays().await.unwrap();
 
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let mut listener = transport1.listen(addr).await.unwrap();

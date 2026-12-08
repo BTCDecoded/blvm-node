@@ -4,16 +4,48 @@
 
 #[cfg(feature = "rocksdb")]
 mod rocksdb_integration_tests {
-    use blvm_node::storage::database::{DatabaseBackend, create_database};
+    use blvm_node::config::{RocksDBConfig, StorageConfig};
+    use blvm_node::storage::database::{Database, DatabaseBackend, create_database};
     use blvm_node::storage::*;
     use blvm_protocol::*;
+    use std::path::Path;
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    fn one_thread_rocks() -> StorageConfig {
+        StorageConfig {
+            rocksdb: Some(RocksDBConfig {
+                parallelism: Some(1),
+                max_background_compactions: Some(1),
+                max_background_flushes: Some(1),
+                ..RocksDBConfig::default()
+            }),
+            ..StorageConfig::default()
+        }
+    }
+
+    fn open_rocks(dir: &Path) -> anyhow::Result<Box<dyn Database>> {
+        let cfg = one_thread_rocks();
+        create_database(dir, DatabaseBackend::RocksDB, Some(&cfg))
+    }
+
+    fn open_rocks_storage(dir: &Path) -> anyhow::Result<Storage> {
+        let cfg = one_thread_rocks();
+        Storage::with_backend_pruning_and_indexing(
+            dir,
+            DatabaseBackend::RocksDB,
+            None,
+            None,
+            Some(&cfg),
+            None,
+            None,
+        )
+    }
 
     #[test]
     fn test_storage_with_rocksdb_backend() {
         let temp_dir = TempDir::new().unwrap();
-        let storage = Storage::with_backend(temp_dir.path(), DatabaseBackend::RocksDB).unwrap();
+        let storage = open_rocks_storage(temp_dir.path()).unwrap();
 
         // Test that storage components are accessible
         let _blocks = storage.blocks();
@@ -25,8 +57,7 @@ mod rocksdb_integration_tests {
     #[test]
     fn test_blockstore_with_rocksdb() {
         let temp_dir = TempDir::new().unwrap();
-        let db =
-            Arc::from(create_database(temp_dir.path(), DatabaseBackend::RocksDB, None).unwrap());
+        let db = Arc::from(open_rocks(temp_dir.path()).unwrap());
         let blockstore = blockstore::BlockStore::new(db).unwrap();
 
         // Create a test block
@@ -58,8 +89,7 @@ mod rocksdb_integration_tests {
     #[test]
     fn test_utxostore_with_rocksdb() {
         let temp_dir = TempDir::new().unwrap();
-        let db =
-            Arc::from(create_database(temp_dir.path(), DatabaseBackend::RocksDB, None).unwrap());
+        let db = Arc::from(open_rocks(temp_dir.path()).unwrap());
         let utxostore = utxostore::UtxoStore::new(db).unwrap();
 
         let outpoint = OutPoint {
@@ -88,8 +118,7 @@ mod rocksdb_integration_tests {
     #[test]
     fn test_chainstate_with_rocksdb() {
         let temp_dir = TempDir::new().unwrap();
-        let db =
-            Arc::from(create_database(temp_dir.path(), DatabaseBackend::RocksDB, None).unwrap());
+        let db = Arc::from(open_rocks(temp_dir.path()).unwrap());
         let chainstate = chainstate::ChainState::new(db).unwrap();
 
         let genesis_header = BlockHeader {
@@ -112,8 +141,7 @@ mod rocksdb_integration_tests {
     #[test]
     fn test_txindex_with_rocksdb() {
         let temp_dir = TempDir::new().unwrap();
-        let db =
-            Arc::from(create_database(temp_dir.path(), DatabaseBackend::RocksDB, None).unwrap());
+        let db = Arc::from(open_rocks(temp_dir.path()).unwrap());
         let txindex = txindex::TxIndex::new(db).unwrap();
 
         // Create a test transaction
@@ -150,7 +178,7 @@ mod rocksdb_integration_tests {
         let storage1 = Storage::with_backend(temp_dir1.path(), DatabaseBackend::Redb).unwrap();
 
         // Test with RocksDB
-        let storage2 = Storage::with_backend(temp_dir2.path(), DatabaseBackend::RocksDB).unwrap();
+        let storage2 = open_rocks_storage(temp_dir2.path()).unwrap();
 
         // Both should work the same way
         let block = Block {

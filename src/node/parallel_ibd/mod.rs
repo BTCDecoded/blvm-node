@@ -11999,6 +11999,9 @@ fn logged_sparse_body_height(stored: u64, blockstore: &BlockStore) -> u64 {
 }
 
 #[cfg(test)]
+pub(crate) const PARALLEL_IBD_MOD_SRC: &str = include_str!("mod.rs");
+
+#[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
 
