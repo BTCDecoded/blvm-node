@@ -32,6 +32,9 @@ env:
   CARGO_INCREMENTAL: '0'
   # Full debuginfo makes the test target larger than the free space on this host.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # librocksdb-sys compiles through the cc crate, which reads NUM_JOBS.
+  # Unset, one cc1plus starts per core and the runner SIGKILLs them.
+  NUM_JOBS: ${{ vars.BLVM_CARGO_BUILD_JOBS || '4' }}
   # The runner image has a distro rustc on PATH and no rustup. The installer
   # refuses that unless this is set, which fails the job before compile.
   RUSTUP_INIT_SKIP_PATH_CHECK: 'yes'
@@ -1005,17 +1008,22 @@ jobs:
           # upstream bumps; see Cargo.toml security note and docs/AUDIT_SUPPRESSIONS.md.
           cargo audit
 
-  # Fuzz is skippable via `[skip_fuzz]` on push. Fuzz does not
-  # need `test` so `[skip_tests]` can still run libFuzzer.
+  # Fuzz is skippable via `[skip_fuzz]` on push. It waits until Test
+  # finishes so the address-sanitizer build is not resident beside the test
+  # compile (rustc was SIGKILLed when both ran). A skipped Test still runs
+  # Fuzz, so `[skip_tests]` keeps libFuzzer.
   fuzz:
     name: Fuzz
-    needs: [setup]
+    needs: [setup, test]
     runs-on: [self-hosted, Linux, X64, builds]
     env:
-      # Same OOM cap as Test and Clippy (Fuzz builds the lib on the same hosts).
-      CARGO_BUILD_JOBS: ${{ vars.BLVM_CARGO_BUILD_JOBS || '4' }}
+      # ASAN release objects are larger than the test lib. Two rustc at a time.
+      CARGO_BUILD_JOBS: ${{ vars.BLVM_CARGO_BUILD_JOBS || '2' }}
     timeout-minutes: 30
     if: |
+      always() &&
+      needs.setup.result == 'success' &&
+      (needs.test.result == 'success' || needs.test.result == 'skipped') &&
       (github.event_name != 'push' || github.event.head_commit == null || 
        (!contains(github.event.head_commit.message, '[skip ci]') &&
         !contains(github.event.head_commit.message, '[ci skip]') &&
