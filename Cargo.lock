@@ -364,9 +364,9 @@ dependencies = [
 
 [[package]]
 name = "blvm-consensus"
-version = "0.1.91"
+version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03084b9b7ee694fe758a058be1b8871aac166a9b71e7c23238823e4ff1a9d3aa"
+checksum = "4bf08678c3c916612ae226884e4d6af7e112fa0f7fdb051e146f2cf4bc29ca26"
 dependencies = [
  "bitcoin_hashes",
  "blvm-primitives",
@@ -476,9 +476,9 @@ dependencies = [
 
 [[package]]
 name = "blvm-primitives"
-version = "0.1.38"
+version = "0.1.41"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "430dcc61450d458dd02c0800d0b41827ea9fa46abdabab7b9cb545cf2c121524"
+checksum = "707945cedaf2746cac915ab133ca2cc4d5b7684977645880a740072e9bf984a0"
 dependencies = [
  "bitcoin_hashes",
  "ripemd",
@@ -492,9 +492,9 @@ dependencies = [
 
 [[package]]
 name = "blvm-protocol"
-version = "0.1.58"
+version = "0.1.59"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41b0b4db95ce8122962b6fecb53ec043ce2bc5fcd3c868c48096d4f36f236d40"
+checksum = "8154da6a212a5e3b5631d72ee432c0f752d0e75b16b640082ecbcd1ccd8f9ae5"
 dependencies = [
  "aead",
  "anyhow",
@@ -4412,14 +4412,15 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.133"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7fceb2473b9166b2294ef05efcb65a3db80803f0b03ef86a5fc88a2b85ee377"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
- "ryu",
  "serde",
+ "serde_core",
+ "zmij",
 ]
 
 [[package]]
@@ -6093,6 +6094,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zstd"
