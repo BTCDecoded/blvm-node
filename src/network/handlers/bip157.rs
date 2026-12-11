@@ -114,6 +114,26 @@ impl NetworkManager {
         if !self.serve_compact_filters() {
             return Ok(());
         }
+        match self
+            .bandwidth_protection()
+            .check_service_request(ServiceType::Filters, peer_addr)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(anyhow::anyhow!(
+                    "Filter service bandwidth limit exceeded for peer {peer_addr}"
+                ));
+            }
+            Err(e) => {
+                warn!("Bandwidth check error for filter service: {}", e);
+                return Err(anyhow::anyhow!("Bandwidth check failed: {e}"));
+            }
+        }
+        self.bandwidth_protection()
+            .record_service_request(ServiceType::Filters, peer_addr)
+            .await;
+
         let protocol_msg = ProtocolParser::parse_message(&data)?;
         let request = match protocol_msg {
             ProtocolMessage::GetCfheaders(msg) => msg,
@@ -122,7 +142,13 @@ impl NetworkManager {
 
         let response = handle_getcfheaders(&request, self.filter_service())?;
         let response_wire = ProtocolParser::serialize_message(&response)?;
+        let bytes = response_wire.len() as u64;
         self.send_to_peer(peer_addr, response_wire).await?;
+        if bytes > 0 {
+            self.bandwidth_protection()
+                .record_service_bandwidth(ServiceType::Filters, peer_addr, bytes)
+                .await;
+        }
 
         Ok(())
     }
@@ -136,6 +162,26 @@ impl NetworkManager {
         if !self.serve_compact_filters() {
             return Ok(());
         }
+        match self
+            .bandwidth_protection()
+            .check_service_request(ServiceType::Filters, peer_addr)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(anyhow::anyhow!(
+                    "Filter service bandwidth limit exceeded for peer {peer_addr}"
+                ));
+            }
+            Err(e) => {
+                warn!("Bandwidth check error for filter service: {}", e);
+                return Err(anyhow::anyhow!("Bandwidth check failed: {e}"));
+            }
+        }
+        self.bandwidth_protection()
+            .record_service_request(ServiceType::Filters, peer_addr)
+            .await;
+
         let protocol_msg = ProtocolParser::parse_message(&data)?;
         let request = match protocol_msg {
             ProtocolMessage::GetCfcheckpt(msg) => msg,
@@ -144,7 +190,13 @@ impl NetworkManager {
 
         let response = handle_getcfcheckpt(&request, self.filter_service())?;
         let response_wire = ProtocolParser::serialize_message(&response)?;
+        let bytes = response_wire.len() as u64;
         self.send_to_peer(peer_addr, response_wire).await?;
+        if bytes > 0 {
+            self.bandwidth_protection()
+                .record_service_bandwidth(ServiceType::Filters, peer_addr, bytes)
+                .await;
+        }
 
         Ok(())
     }

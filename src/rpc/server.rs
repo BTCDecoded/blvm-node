@@ -543,9 +543,9 @@ impl RpcServer {
             warn!("Invalid Content-Type from {}: {:?}", addr, content_type);
         }
 
-        // Read request body with size limit. A body past the cap is rejected
-        // before it is stored.
-        let limited = Limited::new(req.into_body(), DEFAULT_MAX_REQUEST_SIZE);
+        // Read request body with configured size limit. A body past the cap is
+        // rejected before it is buffered in full.
+        let limited = Limited::new(req.into_body(), server.max_request_size);
         let body_bytes = match limited.collect().await {
             Ok(collected) => collected.to_bytes(),
             Err(err)

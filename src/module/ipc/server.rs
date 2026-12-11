@@ -796,7 +796,10 @@ impl ModuleIpcServer {
             use std::os::unix::fs::PermissionsExt;
             let perms = std::fs::Permissions::from_mode(0o600);
             if let Err(e) = std::fs::set_permissions(&self.socket_path, perms) {
-                warn!("Failed to set IPC socket permissions: {}", e);
+                let _ = std::fs::remove_file(&self.socket_path);
+                return Err(ModuleError::IpcError(format!(
+                    "Failed to restrict IPC socket permissions to 0600: {e}"
+                )));
             }
         }
         info!("Module IPC server listening on {:?}", self.socket_path);

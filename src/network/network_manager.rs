@@ -366,7 +366,7 @@ pub struct NetworkManager {
     /// Relay section. Absent config uses the same defaults as `RelayPolicies::default`.
     relay_policies: super::relay::RelayPolicies,
     /// Running relay, including Dandelion stem parameters when that relay is enabled.
-    relay_manager: std::sync::Mutex<super::relay::RelayManager>,
+    relay_manager: Arc<std::sync::Mutex<super::relay::RelayManager>>,
     /// Tip-follow `getheaders` wait. Taken from `ibd.headers_timeout_secs` (default 30).
     headers_probe_timeout_secs: u64,
     /// Outbound target, addr relay interval, and addr message size.
@@ -594,14 +594,15 @@ impl NetworkManager {
         #[cfg(feature = "dandelion")]
         let dandelion_cfg = config.and_then(|c| c.dandelion.clone());
         #[cfg(feature = "dandelion")]
-        let relay_manager =
-            std::sync::Mutex::new(super::relay::RelayManager::with_policies_and_dandelion(
+        let relay_manager = Arc::new(std::sync::Mutex::new(
+            super::relay::RelayManager::with_policies_and_dandelion(
                 relay_policies.clone(),
                 dandelion_cfg.as_ref(),
-            ));
+            ),
+        ));
         #[cfg(not(feature = "dandelion"))]
-        let relay_manager = std::sync::Mutex::new(super::relay::RelayManager::with_policies(
-            relay_policies.clone(),
+        let relay_manager = Arc::new(std::sync::Mutex::new(
+            super::relay::RelayManager::with_policies(relay_policies.clone()),
         ));
         let network_timing = Arc::new(
             config
@@ -3759,7 +3760,7 @@ impl NetworkManager {
         &self.relay_policies
     }
 
-    pub(crate) fn relay_manager(&self) -> &std::sync::Mutex<super::relay::RelayManager> {
+    pub(crate) fn relay_manager(&self) -> &Arc<std::sync::Mutex<super::relay::RelayManager>> {
         &self.relay_manager
     }
 

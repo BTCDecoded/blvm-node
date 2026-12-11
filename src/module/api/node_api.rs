@@ -357,9 +357,13 @@ impl NodeApiImpl {
         module_data_dir: std::path::PathBuf,
         base_data_dir: std::path::PathBuf,
     ) -> Result<(), ModuleError> {
-        // Create filesystem sandbox for this module
+        // Verify the per-module data directory lies within base_data_dir, then root the
+        // module's sandbox at module_data_dir so `../other_module` cannot escape across modules.
+        let base_sandbox =
+            crate::module::sandbox::filesystem::FileSystemSandbox::new(&base_data_dir);
+        let validated_module_dir = base_sandbox.validate_path(&module_data_dir)?;
         let sandbox = Arc::new(crate::module::sandbox::filesystem::FileSystemSandbox::new(
-            &base_data_dir,
+            &validated_module_dir,
         ));
 
         // Store per-module state
@@ -370,7 +374,7 @@ impl NodeApiImpl {
 
         {
             let mut dirs = self.module_data_dirs.write().await;
-            dirs.insert(module_id.clone(), module_data_dir);
+            dirs.insert(module_id.clone(), validated_module_dir);
         }
 
         Ok(())
