@@ -1962,6 +1962,49 @@ impl MemoryGuard {
         Self::compute_rss_budget_mb_auto(total_mb, avail_mb, workload)
     }
 
+    /// Cap `rss_budget_mb` on 0-swap hosts where the kernel cannot page out transient spikes.
+    ///
+    /// - `≥ 32 GiB`: keep `min(available - os_reserve, 40% total)` when `>= 2048 MiB`.
+    /// - `< 32 GiB`: keep `min(available - os_reserve, 55% total)` with a scaled floor so
+    ///   4–16 GiB 0-swap hosts leave room for kernel/page-cache/allocator spikes instead of
+    ///   allowing 75–80% budgets that OOM-kill during late-IBD merges.
+    pub(crate) fn apply_no_swap_rss_cap(
+        rss_budget_mb: u64,
+        total_mb: u64,
+        available_mb: u64,
+        swap_total_mb: u64,
+    ) -> u64 {
+        if swap_total_mb != 0 || total_mb == 0 {
+            return rss_budget_mb;
+        }
+        if total_mb >= 32 * 1024 {
+            let os_reserve = if total_mb >= 64 * 1024 {
+                8192
+            } else {
+                (total_mb * 10 / 100).max(4096)
+            };
+            let no_swap_cap = available_mb
+                .saturating_sub(os_reserve)
+                .min(total_mb * 40 / 100);
+            if rss_budget_mb > no_swap_cap && no_swap_cap >= 2048 {
+                return no_swap_cap;
+            }
+            return rss_budget_mb;
+        }
+        let (os_reserve, floor) = if total_mb <= 4_608 {
+            (1024, mb_floor(total_mb, 1536, 45))
+        } else if total_mb <= 9_216 {
+            (1536, 2048)
+        } else {
+            (2048, 2048)
+        };
+        let no_swap_cap = available_mb
+            .saturating_sub(os_reserve)
+            .min(total_mb * 55 / 100)
+            .max(floor);
+        rss_budget_mb.min(no_swap_cap)
+    }
+
     /// RSS envelope without `BLVM_RSS_BUDGET_MB` override (for boot diagnostics).
     pub(crate) fn compute_rss_budget_mb_auto(
         total_mb: u64,
@@ -2280,27 +2323,24 @@ impl MemoryGuard {
         let auto_rss_budget_mb = Self::compute_rss_budget_mb_auto(total_mb, available_mb, workload);
         let mut rss_budget_mb_raw = Self::compute_rss_budget_mb(total_mb, available_mb, workload);
 
-        // No swap: kernel cannot page out under pressure — cap envelope to ~42% of MemAvailable
-        // so co-tenants + blvm stay within physical RAM (zeus OOM at 31 GiB anon with 61 GiB budget).
-        if startup_swap_total_mb == 0 && total_mb >= 32 * 1024 {
-            let os_reserve = if total_mb >= 64 * 1024 {
-                8192
-            } else {
-                (total_mb * 10 / 100).max(4096)
-            };
-            let no_swap_cap = available_mb
-                .saturating_sub(os_reserve)
-                .min(total_mb * 40 / 100);
-            if rss_budget_mb_raw > no_swap_cap && no_swap_cap >= 2048 {
-                tracing::info!(
-                    "MemoryGuard: no swap configured — capping rss_budget {} -> {} MB \
-                     (MemAvailable={}MB)",
-                    rss_budget_mb_raw,
-                    no_swap_cap,
-                    available_mb
-                );
-                rss_budget_mb_raw = no_swap_cap;
-            }
+        // No swap: kernel cannot page out under pressure — cap envelope so OS + co-tenants +
+        // blvm stay within physical RAM without triggering the OOM killer.
+        let capped_no_swap = Self::apply_no_swap_rss_cap(
+            rss_budget_mb_raw,
+            total_mb,
+            available_mb,
+            startup_swap_total_mb,
+        );
+        if capped_no_swap < rss_budget_mb_raw {
+            tracing::info!(
+                "MemoryGuard: no swap configured — capping rss_budget {} -> {} MB \
+                 (total={}MB, MemAvailable={}MB)",
+                rss_budget_mb_raw,
+                capped_no_swap,
+                total_mb,
+                available_mb
+            );
+            rss_budget_mb_raw = capped_no_swap;
         }
 
         // Do NOT deduct LMDB file-backed pages from the budget here.  Previously we subtracted
@@ -3897,15 +3937,17 @@ pub(crate) fn effective_reorder_block_cap(
     by_bytes.clamp(32, coord_buffer_limit)
 }
 
-/// Wave 18: RAM-tiered `(floor, ceiling)` for the bounded download→coordinator `block_tx` channel.
+/// Wave 18 / 21: RAM-tiered `(floor, ceiling)` for the bounded download→coordinator `block_tx` channel.
 ///
-/// Previously lumped all `<= 18 GiB` hosts into a `1,024`-block ceiling (~3.5 GiB at `h >= 800k`,
-/// which alone exceeds a 4 GiB machine's total RAM).
+/// Tightened on weak hardware (`≤ 4.5 GiB` → 48 blocks ≈ 120–144 MiB at late heights;
+/// `≤ 9 GiB` → 96 blocks ≈ 240–288 MiB) so count-only `block_tx` cannot pin 350–512 MiB
+/// of deserialized Ordinals blocks on a 4 GiB box. `await_block_tx_tip_reserve` clamps its
+/// tip reserve to `max_capacity / 2` so small channels never starve non-tip sends.
 pub(crate) fn download_block_queue_ceiling_for_ram(total_mb: u64) -> (usize, usize) {
     if total_mb > 0 && total_mb <= 4_608 {
-        (64, 128)
+        (24, 48)
     } else if total_mb > 0 && total_mb <= 9_216 {
-        (64, 256)
+        (32, 96)
     } else if total_mb <= MemoryGuard::EXTENDED_SIXTEEN_CLASS_MB {
         (128, 512)
     } else if total_mb <= 32 * 1024 {
@@ -4606,8 +4648,8 @@ Rss:              262144 kB
             reorder_buffer_bytes_cap,
         };
         // Weak-hardware download queue ceilings stay strictly bounded.
-        assert_eq!(download_block_queue_ceiling_for_ram(4 * 1024), (64, 128));
-        assert_eq!(download_block_queue_ceiling_for_ram(8 * 1024), (64, 256));
+        assert_eq!(download_block_queue_ceiling_for_ram(4 * 1024), (24, 48));
+        assert_eq!(download_block_queue_ceiling_for_ram(8 * 1024), (32, 96));
         assert_eq!(download_block_queue_ceiling_for_ram(16 * 1024), (128, 512));
         assert_eq!(
             download_block_queue_ceiling_for_ram(32 * 1024),
@@ -4695,5 +4737,39 @@ Rss:              262144 kB
         // call arena.4096.{dirty,muzzy}_decay_ms, which returns EFAULT or segfaults under prof:true).
         super::configure_jemalloc_for_ram(4 * 1024);
         super::purge_jemalloc_arenas();
+    }
+
+    #[test]
+    fn wave21_no_swap_rss_cap_protects_weak_hardware() {
+        // 4 GiB / 0-swap (3.6 GiB avail): auto budget is ~2700 MiB; no-swap caps at 55% (~2252 MiB).
+        let auto4 = MemoryGuard::compute_rss_budget_mb_auto(4_096, 3_600, WorkloadClass::Dedicated);
+        let cap4 = MemoryGuard::apply_no_swap_rss_cap(auto4, 4_096, 3_600, 0);
+        assert!(
+            cap4 <= 2_252,
+            "expected 4 GiB 0-swap cap <= 2252, got {cap4}"
+        );
+        assert!(cap4 >= 1_536);
+        // With swap configured, no-swap cap does not alter budget.
+        assert_eq!(
+            MemoryGuard::apply_no_swap_rss_cap(auto4, 4_096, 3_600, 2_048),
+            auto4
+        );
+
+        // 8 GiB / 0-swap (7.2 GiB avail): auto budget is ~5400 MiB; no-swap caps at 55% (~4505 MiB).
+        let auto8 = MemoryGuard::compute_rss_budget_mb_auto(8_192, 7_200, WorkloadClass::Dedicated);
+        let cap8 = MemoryGuard::apply_no_swap_rss_cap(auto8, 8_192, 7_200, 0);
+        assert!(
+            cap8 <= 4_505,
+            "expected 8 GiB 0-swap cap <= 4505, got {cap8}"
+        );
+        assert!(cap8 >= 2_048);
+
+        // 94 GiB / 0-swap keeps existing >=32 GiB formula (37_664 MiB).
+        let auto94 =
+            MemoryGuard::compute_rss_budget_mb_auto(94_162, 64_865, WorkloadClass::Dedicated);
+        assert_eq!(
+            MemoryGuard::apply_no_swap_rss_cap(auto94, 94_162, 64_865, 0),
+            37_664
+        );
     }
 }

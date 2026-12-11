@@ -192,6 +192,8 @@ pub struct MemoryAge {
     pub(super) is_mutable: bool,
     /// Fan-in threshold: trigger merge when `runs.len() >= merge_fan_in`.
     pub(super) merge_fan_in: usize,
+    /// Maximum entries in the mutable tip before auto-freeze (RAM-tiered).
+    mutable_run_max: usize,
     /// When >0 (spill tier): merge as soon as `mergeable >= spill_early_take`, taking at
     /// most that many runs. Breaks multi‑GB park-under-fan_in=8 and 8-way mega disk spills.
     /// Synced from live eviction age via `UtxoIndex::sync_spill_early_takes`.
@@ -243,9 +245,26 @@ impl MemoryAge {
         enqueue: Option<Box<dyn Fn() + Send + Sync>>,
         index_epoch: Option<Arc<AtomicU64>>,
     ) -> Self {
+        Self::new_with_hooks_and_cap(
+            is_mutable,
+            merge_fan_in,
+            Self::mutable_run_max_entries_for_avail_mb(0),
+            enqueue,
+            index_epoch,
+        )
+    }
+
+    pub(super) fn new_with_hooks_and_cap(
+        is_mutable: bool,
+        merge_fan_in: usize,
+        mutable_run_max: usize,
+        enqueue: Option<Box<dyn Fn() + Send + Sync>>,
+        index_epoch: Option<Arc<AtomicU64>>,
+    ) -> Self {
         Self {
             is_mutable,
             merge_fan_in,
+            mutable_run_max: mutable_run_max.clamp(10_000, 50_000),
             spill_early_take: AtomicUsize::new(0),
             runs: parking_lot::RwLock::new(Arc::new(Vec::new())),
             pins: Arc::new(parking_lot::Mutex::new(BTreeSet::new())),
@@ -302,16 +321,31 @@ impl MemoryAge {
     /// At 400k heights with ~10k entries/block, the run fills in ~2–3 blocks. Compacter
     /// keeps up via its merge pipeline; wider runs make `mergeable_prefix` grow past pins.
     ///
-    /// Override via `BLVM_IBD_MUTABLE_RUN_MAX_ENTRIES` (10_000..=50_000). Default 35_000 (PR-H7).
-    fn mutable_run_max_entries() -> usize {
-        static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            std::env::var("BLVM_IBD_MUTABLE_RUN_MAX_ENTRIES")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .filter(|&n| (10_000..=50_000).contains(&n))
-                .unwrap_or(35_000)
-        })
+    /// RAM-tiered mutable-run entry cap (`avail_mb == 0` uses the 35k high-RAM default).
+    ///
+    /// At `eviction_age = 3` (`K_FAN_IN = 8`), `35_000` entries per mutable run lets ages
+    /// `0..=2` accumulate up to `20.4M` entries (~1.05 GiB steady before merge) — over 3×
+    /// the original 10k-run (`303 MiB`) budget assumed for low-RAM hosts. Tiering the cap:
+    ///   - `≤ 4.5 GiB` available → `10_000` (~300 MiB steady ceiling across ages 0..=2)
+    ///   - `≤ 9 GiB` available   → `18_000` (~540 MiB steady ceiling)
+    ///   - `> 9 GiB` / unknown   → `35_000` (unchanged PR-H7 default)
+    ///
+    /// Override via `BLVM_IBD_MUTABLE_RUN_MAX_ENTRIES` (`10_000..=50_000`).
+    pub(crate) fn mutable_run_max_entries_for_avail_mb(avail_mb: u64) -> usize {
+        if let Some(env_val) = std::env::var("BLVM_IBD_MUTABLE_RUN_MAX_ENTRIES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| (10_000..=50_000).contains(&n))
+        {
+            return env_val;
+        }
+        if avail_mb > 0 && avail_mb <= 4_608 {
+            10_000
+        } else if avail_mb > 0 && avail_mb <= 9_216 {
+            18_000
+        } else {
+            35_000
+        }
     }
 
     /// Append a new batch of UTXO entries into this mutable age at `height`.
@@ -411,7 +445,7 @@ impl MemoryAge {
         let Some(last) = runs.last_mut() else {
             return Err(InPlaceMiss::Structural);
         };
-        if !last.is_mutable || last.len() + entries.len() > Self::mutable_run_max_entries() {
+        if !last.is_mutable || last.len() + entries.len() > self.mutable_run_max {
             return Err(InPlaceMiss::Structural);
         }
         if Arc::strong_count(last) != 1 {
@@ -440,7 +474,7 @@ impl MemoryAge {
         let Some(last) = runs.last_mut() else {
             return Err(InPlaceMiss::Structural);
         };
-        if !last.is_mutable || last.len() + sorted_entries.len() > Self::mutable_run_max_entries() {
+        if !last.is_mutable || last.len() + sorted_entries.len() > self.mutable_run_max {
             return Err(InPlaceMiss::Structural);
         }
         if Arc::strong_count(last) != 1 {
@@ -525,8 +559,7 @@ impl MemoryAge {
 
         let new_state = match tip_snapshot {
             Some(ref last)
-                if last.is_mutable
-                    && last.len() + entries.len() <= Self::mutable_run_max_entries() =>
+                if last.is_mutable && last.len() + entries.len() <= self.mutable_run_max =>
             {
                 // Extend mutable run in place (bounded: ≤ mutable_run_max_entries).
                 let mut run = (**last).clone();
@@ -607,8 +640,7 @@ impl MemoryAge {
 
         let new_state = match tip_snapshot {
             Some(ref last)
-                if last.is_mutable
-                    && last.len() + entries.len() <= Self::mutable_run_max_entries() =>
+                if last.is_mutable && last.len() + entries.len() <= self.mutable_run_max =>
             {
                 let mut run = (**last).clone();
                 run.append_and_rebuild_presorted(&entries, height);
