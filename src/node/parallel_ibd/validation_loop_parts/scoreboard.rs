@@ -3333,6 +3333,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 );
             }
         }
+        let mut deferred_commit_persist_tip = false;
         if let Some(ref dur) = engine_durability
             && next_height > 0
             && next_height % dur.muhash_persist_interval == 0
@@ -3361,8 +3362,14 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     );
                 }
             }
+            let in_commit_mode = utxo_engine.as_ref().is_some_and(|db| db.commit_mode());
             let persist_tip = !gap_replay || next_height % 10_000 == 0;
-            if persist_tip
+            // In commit_mode, defer persisting engine_validation_tip until after
+            // storage.flush() + db.seal_commit() succeed so crash recovery never sees
+            // a validation tip ahead of the durable commit slot.
+            if in_commit_mode {
+                deferred_commit_persist_tip = persist_tip;
+            } else if persist_tip
                 && let Err(e) = storage_clone
                     .chain()
                     .persist_engine_validation_tip(next_height)
@@ -3382,8 +3389,8 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
         // `ibd-drop` thread with the block (skip path) — never freed on this thread.
         let mut undo_log_opt = Some(vres.undo_log);
         if utxo_engine.as_ref().is_some_and(|db| db.commit_mode()) {
-            // Body durability first, then the engine slot. A seal error leaves
-            // the previous commit and does not mark the block invalid.
+            // Body durability first, then the engine slot, then engine_validation_tip.
+            // A seal error leaves the previous commit and does not advance the persisted tip.
             if let Err(e) = storage_clone.flush() {
                 warn!("IBD engine: body flush before commit at h={next_height} failed: {e:#}");
             } else if let Some(db) = utxo_engine.as_ref() {
@@ -3393,6 +3400,14 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 if let Err(e) = db.seal_commit(next_height as i32, tip_hash, &payload) {
                     warn!(
                         "IBD engine: commit seal failed at h={next_height} (previous slot kept): {e:#}"
+                    );
+                } else if deferred_commit_persist_tip
+                    && let Err(e) = storage_clone
+                        .chain()
+                        .persist_engine_validation_tip(next_height)
+                {
+                    warn!(
+                        "IBD engine: failed to persist validation tip at h={next_height}: {e:#}"
                     );
                 }
             }

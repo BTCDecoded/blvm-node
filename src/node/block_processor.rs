@@ -169,13 +169,12 @@ pub fn store_block_with_context_and_index(
                 }
             }
         }
-        if let Err(e) = storage.chain().record_connected_block(
-            &block_hash,
-            height,
-            &block.header.prev_block_hash,
-        ) {
-            tracing::warn!("Failed to record block in chain index: {}", e);
-        }
+        storage
+            .chain()
+            .record_connected_block(&block_hash, height, &block.header.prev_block_hash)
+            .map_err(|e| {
+                anyhow::anyhow!("Failed to record block at height {height} in chain index: {e}")
+            })?;
     }
 
     Ok(())
