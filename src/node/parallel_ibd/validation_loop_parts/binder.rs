@@ -526,7 +526,8 @@ struct DeferredDropper {
 
 impl DeferredDropper {
     fn spawn() -> Self {
-        let (tx, rx) = crossbeam_channel::unbounded::<DeferredDrop>();
+        const DEFERRED_DROP_QUEUE_CAP: usize = 64;
+        let (tx, rx) = crossbeam_channel::bounded::<DeferredDrop>(DEFERRED_DROP_QUEUE_CAP);
         let handle = std::thread::Builder::new()
             .name("ibd-drop".into())
             .spawn(move || {

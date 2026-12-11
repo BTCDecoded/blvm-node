@@ -790,6 +790,47 @@ fn witnesses_for_chain(
     Ok(out)
 }
 
+/// Load witnesses per disconnected block for mempool re-admission after a reorg.
+/// A missing witness blob on one block degrades only that block instead of discarding
+/// witness stacks for every other disconnected block in the chain.
+fn witnesses_for_chain_best_effort(
+    blockstore: &BlockStore,
+    storage: &Storage,
+    chain: &[Block],
+    protocol: &BitcoinProtocolEngine,
+) -> Vec<Vec<Vec<Witness>>> {
+    let protocol_version = protocol.get_protocol_version();
+    let mut out = Vec::with_capacity(chain.len());
+    for block in chain {
+        let hash = blockstore.get_block_hash(block);
+        let height = storage
+            .chain()
+            .block_index()
+            .get(&hash)
+            .ok()
+            .flatten()
+            .map(|e| e.height)
+            .unwrap_or(0);
+        match crate::node::block_processor::load_witnesses_for_block(
+            blockstore,
+            block,
+            height,
+            protocol_version,
+        ) {
+            Ok(witnesses) => out.push(witnesses),
+            Err(e) => {
+                warn!(
+                    "reorg mempool readd could not load witnesses for block {} (h={}): {e}",
+                    hex::encode(hash),
+                    height
+                );
+                out.push(vec![Vec::new(); block.transactions.len()]);
+            }
+        }
+    }
+    out
+}
+
 fn refresh_active_height_index(
     storage: &Storage,
     blockstore: &BlockStore,
@@ -1277,13 +1318,7 @@ pub fn try_activate_heavier_fork(
     };
     if let Some(pool) = mempool {
         let disconnected_witnesses =
-            match witnesses_for_chain(blockstore, storage, disconnected, protocol) {
-                Ok(witnesses) => witnesses,
-                Err(e) => {
-                    warn!("reorg mempool readd could not load witnesses: {e}");
-                    Vec::new()
-                }
-            };
+            witnesses_for_chain_best_effort(blockstore, storage, disconnected, protocol);
         pool.apply_reorg(
             disconnected,
             &disconnected_witnesses,

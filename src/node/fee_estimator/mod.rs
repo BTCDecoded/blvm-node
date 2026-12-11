@@ -693,9 +693,14 @@ impl FeeEstimator {
             fee_mode: table.mode,
             quotes: table.quotes,
         });
-        let built = tokio::task::spawn_blocking(move || combine::build_fee_table(snap))
-            .await
-            .expect("fee table build");
+        let built = match tokio::task::spawn_blocking(move || combine::build_fee_table(snap)).await
+        {
+            Ok(table) => table,
+            Err(e) => {
+                tracing::warn!("fee estimator quote_named table build task failed: {e}");
+                return Err(FeeUnavailable::ExternalStale);
+            }
+        };
         built.quote(target, mode, SourceView::Combined)
     }
 
@@ -1030,10 +1035,10 @@ impl FeeEstimator {
             return;
         }
         let snap = self.snapshot();
-        let built = tokio::task::spawn_blocking(move || combine::build_fee_table(snap))
-            .await
-            .expect("fee table build");
-        self.publish(built);
+        match tokio::task::spawn_blocking(move || combine::build_fee_table(snap)).await {
+            Ok(built) => self.publish(built),
+            Err(e) => tracing::warn!("fee estimator recompute table build task failed: {e}"),
+        }
     }
 
     fn start_background_recompute(&self) {

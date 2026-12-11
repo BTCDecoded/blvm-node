@@ -116,7 +116,8 @@ impl TxIndex {
             && config.background_indexing
             && (config.enable_address_index || config.enable_value_index)
         {
-            let (tx, rx) = crossbeam_channel::unbounded::<BackgroundBlockJob>();
+            const TXINDEX_BG_QUEUE_CAP: usize = 64;
+            let (tx, rx) = crossbeam_channel::bounded::<BackgroundBlockJob>(TXINDEX_BG_QUEUE_CAP);
             let worker_index = Self {
                 db: Arc::clone(&db),
                 tx_by_hash: Arc::clone(&tx_by_hash),
