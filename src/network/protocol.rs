@@ -1004,6 +1004,19 @@ pub struct SpamBreakdown {
 /// Bitcoin protocol message parser
 pub struct ProtocolParser;
 
+/// Deserialize a bincode-encoded P2P extension payload using the legacy bincode 1.x
+/// wire encoding (little-endian fixint, trailing bytes allowed) with a hard byte limit
+/// equal to `MAX_PROTOCOL_PAYLOAD` so crafted length prefixes cannot trigger unbounded allocation.
+fn deserialize_bounded_bincode<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<T> {
+    use bincode::Options;
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(MAX_PROTOCOL_PAYLOAD as u64)
+        .deserialize(payload)
+        .map_err(|e| anyhow::anyhow!("bincode decode failed: {e}"))
+}
+
 impl ProtocolParser {
     /// Set the network magic used for all subsequent `parse_message` / `serialize_message` calls.
     ///
@@ -1244,26 +1257,34 @@ impl ProtocolParser {
                 }))
             }
             // UTXO commitment protocol extensions
-            cmd::GETUTXOSET => Ok(ProtocolMessage::GetUTXOSet(bincode::deserialize(payload)?)),
-            cmd::GETUTXOTIP => Ok(ProtocolMessage::GetUtxoTipCheck(bincode::deserialize(
+            cmd::GETUTXOSET => Ok(ProtocolMessage::GetUTXOSet(deserialize_bounded_bincode(
                 payload,
             )?)),
-            cmd::UTXOTIP => Ok(ProtocolMessage::UtxoTipCheck(bincode::deserialize(
+            cmd::GETUTXOTIP => Ok(ProtocolMessage::GetUtxoTipCheck(
+                deserialize_bounded_bincode(payload)?,
+            )),
+            cmd::UTXOTIP => Ok(ProtocolMessage::UtxoTipCheck(deserialize_bounded_bincode(
                 payload,
             )?)),
-            cmd::GETUTXOCHUNK => Ok(ProtocolMessage::GetUtxoChunk(bincode::deserialize(
+            cmd::GETUTXOCHUNK => Ok(ProtocolMessage::GetUtxoChunk(deserialize_bounded_bincode(
                 payload,
             )?)),
-            cmd::UTXOCHUNK => Ok(ProtocolMessage::UtxoChunk(bincode::deserialize(payload)?)),
-            cmd::UTXOSET => Ok(ProtocolMessage::UTXOSet(bincode::deserialize(payload)?)),
-            cmd::GETUTXOPROOF => Ok(ProtocolMessage::GetUTXOProof(bincode::deserialize(
+            cmd::UTXOCHUNK => Ok(ProtocolMessage::UtxoChunk(deserialize_bounded_bincode(
                 payload,
             )?)),
-            cmd::UTXOPROOF => Ok(ProtocolMessage::UTXOProof(bincode::deserialize(payload)?)),
-            cmd::GETFILTEREDBLOCK => Ok(ProtocolMessage::GetFilteredBlock(bincode::deserialize(
+            cmd::UTXOSET => Ok(ProtocolMessage::UTXOSet(deserialize_bounded_bincode(
                 payload,
             )?)),
-            cmd::FILTEREDBLOCK => Ok(ProtocolMessage::FilteredBlock(bincode::deserialize(
+            cmd::GETUTXOPROOF => Ok(ProtocolMessage::GetUTXOProof(deserialize_bounded_bincode(
+                payload,
+            )?)),
+            cmd::UTXOPROOF => Ok(ProtocolMessage::UTXOProof(deserialize_bounded_bincode(
+                payload,
+            )?)),
+            cmd::GETFILTEREDBLOCK => Ok(ProtocolMessage::GetFilteredBlock(
+                deserialize_bounded_bincode(payload)?,
+            )),
+            cmd::FILTEREDBLOCK => Ok(ProtocolMessage::FilteredBlock(deserialize_bounded_bincode(
                 payload,
             )?)),
             // Block Filtering (BIP157)
@@ -1283,18 +1304,26 @@ impl ProtocolParser {
             cmd::GETCFCHECKPT => Ok(ProtocolMessage::GetCfcheckpt(decode_getcfcheckpt(payload)?)),
             cmd::CFCHECKPT => Ok(ProtocolMessage::Cfcheckpt(decode_cfcheckpt(payload)?)),
             // Payment Protocol (BIP70) - P2P variant
-            cmd::GETPAYMENTREQUEST => Ok(ProtocolMessage::GetPaymentRequest(bincode::deserialize(
+            cmd::GETPAYMENTREQUEST => Ok(ProtocolMessage::GetPaymentRequest(
+                deserialize_bounded_bincode(payload)?,
+            )),
+            cmd::PAYMENTREQUEST => Ok(ProtocolMessage::PaymentRequest(
+                deserialize_bounded_bincode(payload)?,
+            )),
+            cmd::PAYMENT => Ok(ProtocolMessage::Payment(deserialize_bounded_bincode(
                 payload,
             )?)),
-            cmd::PAYMENTREQUEST => Ok(ProtocolMessage::PaymentRequest(bincode::deserialize(
+            cmd::PAYMENTACK => Ok(ProtocolMessage::PaymentACK(deserialize_bounded_bincode(
                 payload,
             )?)),
-            cmd::PAYMENT => Ok(ProtocolMessage::Payment(bincode::deserialize(payload)?)),
-            cmd::PAYMENTACK => Ok(ProtocolMessage::PaymentACK(bincode::deserialize(payload)?)),
             // Package Relay (BIP 331)
-            cmd::SENDPKGTXN => Ok(ProtocolMessage::SendPkgTxn(bincode::deserialize(payload)?)),
-            cmd::PKGTXN => Ok(ProtocolMessage::PkgTxn(bincode::deserialize(payload)?)),
-            cmd::PKGTXNREJECT => Ok(ProtocolMessage::PkgTxnReject(bincode::deserialize(
+            cmd::SENDPKGTXN => Ok(ProtocolMessage::SendPkgTxn(deserialize_bounded_bincode(
+                payload,
+            )?)),
+            cmd::PKGTXN => Ok(ProtocolMessage::PkgTxn(deserialize_bounded_bincode(
+                payload,
+            )?)),
+            cmd::PKGTXNREJECT => Ok(ProtocolMessage::PkgTxnReject(deserialize_bounded_bincode(
                 payload,
             )?)),
             cmd::SENDPACKAGES => Ok(ProtocolMessage::SendPackages(
@@ -1310,8 +1339,12 @@ impl ProtocolParser {
                 crate::network::package_messages::decode_pkgtxns(payload)?,
             )),
             // Ban List Sharing
-            cmd::GETBANLIST => Ok(ProtocolMessage::GetBanList(bincode::deserialize(payload)?)),
-            cmd::BANLIST => Ok(ProtocolMessage::BanList(bincode::deserialize(payload)?)),
+            cmd::GETBANLIST => Ok(ProtocolMessage::GetBanList(deserialize_bounded_bincode(
+                payload,
+            )?)),
+            cmd::BANLIST => Ok(ProtocolMessage::BanList(deserialize_bounded_bincode(
+                payload,
+            )?)),
             cmd::GETADDR => Ok(ProtocolMessage::GetAddr),
             cmd::ADDR => {
                 let wire_msg = deserialize_addr(payload)
@@ -1343,29 +1376,45 @@ impl ProtocolParser {
                 Ok(ProtocolMessage::Reject(msg))
             }
             // Module Registry
-            cmd::GETMODULE => Ok(ProtocolMessage::GetModule(bincode::deserialize(payload)?)),
-            cmd::MODULE => Ok(ProtocolMessage::Module(bincode::deserialize(payload)?)),
-            cmd::GETMODULEBYHASH => Ok(ProtocolMessage::GetModuleByHash(bincode::deserialize(
+            cmd::GETMODULE => Ok(ProtocolMessage::GetModule(deserialize_bounded_bincode(
                 payload,
             )?)),
-            cmd::MODULEBYHASH => Ok(ProtocolMessage::ModuleByHash(bincode::deserialize(
+            cmd::MODULE => Ok(ProtocolMessage::Module(deserialize_bounded_bincode(
                 payload,
             )?)),
-            cmd::MODULEINV => Ok(ProtocolMessage::ModuleInv(bincode::deserialize(payload)?)),
-            cmd::GETMODULELIST => Ok(ProtocolMessage::GetModuleList(bincode::deserialize(
+            cmd::GETMODULEBYHASH => Ok(ProtocolMessage::GetModuleByHash(
+                deserialize_bounded_bincode(payload)?,
+            )),
+            cmd::MODULEBYHASH => Ok(ProtocolMessage::ModuleByHash(deserialize_bounded_bincode(
                 payload,
             )?)),
-            cmd::MODULELIST => Ok(ProtocolMessage::ModuleList(bincode::deserialize(payload)?)),
+            cmd::MODULEINV => Ok(ProtocolMessage::ModuleInv(deserialize_bounded_bincode(
+                payload,
+            )?)),
+            cmd::GETMODULELIST => Ok(ProtocolMessage::GetModuleList(deserialize_bounded_bincode(
+                payload,
+            )?)),
+            cmd::MODULELIST => Ok(ProtocolMessage::ModuleList(deserialize_bounded_bincode(
+                payload,
+            )?)),
             // Mesh networking packets
             cmd::MESH => Ok(ProtocolMessage::MeshPacket(payload.to_vec())),
             #[cfg(any())]
-            cmd::SENDTXRCNCL => Ok(ProtocolMessage::SendTxRcncl(bincode::deserialize(payload)?)),
+            cmd::SENDTXRCNCL => Ok(ProtocolMessage::SendTxRcncl(deserialize_bounded_bincode(
+                payload,
+            )?)),
             #[cfg(any())]
-            cmd::REQRECON => Ok(ProtocolMessage::ReqRecon(bincode::deserialize(payload)?)),
+            cmd::REQRECON => Ok(ProtocolMessage::ReqRecon(deserialize_bounded_bincode(
+                payload,
+            )?)),
             #[cfg(any())]
-            cmd::REQSKT => Ok(ProtocolMessage::ReqSkt(bincode::deserialize(payload)?)),
+            cmd::REQSKT => Ok(ProtocolMessage::ReqSkt(deserialize_bounded_bincode(
+                payload,
+            )?)),
             #[cfg(any())]
-            cmd::SKETCH => Ok(ProtocolMessage::Sketch(bincode::deserialize(payload)?)),
+            cmd::SKETCH => Ok(ProtocolMessage::Sketch(deserialize_bounded_bincode(
+                payload,
+            )?)),
             _ => Err(anyhow::anyhow!("Unknown command: {command}")),
         }
     }
@@ -2184,5 +2233,23 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn bounded_bincode_roundtrip_and_rejects_oversized_length() {
+        let msg = super::GetBanListMessage {
+            request_full: true,
+            min_ban_duration: 3600,
+        };
+        let encoded = bincode::serialize(&msg).unwrap();
+        let decoded: super::GetBanListMessage =
+            super::deserialize_bounded_bincode(&encoded).unwrap();
+        assert!(decoded.request_full);
+        assert_eq!(decoded.min_ban_duration, 3600);
+
+        // Crafted Vec<u8> declaring length > MAX_PROTOCOL_PAYLOAD must fail cleanly.
+        let mut bogus = Vec::new();
+        bogus.extend_from_slice(&((super::MAX_PROTOCOL_PAYLOAD as u64) + 1).to_le_bytes());
+        assert!(super::deserialize_bounded_bincode::<Vec<u8>>(&bogus).is_err());
     }
 }

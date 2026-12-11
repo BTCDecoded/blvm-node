@@ -248,6 +248,21 @@ impl<C: Clock> DandelionRelay<C> {
                 source_peer: Some(current_peer.clone()),
             };
 
+            // Bound stem_txs even between periodic cleanup ticks so burst traffic
+            // cannot grow Dandelion state without limit.
+            const MAX_STEM_TXS: usize = 10_000;
+            if self.stem_txs.len() >= MAX_STEM_TXS && !self.stem_txs.contains_key(&tx_hash) {
+                self.cleanup_expired();
+                if self.stem_txs.len() >= MAX_STEM_TXS
+                    && let Some(oldest) = self
+                        .stem_txs
+                        .iter()
+                        .min_by_key(|(_, s)| s.stem_start)
+                        .map(|(k, _)| *k)
+                {
+                    self.stem_txs.remove(&oldest);
+                }
+            }
             self.stem_txs.insert(tx_hash, stem_state);
             debug!(
                 "Started Dandelion stem phase for tx {}: {} -> {}",

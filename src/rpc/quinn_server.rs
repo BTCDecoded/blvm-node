@@ -111,11 +111,22 @@ impl QuinnRpcServer {
             }
         };
 
+        /// Maximum concurrent HTTP/3 requests per QUIC connection.
+        const MAX_CONCURRENT_H3_REQUESTS_PER_CONN: usize = 64;
+        let concurrency = Arc::new(tokio::sync::Semaphore::new(
+            MAX_CONCURRENT_H3_REQUESTS_PER_CONN,
+        ));
+
         loop {
             match h3_conn.accept().await {
                 Ok(Some(resolver)) => {
+                    let permit = match Arc::clone(&concurrency).acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    };
                     let rpc_server = Arc::clone(&rpc_server);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         if let Err(e) =
                             Self::handle_h3_request(resolver, rpc_server, remote_addr).await
                         {

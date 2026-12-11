@@ -82,6 +82,7 @@ impl NetworkManager {
         let pending_requests = Arc::clone(self.pending_requests());
         let inventory = Arc::clone(self.inventory());
         let package_relay = Arc::clone(self.package_relay());
+        let relay_manager = Arc::clone(self.relay_manager());
         let timeout_config = Arc::clone(self.request_timeout_config());
 
         tokio::spawn(async move {
@@ -113,6 +114,9 @@ impl NetworkManager {
                 drop(inv);
                 let mut packages = package_relay.lock().unwrap_or_else(|e| e.into_inner());
                 packages.cleanup_old_packages(max_age);
+                drop(packages);
+                let mut relay = relay_manager.lock().unwrap_or_else(|e| e.into_inner());
+                relay.cleanup_dandelion();
             }
         });
     }

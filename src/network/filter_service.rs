@@ -7,16 +7,21 @@ use anyhow::{Result, anyhow};
 use blvm_protocol::bip157;
 use blvm_protocol::bip158::CompactBlockFilter;
 use blvm_protocol::{Block, BlockHeader, Hash};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
+
+/// Maximum cached full BIP158 filter bodies kept in memory (headers remain retained).
+const MAX_CACHED_FILTERS: usize = 4_096;
 
 /// Block filter service for generating and serving BIP158 filters
 #[derive(Debug, Clone)]
 pub struct BlockFilterService {
-    /// Cache of filters by block hash
+    /// Cache of filters by block hash (FIFO-bounded to MAX_CACHED_FILTERS)
     filters: Arc<RwLock<HashMap<Hash, CompactBlockFilter>>>,
-    /// Filter header chain (indexed by height)
-    filter_headers: Arc<RwLock<Vec<bip157::FilterHeader>>>,
+    /// Insertion order for bounded FIFO eviction of `filters`
+    filter_order: Arc<RwLock<VecDeque<Hash>>>,
+    /// Filter header chain (indexed by height; `None` for unpopulated gap heights)
+    filter_headers: Arc<RwLock<Vec<Option<bip157::FilterHeader>>>>,
     /// Block hash to height mapping (for lookups)
     block_hash_to_height: Arc<RwLock<HashMap<Hash, u32>>>,
     /// Current chain height
@@ -28,6 +33,7 @@ impl BlockFilterService {
     pub fn new() -> Self {
         BlockFilterService {
             filters: Arc::new(RwLock::new(HashMap::new())),
+            filter_order: Arc::new(RwLock::new(VecDeque::new())),
             filter_headers: Arc::new(RwLock::new(Vec::new())),
             block_hash_to_height: Arc::new(RwLock::new(HashMap::new())),
             current_height: Arc::new(RwLock::new(0)),
@@ -110,41 +116,59 @@ impl BlockFilterService {
         )
         .map_err(|e| anyhow!("Failed to build filter: {e}"))?;
 
-        // Cache filter
-        self.filters
-            .write()
-            .unwrap()
-            .insert(block_hash, filter.clone());
+        // Cache filter with bounded FIFO eviction (filter headers stay retained).
+        {
+            let mut filters = self.filters.write().unwrap_or_else(|e| e.into_inner());
+            let mut order = self.filter_order.write().unwrap_or_else(|e| e.into_inner());
+            let is_new = !filters.contains_key(&block_hash);
+            filters.insert(block_hash, filter.clone());
+            if is_new {
+                order.push_back(block_hash);
+                while filters.len() > MAX_CACHED_FILTERS {
+                    if let Some(evict_hash) = order.pop_front() {
+                        if evict_hash != block_hash {
+                            filters.remove(&evict_hash);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
         self.block_hash_to_height
             .write()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(block_hash, height);
 
-        // Update filter header chain
-        // Get previous header before acquiring write lock to avoid deadlock
+        // Update filter header chain without filling gap heights with bogus headers.
+        // Only link `height` into the header chain if it is genesis (0) or height - 1 exists.
         let prev_header = if height > 0 {
             self.filter_headers
                 .read()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .get((height - 1) as usize)
-                .cloned()
+                .and_then(|h| h.clone())
         } else {
             None
         };
 
-        let filter_header = bip157::FilterHeader::new(&filter, prev_header.as_ref());
+        let maybe_header = if height == 0 || prev_header.is_some() {
+            Some(bip157::FilterHeader::new(&filter, prev_header.as_ref()))
+        } else {
+            None
+        };
 
-        // Extend filter header chain if needed
-        // Release read lock before acquiring write lock to avoid deadlock
+        // Extend filter header chain if needed (gap slots remain None, never copied headers)
         let mut headers = self
             .filter_headers
             .write()
             .unwrap_or_else(|e| e.into_inner());
         let current_len = headers.len() as u32;
         if height >= current_len {
-            headers.resize((height + 1) as usize, filter_header);
-        } else {
-            headers[height as usize] = filter_header;
+            headers.resize((height + 1) as usize, None);
+        }
+        if let Some(filter_header) = maybe_header {
+            headers[height as usize] = Some(filter_header);
         }
 
         // Update current height (avoid holding read and write locks simultaneously)
@@ -164,9 +188,9 @@ impl BlockFilterService {
     pub fn get_filter_header(&self, height: u32) -> Option<bip157::FilterHeader> {
         self.filter_headers
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(height as usize)
-            .cloned()
+            .and_then(|h| h.clone())
     }
 
     /// Get filter headers in a range
@@ -204,8 +228,11 @@ impl BlockFilterService {
         let end = stop_height.min(start_height.saturating_add(1_999));
         let mut header_hashes = Vec::new();
         for height in start_height..=end {
-            if let Some(header) = headers.get(height as usize) {
-                header_hashes.push(header.header_hash());
+            match headers.get(height as usize).and_then(|h| h.as_ref()) {
+                Some(header) => header_hashes.push(header.header_hash()),
+                None => {
+                    return Err(anyhow!("Filter header chain incomplete at height {height}"));
+                }
             }
         }
 
@@ -239,8 +266,9 @@ impl BlockFilterService {
         let checkpoint_interval = 1000;
 
         for height in (0..=stop_height).step_by(checkpoint_interval as usize) {
-            if let Some(header) = headers.get(height as usize) {
-                checkpoints.push(header.header_hash());
+            match headers.get(height as usize).and_then(|h| h.as_ref()) {
+                Some(header) => checkpoints.push(header.header_hash()),
+                None => break,
             }
         }
 
@@ -254,9 +282,9 @@ impl BlockFilterService {
         }
         self.filter_headers
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get((start_height - 1) as usize)
-            .cloned()
+            .and_then(|h| h.clone())
     }
 
     /// Double-SHA256 of the 80-byte Bitcoin wire header (block id).
@@ -439,6 +467,17 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("Start height > stop height")
+        );
+        // Out-of-order height 5 must NOT fabricate fake headers for gap heights 0..=4.
+        assert!(service.get_filter_header(0).is_none());
+        assert!(service.get_filter_header(4).is_none());
+        assert!(service.get_filter_header(5).is_none());
+        assert!(
+            service
+                .get_filter_headers_range(0, hash)
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete")
         );
         assert!(service.get_filter_checkpoints([0xee; 32]).is_err());
     }

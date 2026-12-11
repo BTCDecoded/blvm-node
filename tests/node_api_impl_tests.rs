@@ -256,6 +256,42 @@ async fn test_node_api_module_filesystem_round_trip() {
 }
 
 #[tokio::test]
+async fn test_node_api_filesystem_blocks_cross_module_traversal() {
+    let temp_dir = TempDir::new().unwrap();
+    let db_dir = temp_dir.path().join("db");
+    let base_data = temp_dir.path().join("base");
+    let mod_a_dir = base_data.join("mod-a");
+    let mod_b_dir = base_data.join("mod-b");
+    std::fs::create_dir_all(&mod_a_dir).unwrap();
+    std::fs::create_dir_all(&mod_b_dir).unwrap();
+    std::fs::write(mod_b_dir.join("secret.txt"), b"top-secret").unwrap();
+
+    let storage = Arc::new(Storage::new(&db_dir).unwrap());
+    let api = NodeApiImpl::new(storage);
+    api.initialize_module("mod-a".into(), mod_a_dir.clone(), base_data.clone())
+        .await
+        .unwrap();
+
+    NodeApiImpl::set_current_module_id("mod-a".into());
+    // Relative traversal into sibling module must be denied.
+    assert!(api.read_file("../mod-b/secret.txt".into()).await.is_err());
+    assert!(
+        api.write_file("../mod-b/pwned.txt".into(), b"bad".to_vec())
+            .await
+            .is_err()
+    );
+    // Absolute path into sibling module must also be denied.
+    let sibling_abs = mod_b_dir.join("secret.txt").to_string_lossy().into_owned();
+    assert!(api.read_file(sibling_abs).await.is_err());
+    // Own directory still works.
+    api.write_file("own.txt".into(), b"ok".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(api.read_file("own.txt".into()).await.unwrap(), b"ok");
+    NodeApiImpl::clear_current_module_id();
+}
+
+#[tokio::test]
 async fn test_node_api_lightning_defaults_none() {
     let (_dir, storage) = empty_storage();
     let api = NodeApiImpl::new(storage);

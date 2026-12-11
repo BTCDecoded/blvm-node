@@ -20,6 +20,9 @@ use tracing::{debug, info, warn};
 /// Compact-block short ids, `getblocktxn` indexes, and `blocktxn` transactions share this ceiling.
 const MAX_COMPACT_RELAY_ITEMS: usize = 50_000;
 
+/// Maximum unsolicited full or completed compact blocks queued for the main loop.
+const UNSOLICITED_BLOCK_QUEUE_CAP: usize = 16;
+
 /// `fee_sats / vsize` meets the BIP133 filter. The comparison keeps the remainder below 1 sat/vB.
 pub(crate) fn fee_rate_meets_filter(fee_sats: u64, vsize: u64, min_sat_per_kvb: u64) -> bool {
     vsize > 0 && fee_sats.saturating_mul(1000) / vsize >= min_sat_per_kvb
@@ -150,7 +153,6 @@ impl NetworkManager {
             return Ok(());
         };
         let payload_bytes = payload.len();
-        const UNSOLICITED_BLOCK_QUEUE_CAP: usize = 16;
         if self.pending_block_queue_len() >= UNSOLICITED_BLOCK_QUEUE_CAP {
             debug!(
                 "Dropping unsolicited block from {} (hash {}): {} already queued",
@@ -327,6 +329,13 @@ impl NetworkManager {
         assembly: &crate::network::compact_blocks::CompactAssembly,
     ) -> Result<()> {
         use crate::network::compact_blocks::completed_compact_block;
+        if self.pending_block_queue_len() >= UNSOLICITED_BLOCK_QUEUE_CAP {
+            debug!(
+                "Dropping completed compact block: {} already queued in pending_blocks",
+                UNSOLICITED_BLOCK_QUEUE_CAP
+            );
+            return Ok(());
+        }
         let (block, witnesses) = completed_compact_block(assembly)?;
         let bytes =
             blvm_protocol::serialization::serialize_block_with_witnesses(&block, &witnesses, true);

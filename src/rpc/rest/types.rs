@@ -138,7 +138,7 @@ pub async fn read_json_body(req: Request<Incoming>) -> Result<Option<Value>, Str
     } else {
         match serde_json::from_slice::<Value>(&body_bytes) {
             Ok(v) => Ok(Some(v)),
-            Err(_) => Ok(None), // Or return an error if body is malformed JSON
+            Err(e) => Err(format!("Invalid JSON body: {e}")),
         }
     }
 }
