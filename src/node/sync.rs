@@ -624,7 +624,11 @@ impl SyncCoordinator {
             if entry.previous_utxo.is_some() {
                 ops.push((&entry.outpoint, None));
             }
-            if let Some(created) = &entry.new_utxo {
+            if let Some(created) = &entry.new_utxo
+                && !crate::storage::ibd_engine::types::is_provably_unspendable(
+                    &created.script_pubkey,
+                )
+            {
                 ops.push((&entry.outpoint, Some(created.as_ref())));
             }
         }

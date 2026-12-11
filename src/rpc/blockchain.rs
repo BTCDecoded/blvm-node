@@ -1965,7 +1965,11 @@ impl BlockchainRpc {
                     if entry.new_utxo.is_some() {
                         storage.utxos().remove_utxo(&entry.outpoint)?;
                     }
-                    if let Some(prev) = &entry.previous_utxo {
+                    if let Some(prev) = &entry.previous_utxo
+                        && !crate::storage::ibd_engine::types::is_provably_unspendable(
+                            &prev.script_pubkey,
+                        )
+                    {
                         storage.utxos().add_utxo(&entry.outpoint, prev.as_ref())?;
                     }
                 }
