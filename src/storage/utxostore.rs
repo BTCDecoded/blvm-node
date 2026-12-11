@@ -159,8 +159,14 @@ impl UtxoStore {
             use blvm_protocol::rayon::iter::IntoParallelRefIterator;
             use blvm_protocol::rayon::prelude::*;
 
-            // Collect all UTXOs into vector for parallel processing
-            let utxos: Vec<_> = utxo_set.iter().collect();
+            // Collect spendable UTXOs into vector for parallel processing
+            // (provably unspendable outputs match Bitcoin Core AddCoin / UTX-001).
+            let utxos: Vec<_> = utxo_set
+                .iter()
+                .filter(|(_, utxo)| {
+                    !crate::storage::ibd_engine::types::is_provably_unspendable(&utxo.script_pubkey)
+                })
+                .collect();
 
             // Parallelize serialization (but not database writes - they must be sequential)
             let serialized_utxos: Vec<(Vec<u8>, Vec<u8>)> = utxos
@@ -178,6 +184,9 @@ impl UtxoStore {
         {
             let mut pairs = Vec::new();
             for (outpoint, utxo) in utxo_set {
+                if crate::storage::ibd_engine::types::is_provably_unspendable(&utxo.script_pubkey) {
+                    continue;
+                }
                 let key = self.outpoint_key(outpoint);
                 let value = self.encode_stored_utxo(self.serialize_utxo(utxo.as_ref())?)?;
                 pairs.push((key, value));
@@ -791,5 +800,59 @@ mod tests {
                 .value,
             49_000
         );
+    }
+
+    #[test]
+    fn store_utxo_set_omits_provably_unspendable_outputs() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = crate::storage::Storage::new(temp.path()).unwrap();
+        let utxos = storage.utxos();
+
+        let spendable_op = OutPoint {
+            hash: [0x21; 32],
+            index: 0,
+        };
+        let op_return_op = OutPoint {
+            hash: [0x21; 32],
+            index: 1,
+        };
+        let oversize_op = OutPoint {
+            hash: [0x21; 32],
+            index: 2,
+        };
+
+        let mut set = UtxoSet::default();
+        set.insert(
+            spendable_op,
+            std::sync::Arc::new(UTXO {
+                value: 1_000,
+                script_pubkey: vec![OP_1].into(),
+                height: 10,
+                is_coinbase: false,
+            }),
+        );
+        set.insert(
+            op_return_op,
+            std::sync::Arc::new(UTXO {
+                value: 0,
+                script_pubkey: vec![0x6a, 0x04, 1, 2, 3, 4].into(),
+                height: 10,
+                is_coinbase: true,
+            }),
+        );
+        set.insert(
+            oversize_op,
+            std::sync::Arc::new(UTXO {
+                value: 500,
+                script_pubkey: vec![OP_1; 10_001].into(),
+                height: 10,
+                is_coinbase: false,
+            }),
+        );
+
+        utxos.store_utxo_set(&set).unwrap();
+        assert!(utxos.get_utxo(&spendable_op).unwrap().is_some());
+        assert!(utxos.get_utxo(&op_return_op).unwrap().is_none());
+        assert!(utxos.get_utxo(&oversize_op).unwrap().is_none());
     }
 }

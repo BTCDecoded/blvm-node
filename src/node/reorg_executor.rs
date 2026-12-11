@@ -237,14 +237,22 @@ pub(crate) fn commit_utxo_snapshot_delta(
     journal_tip: Option<(u64, Hash)>,
     mut muhash: Option<&mut blvm_muhash::MuHash3072>,
 ) -> Result<usize> {
+    use crate::storage::ibd_engine::types::is_provably_unspendable;
+
     let mut net: HashMap<[u8; 40], Option<Vec<u8>>> = HashMap::new();
     for undo in disconnect_tip_first {
         for entry in &undo.entries {
             let key = outpoint_to_key(&entry.outpoint);
-            if entry.new_utxo.is_some() {
+            if entry
+                .new_utxo
+                .as_ref()
+                .is_some_and(|u| !is_provably_unspendable(&u.script_pubkey))
+            {
                 net.insert(key, None);
             }
-            if let Some(previous) = &entry.previous_utxo {
+            if let Some(previous) = &entry.previous_utxo
+                && !is_provably_unspendable(&previous.script_pubkey)
+            {
                 net.insert(key, Some(encode_utxo_with_codec(codec, previous)?));
             }
         }
@@ -252,10 +260,16 @@ pub(crate) fn commit_utxo_snapshot_delta(
     for undo in connect_low_to_high {
         for entry in undo.entries.iter().rev() {
             let key = outpoint_to_key(&entry.outpoint);
-            if entry.previous_utxo.is_some() {
+            if entry
+                .previous_utxo
+                .as_ref()
+                .is_some_and(|u| !is_provably_unspendable(&u.script_pubkey))
+            {
                 net.insert(key, None);
             }
-            if let Some(created) = &entry.new_utxo {
+            if let Some(created) = &entry.new_utxo
+                && !is_provably_unspendable(&created.script_pubkey)
+            {
                 net.insert(key, Some(encode_utxo_with_codec(codec, created)?));
             }
         }
@@ -346,12 +360,22 @@ pub(crate) fn rewind_snapshot_height(storage: &Storage, height: u64) -> Result<(
 /// Same last-write rule as [`commit_utxo_snapshot_delta`]. Disconnecting a block is the
 /// negation of connecting its undo.
 pub(crate) fn snapshot_connect_coin_delta(logs_low_to_high: &[&BlockUndoLog]) -> i64 {
+    use crate::storage::ibd_engine::types::is_provably_unspendable;
+
     let mut net: HashMap<[u8; 40], (bool, bool)> = HashMap::new();
     for undo in logs_low_to_high {
         for entry in undo.entries.iter().rev() {
-            let present = if entry.new_utxo.is_some() {
+            let new_spendable = entry
+                .new_utxo
+                .as_ref()
+                .is_some_and(|u| !is_provably_unspendable(&u.script_pubkey));
+            let prev_spendable = entry
+                .previous_utxo
+                .as_ref()
+                .is_some_and(|u| !is_provably_unspendable(&u.script_pubkey));
+            let present = if new_spendable {
                 true
-            } else if entry.previous_utxo.is_some() {
+            } else if prev_spendable {
                 false
             } else {
                 continue;
@@ -359,7 +383,7 @@ pub(crate) fn snapshot_connect_coin_delta(logs_low_to_high: &[&BlockUndoLog]) ->
             let key = outpoint_to_key(&entry.outpoint);
             net.entry(key)
                 .and_modify(|(_, ends_present)| *ends_present = present)
-                .or_insert((entry.previous_utxo.is_some(), present));
+                .or_insert((prev_spendable, present));
         }
     }
     net.values()
@@ -1997,5 +2021,117 @@ mod snapshot_delta_tests {
         assert_eq!(blocks.get_hash_by_height(1).unwrap(), Some(parent_hash));
         assert_eq!(blocks.get_hash_by_height(2).unwrap(), Some(winner_hash));
         assert_eq!(blocks.get_hash_by_height(3).unwrap(), Some(child_hash));
+    }
+
+    #[test]
+    #[cfg(feature = "production")]
+    fn snapshot_delta_and_coin_count_omit_provably_unspendable_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let tree = storage.open_tree("ibd_utxos").unwrap();
+
+        let spendable_op = OutPoint {
+            hash: [0x11; 32],
+            index: 0,
+        };
+        let op_return_op = OutPoint {
+            hash: [0x11; 32],
+            index: 1,
+        };
+        let oversize_op = OutPoint {
+            hash: [0x11; 32],
+            index: 2,
+        };
+        let max_valid_op = OutPoint {
+            hash: [0x11; 32],
+            index: 3,
+        };
+
+        let spendable = Arc::new(UTXO {
+            value: 5_000,
+            script_pubkey: vec![0x51].into(),
+            height: 900_000,
+            is_coinbase: false,
+        });
+        let op_return = Arc::new(UTXO {
+            value: 0,
+            script_pubkey: vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed].into(),
+            height: 900_000,
+            is_coinbase: true,
+        });
+        let oversize = Arc::new(UTXO {
+            value: 1_000,
+            script_pubkey: vec![0x51; 10_001].into(),
+            height: 900_000,
+            is_coinbase: false,
+        });
+        let max_valid = Arc::new(UTXO {
+            value: 2_000,
+            script_pubkey: vec![0x51; 10_000].into(),
+            height: 900_000,
+            is_coinbase: false,
+        });
+
+        let undo = BlockUndoLog {
+            entries: vec![
+                blvm_consensus::reorganization::UndoEntry {
+                    outpoint: max_valid_op,
+                    previous_utxo: None,
+                    new_utxo: Some(Arc::clone(&max_valid)),
+                },
+                blvm_consensus::reorganization::UndoEntry {
+                    outpoint: oversize_op,
+                    previous_utxo: None,
+                    new_utxo: Some(Arc::clone(&oversize)),
+                },
+                blvm_consensus::reorganization::UndoEntry {
+                    outpoint: op_return_op,
+                    previous_utxo: None,
+                    new_utxo: Some(Arc::clone(&op_return)),
+                },
+                blvm_consensus::reorganization::UndoEntry {
+                    outpoint: spendable_op,
+                    previous_utxo: None,
+                    new_utxo: Some(Arc::clone(&spendable)),
+                },
+            ],
+        };
+
+        assert_eq!(snapshot_connect_coin_delta(&[&undo]), 2);
+
+        let mut actual_muhash = blvm_muhash::MuHash3072::new();
+        let written = commit_utxo_snapshot_delta(
+            tree.as_ref(),
+            storage.utxo_value_codec(),
+            &[],
+            &[&undo],
+            None,
+            Some(&mut actual_muhash),
+        )
+        .unwrap();
+        assert_eq!(written, 2);
+
+        assert!(tree.get(&outpoint_to_key(&spendable_op)).unwrap().is_some());
+        assert!(tree.get(&outpoint_to_key(&max_valid_op)).unwrap().is_some());
+        assert!(tree.get(&outpoint_to_key(&op_return_op)).unwrap().is_none());
+        assert!(tree.get(&outpoint_to_key(&oversize_op)).unwrap().is_none());
+
+        let mut expected_muhash = blvm_muhash::MuHash3072::new();
+        crate::storage::ibd_utxo_muhash::apply_snapshot_coin(
+            &mut expected_muhash,
+            &spendable_op,
+            &spendable,
+            true,
+        );
+        crate::storage::ibd_utxo_muhash::apply_snapshot_coin(
+            &mut expected_muhash,
+            &max_valid_op,
+            &max_valid,
+            true,
+        );
+        assert_eq!(
+            actual_muhash.serialize_running_state(),
+            expected_muhash.serialize_running_state()
+        );
     }
 }
