@@ -34,14 +34,21 @@ fn async_engine_append_enabled() -> bool {
     }
 }
 
-/// R-360: number of `ibd-engine-prep` threads between the orchestrator and the serial append
-/// thread (txid SHA256d + output cache, formerly on the orchestrator's dispatch). `0` keeps
-/// the R-359 behaviour (prep on the orchestrator). Default **2**, clamp 0–8.
-/// `BLVM_IBD_PREP_THREADS`.
-fn engine_prep_threads() -> usize {
-    let default = std::thread::available_parallelism()
-        .map(|n| (n.get() / 4).clamp(4, 8))
+/// R-360 / Wave 21: number of `ibd-engine-prep` threads between the orchestrator and the
+/// serial append thread (txid SHA256d + output cache, formerly on the orchestrator's dispatch).
+/// `0` keeps prep on the orchestrator. RAM-tiered so 4–8 GiB hosts don't spawn 4 prep threads
+/// on top of validation/compacter/MuHash pools. Override: `BLVM_IBD_PREP_THREADS` (`0..=16`).
+fn engine_prep_threads_for_ram(total_mb: u64) -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
         .unwrap_or(4);
+    let default = if total_mb > 0 && total_mb <= 4_608 {
+        1
+    } else if total_mb > 0 && total_mb <= 9_216 {
+        (cpus / 4).clamp(1, 2)
+    } else {
+        (cpus / 4).clamp(4, 8)
+    };
     match std::env::var("BLVM_IBD_PREP_THREADS") {
         Ok(v) => v.trim().parse::<usize>().unwrap_or(default).min(16),
         Err(_) => default,

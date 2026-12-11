@@ -857,6 +857,10 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             32
         } else if total_gb >= 16 {
             16
+        } else if system_total_ram_mb > 0 && system_total_ram_mb <= 4_608 {
+            2
+        } else if system_total_ram_mb > 0 && system_total_ram_mb <= 9_216 {
+            4
         } else {
             6
         }
@@ -882,6 +886,10 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             // for coordinator, retire, and prefetch threads while maximising validation
             // parallelism. On 12-core/16GB this raises workers 8 → 10 (+25% BPS ceiling).
             cpus.saturating_sub(2).clamp(4, 16)
+        } else if system_total_ram_mb > 0 && system_total_ram_mb <= 4_608 {
+            (cpus / 2).clamp(1, 2)
+        } else if system_total_ram_mb > 0 && system_total_ram_mb <= 9_216 {
+            (cpus / 2).clamp(1, 4)
         } else {
             (cpus / 2).clamp(1, 6)
         }
@@ -913,9 +921,14 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     //
     // Decouple pipeline_depth from n_validate_workers on >=16 GiB hosts (2x workers,
     // clamped 32..=64) so a single slow view-build or heavy script block at the head of
-    // the in-order retire queue does not idle the other workers. Keep 16 on <16 GiB hosts.
+    // the in-order retire queue does not idle the other workers. On weak hardware (4–8 GiB),
+    // keep in-flight blocks + UTXO views tighter (6 on ≤4.5 GiB, 10 on ≤9 GiB, 16 on 10–15 GiB).
     let engine_default_depth = if MemoryGuard::total_gb_rounded(system_total_ram_mb) >= 16 {
         n_validate_workers.saturating_mul(2).clamp(32, 64)
+    } else if system_total_ram_mb > 0 && system_total_ram_mb <= 4_608 {
+        6
+    } else if system_total_ram_mb > 0 && system_total_ram_mb <= 9_216 {
+        10
     } else {
         16
     };
@@ -979,10 +992,11 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     }
     // Append thread needs valjob + valres senders (success → workers; append fail → orchestrator).
     let mut engine_append = if use_async_engine_append {
-        let (append_tx, append_rx) = crossbeam_channel::unbounded::<EngineAppendJob>();
+        let append_cap = n_pipeline_depth.saturating_mul(2).max(16);
+        let (append_tx, append_rx) = crossbeam_channel::bounded::<EngineAppendJob>(append_cap);
         let vjob_tx = valjob_tx.clone();
         let vres_tx = valres_tx.clone();
-        let prep_threads = engine_prep_threads();
+        let prep_threads = engine_prep_threads_for_ram(system_total_ram_mb);
         let append_first_height = start_height;
         let join = std::thread::Builder::new()
             .name("ibd-engine-append".into())
@@ -1202,8 +1216,15 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let n_muhash_workers = (cpus / 4).clamp(2, 6);
-        let (job_tx, job_rx) = crossbeam_channel::bounded::<EngineMuHashJob>(64);
+        let (n_muhash_workers, muhash_queue_cap) =
+            if system_total_ram_mb > 0 && system_total_ram_mb <= 4_608 {
+                (1usize, 8usize)
+            } else if system_total_ram_mb > 0 && system_total_ram_mb <= 9_216 {
+                ((cpus / 4).clamp(1, 2), 16usize)
+            } else {
+                ((cpus / 4).clamp(2, 6), 64usize)
+            };
+        let (job_tx, job_rx) = crossbeam_channel::bounded::<EngineMuHashJob>(muhash_queue_cap);
         let mut handles = Vec::with_capacity(n_muhash_workers);
         for i in 0..n_muhash_workers {
             let rx = job_rx.clone();
@@ -1217,8 +1238,8 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
         }
         drop(job_rx);
         info!(
-            "IBD: off-worker MuHash pool enabled (workers={}, queue_cap=64)",
-            n_muhash_workers
+            "IBD: off-worker MuHash pool enabled (workers={}, queue_cap={})",
+            n_muhash_workers, muhash_queue_cap
         );
         (Some(job_tx), handles)
     } else {

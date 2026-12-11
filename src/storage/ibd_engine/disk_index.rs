@@ -546,6 +546,44 @@ impl DiskIndex {
     ///
     /// `BLVM_IBD_SPILL_MAX_ENTRIES` (HP-M4) takes precedence over async: oversized runs
     /// are size-split synchronously so each chunk is published before the next write.
+    pub(super) fn can_stream_spill_direct(&self) -> bool {
+        self.view_ram_budget_bytes.load(Ordering::Relaxed) == 0
+            && !super::disk_segment::hot_pin_from_env()
+            && spill_max_entries_from_env() == 0
+            && !async_disk_spill_from_env()
+    }
+
+    /// Stream K-way merged + GC'd `runs` straight into a cold `DiskSegment` without
+    /// materializing an intermediate `MemoryRun` (`Vec<OutputKV>` + throwaway bloom/dir).
+    ///
+    /// Returns the number of surviving entries written (`0` if GC cancelled everything).
+    pub fn push_runs_streaming_no_compact(&self, runs: &[Arc<MemoryRun>]) -> anyhow::Result<usize> {
+        let mut iter = super::memory_run::MemoryRunMergeGcIter::new(runs).peekable();
+        if iter.peek().is_none() {
+            return Ok(0);
+        }
+        let _io = self.begin_spill_write();
+        let t0 = std::time::Instant::now();
+        let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
+        let seg = DiskSegment::write_from_iter(&self.seg_dir, idx, 0, iter)?;
+        let entry_count = seg.entry_count;
+        let height_range = seg.height_range;
+        let write_ms = t0.elapsed().as_millis() as u64;
+        tracing::info!(
+            "DiskIndex: streamed evicted segment {} — {} entries, heights {}–{} (write_ms={})",
+            idx,
+            entry_count,
+            height_range.0,
+            height_range.1,
+            write_ms,
+        );
+        {
+            let mut w = self.segments.write();
+            Arc::make_mut(&mut *w).push(Arc::new(seg));
+        }
+        Ok(entry_count)
+    }
+
     pub fn push_run_no_compact(self: &Arc<Self>, run: MemoryRun) -> anyhow::Result<()> {
         let max = spill_max_entries_from_env();
         if max > 0 && run.entries.len() > max {

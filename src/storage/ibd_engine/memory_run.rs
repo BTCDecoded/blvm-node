@@ -1083,153 +1083,15 @@ impl MemoryRun {
     /// Entries with matching (key, height, op=Add) and a corresponding (key, height, op=Delete)
     /// in the same merge set are cancelled (both dropped) — removing spent UTXOs from frozen storage.
     pub fn merge(inputs: &[Arc<MemoryRun>]) -> Self {
-        use std::cmp::Reverse;
-        use std::collections::BinaryHeap;
-
         if inputs.is_empty() {
             return Self::build(vec![]);
         }
 
-        // Estimate capacity
+        // Single-pass streaming K-way merge + GC into one Vec (avoids holding both an
+        // un-GC'd `merged` Vec and a second `gc` Vec simultaneously — cuts merge peak by ~33%).
         let total: usize = inputs.iter().map(|r| r.entries.len()).sum();
-        let mut merged: Vec<OutputKV> = Vec::with_capacity(total);
-
-        // K-way merge via min-heap. Heap item: (entry, run_idx, entry_idx).
-        #[derive(PartialEq, Eq)]
-        struct HeapItem {
-            entry: OutputKV,
-            run_idx: usize,
-            entry_idx: usize,
-        }
-        impl Ord for HeapItem {
-            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                // Min-heap: smallest entry first. OutputKV::Ord: key asc, height desc.
-                other.entry.cmp(&self.entry)
-            }
-        }
-        impl PartialOrd for HeapItem {
-            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-
-        let mut heap = BinaryHeap::with_capacity(inputs.len());
-        for (ri, run) in inputs.iter().enumerate() {
-            if let Some(e) = run.entries.first() {
-                heap.push(HeapItem {
-                    entry: *e,
-                    run_idx: ri,
-                    entry_idx: 0,
-                });
-            }
-        }
-
-        while let Some(HeapItem {
-            entry,
-            run_idx,
-            entry_idx,
-        }) = heap.pop()
-        {
-            // Push next from the same run.
-            let next_idx = entry_idx + 1;
-            if let Some(next) = inputs[run_idx].entries.get(next_idx) {
-                heap.push(HeapItem {
-                    entry: *next,
-                    run_idx,
-                    entry_idx: next_idx,
-                });
-            }
-            merged.push(entry);
-        }
-
-        // GC pass: cancel Add+Delete pairs, both same-height and cross-height.
-        //
-        // Sort order: key asc → height desc → Add before Delete at same height.
-        // Within each key group entries arrive newest→oldest. A Delete at height D
-        // followed by an Add at height A (where A < D) means: UTXO created at A,
-        // spent at D — both entries are permanently dead and can be discarded.
-        //
-        // This is safe for forward-only IBD: blocks are processed in order, so a
-        // spent UTXO will never be queried again. Discarding both entries frees
-        // memory proportional to the number of spent UTXOs in the merge set,
-        // keeping RSS bounded rather than growing with cumulative UTXO history.
-        //
-        // Correctness exception: if there is a newer Add at height B > D (the output
-        // was recreated after spending — rare but valid in early Bitcoin), that Add
-        // appears BEFORE the Delete in sort order and is kept separately; the GC
-        // only cancels the Delete and its older matching Add.
-        // GC pass: cancel Add+Delete pairs for the same key, at any heights.
-        //
-        // Two orderings exist within a key group (key asc, height desc, Add before Delete):
-        //
-        //  1. Same-height:   Add(h=H) arrives first, Delete(h=H) arrives second.
-        //     → When we see the Delete, pop the last gc entry if it's an Add for the same key
-        //       at the same height.
-        //
-        //  2. Cross-height:  Delete(h=D) arrives first (D > A), Add(h=A) arrives second.
-        //     → Stash the Delete; when we see the Add, cancel both.
-        //
-        // A "dangling Delete" (no Add in this merge tier — its Add is on disk) must be
-        // kept so it can shadow the disk-resident Add during queries.
-        let mut gc: Vec<OutputKV> = Vec::with_capacity(merged.len());
-        let mut pending_del: Option<OutputKV> = None;
-
-        for e in merged {
-            // Key boundary: flush any pending cross-height Delete.
-            if let Some(d) = pending_del {
-                if d.key != e.key {
-                    gc.push(d); // dangling — no Add found for this key
-                    pending_del = None;
-                } else {
-                    pending_del = Some(d);
-                }
-            }
-
-            if e.is_delete() {
-                // Case 1 (same-height): Add was already pushed to gc last.
-                if let Some(last) = gc.last()
-                    && last.key == e.key
-                    && last.height() == e.height()
-                    && last.is_add()
-                {
-                    // Same-height Add+Delete: always dead (spent in the same block).
-                    gc.pop();
-                    continue;
-                }
-                // Case 2 (cross-height): Add comes later. Stash this Delete.
-                pending_del = Some(e);
-            } else {
-                // Add entry.
-                if let Some(d) = pending_del.take() {
-                    if d.key == e.key && d.height() > e.height() {
-                        // Cross-height cancel: created at e.height(), spent at d.height().
-                        //
-                        // Safety check: if d.height() > CHECKPOINT_GC_FENCE we must NOT
-                        // cancel. A concurrent `scan_live_at_height(fence)` needs to see
-                        // the Add (e) because the UTXO was alive at the checkpoint height.
-                        // Cancelling here would make it invisible, producing an incomplete
-                        // checkpoint and "UTXO not found" errors on resume.
-                        let fence = CHECKPOINT_GC_FENCE.load(Ordering::Acquire);
-                        if delete_is_at_or_below_fence(d.height(), fence) {
-                            continue; // drop both (spent at or before a stored checkpoint)
-                        }
-                        // Delete is after fence — keep both to preserve checkpoint correctness.
-                        gc.push(d);
-                        gc.push(e);
-                        continue;
-                    }
-                    // Unexpected ordering (invalid Bitcoin, e.g. Delete at lower height
-                    // than its Add). Keep both defensively.
-                    gc.push(d);
-                    gc.push(e);
-                } else {
-                    gc.push(e); // live UTXO
-                }
-            }
-        }
-        if let Some(d) = pending_del {
-            gc.push(d); // dangling Delete — keep to shadow disk Add
-        }
+        let mut gc: Vec<OutputKV> = Vec::with_capacity((total * 2) / 3);
+        gc.extend(MemoryRunMergeGcIter::new(inputs));
 
         // GC often cancels a large fraction of entries; without shrink, capacity stays at
         // sum(source lengths) and inflates ENGINE_MEM / jemalloc large bins for the life of
@@ -1335,6 +1197,171 @@ fn height_range_of(entries: &[OutputKV]) -> (i32, i32) {
     let min = entries.iter().map(|e| e.height()).min().unwrap_or(i32::MAX);
     let max = entries.iter().map(|e| e.height()).max().unwrap_or(i32::MIN);
     (min, max)
+}
+
+#[derive(PartialEq, Eq)]
+struct MergeHeapItem {
+    entry: OutputKV,
+    run_idx: usize,
+    entry_idx: usize,
+}
+
+impl Ord for MergeHeapItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Min-heap: smallest entry first. OutputKV::Ord: key asc, height desc, Add before Delete.
+        other.entry.cmp(&self.entry)
+    }
+}
+
+impl PartialOrd for MergeHeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Single-pass streaming K-way merge + Add/Delete GC iterator over sorted `MemoryRun`s.
+///
+/// Reproduces the exact same-height and cross-height Add/Delete GC semantics (including
+/// `CHECKPOINT_GC_FENCE`) as the legacy two-pass `Vec<OutputKV>` merge using O(K) scratch
+/// memory instead of materializing an intermediate un-GC'd `Vec<OutputKV>`.
+pub(crate) struct MemoryRunMergeGcIter<'a> {
+    inputs: &'a [Arc<MemoryRun>],
+    heap: std::collections::BinaryHeap<MergeHeapItem>,
+    pending_del: Option<OutputKV>,
+    /// Last entry emitted into the GC stream; held by 1 slot so an immediately following
+    /// same-height `Delete` can cancel it without buffering the full output.
+    tail: Option<OutputKV>,
+    ready: [Option<OutputKV>; 4],
+    ready_head: usize,
+    ready_len: usize,
+    finished: bool,
+}
+
+impl<'a> MemoryRunMergeGcIter<'a> {
+    pub(crate) fn new(inputs: &'a [Arc<MemoryRun>]) -> Self {
+        let mut heap = std::collections::BinaryHeap::with_capacity(inputs.len());
+        for (ri, run) in inputs.iter().enumerate() {
+            if let Some(e) = run.entries.first() {
+                heap.push(MergeHeapItem {
+                    entry: *e,
+                    run_idx: ri,
+                    entry_idx: 0,
+                });
+            }
+        }
+        Self {
+            inputs,
+            heap,
+            pending_del: None,
+            tail: None,
+            ready: [None; 4],
+            ready_head: 0,
+            ready_len: 0,
+            finished: inputs.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn push_ready(&mut self, item: OutputKV) {
+        let idx = (self.ready_head + self.ready_len) & 3;
+        debug_assert!(self.ready_len < 4);
+        self.ready[idx] = Some(item);
+        self.ready_len += 1;
+    }
+
+    #[inline]
+    fn pop_ready(&mut self) -> Option<OutputKV> {
+        if self.ready_len == 0 {
+            return None;
+        }
+        let item = self.ready[self.ready_head].take();
+        self.ready_head = (self.ready_head + 1) & 3;
+        self.ready_len -= 1;
+        item
+    }
+
+    #[inline]
+    fn push_gc(&mut self, item: OutputKV) {
+        if let Some(prev) = self.tail.replace(item) {
+            self.push_ready(prev);
+        }
+    }
+}
+
+impl Iterator for MemoryRunMergeGcIter<'_> {
+    type Item = OutputKV;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(out) = self.pop_ready() {
+                return Some(out);
+            }
+            if self.finished {
+                return None;
+            }
+            let Some(MergeHeapItem {
+                entry: e,
+                run_idx,
+                entry_idx,
+            }) = self.heap.pop()
+            else {
+                self.finished = true;
+                if let Some(d) = self.pending_del.take() {
+                    self.push_gc(d);
+                }
+                if let Some(t) = self.tail.take() {
+                    self.push_ready(t);
+                }
+                continue;
+            };
+
+            let next_idx = entry_idx + 1;
+            if let Some(next) = self.inputs[run_idx].entries.get(next_idx) {
+                self.heap.push(MergeHeapItem {
+                    entry: *next,
+                    run_idx,
+                    entry_idx: next_idx,
+                });
+            }
+
+            // Key boundary: flush any pending cross-height Delete.
+            if let Some(d) = self.pending_del
+                && d.key != e.key
+            {
+                self.push_gc(d);
+                self.pending_del = None;
+            }
+
+            if e.is_delete() {
+                // Case 1 (same-height): Add was already pushed to gc last (`self.tail`).
+                if let Some(last) = self.tail
+                    && last.key == e.key
+                    && last.height() == e.height()
+                    && last.is_add()
+                {
+                    self.tail = None;
+                    continue;
+                }
+                // Case 2 (cross-height): Add comes later. Stash this Delete.
+                self.pending_del = Some(e);
+            } else if let Some(d) = self.pending_del.take() {
+                if d.key == e.key && d.height() > e.height() {
+                    let fence = CHECKPOINT_GC_FENCE.load(Ordering::Acquire);
+                    if delete_is_at_or_below_fence(d.height(), fence) {
+                        continue; // drop both (spent at or before a stored checkpoint)
+                    }
+                    self.push_gc(d);
+                    self.push_gc(e);
+                    continue;
+                }
+                // Unexpected ordering (defensive): keep both.
+                self.push_gc(d);
+                self.push_gc(e);
+            } else {
+                self.push_gc(e); // live UTXO
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1858,5 +1885,46 @@ mod tests {
             fps < 150,
             "unexpectedly high FPR in parallel bloom: {fps}/5000"
         );
+    }
+
+    #[serial_test::serial(ibd)]
+    #[test]
+    fn wave21_streaming_merge_gc_iter_handles_all_gc_cases() {
+        // Fence at height 15: cross-height spends at <= 15 cancel; spends at > 15 keep both.
+        set_gc_fence(15);
+
+        let k_same = make_key(1); // Add(10) + Del(10) -> same-height cancel
+        let k_cross_cancel = make_key(2); // Add(5) + Del(12) -> cross-height cancel (12 <= fence)
+        let k_cross_keep = make_key(3); // Add(5) + Del(20) -> kept (20 > fence)
+        let k_dangling = make_key(4); // Del(18) only -> kept to shadow disk
+        let k_live = make_key(5); // Add(9) only -> kept
+
+        let r1 = Arc::new(MemoryRun::build(vec![
+            OutputKV::new_add(k_same, 10, 101),
+            OutputKV::new_add(k_cross_cancel, 5, 102),
+            OutputKV::new_add(k_cross_keep, 5, 103),
+            OutputKV::new_add(k_live, 9, 105),
+        ]));
+        let r2 = Arc::new(MemoryRun::build(vec![
+            OutputKV::new_delete(k_same, 10),
+            OutputKV::new_delete(k_cross_cancel, 12),
+            OutputKV::new_delete(k_cross_keep, 20),
+            OutputKV::new_delete(k_dangling, 18),
+        ]));
+
+        let inputs = [r1, r2];
+        let streamed: Vec<OutputKV> = MemoryRunMergeGcIter::new(&inputs).collect();
+        let merged = MemoryRun::merge(&inputs);
+        assert_eq!(streamed, merged.entries);
+
+        // Verify exact survivors: k_same & k_cross_cancel dropped; k_cross_keep kept (both),
+        // k_dangling kept, k_live kept.
+        assert_eq!(streamed.len(), 4);
+        assert_eq!(streamed[0], OutputKV::new_delete(k_cross_keep, 20));
+        assert_eq!(streamed[1], OutputKV::new_add(k_cross_keep, 5, 103));
+        assert_eq!(streamed[2], OutputKV::new_delete(k_dangling, 18));
+        assert_eq!(streamed[3], OutputKV::new_add(k_live, 9, 105));
+
+        set_gc_fence(i32::MAX);
     }
 }

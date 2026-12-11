@@ -1547,9 +1547,15 @@ mod tests {
     fn test_view_ram_budget_uses_60pct_of_rss_budget() {
         // Only run default check when env override is unset.
         if std::env::var_os("BLVM_IBD_VIEW_RAM_MB").is_none() {
-            assert_eq!(view_ram_budget_bytes(17_800, 9_800), 4_410 * 1024 * 1024);
+            // Weak hardware (≤6 GiB avail): 0 MiB anonymous view RAM (rely on OS page cache).
             assert_eq!(view_ram_budget_bytes(4_096, 2_048), 0);
-            assert_eq!(view_ram_budget_bytes(4_096, 2_560), 640 * 1024 * 1024);
+            assert_eq!(view_ram_budget_bytes(4_096, 2_560), 0);
+            assert_eq!(view_ram_budget_bytes(6_144, 3_600), 0);
+            // 8 GiB class: modest 20% capped at 1024 MiB instead of 45% (2.4 GiB).
+            assert_eq!(view_ram_budget_bytes(8_192, 4_500), 900 * 1024 * 1024);
+            assert_eq!(view_ram_budget_bytes(8_192, 5_400), 1_024 * 1024 * 1024);
+            // ≥16 GiB hosts unchanged (45% of rss_budget_mb, capped at 24 GiB).
+            assert_eq!(view_ram_budget_bytes(17_800, 9_800), 4_410 * 1024 * 1024);
             assert_eq!(view_ram_budget_bytes(64_000, 47_081), 21_186 * 1024 * 1024);
             assert_eq!(view_ram_budget_bytes(96_000, 80_000), 24_576 * 1024 * 1024);
         }
@@ -2050,13 +2056,17 @@ mod tests {
 
 fn view_ram_budget_bytes(avail_mb: u64, rss_budget_mb: u64) -> usize {
     // Optional anonymous-RAM view cache (`hot_body` + `ram_prefix` + `ram_tail`).
-    // Never impose a fixed 1 GiB floor that steals 50% of a 2-4 GiB container/SBC, and
-    // cap at 45% of `rss_budget_mb` on larger hosts so blooms/directories (~1.3 GiB),
-    // MemoryAge runs, rayon arenas, and export sort buffers fit cleanly inside `rss_budget_mb`
-    // without thrashing pressure transitions.
-    let default_mb: usize = if rss_budget_mb > 0 {
+    // Never impose a fixed floor on weak hardware (≤ 6 GiB available gets 0 so OS page cache
+    // handles cold reads without pinning anonymous RAM; 8 GiB class caps at 20% / 1 GiB).
+    // On ≥ 10 GiB hosts, cap at 45% of `rss_budget_mb` (up to 24 GiB) so blooms/directories,
+    // MemoryAge runs, rayon arenas, and export sort buffers fit cleanly inside `rss_budget_mb`.
+    let default_mb: usize = if avail_mb > 0 && avail_mb <= 6_144 {
+        0
+    } else if rss_budget_mb > 0 {
         if rss_budget_mb <= 2048 {
             0
+        } else if avail_mb > 0 && avail_mb <= 9_216 {
+            ((rss_budget_mb.saturating_mul(20) / 100) as usize).min(1024)
         } else if rss_budget_mb <= 3072 {
             (rss_budget_mb.saturating_mul(25) / 100) as usize
         } else {
@@ -2065,9 +2075,9 @@ fn view_ram_budget_bytes(avail_mb: u64, rss_budget_mb: u64) -> usize {
             // so the full ~9.4 GiB mainnet UTXO DiskIndex stays hot in RAM through 978k+.
             ((rss_budget_mb.saturating_mul(45) / 100) as usize).clamp(512, 24_576)
         }
-    } else if avail_mb >= 4096 {
+    } else if avail_mb >= 10_240 {
         2048
-    } else if avail_mb >= 2048 {
+    } else if avail_mb > 6_144 {
         512
     } else {
         0
