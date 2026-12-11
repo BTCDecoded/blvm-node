@@ -546,8 +546,16 @@ impl DiskIndex {
     ///
     /// `BLVM_IBD_SPILL_MAX_ENTRIES` (HP-M4) takes precedence over async: oversized runs
     /// are size-split synchronously so each chunk is published before the next write.
+    /// True when a spill-tier merge can stream straight into a cold `DiskSegment` without
+    /// materializing an intermediate `MemoryRun` (`Vec<OutputKV>` + throwaway bloom/dir).
+    ///
+    /// Activates both when `view_ram == 0` AND dynamically whenever `MemoryGuard` pressure
+    /// is `Elevated+` (when `reserve_view_ram_for_segment_with_snap` refuses hot-body pins
+    /// anyway), cutting merge spikes from ~3× to ~1× right when memory gets tight.
     pub(super) fn can_stream_spill_direct(&self) -> bool {
-        self.view_ram_budget_bytes.load(Ordering::Relaxed) == 0
+        let cold_by_budget_or_pressure = self.view_ram_budget_bytes.load(Ordering::Relaxed) == 0
+            || crate::node::parallel_ibd::memory::ibd_pressure_level_snapshot() as u8 >= 1;
+        cold_by_budget_or_pressure
             && !super::disk_segment::hot_pin_from_env()
             && spill_max_entries_from_env() == 0
             && !async_disk_spill_from_env()
