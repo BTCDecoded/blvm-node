@@ -76,22 +76,39 @@ const K_FAN_IN: usize = 8;
 /// allocate 1.6+ GB and inflate mimalloc virtual to 45+ GB. 5 threads keeps age-2
 /// ≤ 8-16 runs while saving 2 heaps worth of cache vs 7. The net UNEXPLAINED_ANON
 /// with 5 threads (300 MB cache) is far less than 65-run mega-merges (1675 MB).
-/// Default compacter thread count for high-RAM hosts (≥12 GiB available).
+/// Compacter worker thread cap.
 const K_COMPACTER_THREADS_MAX: usize = 5;
 
-/// RAM-tiered compacter thread count for `MemoryIndex`.
+/// CPU-scaled compacter thread count (`2..=5`).
 ///
-/// Each compacter thread holds a jemalloc thread cache and can run a concurrent merge.
-/// Low-RAM hosts (4–8 GiB) serialize or pair merges so concurrent age-tier merges cannot
-/// double-spike anonymous RSS.
-pub(crate) fn compacter_threads_for_avail_mb(avail_mb: u64) -> usize {
-    if avail_mb > 0 && avail_mb <= 4_608 {
-        1
-    } else if avail_mb > 0 && avail_mb <= 9_216 {
-        2
-    } else {
-        K_COMPACTER_THREADS_MAX
+/// Concurrency is NOT permanently crippled at boot on small-RAM hosts: when RAM is free,
+/// all compacter threads run in parallel; under live memory pressure or when an in-flight
+/// merge is large relative to `live_rss_limit_mb`, `should_serialize_merge` serializes
+/// merges dynamically via `Compacter`'s merge lock so concurrent merges never double-spike.
+pub(crate) fn compacter_threads_for_cpus(cpus: usize) -> usize {
+    cpus.clamp(2, K_COMPACTER_THREADS_MAX)
+}
+
+/// True when concurrent compacter merges should serialize to prevent double-spike RSS.
+///
+/// - Under `Elevated+` pressure (`pressure_u8 >= 1`), always serialize merges.
+/// - Under `None`, serialize only when `inflight_bytes + source_bytes` would exceed
+///   `12%` of `live_limit_mb` (min `128 MiB`), leaving small/early-IBD merges parallel.
+pub(crate) fn should_serialize_merge(
+    pressure_u8: u8,
+    inflight_bytes: u64,
+    source_bytes: u64,
+    live_limit_mb: u64,
+) -> bool {
+    if pressure_u8 >= 1 {
+        return true;
     }
+    if live_limit_mb == 0 {
+        return false;
+    }
+    let merge_budget_bytes =
+        (live_limit_mb.saturating_mul(1024 * 1024) * 12 / 100).max(128 * 1024 * 1024);
+    inflight_bytes.saturating_add(source_bytes) > merge_budget_bytes
 }
 
 /// Choose the disk eviction age.
@@ -253,20 +270,23 @@ fn unix_now_ms() -> u64 {
 
 /// W52: spill a merge product to disk when it would otherwise stay in a deeper RAM age.
 ///
-/// RAM-tiered defaults:
-/// - `≤ 4.5 GiB` avail: `256 MiB` or `1_500_000` entries
-/// - `≤ 9 GiB` avail:   `512 MiB` or `3_000_000` entries
-/// - `> 9 GiB` / `0`:   `1536 MiB` or `6_000_000` entries
+/// Dynamically scaled from live RSS limit (`live_rss_limit_mb_snapshot()`, falling back to
+/// `avail_mb` when unset): `min(1536, max(256, limit_mb / 8))` MiB and proportional entry
+/// cap (`1.5M..=6M`). High-RAM hosts (`>= 12 GiB` live limit) keep `1536 MiB / 6_000_000`.
 ///
 /// Override with `BLVM_IBD_FORCE_DISK_MERGE_MB` / `BLVM_IBD_FORCE_DISK_MERGE_ENTRIES`
 /// (`0` disables that arm).
-fn force_merge_spill_to_disk_for_ram(source_bytes: u64, merged_len: usize, avail_mb: u64) -> bool {
-    let (default_mb, default_entries): (u64, usize) = if avail_mb > 0 && avail_mb <= 4_608 {
-        (256, 1_500_000)
-    } else if avail_mb > 0 && avail_mb <= 9_216 {
-        (512, 3_000_000)
-    } else {
+fn force_merge_spill_to_disk_for_limit_mb(
+    source_bytes: u64,
+    merged_len: usize,
+    limit_mb: u64,
+) -> bool {
+    let (default_mb, default_entries): (u64, usize) = if limit_mb == 0 || limit_mb >= 12 * 1024 {
         (1536, 6_000_000)
+    } else {
+        let mb = (limit_mb / 8).clamp(256, 1536);
+        let entries = ((mb as usize).saturating_mul(6_000_000) / 1536).clamp(1_000_000, 6_000_000);
+        (mb, entries)
     };
     let mb_thr: u64 = std::env::var("BLVM_IBD_FORCE_DISK_MERGE_MB")
         .ok()
@@ -282,7 +302,7 @@ fn force_merge_spill_to_disk_for_ram(source_bytes: u64, merged_len: usize, avail
 
 #[cfg(test)]
 fn force_merge_spill_to_disk(source_bytes: u64, merged_len: usize) -> bool {
-    force_merge_spill_to_disk_for_ram(source_bytes, merged_len, 0)
+    force_merge_spill_to_disk_for_limit_mb(source_bytes, merged_len, 0)
 }
 
 /// `BLVM_IBD_ENGINE_EVICTION_AGE` overrides auto-detection.
@@ -372,8 +392,12 @@ impl Compacter {
         avail_mb: u64,
     ) -> Self {
         let eviction_age_live = Arc::new(AtomicUsize::new(boot_eviction_age));
+        let merge_serial_lock = Arc::new(parking_lot::Mutex::new(()));
         let (tx, rx) = crossbeam_channel::unbounded::<usize>();
-        let n_threads = compacter_threads_for_avail_mb(avail_mb);
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(K_COMPACTER_THREADS_MAX);
+        let n_threads = compacter_threads_for_cpus(cpus);
         let mut threads = Vec::with_capacity(n_threads);
         for _ in 0..n_threads {
             let rx = rx.clone();
@@ -381,6 +405,7 @@ impl Compacter {
             let ages = Arc::clone(&ages);
             let disk_index = Arc::clone(&disk_index);
             let eviction_age_live = Arc::clone(&eviction_age_live);
+            let merge_serial_lock = Arc::clone(&merge_serial_lock);
             let handle = std::thread::Builder::new()
                 .name("utxo-compacter".to_string())
                 .spawn(move || {
@@ -389,7 +414,15 @@ impl Compacter {
                             break; // shutdown sentinel
                         }
                         let eviction_age = eviction_age_live.load(Ordering::Acquire);
-                        run_merge_for_age(&ages, age_idx, &disk_index, &tx, eviction_age, avail_mb);
+                        run_merge_for_age(
+                            &ages,
+                            age_idx,
+                            &disk_index,
+                            &tx,
+                            eviction_age,
+                            avail_mb,
+                            &merge_serial_lock,
+                        );
                     }
                 })
                 .expect("spawn compacter thread");
@@ -430,6 +463,7 @@ fn run_merge_for_age(
     tx: &crossbeam_channel::Sender<usize>,
     eviction_age: usize,
     avail_mb: u64,
+    merge_serial_lock: &parking_lot::Mutex<()>,
 ) {
     let age = &ages[age_idx];
     let runs_before = age.run_count();
@@ -450,6 +484,24 @@ fn run_merge_for_age(
         .unwrap_or(i32::MIN);
     let source_bytes: u64 = runs.iter().map(|r| r.mem_bytes() as u64).sum();
 
+    let live_limit_mb = {
+        let live = crate::node::parallel_ibd::memory::live_rss_limit_mb_snapshot();
+        if live > 0 { live } else { avail_mb }
+    };
+    let pressure_u8 = crate::node::parallel_ibd::memory::ibd_pressure_level_snapshot() as u8;
+    // Dynamically serialize merges only under memory pressure or when inflight + source
+    // would exceed 12% of the live RSS limit — parallel when RAM is plentiful.
+    let _serial_guard = if should_serialize_merge(
+        pressure_u8,
+        COMPACTER_INFLIGHT_BYTES.load(Ordering::Relaxed),
+        source_bytes,
+        live_limit_mb,
+    ) {
+        Some(merge_serial_lock.lock())
+    } else {
+        None
+    };
+
     let emergency_floor = eviction_age <= K_MUTABLE_AGES;
     let tip_hold = tip_resident_from_env() && !emergency_floor;
     let oldest_acc = oldest_accumulate_from_env() && !emergency_floor;
@@ -458,14 +510,15 @@ fn run_merge_for_age(
     } else {
         eviction_age
     };
-    let force_disk_pre = !tip_hold && force_merge_spill_to_disk_for_ram(source_bytes, 0, avail_mb);
+    let force_disk_pre =
+        !tip_hold && force_merge_spill_to_disk_for_limit_mb(source_bytes, 0, live_limit_mb);
     let would_leave_ram_pre = (age_idx + 1) >= effective_eviction || force_disk_pre;
     let fold_oldest_pre = oldest_acc && would_leave_ram_pre && !force_disk_pre;
 
-    // Weak-hardware / cold-disk fast path: when the merge product is guaranteed to spill
-    // straight to a cold `DiskSegment` (`view_ram == 0`, no hot-pin/split/async), stream
-    // `MemoryRunMergeGcIter` straight to disk without allocating an intermediate `MemoryRun`
-    // (`Vec<OutputKV>` + throwaway bloom/directory). Cuts spill-tier merge peak from ~3× to ~1×.
+    // Cold-disk fast path: when the merge product is guaranteed to spill straight to a
+    // cold `DiskSegment` (`view_ram == 0` or `Elevated+` pressure, no hot-pin/split/async),
+    // stream `MemoryRunMergeGcIter` straight to disk without allocating an intermediate
+    // `MemoryRun` (`Vec<OutputKV>` + throwaway bloom/directory). Cuts peak from ~3× to ~1×.
     if would_leave_ram_pre && !fold_oldest_pre && disk_index.can_stream_spill_direct() {
         let merged_len = match disk_index.push_runs_streaming_no_compact(&runs) {
             Ok(n) => n,
@@ -480,6 +533,7 @@ fn run_merge_for_age(
         age.complete_merge(max_h, &runs);
         let runs_after = age.run_count();
         drop(runs);
+        drop(_serial_guard);
         tracing::info!(
             "UTXO compacter: age[{}] streamed {}→{} runs, out_entries={}, merge_ms={}, to_disk=true",
             age_idx,
@@ -516,8 +570,8 @@ fn run_merge_for_age(
     // OLDEST_ACCUMULATE: Hornet DoMerge no-op on oldest — fold into ages[E-1], not DiskIndex.
     // TIP_RESIDENT forbids force-disk until Emergency. OLDEST_ACCUMULATE keeps Critical
     // from demoting but still allows W52 size-cap spills (F23 FORCE=0 → Emergency@47G).
-    let force_disk =
-        !tip_hold && force_merge_spill_to_disk_for_ram(source_bytes, merged_len, avail_mb);
+    let force_disk = !tip_hold
+        && force_merge_spill_to_disk_for_limit_mb(source_bytes, merged_len, live_limit_mb);
     let would_leave_ram = (age_idx + 1) >= effective_eviction || force_disk;
     // Fold eviction-tier merges into ages[E-1]; force_disk / Emergency still hit DiskIndex.
     let fold_oldest = oldest_acc && would_leave_ram && !force_disk && !merged.is_empty();
@@ -648,15 +702,13 @@ impl UtxoIndex {
         commit_height: Option<i32>,
     ) -> anyhow::Result<Self> {
         let eviction_age = choose_eviction_age(avail_mb);
-        let mutable_run_max = MemoryAge::mutable_run_max_entries_for_avail_mb(avail_mb);
         let index_epoch = Arc::new(AtomicU64::new(0));
         let ages_raw: [MemoryAge; K_AGES] = std::array::from_fn(|i| {
             let is_mutable = i < K_MUTABLE_AGES;
             let enqueue = None; // set below via compacter
-            MemoryAge::new_with_hooks_and_cap(
+            MemoryAge::new_with_hooks(
                 is_mutable,
                 K_FAN_IN,
-                mutable_run_max,
                 enqueue,
                 Some(Arc::clone(&index_epoch)),
             )
@@ -879,6 +931,12 @@ impl UtxoIndex {
                 boot // None: restore boot age
             }
         };
+        // Dynamically tighten/restore mutable-run size under live memory pressure
+        // (35k None -> 18k Elevated -> 10k Critical/Emergency) instead of permanently
+        // handicapping early/mid IBD on small hosts.
+        for age in &self.ages[..K_MUTABLE_AGES] {
+            age.set_mutable_run_max_for_pressure(level_u8);
+        }
         let live = &self.compacter.eviction_age_live;
         let prev = live.load(Ordering::Relaxed);
         if target != prev {
@@ -2018,47 +2076,49 @@ mod tests {
 
     #[serial_test::serial(ibd)]
     #[test]
-    fn wave21_weak_hardware_ram_tiering_for_compacter_and_runs() {
-        assert_eq!(compacter_threads_for_avail_mb(4 * 1024), 1);
-        assert_eq!(compacter_threads_for_avail_mb(8 * 1024), 2);
-        assert_eq!(compacter_threads_for_avail_mb(16 * 1024), 5);
-        assert_eq!(compacter_threads_for_avail_mb(0), 5);
+    fn wave21_dynamic_pressure_controls_for_compacter_and_runs() {
+        // Compacter threads scale with CPUs (not permanently frozen to 1 on low-RAM hosts).
+        assert_eq!(compacter_threads_for_cpus(2), 2);
+        assert_eq!(compacter_threads_for_cpus(4), 4);
+        assert_eq!(compacter_threads_for_cpus(16), 5);
 
+        // Concurrent merges stay parallel under None when within 12% of live limit,
+        // and serialize dynamically under pressure or large inflight merges.
+        assert!(!should_serialize_merge(0, 0, 100 * 1024 * 1024, 2_252));
+        assert!(should_serialize_merge(
+            0,
+            200 * 1024 * 1024,
+            150 * 1024 * 1024,
+            2_252
+        ));
+        assert!(should_serialize_merge(1, 0, 1024, 64 * 1024));
+
+        // Mutable run max starts at 35k under None and contracts dynamically under pressure.
         if std::env::var_os("BLVM_IBD_MUTABLE_RUN_MAX_ENTRIES").is_none() {
-            assert_eq!(
-                MemoryAge::mutable_run_max_entries_for_avail_mb(4 * 1024),
-                10_000
-            );
-            assert_eq!(
-                MemoryAge::mutable_run_max_entries_for_avail_mb(8 * 1024),
-                18_000
-            );
-            assert_eq!(
-                MemoryAge::mutable_run_max_entries_for_avail_mb(16 * 1024),
-                35_000
-            );
-            assert_eq!(MemoryAge::mutable_run_max_entries_for_avail_mb(0), 35_000);
+            assert_eq!(MemoryAge::mutable_run_max_entries_for_pressure(0), 35_000);
+            assert_eq!(MemoryAge::mutable_run_max_entries_for_pressure(1), 18_000);
+            assert_eq!(MemoryAge::mutable_run_max_entries_for_pressure(2), 10_000);
+            assert_eq!(MemoryAge::mutable_run_max_entries_for_pressure(3), 10_000);
         }
 
+        // Force-disk merge threshold scales dynamically from live RSS limit.
         if std::env::var_os("BLVM_IBD_FORCE_DISK_MERGE_MB").is_none()
             && std::env::var_os("BLVM_IBD_FORCE_DISK_MERGE_ENTRIES").is_none()
         {
-            // 4 GiB spills early at 256 MiB / 1.5M entries; 16 GiB keeps 1536 MiB / 6M.
-            assert!(force_merge_spill_to_disk_for_ram(
-                256 * 1024 * 1024,
+            assert!(force_merge_spill_to_disk_for_limit_mb(
+                300 * 1024 * 1024,
                 1,
-                4 * 1024
+                2_252
             ));
-            assert!(force_merge_spill_to_disk_for_ram(1, 1_500_000, 4 * 1024));
-            assert!(!force_merge_spill_to_disk_for_ram(
-                256 * 1024 * 1024,
-                1_500_000,
+            assert!(!force_merge_spill_to_disk_for_limit_mb(
+                300 * 1024 * 1024,
+                1,
                 16 * 1024
             ));
-            assert!(force_merge_spill_to_disk_for_ram(
-                512 * 1024 * 1024,
+            assert!(force_merge_spill_to_disk_for_limit_mb(
+                600 * 1024 * 1024,
                 1,
-                8 * 1024
+                4_500
             ));
         }
     }

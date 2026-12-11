@@ -34,21 +34,15 @@ fn async_engine_append_enabled() -> bool {
     }
 }
 
-/// R-360 / Wave 21: number of `ibd-engine-prep` threads between the orchestrator and the
-/// serial append thread (txid SHA256d + output cache, formerly on the orchestrator's dispatch).
-/// `0` keeps prep on the orchestrator. RAM-tiered so 4–8 GiB hosts don't spawn 4 prep threads
-/// on top of validation/compacter/MuHash pools. Override: `BLVM_IBD_PREP_THREADS` (`0..=16`).
-fn engine_prep_threads_for_ram(total_mb: u64) -> usize {
+/// R-360: number of `ibd-engine-prep` threads between the orchestrator and the serial append
+/// thread (txid SHA256d + output cache, formerly on the orchestrator's dispatch). `0` keeps
+/// prep on the orchestrator. Scales with CPUs (`(cpus / 4).clamp(1, 8)`, avoiding 4 threads
+/// on 2-core CPUs while keeping 4–8 on >=16-core hosts). Override: `BLVM_IBD_PREP_THREADS`.
+fn engine_prep_threads() -> usize {
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let default = if total_mb > 0 && total_mb <= 4_608 {
-        1
-    } else if total_mb > 0 && total_mb <= 9_216 {
-        (cpus / 4).clamp(1, 2)
-    } else {
-        (cpus / 4).clamp(4, 8)
-    };
+    let default = (cpus / 4).clamp(1, 8);
     match std::env::var("BLVM_IBD_PREP_THREADS") {
         Ok(v) => v.trim().parse::<usize>().unwrap_or(default).min(16),
         Err(_) => default,
@@ -299,6 +293,43 @@ fn pipeline_depth_for_pressure(level: PressureLevel, nominal: usize) -> usize {
         );
     }
     live
+}
+
+/// Height- and live-RSS-limit-aware wrapper over [`pipeline_depth_for_pressure`].
+///
+/// On tight live RSS envelopes (`<= 6 GiB`, e.g. 4–8 GiB hosts or shared containers),
+/// keeps full `nominal` depth during early/mid IBD (small blocks) and dynamically
+/// contracts in-flight blocks when block sizes grow (late heights) or pressure rises.
+/// On `> 6 GiB` live envelopes (16+ GiB hosts), returns `pipeline_depth_for_pressure`
+/// unchanged.
+#[inline]
+fn pipeline_depth_for_pressure_and_height(
+    level: PressureLevel,
+    nominal: usize,
+    height: u64,
+    live_limit_mb: u64,
+) -> usize {
+    let base = pipeline_depth_for_pressure(level, nominal);
+    if live_limit_mb == 0 || live_limit_mb > 6_144 {
+        return base;
+    }
+    // Estimated per-slot anonymous heap (Arc<Block> + Witnesses + UTXO view + SpendSession).
+    let est_slot_kb: u64 = match height {
+        0..=250_000 => 128,
+        250_001..=480_000 => 1_536,
+        480_001..=750_000 => 4_096,
+        _ => 8_192,
+    };
+    // Target share of live RSS limit for in-flight validation slots (permille).
+    let permille: u64 = match level {
+        PressureLevel::None => 20,      // 2.0%
+        PressureLevel::Elevated => 15,  // 1.5%
+        PressureLevel::Critical => 10,  // 1.0%
+        PressureLevel::Emergency => 5,  // 0.5%
+    };
+    let budget_kb = live_limit_mb.saturating_mul(1024).saturating_mul(permille) / 1000;
+    let by_bytes = (budget_kb / est_slot_kb).max(2) as usize;
+    base.min(by_bytes).max(1)
 }
 
 /// How often the orchestrator polls MemoryGuard + engine spill in engine mode.

@@ -77,6 +77,52 @@ fn adapt_emergency_halves_cap() {
 /// Append diagnostics are process-global atomics — keep these cases in one test so
 /// parallel `cargo test` filters cannot race the throttle window.
 #[serial_test::serial(ibd)]
+#[serial_test::serial(ibd)]
+#[test]
+fn pipeline_depth_height_and_pressure_dynamic_budget() {
+    crate::storage::ibd_engine::memory_age::reset_append_diagnostics_for_test();
+    let _tip = super::super::tip_stage::test_tip_atomics_lock();
+    super::super::tip_stage::test_reset_tip_stage();
+    super::super::tip_stage::test_reset_getdata_body_ewma();
+    super::memory::test_seed_ibd_rss_anon_mb(0);
+
+    // > 6 GiB live envelope: completely unchanged by height budget.
+    assert_eq!(
+        pipeline_depth_for_pressure_and_height(PressureLevel::None, 32, 850_000, 12_000),
+        32
+    );
+    assert_eq!(
+        pipeline_depth_for_pressure_and_height(PressureLevel::Elevated, 32, 850_000, 12_000),
+        24
+    );
+
+    // 4 GiB / 0-swap (~2.2 GiB live limit): full nominal depth at early/mid heights (small blocks),
+    // dynamically contracts as late-chain blocks grow and as memory pressure rises.
+    assert_eq!(
+        pipeline_depth_for_pressure_and_height(PressureLevel::None, 16, 100_000, 2_252),
+        16,
+        "early heights on 4 GiB keep full pipeline depth (blocks are small)"
+    );
+    let late_none = pipeline_depth_for_pressure_and_height(PressureLevel::None, 16, 850_000, 2_252);
+    let late_elev =
+        pipeline_depth_for_pressure_and_height(PressureLevel::Elevated, 16, 850_000, 2_252);
+    let late_crit =
+        pipeline_depth_for_pressure_and_height(PressureLevel::Critical, 16, 850_000, 2_252);
+    let late_emer =
+        pipeline_depth_for_pressure_and_height(PressureLevel::Emergency, 16, 850_000, 2_252);
+    assert!(late_none < 16 && late_none >= 4, "got {late_none}");
+    assert!(
+        late_elev <= late_none,
+        "elev={late_elev} > none={late_none}"
+    );
+    assert!(
+        late_crit <= late_elev,
+        "crit={late_crit} > elev={late_elev}"
+    );
+    assert!(late_emer <= late_crit && late_emer >= 2, "got {late_emer}");
+}
+
+#[serial_test::serial(ibd)]
 #[test]
 fn pipeline_depth_pressure_and_engine_append_throttle() {
     use crate::storage::ibd_engine::memory_age::{
