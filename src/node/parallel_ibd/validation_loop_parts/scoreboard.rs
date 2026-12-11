@@ -5,6 +5,140 @@ pub(crate) fn duplicate_coinbase_serial_height(height: u64) -> bool {
     height == 91842 || height == 91880
 }
 
+/// Recover BIP34 activation match + BIP30 skip state when resuming IBD past the
+/// known height-in-coinbase block (227,931 mainnet / 21,111 testnet).
+///
+/// A process that resumes above the BIP34 activation block never connects that
+/// block itself, so without consulting the stored height index `bip34_hash_matches`
+/// would stay `false` for the entire resumed run and keep `bip30_index` alive and
+/// growing past 227,931.
+///
+/// Marks `bip30_index_dropped = true` only while `start_height` is inside the
+/// skippable window `(bip34_height, BIP34_IMPLIES_BIP30_LIMIT)`; at or above
+/// `BIP34_IMPLIES_BIP30_LIMIT`, BIP30 lookup is mandatory again.
+pub(crate) fn resume_bip34_state<F>(
+    network: blvm_protocol::types::Network,
+    start_height: u64,
+    mut hash_at_height: F,
+) -> (bool, bool)
+where
+    F: FnMut(u64) -> Option<blvm_protocol::Hash>,
+{
+    let activation = match network {
+        blvm_protocol::types::Network::Mainnet => {
+            blvm_protocol::constants::BIP34_ACTIVATION_MAINNET
+        }
+        blvm_protocol::types::Network::Testnet => {
+            blvm_protocol::constants::BIP34_ACTIVATION_TESTNET
+        }
+        _ => return (false, false),
+    };
+    if start_height <= activation {
+        return (false, false);
+    }
+    let Some(hash) = hash_at_height(activation) else {
+        return (false, false);
+    };
+    if !blvm_protocol::bip_validation::is_known_bip34_block(network, activation, &hash) {
+        return (false, false);
+    }
+    let dropped =
+        blvm_protocol::bip_validation::bip30_lookup_skippable(network, start_height, true);
+    (true, dropped)
+}
+
+/// In-order BIP30 duplicate-txid check and index update on the validation orchestrator.
+///
+/// Cloning the full `Bip30Index` (`FxHashMap<Hash, usize>`) on every dispatched block
+/// copied hundreds of MB per in-flight block (`O(pipeline_depth × |UTXO|)` RAM) and lost
+/// intermediate updates whenever `pipeline_depth > 1`. Workers instead pass an empty
+/// scratch index to skip `connect_block_ibd`'s O(n) `utxo_set.iter()` fallback, while the
+/// orchestrator verifies and mutates the single canonical `bip30_index` in strict ascending
+/// height order at drain time before committing or retiring the block.
+pub(crate) fn verify_and_update_bip30_index(
+    bip30_index: &mut Bip30Index,
+    network: blvm_protocol::types::Network,
+    height: u64,
+    block: &Block,
+    delta: Option<&UtxoDelta>,
+    skip_bip30: bool,
+) -> Result<()> {
+    if skip_bip30 {
+        return Ok(());
+    }
+    let activation = blvm_consensus::activation::ForkActivationTable::from_network(network);
+    let empty_utxo = UtxoSet::default();
+    let bip30_ok = blvm_protocol::bip_validation::check_bip30(
+        block,
+        &empty_utxo,
+        Some(bip30_index),
+        height,
+        &activation,
+        None,
+        false,
+    )
+    .map_err(|e| anyhow::anyhow!("BIP30 check error at height {height}: {e}"))?;
+    if !bip30_ok {
+        return Err(anyhow::anyhow!(
+            "Block validation failed at height {height}: BIP30: duplicate transaction id"
+        ));
+    }
+    if !blvm_consensus::activation::IsForkActive::is_fork_active(
+        &activation,
+        blvm_protocol::types::ForkId::Bip30,
+        height,
+    ) || height == 0
+    {
+        return Ok(());
+    }
+    // Historical mainnet duplicates (91842, 91880) overwrite the prior coinbase's outputs.
+    if let Some(coinbase) = block.transactions.first()
+        && blvm_protocol::bip_validation::is_bip30_repeat_block(
+            height,
+            &blvm_protocol::block::block_header_hash(&block.header),
+        )
+    {
+        let cb_txid = blvm_protocol::block::calculate_tx_id(coinbase);
+        bip30_index.remove(&cb_txid);
+    }
+    if let Some(d) = delta {
+        for del_key in &d.deletions {
+            let outpoint = blvm_protocol::utxo_overlay::utxo_deletion_key_to_outpoint(del_key);
+            if let std::collections::hash_map::Entry::Occupied(mut o) =
+                bip30_index.entry(outpoint.hash)
+            {
+                *o.get_mut() = o.get().saturating_sub(1);
+                if *o.get() == 0 {
+                    o.remove();
+                }
+            }
+        }
+        for (outpoint, _arc) in d.additions.iter() {
+            *bip30_index.entry(outpoint.hash).or_insert(0) += 1;
+        }
+    } else {
+        for tx in &block.transactions {
+            if !blvm_protocol::transaction::is_coinbase(tx) {
+                for input in &tx.inputs {
+                    if let std::collections::hash_map::Entry::Occupied(mut o) =
+                        bip30_index.entry(input.prevout.hash)
+                    {
+                        *o.get_mut() = o.get().saturating_sub(1);
+                        if *o.get() == 0 {
+                            o.remove();
+                        }
+                    }
+                }
+            }
+            if !tx.outputs.is_empty() {
+                let txid = blvm_protocol::block::calculate_tx_id(tx);
+                *bip30_index.entry(txid).or_insert(0) += tx.outputs.len();
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Run the IBD validation loop. Called from std::thread::spawn.
 /// Skip-path undo rows queued per background LMDB batch.
 /// Must be well below the 1000-block `should_advance_tip_on_skip_path` cadence so
@@ -455,11 +589,20 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     // BIP30 O(1) index: for non-disk path, maintain locally. For disk path, DiskBackedUtxoSet owns it.
     let mut bip30_index = Bip30Index::default();
     let consensus_network = protocol.get_protocol_version().consensus_network();
-    // Set once the known height-in-coinbase block has been connected. Until then the
-    // index is required. After that block the lookup may be skipped until
-    // `BIP34_IMPLIES_BIP30_LIMIT`, which is when this flag is no longer enough.
-    let mut bip34_hash_matches = false;
-    let mut bip30_index_dropped = false;
+    // Set once the known height-in-coinbase block has been connected (or recovered from
+    // the stored height index when resuming above it). Until then the index is required.
+    // After that block the lookup may be skipped until `BIP34_IMPLIES_BIP30_LIMIT`,
+    // which is when this flag is no longer enough.
+    let (mut bip34_hash_matches, mut bip30_index_dropped) =
+        resume_bip34_state(consensus_network, start_height, |h| {
+            blockstore.get_hash_by_height(h).ok().flatten()
+        });
+    if bip34_hash_matches {
+        info!(
+            "[IBD] resume at h={} matched stored height-in-coinbase block — skipping duplicate-coinbase index (dropped={})",
+            start_height, bip30_index_dropped
+        );
+    }
     // Kept for the retire signature. The engine holds the UTXO set, so this map stays empty.
     let staged: Arc<Mutex<BTreeMap<u64, Arc<UtxoDelta>>>> = Arc::new(Mutex::new(BTreeMap::new()));
     // Lock-free stand-in for staged.len(). The engine path does not fill it.
@@ -2740,7 +2883,10 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
 
             // After the known height-in-coinbase block, a new coinbase cannot repeat an
             // earlier one until `BIP34_IMPLIES_BIP30_LIMIT`. An empty index is the skip.
-            // Before that block, and again from the limit, the live index is required.
+            // Before that block, and again from the limit, the orchestrator owns the single
+            // canonical `bip30_index` and verifies/updates it in strict height order at drain
+            // time (`verify_and_update_bip30_index`), so workers receive an empty scratch map
+            // instead of cloning hundreds of MB on every block.
             let skip_bip30 = blvm_protocol::bip_validation::bip30_lookup_skippable(
                 consensus_network,
                 h,
@@ -2751,11 +2897,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     "duplicate-coinbase index was dropped before height {h}"
                 ));
             }
-            let bip30_for_job: Bip30Index = if skip_bip30 {
-                Bip30Index::default()
-            } else {
-                bip30_index.clone()
-            };
+            let bip30_for_job: Bip30Index = Bip30Index::default();
 
             // I2: pre-build output Arc map only on the assume-valid fast path (skip_signatures).
             // Above assume_valid_height connect_block builds locally when needed; skipping here
@@ -3097,11 +3239,12 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
         keys_v2_buf.clear();
         let witnesses_to_use: &[Vec<Witness>] = witnesses_storage.as_slice();
 
-        // Workers in the skip window received an empty index. Taking that back would
-        // replace the accumulated map with one block. Keep the map until the known
-        // height-in-coinbase block is connected, then drop it. From
-        // `BIP34_IMPLIES_BIP30_LIMIT` the lookup is mandatory again and a dropped
-        // index is a hard failure at dispatch.
+        // Workers always receive an empty scratch index (zero per-block clones); the
+        // orchestrator enforces BIP30 and updates the single canonical `bip30_index` here
+        // in strict ascending height order before any commit/retire. Keep the map until
+        // the known height-in-coinbase block is connected, then drop it. From
+        // `BIP34_IMPLIES_BIP30_LIMIT` the lookup is mandatory again and a dropped index is
+        // a hard failure at dispatch.
         if !bip34_hash_matches
             && blvm_protocol::bip_validation::is_known_bip34_header(
                 consensus_network,
@@ -3116,15 +3259,33 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             vres.height,
             bip34_hash_matches,
         );
-        if !skip_bip30 {
+        if let Ok(ref utxo_delta_opt) = vres.result
+            && !skip_bip30
+        {
             if bip30_index_dropped {
-                return Err(anyhow::anyhow!(
-                    "duplicate-coinbase index was dropped before height {}",
-                    vres.height
-                ));
+                return match retire_thread_shutdown(&mut _retire_dispatcher, &retire_err) {
+                    Ok(()) => Err(anyhow::anyhow!(
+                        "duplicate-coinbase index was dropped before height {}",
+                        vres.height
+                    )),
+                    Err(e) => Err(e),
+                };
             }
-            bip30_index = vres.bip30_post;
+            if let Err(e) = verify_and_update_bip30_index(
+                &mut bip30_index,
+                consensus_network,
+                vres.height,
+                block_arc.as_ref(),
+                utxo_delta_opt.as_ref(),
+                false,
+            ) {
+                return match retire_thread_shutdown(&mut _retire_dispatcher, &retire_err) {
+                    Ok(()) => Err(e),
+                    Err(e2) => Err(e2),
+                };
+            }
         }
+        drop(vres.bip30_post);
         if bip34_hash_matches
             && !bip30_index_dropped
             && blvm_protocol::bip_validation::bip30_lookup_skippable(
@@ -4684,5 +4845,205 @@ mod heap_profile_path_tests {
         let path = super::jemalloc_heap_profile_path();
         assert_eq!(path, "/tmp/blvm_heap.jep");
         assert!(!path.contains('{'));
+    }
+}
+
+#[cfg(test)]
+mod bip30_in_order_tests {
+    use super::{resume_bip34_state, verify_and_update_bip30_index};
+    use blvm_protocol::bip_validation::{BIP34_IMPLIES_BIP30_LIMIT, Bip30Index};
+    use blvm_protocol::block::{UtxoDelta, calculate_tx_id};
+    use blvm_protocol::constants::{BIP34_ACTIVATION_MAINNET, BIP34_ACTIVATION_TESTNET};
+    use blvm_protocol::types::{
+        Block, BlockHeader, Hash, Network, OutPoint, Transaction, TransactionInput,
+        TransactionOutput, UTXO,
+    };
+    use rustc_hash::{FxHashMap, FxHashSet};
+    use std::sync::Arc;
+
+    // Known BIP34 activation block hashes (digest byte order), matching Bitcoin Core.
+    const BIP34_MAINNET_HASH: Hash = [
+        0xb8, 0x08, 0x08, 0x9c, 0x75, 0x6a, 0xdd, 0x15, 0x91, 0xb1, 0xd1, 0x7b, 0xab, 0x44, 0xbb,
+        0xa3, 0xfe, 0xd9, 0xe0, 0x2f, 0x94, 0x2a, 0xb4, 0x89, 0x4b, 0x02, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ];
+    const BIP34_TESTNET_HASH: Hash = [
+        0xf8, 0x8e, 0xcd, 0x99, 0x12, 0xd0, 0x0d, 0x3f, 0x5c, 0x2a, 0x8e, 0x0f, 0x50, 0x41, 0x7d,
+        0x3e, 0x41, 0x5c, 0x75, 0xb3, 0xab, 0xe5, 0x84, 0x34, 0x6d, 0xa9, 0xb3, 0x23, 0x00, 0x00,
+        0x00, 0x00,
+    ];
+
+    fn deletion_key(op: &OutPoint) -> [u8; 36] {
+        let mut k = [0u8; 36];
+        k[..32].copy_from_slice(&op.hash);
+        k[32..36].copy_from_slice(&op.index.to_le_bytes());
+        k
+    }
+
+    fn make_coinbase_block(nonce: u64, value: i64, extra_byte: u8) -> Block {
+        let coinbase = Transaction {
+            version: 1,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: [0u8; 32],
+                    index: u32::MAX,
+                },
+                script_sig: vec![0x01, extra_byte],
+                sequence: u32::MAX as u64,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        Block {
+            header: BlockHeader {
+                version: 1,
+                prev_block_hash: [0u8; 32],
+                merkle_root: [0u8; 32],
+                timestamp: 1_300_000_000,
+                bits: 0x1d00ffff,
+                nonce,
+            },
+            transactions: vec![coinbase].into_boxed_slice(),
+        }
+    }
+
+    #[test]
+    fn resume_bip34_state_recovers_skip_window_and_fails_closed() {
+        // Resuming past 227,931 on mainnet with matching stored hash enables skip + dropped.
+        assert_eq!(
+            resume_bip34_state(Network::Mainnet, 610_698, |h| {
+                (h == BIP34_ACTIVATION_MAINNET).then_some(BIP34_MAINNET_HASH)
+            }),
+            (true, true)
+        );
+        // Exactly at 227,931: block is about to be connected by this process.
+        assert_eq!(
+            resume_bip34_state(Network::Mainnet, BIP34_ACTIVATION_MAINNET, |h| {
+                (h == BIP34_ACTIVATION_MAINNET).then_some(BIP34_MAINNET_HASH)
+            }),
+            (false, false)
+        );
+        // Wrong hash at 227,931 must fail closed.
+        assert_eq!(
+            resume_bip34_state(Network::Mainnet, 610_698, |_| Some([0x11; 32])),
+            (false, false)
+        );
+        // Missing stored hash at 227,931 must fail closed.
+        assert_eq!(
+            resume_bip34_state(Network::Mainnet, 610_698, |_| None),
+            (false, false)
+        );
+        // At or above BIP34_IMPLIES_BIP30_LIMIT, BIP30 lookup is required again (not dropped).
+        assert_eq!(
+            resume_bip34_state(Network::Mainnet, BIP34_IMPLIES_BIP30_LIMIT, |h| {
+                (h == BIP34_ACTIVATION_MAINNET).then_some(BIP34_MAINNET_HASH)
+            }),
+            (true, false)
+        );
+        // Testnet activation block match.
+        assert_eq!(
+            resume_bip34_state(Network::Testnet, BIP34_ACTIVATION_TESTNET + 1, |h| {
+                (h == BIP34_ACTIVATION_TESTNET).then_some(BIP34_TESTNET_HASH)
+            }),
+            (true, true)
+        );
+        // Regtest never skips BIP30.
+        assert_eq!(
+            resume_bip34_state(Network::Regtest, 610_698, |_| Some(BIP34_MAINNET_HASH)),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn verify_and_update_rejects_unspent_duplicate_and_allows_after_spend() {
+        let mut idx = Bip30Index::default();
+        let b1 = make_coinbase_block(1, 50_0000_0000, 0xaa);
+        let txid1 = calculate_tx_id(&b1.transactions[0]);
+        let op1 = OutPoint {
+            hash: txid1,
+            index: 0,
+        };
+        let mut adds = FxHashMap::default();
+        adds.insert(
+            op1,
+            Arc::new(UTXO {
+                value: 50_0000_0000,
+                script_pubkey: vec![0x51].into(),
+                height: 1,
+                is_coinbase: true,
+            }),
+        );
+        let delta1 = UtxoDelta {
+            additions: adds,
+            deletions: FxHashSet::default(),
+        };
+
+        verify_and_update_bip30_index(&mut idx, Network::Mainnet, 1, &b1, Some(&delta1), false)
+            .expect("first block with txid1 must pass");
+        assert_eq!(idx.get(&txid1), Some(&1));
+
+        // Duplicate unspent coinbase txid in a later block must be rejected.
+        let b2_dup = make_coinbase_block(2, 50_0000_0000, 0xaa);
+        let err = verify_and_update_bip30_index(
+            &mut idx,
+            Network::Mainnet,
+            2,
+            &b2_dup,
+            Some(&delta1),
+            false,
+        )
+        .expect_err("duplicate unspent txid must fail BIP30");
+        assert!(
+            err.to_string().contains("BIP30"),
+            "error should mention BIP30: {err}"
+        );
+
+        // Spending op1 removes txid1 from the index so recreating it later is permitted.
+        let b2_spend = make_coinbase_block(3, 50_0000_0000, 0xbb);
+        let txid2 = calculate_tx_id(&b2_spend.transactions[0]);
+        let mut adds2 = FxHashMap::default();
+        adds2.insert(
+            OutPoint {
+                hash: txid2,
+                index: 0,
+            },
+            Arc::new(UTXO {
+                value: 50_0000_0000,
+                script_pubkey: vec![0x51].into(),
+                height: 2,
+                is_coinbase: true,
+            }),
+        );
+        let mut dels2 = FxHashSet::default();
+        dels2.insert(deletion_key(&op1));
+        let delta2 = UtxoDelta {
+            additions: adds2,
+            deletions: dels2,
+        };
+        verify_and_update_bip30_index(
+            &mut idx,
+            Network::Mainnet,
+            2,
+            &b2_spend,
+            Some(&delta2),
+            false,
+        )
+        .expect("spend block must pass");
+        assert!(!idx.contains_key(&txid1));
+        assert_eq!(idx.get(&txid2), Some(&1));
+
+        // Recreating txid1 now succeeds because its prior output was spent.
+        verify_and_update_bip30_index(&mut idx, Network::Mainnet, 3, &b2_dup, Some(&delta1), false)
+            .expect("spent txid may be recreated under BIP30");
+        assert_eq!(idx.get(&txid1), Some(&1));
+
+        // skip_bip30 bypasses lookup and leaves index untouched.
+        verify_and_update_bip30_index(&mut idx, Network::Mainnet, 227_932, &b2_dup, None, true)
+            .expect("skip_bip30=true must bypass check");
     }
 }
