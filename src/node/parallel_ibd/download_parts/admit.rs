@@ -38,9 +38,16 @@ async fn await_block_tx_tip_reserve(
     // first block ~11s). Use 1ms sleep — not yield_now — so the coordinator can drain
     // (yield_now spin left first block ~10.8s). Burst ~500 wall had no RESERVE waits
     // because the channel never filled; when it does, reserve protects tip slots.
-    // Clamp reserve to half the channel capacity so weak-hardware small channels (e.g.
-    // 48–96 blocks on 4–8 GiB hosts) never deadlock non-tip sends when reserve >= cap.
-    let reserve = block_tx_tip_reserve().min(tx.max_capacity() / 2);
+    // Clamp base reserve to half the channel capacity so small channels never deadlock
+    // non-tip sends; under Critical/Emergency memory pressure, dynamically reserve 3/4
+    // of the channel for tip so non-tip downloads back off until pressure clears.
+    let max_cap = tx.max_capacity();
+    let base_reserve = block_tx_tip_reserve().min(max_cap / 2);
+    let reserve = if crate::node::parallel_ibd::memory::ibd_pressure_level_snapshot() as u8 >= 2 {
+        base_reserve.max(max_cap.saturating_mul(3) / 4)
+    } else {
+        base_reserve
+    };
     let mut logged = false;
     while tx.capacity() <= reserve {
         if !logged {

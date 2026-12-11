@@ -1547,12 +1547,14 @@ mod tests {
     fn test_view_ram_budget_uses_60pct_of_rss_budget() {
         // Only run default check when env override is unset.
         if std::env::var_os("BLVM_IBD_VIEW_RAM_MB").is_none() {
-            // Weak hardware (≤6 GiB avail): 0 MiB anonymous view RAM (rely on OS page cache).
+            // Very tight rss_budget (<=2 GiB): 0 MiB anonymous view RAM.
             assert_eq!(view_ram_budget_bytes(4_096, 2_048), 0);
-            assert_eq!(view_ram_budget_bytes(4_096, 2_560), 0);
-            assert_eq!(view_ram_budget_bytes(6_144, 3_600), 0);
-            // 8 GiB class: modest 20% capped at 1024 MiB instead of 45% (2.4 GiB).
-            assert_eq!(view_ram_budget_bytes(8_192, 4_500), 900 * 1024 * 1024);
+            // 4 GiB / 0-swap (~2252 MiB budget) gets modest dynamic view cache (~20%)
+            // for early/mid IBD; DiskIndex sheds it automatically under pressure.
+            assert_eq!(view_ram_budget_bytes(4_096, 2_252), 450 * 1024 * 1024);
+            assert_eq!(view_ram_budget_bytes(4_096, 2_560), 512 * 1024 * 1024);
+            // 8 GiB class: 25% capped at 1024 MiB instead of 45% (2.4 GiB).
+            assert_eq!(view_ram_budget_bytes(8_192, 4_000), 1_000 * 1024 * 1024);
             assert_eq!(view_ram_budget_bytes(8_192, 5_400), 1_024 * 1024 * 1024);
             // ≥16 GiB hosts unchanged (45% of rss_budget_mb, capped at 24 GiB).
             assert_eq!(view_ram_budget_bytes(17_800, 9_800), 4_410 * 1024 * 1024);
@@ -2056,19 +2058,21 @@ mod tests {
 
 fn view_ram_budget_bytes(avail_mb: u64, rss_budget_mb: u64) -> usize {
     // Optional anonymous-RAM view cache (`hot_body` + `ram_prefix` + `ram_tail`).
-    // Never impose a fixed floor on weak hardware (≤ 6 GiB available gets 0 so OS page cache
-    // handles cold reads without pinning anonymous RAM; 8 GiB class caps at 20% / 1 GiB).
-    // On ≥ 10 GiB hosts, cap at 45% of `rss_budget_mb` (up to 24 GiB) so blooms/directories,
-    // MemoryAge runs, rayon arenas, and export sort buffers fit cleanly inside `rss_budget_mb`.
-    let default_mb: usize = if avail_mb > 0 && avail_mb <= 6_144 {
-        0
-    } else if rss_budget_mb > 0 {
+    // Scales with `rss_budget_mb` rather than statically disabling view RAM on 4–6 GiB
+    // hosts: early/mid IBD benefits from hot caching while the UTXO index fits in RAM,
+    // and `DiskIndex::reserve_view_ram_for_segment_with_snap` + `MemoryGuard` pressure
+    // shedding dynamically rotate/drop hot bodies as live headroom tightens.
+    let default_mb: usize = if rss_budget_mb > 0 {
         if rss_budget_mb <= 2048 {
             0
-        } else if avail_mb > 0 && avail_mb <= 9_216 {
-            ((rss_budget_mb.saturating_mul(20) / 100) as usize).min(1024)
         } else if rss_budget_mb <= 3072 {
-            (rss_budget_mb.saturating_mul(25) / 100) as usize
+            // 4 GiB / 0-swap (~2252 MiB budget) gets ~450 MiB dynamic view cache while
+            // early/mid IBD fits in RAM; sheds automatically under Elevated/Critical.
+            (rss_budget_mb.saturating_mul(20) / 100) as usize
+        } else if avail_mb > 0 && avail_mb <= 9_216 {
+            // 8 GiB class: cap at 25% / 1024 MiB instead of 45% (~2.4 GiB) so blooms,
+            // MemoryAge, and OS page cache retain headroom before pressure triggers.
+            ((rss_budget_mb.saturating_mul(25) / 100) as usize).min(1024)
         } else {
             // Allow up to 24 GiB on high-RAM hosts (still capped at 45% of `rss_budget_mb`
             // and guarded by `DiskIndex::view_ram_headroom_allows` + `MemoryGuard` shedding)
@@ -2077,7 +2081,7 @@ fn view_ram_budget_bytes(avail_mb: u64, rss_budget_mb: u64) -> usize {
         }
     } else if avail_mb >= 10_240 {
         2048
-    } else if avail_mb > 6_144 {
+    } else if avail_mb >= 4096 {
         512
     } else {
         0

@@ -3937,17 +3937,17 @@ pub(crate) fn effective_reorder_block_cap(
     by_bytes.clamp(32, coord_buffer_limit)
 }
 
-/// Wave 18 / 21: RAM-tiered `(floor, ceiling)` for the bounded download→coordinator `block_tx` channel.
+/// Wave 18: RAM-tiered `(floor, ceiling)` for the bounded download→coordinator `block_tx` channel.
 ///
-/// Tightened on weak hardware (`≤ 4.5 GiB` → 48 blocks ≈ 120–144 MiB at late heights;
-/// `≤ 9 GiB` → 96 blocks ≈ 240–288 MiB) so count-only `block_tx` cannot pin 350–512 MiB
-/// of deserialized Ordinals blocks on a 4 GiB box. `await_block_tx_tip_reserve` clamps its
-/// tip reserve to `max_capacity / 2` so small channels never starve non-tip sends.
+/// Keeps generous capacity for early/mid IBD (`128` on 4 GiB, `256` on 8 GiB); under live
+/// `Critical`/`Emergency` pressure, `await_block_tx_tip_reserve` dynamically reserves `3/4`
+/// of the channel for exact tip so non-tip downloads back off automatically instead of
+/// permanently shrinking early-IBD buffering at boot.
 pub(crate) fn download_block_queue_ceiling_for_ram(total_mb: u64) -> (usize, usize) {
     if total_mb > 0 && total_mb <= 4_608 {
-        (24, 48)
+        (64, 128)
     } else if total_mb > 0 && total_mb <= 9_216 {
-        (32, 96)
+        (64, 256)
     } else if total_mb <= MemoryGuard::EXTENDED_SIXTEEN_CLASS_MB {
         (128, 512)
     } else if total_mb <= 32 * 1024 {
@@ -4648,8 +4648,8 @@ Rss:              262144 kB
             reorder_buffer_bytes_cap,
         };
         // Weak-hardware download queue ceilings stay strictly bounded.
-        assert_eq!(download_block_queue_ceiling_for_ram(4 * 1024), (24, 48));
-        assert_eq!(download_block_queue_ceiling_for_ram(8 * 1024), (32, 96));
+        assert_eq!(download_block_queue_ceiling_for_ram(4 * 1024), (64, 128));
+        assert_eq!(download_block_queue_ceiling_for_ram(8 * 1024), (64, 256));
         assert_eq!(download_block_queue_ceiling_for_ram(16 * 1024), (128, 512));
         assert_eq!(
             download_block_queue_ceiling_for_ram(32 * 1024),

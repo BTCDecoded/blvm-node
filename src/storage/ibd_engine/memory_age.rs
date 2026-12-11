@@ -192,8 +192,10 @@ pub struct MemoryAge {
     pub(super) is_mutable: bool,
     /// Fan-in threshold: trigger merge when `runs.len() >= merge_fan_in`.
     pub(super) merge_fan_in: usize,
-    /// Maximum entries in the mutable tip before auto-freeze (RAM-tiered).
-    mutable_run_max: usize,
+    /// Live maximum entries in the mutable tip before auto-freeze.
+    /// Starts at 35k on all hosts (or `BLVM_IBD_MUTABLE_RUN_MAX_ENTRIES`) and contracts
+    /// dynamically under `MemoryGuard` pressure (`Elevated` → 18k, `Critical+` → 10k).
+    mutable_run_max: AtomicUsize,
     /// When >0 (spill tier): merge as soon as `mergeable >= spill_early_take`, taking at
     /// most that many runs. Breaks multi‑GB park-under-fan_in=8 and 8-way mega disk spills.
     /// Synced from live eviction age via `UtxoIndex::sync_spill_early_takes`.
@@ -245,26 +247,10 @@ impl MemoryAge {
         enqueue: Option<Box<dyn Fn() + Send + Sync>>,
         index_epoch: Option<Arc<AtomicU64>>,
     ) -> Self {
-        Self::new_with_hooks_and_cap(
-            is_mutable,
-            merge_fan_in,
-            Self::mutable_run_max_entries_for_avail_mb(0),
-            enqueue,
-            index_epoch,
-        )
-    }
-
-    pub(super) fn new_with_hooks_and_cap(
-        is_mutable: bool,
-        merge_fan_in: usize,
-        mutable_run_max: usize,
-        enqueue: Option<Box<dyn Fn() + Send + Sync>>,
-        index_epoch: Option<Arc<AtomicU64>>,
-    ) -> Self {
         Self {
             is_mutable,
             merge_fan_in,
-            mutable_run_max: mutable_run_max.clamp(10_000, 50_000),
+            mutable_run_max: AtomicUsize::new(Self::mutable_run_max_entries_for_pressure(0)),
             spill_early_take: AtomicUsize::new(0),
             runs: parking_lot::RwLock::new(Arc::new(Vec::new())),
             pins: Arc::new(parking_lot::Mutex::new(BTreeSet::new())),
@@ -274,6 +260,18 @@ impl MemoryAge {
             index_epoch,
             dispatch_staging: parking_lot::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Update the live mutable-run entry cap from `MemoryGuard` pressure (no-op when
+    /// `BLVM_IBD_MUTABLE_RUN_MAX_ENTRIES` explicitly pins the value).
+    pub(super) fn set_mutable_run_max_for_pressure(&self, level_u8: u8) {
+        let cap = Self::mutable_run_max_entries_for_pressure(level_u8);
+        self.mutable_run_max.store(cap, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn mutable_run_max_live(&self) -> usize {
+        self.mutable_run_max.load(Ordering::Relaxed)
     }
 
     /// Mark/unmark this age as spill-tier early-merge (see `spill_early_take`).
@@ -321,17 +319,16 @@ impl MemoryAge {
     /// At 400k heights with ~10k entries/block, the run fills in ~2–3 blocks. Compacter
     /// keeps up via its merge pipeline; wider runs make `mergeable_prefix` grow past pins.
     ///
-    /// RAM-tiered mutable-run entry cap (`avail_mb == 0` uses the 35k high-RAM default).
+    /// Pressure-adaptive mutable-run entry cap.
     ///
-    /// At `eviction_age = 3` (`K_FAN_IN = 8`), `35_000` entries per mutable run lets ages
-    /// `0..=2` accumulate up to `20.4M` entries (~1.05 GiB steady before merge) — over 3×
-    /// the original 10k-run (`303 MiB`) budget assumed for low-RAM hosts. Tiering the cap:
-    ///   - `≤ 4.5 GiB` available → `10_000` (~300 MiB steady ceiling across ages 0..=2)
-    ///   - `≤ 9 GiB` available   → `18_000` (~540 MiB steady ceiling)
-    ///   - `> 9 GiB` / unknown   → `35_000` (unchanged PR-H7 default)
+    /// Starts at `35_000` on all hosts under `PressureLevel::None` so early/mid IBD and
+    /// spacious hosts keep full throughput with fewer run freezes. When live memory pressure
+    /// rises, contracts automatically (`Elevated` → `18_000`, `Critical`/`Emergency` → `10_000`)
+    /// so `eviction_age = 3` shrinks from ~1.05 GiB down to ~300 MiB without permanently
+    /// crippling small hosts at boot.
     ///
     /// Override via `BLVM_IBD_MUTABLE_RUN_MAX_ENTRIES` (`10_000..=50_000`).
-    pub(crate) fn mutable_run_max_entries_for_avail_mb(avail_mb: u64) -> usize {
+    pub(crate) fn mutable_run_max_entries_for_pressure(level_u8: u8) -> usize {
         if let Some(env_val) = std::env::var("BLVM_IBD_MUTABLE_RUN_MAX_ENTRIES")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -339,12 +336,10 @@ impl MemoryAge {
         {
             return env_val;
         }
-        if avail_mb > 0 && avail_mb <= 4_608 {
-            10_000
-        } else if avail_mb > 0 && avail_mb <= 9_216 {
-            18_000
-        } else {
-            35_000
+        match level_u8 {
+            0 => 35_000,
+            1 => 18_000,
+            _ => 10_000,
         }
     }
 
@@ -445,7 +440,7 @@ impl MemoryAge {
         let Some(last) = runs.last_mut() else {
             return Err(InPlaceMiss::Structural);
         };
-        if !last.is_mutable || last.len() + entries.len() > self.mutable_run_max {
+        if !last.is_mutable || last.len() + entries.len() > self.mutable_run_max_live() {
             return Err(InPlaceMiss::Structural);
         }
         if Arc::strong_count(last) != 1 {
@@ -474,7 +469,7 @@ impl MemoryAge {
         let Some(last) = runs.last_mut() else {
             return Err(InPlaceMiss::Structural);
         };
-        if !last.is_mutable || last.len() + sorted_entries.len() > self.mutable_run_max {
+        if !last.is_mutable || last.len() + sorted_entries.len() > self.mutable_run_max_live() {
             return Err(InPlaceMiss::Structural);
         }
         if Arc::strong_count(last) != 1 {
@@ -559,7 +554,7 @@ impl MemoryAge {
 
         let new_state = match tip_snapshot {
             Some(ref last)
-                if last.is_mutable && last.len() + entries.len() <= self.mutable_run_max =>
+                if last.is_mutable && last.len() + entries.len() <= self.mutable_run_max_live() =>
             {
                 // Extend mutable run in place (bounded: ≤ mutable_run_max_entries).
                 let mut run = (**last).clone();
@@ -640,7 +635,7 @@ impl MemoryAge {
 
         let new_state = match tip_snapshot {
             Some(ref last)
-                if last.is_mutable && last.len() + entries.len() <= self.mutable_run_max =>
+                if last.is_mutable && last.len() + entries.len() <= self.mutable_run_max_live() =>
             {
                 let mut run = (**last).clone();
                 run.append_and_rebuild_presorted(&entries, height);
