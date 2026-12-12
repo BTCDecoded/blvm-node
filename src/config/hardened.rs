@@ -24,6 +24,8 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "max_peers",
     "protocol_version",
     "signet_challenge",
+    "consensus_activations",
+    "max_standard_tapscript_stack_item_size",
     "modules",
     "stratum_v2",
     "rpc",
@@ -254,6 +256,16 @@ fn enforce_minimal_hardened(config: &NodeConfig) -> Result<()> {
     })?;
     if !mempool.require_standard {
         bail!("minimal-hardened profile keeps standard mempool policy on");
+    }
+    if config.effective_max_standard_tapscript_stack_item_size() != 80 {
+        bail!("minimal-hardened profile keeps max_standard_tapscript_stack_item_size at 80");
+    }
+    if config
+        .consensus_activations
+        .as_ref()
+        .is_some_and(|c| c.hashcover.is_some())
+    {
+        bail!("minimal-hardened profile does not enable experimental consensus activations");
     }
 
     Ok(())

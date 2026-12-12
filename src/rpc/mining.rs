@@ -977,6 +977,14 @@ impl MiningRpc {
         if height >= taproot_h {
             rules.push("taproot".to_string());
         }
+        if self
+            .protocol_engine
+            .as_deref()
+            .and_then(|p| p.hashcover_activation_height())
+            .is_some_and(|h| height >= h)
+        {
+            rules.push("p2mr".to_string());
+        }
         Ok(rules)
     }
 
@@ -1687,11 +1695,12 @@ impl Default for MiningRpc {
 }
 
 fn spends_witness_utxo(tx: &Transaction, utxo_set: &UtxoSet) -> bool {
-    use blvm_consensus::witness::is_standard_witness_program;
+    use blvm_consensus::witness::{is_p2mr_witness_program, is_standard_witness_program};
     tx.inputs.iter().any(|input| {
-        utxo_set
-            .get(&input.prevout)
-            .is_some_and(|utxo| is_standard_witness_program(utxo.script_pubkey.as_ref()))
+        utxo_set.get(&input.prevout).is_some_and(|utxo| {
+            let spk = utxo.script_pubkey.as_ref();
+            is_standard_witness_program(spk) || is_p2mr_witness_program(spk)
+        })
     })
 }
 

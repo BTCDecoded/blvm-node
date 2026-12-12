@@ -166,6 +166,13 @@ pub fn address_string_to_script_pubkey(address: &str, node: Network) -> Result<V
                 script.extend_from_slice(&addr.witness_program);
                 Ok(script)
             }
+            (2, 32) => {
+                let mut script = Vec::with_capacity(2 + addr.witness_program.len());
+                script.push(blvm_protocol::opcodes::OP_2);
+                script.push(addr.witness_program.len() as u8);
+                script.extend_from_slice(&addr.witness_program);
+                Ok(script)
+            }
             _ => Err(RpcError::invalid_address_format(
                 address,
                 Some("Unsupported witness version or program length"),
@@ -2444,7 +2451,7 @@ fn is_genesis_coinbase(storage: &crate::storage::Storage, txid: &blvm_protocol::
 
 pub(crate) fn script_pubkey_type(script: &[u8]) -> &'static str {
     use blvm_protocol::opcodes::{
-        OP_0, OP_1, OP_CHECKSIG, OP_DUP, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, OP_RETURN,
+        OP_0, OP_1, OP_2, OP_CHECKSIG, OP_DUP, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, OP_RETURN,
     };
     if script.len() == 25
         && script[0] == OP_DUP
@@ -2466,6 +2473,8 @@ pub(crate) fn script_pubkey_type(script: &[u8]) -> &'static str {
         "witness_v0_scripthash"
     } else if script.len() == 34 && script[0] == OP_1 && script[1] == 32 {
         "witness_v1_taproot"
+    } else if script.len() == 34 && script[0] == OP_2 && script[1] == 32 {
+        "witness_v2_p2mr"
     } else if bare_pubkey(script).is_some() {
         "pubkey"
     } else if bare_multisig(script).is_some() {

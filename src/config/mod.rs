@@ -837,6 +837,24 @@ pub struct BlockValidationNodeConfig {
     pub assume_valid_hash: Option<[u8; 32]>,
 }
 
+/// Optional runtime consensus soft-fork activation height overrides.
+///
+/// Experimental soft forks default to disabled (`None` / `u64::MAX`) on all networks.
+/// Activating an experimental soft fork on Mainnet requires setting
+/// `allow_mainnet_experimental = true`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConsensusActivationsConfig {
+    /// Hashcover (BIP 360 P2MR + `OP_CHECKSHRINCS*`) activation height.
+    /// `None` keeps Hashcover disabled on all networks (default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hashcover: Option<u64>,
+
+    /// Explicit opt-in required to activate experimental soft forks on Mainnet (`bitcoin-v1`).
+    /// Defaults to `false` so accidental mainnet config mistakes fail closed at startup.
+    #[serde(default)]
+    pub allow_mainnet_experimental: bool,
+}
+
 /// When `[modules]` is omitted from a config file, behave like `NodeConfig::default()` (subsystem on, auto-discover).
 fn default_modules_option() -> Option<ModuleConfig> {
     Some(ModuleConfig::default())
@@ -893,6 +911,17 @@ pub struct NodeConfig {
     /// Optional BIP325 signet challenge script override (hex). Default public signet when unset.
     #[serde(default)]
     pub signet_challenge: Option<String>,
+
+    /// Optional runtime consensus soft-fork activation overrides (e.g. Hashcover).
+    /// All experimental soft forks default to disabled (`None` / `u64::MAX`) on every network.
+    #[serde(default)]
+    pub consensus_activations: Option<ConsensusActivationsConfig>,
+
+    /// Maximum length of a standard tapscript witness data item (P2TR v1 and P2MR v2),
+    /// in bytes (`80..=6000`). Defaults to Bitcoin Core parity (`80`). Raise up to `6000`
+    /// (`MAX_SHRINCS_SCRIPT_ELEMENT_SIZE`) to relay SHRINCS signatures on test networks.
+    #[serde(default)]
+    pub max_standard_tapscript_stack_item_size: Option<usize>,
 
     /// Module system configuration. Omitted in a config file ⇒ `ModuleConfig::default()`
     /// (`blvm-miniscript`, `blvm-zmq`, and `blvm-index`, bootstrap if missing).
@@ -1098,6 +1127,8 @@ impl Default for NodeConfig {
             max_outbound_peers: Some(100),
             protocol_version: None,
             signet_challenge: None,
+            consensus_activations: None,
+            max_standard_tapscript_stack_item_size: None,
             modules: Some(ModuleConfig::default()),
             #[cfg(feature = "stratum-v2")]
             stratum_v2: None,
@@ -1466,7 +1497,50 @@ impl NodeConfig {
             }
         }
 
+        if let Some(max_item_size) = self.max_standard_tapscript_stack_item_size {
+            let max_shrincs = blvm_protocol::constants::MAX_SHRINCS_SCRIPT_ELEMENT_SIZE;
+            if !(80..=max_shrincs).contains(&max_item_size) {
+                anyhow::bail!(
+                    "max_standard_tapscript_stack_item_size ({max_item_size}) must be between 80 and {max_shrincs}"
+                );
+            }
+        }
+
+        if let Some(ref activations) = self.consensus_activations
+            && activations.hashcover.is_some()
+        {
+            let is_mainnet = match self.protocol_version.as_deref() {
+                None => true,
+                Some(v) => {
+                    let lower = v.to_ascii_lowercase();
+                    matches!(
+                        lower.as_str(),
+                        "mainnet" | "bitcoinv1" | "bitcoin-v1" | "bitcoin_v1" | "main"
+                    )
+                }
+            };
+            if is_mainnet && !activations.allow_mainnet_experimental {
+                anyhow::bail!(
+                    "consensus_activations.hashcover cannot be enabled on Mainnet without \
+                     consensus_activations.allow_mainnet_experimental = true \
+                     (or --allow-mainnet-experimental)"
+                );
+            }
+        }
+
         Ok(())
+    }
+
+    /// Configured Hashcover (BIP 360 P2MR + `OP_CHECKSHRINCS*`) activation height, if enabled.
+    pub fn hashcover_activation_height(&self) -> Option<u64> {
+        self.consensus_activations
+            .as_ref()
+            .and_then(|c| c.hashcover)
+    }
+
+    /// Effective maximum standard tapscript witness data item size in bytes (default: `80`).
+    pub fn effective_max_standard_tapscript_stack_item_size(&self) -> usize {
+        self.max_standard_tapscript_stack_item_size.unwrap_or(80)
     }
 
     /// Validate security configuration and return warnings
