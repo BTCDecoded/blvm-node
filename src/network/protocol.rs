@@ -59,6 +59,29 @@ pub const MAX_LOCATOR_SZ: usize = 101;
 /// Bytes in a version user agent (MAX_SUBVERSION_LENGTH).
 pub const MAX_SUBVERSION_LENGTH: usize = 256;
 
+/// User agent sent in the version message and reported by `getnetworkinfo`.
+///
+/// `/BLVM:<version>(Bitcoin Commons)/`: the implementation name, the
+/// `blvm-node` package version, and the project name as a comment.
+pub fn user_agent() -> String {
+    format!("/BLVM:{}(Bitcoin Commons)/", env!("CARGO_PKG_VERSION"))
+}
+
+#[cfg(test)]
+mod user_agent_tests {
+    use super::{MAX_SUBVERSION_LENGTH, user_agent};
+
+    #[test]
+    fn user_agent_names_blvm_and_bitcoin_commons() {
+        let agent = user_agent();
+        assert_eq!(
+            agent,
+            format!("/BLVM:{}(Bitcoin Commons)/", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(agent.len() <= MAX_SUBVERSION_LENGTH);
+    }
+}
+
 /// True when the 4-byte magic matches the magic set at startup.
 pub(crate) fn wire_header_magic_ok(header: &[u8]) -> bool {
     if header.len() < 4 {

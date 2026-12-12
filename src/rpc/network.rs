@@ -67,7 +67,7 @@ impl NetworkRpc {
                     network.relay_fee_btc_per_kvb(),
                     network.peer_count(),
                     network.is_network_active(),
-                    format!("/BitcoinCommons:{}/", env!("CARGO_PKG_VERSION")),
+                    crate::network::protocol::user_agent(),
                 )
             } else {
                 (
@@ -75,7 +75,7 @@ impl NetworkRpc {
                     0.00001,
                     0,
                     false,
-                    "/blvm-node:0.1.0/".to_string(),
+                    crate::network::protocol::user_agent(),
                 )
             };
 

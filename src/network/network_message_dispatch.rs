@@ -372,7 +372,7 @@ async fn handle_peer_connected(nm: &NetworkManager, addr: TransportAddr) {
             addr_recv,
             addr_from,
             rand::random::<u64>(),
-            format!("/Bitcoin Commons:{}/", env!("CARGO_PKG_VERSION")),
+            crate::network::protocol::user_agent(),
             start_height,
             true,
         );

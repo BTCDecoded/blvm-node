@@ -341,7 +341,7 @@ Returns network information.
 ```json
 {
   "version": 70015,
-  "subversion": "/blvm-node:0.1.0/",
+  "subversion": "/BLVM:0.3.9(Bitcoin Commons)/",
   "protocolversion": 70015,
   "localservices": "0000000000000001",
   "localrelay": true,
