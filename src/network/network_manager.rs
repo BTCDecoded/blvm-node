@@ -2560,7 +2560,7 @@ impl NetworkManager {
                         addr_recv,
                         addr_from,
                         nonce,
-                        format!("/Bitcoin Commons:{}/", env!("CARGO_PKG_VERSION")),
+                        crate::network::protocol::user_agent(),
                         start_height,
                         true,
                     );
