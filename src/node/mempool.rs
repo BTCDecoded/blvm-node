@@ -102,6 +102,10 @@ pub struct MempoolManager {
     /// Mempool policy configuration (optional)
     /// Uses RwLock for interior mutability to allow setting config after Arc sharing
     policy_config: RwLock<Option<MempoolPolicyConfig>>,
+    /// Optional Hashcover (BIP 360 P2MR + `OP_CHECKSHRINCS*`) activation height (`None` = disabled).
+    hashcover_activation_height: RwLock<Option<u64>>,
+    /// Maximum standard tapscript witness data item size in bytes (default: 80).
+    max_standard_tapscript_stack_item_size: RwLock<usize>,
     /// RBF tracking: transaction hash -> RBF tracking info
     /// Uses RwLock for interior mutability
     rbf_tracking: RwLock<HashMap<Hash, RbfTracking>>,
@@ -693,9 +697,15 @@ fn is_taproot_output(script: &[u8]) -> bool {
     script.len() == 34 && script[0] == 0x51 && script[1] == 0x20
 }
 
+fn is_taproot_or_active_p2mr_output(script: &[u8], hashcover_active: bool) -> bool {
+    is_taproot_output(script)
+        || (hashcover_active && blvm_protocol::witness::is_p2mr_witness_program(script))
+}
+
 fn taproot_annex_present(
     prevouts: &[Option<InputPrevout<'_>>],
     witnesses: Option<&[Witness]>,
+    hashcover_active: bool,
 ) -> bool {
     let Some(witnesses) = witnesses else {
         return false;
@@ -704,7 +714,7 @@ fn taproot_annex_present(
         let Some(prevout) = prevout.as_ref() else {
             return false;
         };
-        if !is_taproot_output(prevout.script.as_ref()) {
+        if !is_taproot_or_active_p2mr_output(prevout.script.as_ref(), hashcover_active) {
             return false;
         }
         witnesses.get(i).is_some_and(|stack| {
@@ -719,6 +729,8 @@ fn taproot_annex_present(
 fn tapscript_data_item_exceeds(
     prevouts: &[Option<InputPrevout<'_>>],
     witnesses: Option<&[Witness]>,
+    max_item_size: usize,
+    hashcover_active: bool,
 ) -> bool {
     let Some(witnesses) = witnesses else {
         return false;
@@ -727,7 +739,7 @@ fn tapscript_data_item_exceeds(
         let Some(prevout) = prevout.as_ref() else {
             return false;
         };
-        if !is_taproot_output(prevout.script.as_ref()) {
+        if !is_taproot_or_active_p2mr_output(prevout.script.as_ref(), hashcover_active) {
             return false;
         }
         let Some(stack) = witnesses.get(i) else {
@@ -749,7 +761,7 @@ fn tapscript_data_item_exceeds(
         stack
             .iter()
             .take(data_items)
-            .any(|item| item.len() > MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE)
+            .any(|item| item.len() > max_item_size)
     })
 }
 
@@ -771,6 +783,7 @@ fn consensus_checks_reject(
     witnesses: Option<&[Witness]>,
     prevouts: &[Option<InputPrevout<'_>>],
     require_standard: bool,
+    hashcover_active: bool,
 ) -> bool {
     use blvm_protocol::ValidationResult;
     use blvm_protocol::block::calculate_script_flags_for_block_network;
@@ -817,6 +830,10 @@ fn consensus_checks_reject(
     // calculate_script_flags_for_block does not set this bit. Script verification
     // requires it together with the height gate, and this height is past Taproot.
     flags |= blvm_protocol::script::flags::SCRIPT_VERIFY_TAPROOT;
+    if hashcover_active {
+        flags |= blvm_protocol::script::flags::SCRIPT_VERIFY_P2MR
+            | blvm_protocol::script::flags::SCRIPT_VERIFY_CHECKSHRINCS;
+    }
     if require_standard {
         flags |= blvm_protocol::script::flags::SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS
             | blvm_protocol::script::flags::SCRIPT_VERIFY_MINIMALIF
@@ -955,6 +972,10 @@ impl MempoolManager {
             fee_deltas: RwLock::new(HashMap::new()),
             rbf_config: RwLock::new(None),
             policy_config: RwLock::new(None),
+            hashcover_activation_height: RwLock::new(None),
+            max_standard_tapscript_stack_item_size: RwLock::new(
+                MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
+            ),
             rbf_tracking: RwLock::new(HashMap::new()),
             tx_timestamps: RwLock::new(HashMap::new()),
             tx_heights: RwLock::new(HashMap::new()),
@@ -1003,6 +1024,10 @@ impl MempoolManager {
             fee_deltas: RwLock::new(HashMap::new()),
             rbf_config: RwLock::new(rbf_config),
             policy_config: RwLock::new(None),
+            hashcover_activation_height: RwLock::new(None),
+            max_standard_tapscript_stack_item_size: RwLock::new(
+                MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
+            ),
             rbf_tracking: RwLock::new(HashMap::new()),
             tx_timestamps: RwLock::new(HashMap::new()),
             tx_heights: RwLock::new(HashMap::new()),
@@ -1319,6 +1344,47 @@ impl MempoolManager {
         if let Some(estimator) = self.fee_estimator() {
             estimator.set_relay_floor(floor);
         }
+    }
+
+    /// Set the Hashcover (BIP 360 P2MR + `OP_CHECKSHRINCS*`) activation height for mempool
+    /// script verification and P2MR spend standardness (`None` = disabled).
+    pub fn set_hashcover_activation_height(&self, height: Option<u64>) {
+        *self
+            .hashcover_activation_height
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = height;
+    }
+
+    /// Configured Hashcover activation height on this mempool manager, if any.
+    pub fn hashcover_activation_height(&self) -> Option<u64> {
+        *self
+            .hashcover_activation_height
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Set the maximum standard tapscript witness data item size in bytes (default: 80).
+    pub fn set_max_standard_tapscript_stack_item_size(&self, max_bytes: usize) {
+        *self
+            .max_standard_tapscript_stack_item_size
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = max_bytes;
+    }
+
+    /// Maximum standard tapscript witness data item size in bytes (default: 80).
+    pub fn max_standard_tapscript_stack_item_size(&self) -> usize {
+        *self
+            .max_standard_tapscript_stack_item_size
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_hashcover_active_for_next_block(&self) -> bool {
+        let Some(activation_height) = self.hashcover_activation_height() else {
+            return false;
+        };
+        let next_height = self.finality_context().map(|(h, _)| h).unwrap_or(0);
+        next_height >= activation_height
     }
 
     /// Attach the fee estimator. `None` detaches it. The estimator holds no pointer back here.
@@ -2546,6 +2612,8 @@ impl MempoolManager {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_none_or(|policy| policy.require_standard);
+        let max_tapscript_item_size = self.max_standard_tapscript_stack_item_size();
+        let hashcover_active = self.is_hashcover_active_for_next_block();
         if require_standard
             && p2wsh_data_item_exceeds(tx, &self.script_prevouts(tx, utxo_set), witnesses)
         {
@@ -2566,12 +2634,22 @@ impl MempoolManager {
         {
             return true;
         }
-        if require_standard && taproot_annex_present(&self.script_prevouts(tx, utxo_set), witnesses)
+        if require_standard
+            && taproot_annex_present(
+                &self.script_prevouts(tx, utxo_set),
+                witnesses,
+                hashcover_active,
+            )
         {
             return true;
         }
         if require_standard
-            && tapscript_data_item_exceeds(&self.script_prevouts(tx, utxo_set), witnesses)
+            && tapscript_data_item_exceeds(
+                &self.script_prevouts(tx, utxo_set),
+                witnesses,
+                max_tapscript_item_size,
+                hashcover_active,
+            )
         {
             return true;
         }
@@ -2580,6 +2658,7 @@ impl MempoolManager {
             witnesses,
             &self.script_prevouts(tx, utxo_set),
             require_standard,
+            hashcover_active,
         ) {
             return true;
         }
@@ -3272,6 +3351,7 @@ impl MempoolManager {
             );
             return Ok(false);
         }
+        let hashcover_active = self.is_hashcover_active_for_next_block();
         if effective_policy.require_standard
             && self
                 .script_prevouts(&tx, &utxo_snapshot)
@@ -3281,6 +3361,8 @@ impl MempoolManager {
                         let script = prevout.script.as_ref();
                         blvm_protocol::witness::is_upgradable_witness_program(script)
                             && !blvm_protocol::witness::is_pay_to_anchor(script)
+                            && !(hashcover_active
+                                && blvm_protocol::witness::is_p2mr_witness_program(script))
                     })
                 })
         {
@@ -3356,7 +3438,11 @@ impl MempoolManager {
             return Ok(false);
         }
         if effective_policy.require_standard
-            && taproot_annex_present(&self.script_prevouts(&tx, &utxo_snapshot), witness_ref)
+            && taproot_annex_present(
+                &self.script_prevouts(&tx, &utxo_snapshot),
+                witness_ref,
+                hashcover_active,
+            )
         {
             warn!(
                 "Transaction {} rejected: Taproot annex is non-standard",
@@ -3364,13 +3450,19 @@ impl MempoolManager {
             );
             return Ok(false);
         }
+        let max_tapscript_item_size = self.max_standard_tapscript_stack_item_size();
         if effective_policy.require_standard
-            && tapscript_data_item_exceeds(&self.script_prevouts(&tx, &utxo_snapshot), witness_ref)
+            && tapscript_data_item_exceeds(
+                &self.script_prevouts(&tx, &utxo_snapshot),
+                witness_ref,
+                max_tapscript_item_size,
+                hashcover_active,
+            )
         {
             warn!(
                 "Transaction {} rejected: tapscript witness data item exceeds {} bytes",
                 hex::encode(tx_hash),
-                MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE
+                max_tapscript_item_size
             );
             return Ok(false);
         }
@@ -3379,6 +3471,7 @@ impl MempoolManager {
             witness_ref,
             &self.script_prevouts(&tx, &utxo_snapshot),
             effective_policy.require_standard,
+            hashcover_active,
         ) {
             warn!(
                 "Transaction {} rejected: failed consensus checks",

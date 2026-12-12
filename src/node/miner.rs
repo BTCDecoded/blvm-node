@@ -1503,7 +1503,7 @@ impl MiningCoordinator {
         utxo_set: &blvm_protocol::UtxoSet,
     ) -> Result<Vec<Vec<Witness>>> {
         use blvm_consensus::transaction::is_coinbase;
-        use blvm_consensus::witness::is_standard_witness_program;
+        use blvm_consensus::witness::{is_p2mr_witness_program, is_standard_witness_program};
         use blvm_protocol::block::calculate_tx_id;
 
         block
@@ -1528,7 +1528,8 @@ impl MiningCoordinator {
 
                 let spends_witness_utxo = tx.inputs.iter().any(|input| {
                     utxo_set.get(&input.prevout).is_some_and(|utxo| {
-                        is_standard_witness_program(utxo.script_pubkey.as_ref())
+                        let spk = utxo.script_pubkey.as_ref();
+                        is_standard_witness_program(spk) || is_p2mr_witness_program(spk)
                     })
                 });
                 if self.mempool.get_transaction(&txid).is_some() && spends_witness_utxo {

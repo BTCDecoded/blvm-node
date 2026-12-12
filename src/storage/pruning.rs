@@ -43,6 +43,7 @@ pub(crate) fn incremental_prune_target(current_height: u64, keep_blocks: u64) ->
 pub struct PruningManager {
     pub config: PruningConfig,
     pub(crate) network: blvm_protocol::types::Network,
+    hashcover_activation_height: std::sync::atomic::AtomicU64,
     blockstore: Arc<BlockStore>,
     #[cfg(feature = "utxo-commitments")]
     commitment_store: Option<Arc<CommitmentStore>>,
@@ -58,6 +59,7 @@ impl PruningManager {
         Self {
             config,
             network: blvm_protocol::types::Network::Mainnet,
+            hashcover_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
             blockstore,
             #[cfg(feature = "utxo-commitments")]
             commitment_store: None,
@@ -74,6 +76,28 @@ impl PruningManager {
         self
     }
 
+    /// Set the Hashcover activation height for UTXO reconstruction validation (builder).
+    pub fn with_hashcover_activation_height(self, height: Option<u64>) -> Self {
+        self.set_hashcover_activation_height(height);
+        self
+    }
+
+    /// Set the Hashcover activation height for UTXO reconstruction validation (`None` = disabled).
+    pub fn set_hashcover_activation_height(&self, height: Option<u64>) {
+        self.hashcover_activation_height.store(
+            height.unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Configured Hashcover activation height for UTXO reconstruction validation, if enabled.
+    pub fn hashcover_activation_height(&self) -> Option<u64> {
+        let h = self
+            .hashcover_activation_height
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (h != u64::MAX).then_some(h)
+    }
+
     /// Create a new pruning manager with UTXO commitments support
     #[cfg(feature = "utxo-commitments")]
     pub fn with_utxo_commitments(
@@ -85,6 +109,7 @@ impl PruningManager {
         Self {
             config,
             network: blvm_protocol::types::Network::Mainnet,
+            hashcover_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
             blockstore,
             commitment_store: Some(commitment_store),
             utxostore: Some(utxostore),
@@ -104,6 +129,7 @@ impl PruningManager {
         Self {
             config,
             network: blvm_protocol::types::Network::Mainnet,
+            hashcover_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
             blockstore,
             #[cfg(feature = "utxo-commitments")]
             commitment_store,
@@ -577,7 +603,8 @@ impl PruningManager {
                     )?;
 
                     let mut ctx =
-                        blvm_protocol::block::BlockValidationContext::for_network(self.network);
+                        blvm_protocol::block::BlockValidationContext::for_network(self.network)
+                            .with_hashcover_activation(self.hashcover_activation_height());
                     ctx.sequence_prev_mtp = Some(self.blockstore.sequence_prev_mtp_lookup());
                     ctx.difficulty_ancestor = Some(self.blockstore.difficulty_ancestor_lookup());
                     let (validation_result, new_utxo_set, _undo_log) =

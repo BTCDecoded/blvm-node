@@ -507,7 +507,7 @@ impl BlockchainRpc {
             _ => Network::Mainnet,
         };
         let table = ForkActivationTable::from_network(network);
-        json!({
+        let mut softforks = json!({
             "segwit": {
                 "type": "buried",
                 "active": height >= table.segwit,
@@ -518,7 +518,23 @@ impl BlockchainRpc {
                 "active": height >= table.taproot,
                 "height": table.taproot
             }
-        })
+        });
+        if let Some(p2mr_height) = self
+            .protocol
+            .as_ref()
+            .and_then(|p| p.hashcover_activation_height())
+            && let Some(map) = softforks.as_object_mut()
+        {
+            map.insert(
+                "p2mr".to_string(),
+                json!({
+                    "type": "buried",
+                    "active": height >= p2mr_height,
+                    "height": p2mr_height
+                }),
+            );
+        }
+        softforks
     }
 
     /// Get blockchain information
@@ -2546,6 +2562,7 @@ impl BlockchainRpc {
                 (0, 20) => "witness_v0_keyhash",
                 (0, 32) => "witness_v0_scripthash",
                 (1, 32) => "witness_v1_taproot",
+                (2, 32) => "witness_v2_p2mr",
                 _ => "witness_unknown",
             };
             return Ok(json!({
@@ -2691,6 +2708,10 @@ impl BlockchainRpc {
                 }
                 "witness_v1_taproot" if script_pubkey.len() >= 34 => (
                     Value::from(1),
+                    Value::String(hex::encode(&script_pubkey[2..34])),
+                ),
+                "witness_v2_p2mr" if script_pubkey.len() >= 34 => (
+                    Value::from(2),
                     Value::String(hex::encode(&script_pubkey[2..34])),
                 ),
                 _ => (Value::Null, Value::Null),

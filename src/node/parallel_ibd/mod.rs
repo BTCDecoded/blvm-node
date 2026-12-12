@@ -4274,6 +4274,8 @@ pub struct ParallelIBD {
     peer_blocks_semaphores: Arc<DashMap<String, Arc<Semaphore>>>,
     /// Peer scorer for bandwidth-based peer selection
     peer_scorer: Arc<crate::network::peer_scoring::PeerScorer>,
+    /// Optional Hashcover (BIP 360 P2MR + `OP_CHECKSHRINCS*`) activation height (`None` = disabled).
+    hashcover_activation_height: Option<u64>,
 }
 
 struct IbdCoordinatorCtx {
@@ -9426,7 +9428,14 @@ impl ParallelIBD {
             peer_semaphores: Arc::new(DashMap::new()),
             peer_blocks_semaphores: Arc::new(DashMap::new()),
             peer_scorer: Arc::new(crate::network::peer_scoring::PeerScorer::new()),
+            hashcover_activation_height: None,
         }
+    }
+
+    /// Override the Hashcover (BIP 360 P2MR + `OP_CHECKSHRINCS*`) activation height for IBD validation.
+    pub fn with_hashcover_activation_height(mut self, height: Option<u64>) -> Self {
+        self.hashcover_activation_height = height;
+        self
     }
 
     /// Get the peer scorer (for external access to stats)
@@ -11164,13 +11173,15 @@ impl ParallelIBD {
             None
         };
 
-        let mut context = blvm_protocol::block::BlockValidationContext::from_connect_block_ibd_args(
-            recent_headers,
-            network_time,
-            self.config.network,
-            bip54_activation_override,
-            bip54_boundary,
-        );
+        let mut context =
+            blvm_protocol::block::BlockValidationContext::from_connect_block_ibd_args(
+                recent_headers,
+                network_time,
+                self.config.network,
+                bip54_activation_override,
+                bip54_boundary,
+            )
+            .with_hashcover_activation(self.hashcover_activation_height);
         let ibd_block_outputs = match ibd_block_outputs {
             Some(ready) => Some(ready),
             None if height < blvm_consensus::block::get_assume_valid_height() => precomputed_tx_ids

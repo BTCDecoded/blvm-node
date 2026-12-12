@@ -278,24 +278,38 @@ impl Node {
         #[cfg(feature = "production")]
         blvm_protocol::consensus_config::init_rayon_for_script_verification();
 
-        if self.protocol_version == ProtocolVersion::Signet
+        let hashcover_height = config.hashcover_activation_height();
+        let signet_override = if self.protocol_version == ProtocolVersion::Signet
             && let Some(ref hex) = config.signet_challenge
         {
             match crate::config::parse_signet_challenge_hex(hex) {
                 Ok(bytes) => {
-                    let override_script = if bytes.is_empty() { None } else { Some(bytes) };
-                    let engine = BitcoinProtocolEngine::new(self.protocol_version)?
-                        .with_signet_challenge(override_script);
-                    crate::network::protocol::ProtocolParser::set_network_magic(
-                        engine.get_network_params().magic_bytes,
-                    );
-                    self.protocol = Arc::new(engine);
                     info!("Signet challenge script loaded from config");
+                    if bytes.is_empty() { None } else { Some(bytes) }
                 }
                 Err(e) => {
                     warn!("Invalid signet_challenge in config: {e}");
+                    None
                 }
             }
+        } else {
+            None
+        };
+        if signet_override.is_some() || hashcover_height.is_some() {
+            let mut engine = BitcoinProtocolEngine::new(self.protocol_version)?;
+            if let Some(override_script) = signet_override {
+                engine = engine.with_signet_challenge(Some(override_script));
+                crate::network::protocol::ProtocolParser::set_network_magic(
+                    engine.get_network_params().magic_bytes,
+                );
+            }
+            if let Some(h) = hashcover_height {
+                engine = engine.with_hashcover_activation_height(Some(h));
+                info!(
+                    "Hashcover (BIP 360 P2MR + OP_CHECKSHRINCS*) enabled at activation height {h}"
+                );
+            }
+            self.protocol = Arc::new(engine);
         }
 
         // Auto-detect governance server if configured (best-effort, non-blocking)
@@ -374,6 +388,15 @@ impl Node {
 
         // Apply RBF and mempool policy configurations to mempool manager
         // Uses interior mutability so we can set configs even when mempool is in an Arc
+        self.mempool_manager
+            .set_hashcover_activation_height(config.hashcover_activation_height());
+        self.mempool_manager
+            .set_max_standard_tapscript_stack_item_size(
+                config.effective_max_standard_tapscript_stack_item_size(),
+            );
+        if let Some(pm) = self.storage.pruning() {
+            pm.set_hashcover_activation_height(config.hashcover_activation_height());
+        }
         if let Some(ref rbf_config) = config.rbf {
             self.mempool_manager
                 .set_rbf_config(Some(rbf_config.clone()));

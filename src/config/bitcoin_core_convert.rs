@@ -46,6 +46,25 @@ pub struct BitcoinCoreConfig {
     pub unmapped: Vec<(String, String)>,
 }
 
+impl BitcoinCoreConfig {
+    /// Extract Hashcover activation height from `testactivationheight=p2mr@<height>`
+    /// (or `hashcover@<height>` / `checkshrincs@<height>`) entries if present.
+    pub fn hashcover_activation_height(&self) -> Option<u64> {
+        self.unmapped.iter().rev().find_map(|(k, v)| {
+            if k != "testactivationheight" {
+                return None;
+            }
+            let (name, height_str) = v.split_once('@')?;
+            let name_lower = name.trim().to_ascii_lowercase();
+            if matches!(name_lower.as_str(), "p2mr" | "hashcover" | "checkshrincs") {
+                height_str.trim().parse::<u64>().ok()
+            } else {
+                None
+            }
+        })
+    }
+}
+
 /// Parse a Bitcoin Core bitcoin.conf file.
 pub fn parse_bitcoin_conf(path: &Path) -> std::io::Result<BitcoinCoreConfig> {
     let content = fs::read_to_string(path)?;
@@ -169,6 +188,9 @@ pub fn parse_bitcoin_conf(path: &Path) -> std::io::Result<BitcoinCoreConfig> {
                     config.unmapped.push((key.clone(), value.to_string()));
                 }
                 "loglevel" => {
+                    config.unmapped.push((key.clone(), value.to_string()));
+                }
+                "testactivationheight" => {
                     config.unmapped.push((key.clone(), value.to_string()));
                 }
                 _ => {}
@@ -440,6 +462,11 @@ pub fn generate_toml_config(config: &BitcoinCoreConfig, input_path: &Path) -> St
         toml.push_str(&format!("max_mempool_mb = {mb}\n"));
     }
 
+    if let Some(height) = config.hashcover_activation_height() {
+        toml.push_str("\n[consensus_activations]\n");
+        toml.push_str(&format!("hashcover = {height}\n"));
+    }
+
     toml.push_str("\n[network_timing]\n");
     if let Some(max) = config.max_connections {
         toml.push_str(&format!("target_peer_count = {max}\n"));
@@ -455,6 +482,16 @@ pub fn generate_toml_config(config: &BitcoinCoreConfig, input_path: &Path) -> St
     toml.push_str("# - Review and adjust settings as needed\n");
 
     for (key, value) in &config.unmapped {
+        if key == "testactivationheight"
+            && let Some((name, height_str)) = value.split_once('@')
+            && matches!(
+                name.trim().to_ascii_lowercase().as_str(),
+                "p2mr" | "hashcover" | "checkshrincs"
+            )
+            && height_str.trim().parse::<u64>().is_ok()
+        {
+            continue;
+        }
         toml.push_str(&format_unmapped_comment(key, value));
         toml.push('\n');
     }
