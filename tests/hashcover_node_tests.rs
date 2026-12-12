@@ -148,7 +148,7 @@ fn load_pq_asset(
     Vec<blvm_protocol::Witness>,
     UtxoSet,
 ) {
-    let raw = include_str!("../../blvm-consensus/tests/test_data/hashcover/pq_script_assets.json");
+    let raw = include_str!("test_data/hashcover_mempool_vectors.json");
     let assets: Vec<PqAsset> = serde_json::from_str(raw).unwrap();
     let asset = &assets[index];
     let input = asset
@@ -187,12 +187,12 @@ fn load_pq_asset(
 
 #[test]
 fn mempool_gates_p2mr_activation_and_tapscript_item_size_cap() {
-    // Vector #0: P2MR with secp256k1 64-byte signature (fits inside default 80-byte policy cap)
+    // Fixture #0 (upstream #0): P2MR with secp256k1 64-byte signature (fits inside default 80-byte policy cap)
     let (tx_secp, wit_secp, utxos_secp) = load_pq_asset(0);
-    // Vector #14: P2MR with SHRINCS stateful signature (548+ bytes: exceeds 80, fits 6000)
-    let (tx_shrincs, wit_shrincs, utxos_shrincs) = load_pq_asset(14);
-    // Vector #9: P2MR with annex (always non-standard under require_standard = true)
-    let (tx_annex, wit_annex, utxos_annex) = load_pq_asset(9);
+    // Fixture #2 (upstream #14): P2MR with SHRINCS stateful signature (548+ bytes: exceeds 80, fits 6000)
+    let (tx_shrincs, wit_shrincs, utxos_shrincs) = load_pq_asset(2);
+    // Fixture #1 (upstream #9): P2MR with annex (always non-standard under require_standard = true)
+    let (tx_annex, wit_annex, utxos_annex) = load_pq_asset(1);
 
     let mempool = MempoolManager::new();
     mempool.set_policy_config(Some(MempoolPolicyConfig::default())); // require_standard=true, cap=80
