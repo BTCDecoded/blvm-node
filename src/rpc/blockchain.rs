@@ -2479,6 +2479,7 @@ impl BlockchainRpc {
             let headers = stored_headers.unwrap_or(height).max(height);
             let (in_ibd, verification_progress) = ibd_sync_fields(height, stored_headers);
             let mediantime = self.median_time_through_height(storage, height, tip_header.timestamp);
+            let softforks = self.softforks_json(height);
             Ok(json!({
                 "chain": self.get_chain_name(),
                 "blocks": height,
@@ -2491,13 +2492,14 @@ impl BlockchainRpc {
                 "chainwork": chainwork,
                 "size_on_disk": storage.disk_size().unwrap_or(0),
                 "pruned": storage.is_pruning_enabled(),
-                "softforks": [],
+                "softforks": softforks,
                 "warnings": ""
             }))
         } else {
             let (in_ibd, verification_progress) = ibd_sync_fields(0, None);
+            let softforks = self.softforks_json(0);
             Ok(json!({
-                "chain": "regtest",
+                "chain": self.get_chain_name(),
                 "blocks": 0,
                 "headers": 0,
                 "bestblockhash": ZERO_HASH_STR,
@@ -2508,7 +2510,7 @@ impl BlockchainRpc {
                 "chainwork": ZERO_HASH_STR,
                 "size_on_disk": 0,
                 "pruned": false,
-                "softforks": [],
+                "softforks": softforks,
                 "warnings": ""
             }))
         }

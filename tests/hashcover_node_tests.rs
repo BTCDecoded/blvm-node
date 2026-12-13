@@ -282,4 +282,10 @@ async fn rpc_p2mr_address_and_getblockchaininfo_softfork() {
     assert_eq!(info_on["softforks"]["p2mr"]["type"], "buried");
     assert_eq!(info_on["softforks"]["p2mr"]["height"], 100);
     assert_eq!(info_on["softforks"]["p2mr"]["active"], false);
+
+    // getblockchainstate reports the same softforks object (including p2mr).
+    let state_on = rpc_on.get_blockchain_state().await.unwrap();
+    assert_eq!(state_on["softforks"]["p2mr"]["type"], "buried");
+    assert_eq!(state_on["softforks"]["p2mr"]["height"], 100);
+    assert_eq!(state_on["softforks"]["p2mr"]["active"], false);
 }
