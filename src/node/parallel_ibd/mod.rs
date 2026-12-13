@@ -9422,13 +9422,15 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
 impl ParallelIBD {
     /// Create a new parallel IBD coordinator
     pub fn new(config: ParallelIBDConfig) -> Self {
+        let hashcover_activation_height =
+            blvm_consensus::activation::default_hashcover_activation(config.network);
         Self {
             config,
             bip54_activation_from_version_bits: std::sync::atomic::AtomicU64::new(u64::MAX),
             peer_semaphores: Arc::new(DashMap::new()),
             peer_blocks_semaphores: Arc::new(DashMap::new()),
             peer_scorer: Arc::new(crate::network::peer_scoring::PeerScorer::new()),
-            hashcover_activation_height: None,
+            hashcover_activation_height,
         }
     }
 

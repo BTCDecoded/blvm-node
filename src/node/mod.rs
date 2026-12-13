@@ -160,6 +160,11 @@ impl Node {
         // Wire the live UTXO set into MempoolManager so RBF fee checks use real values.
         mempool_manager_arc.set_utxo_set_arc(network_arc.utxo_set_arc());
         mempool_manager_arc.set_storage(Arc::clone(&storage_arc));
+        mempool_manager_arc
+            .set_hashcover_activation_height(protocol_arc.hashcover_activation_height());
+        if let Some(pm) = storage_arc.pruning() {
+            pm.set_hashcover_activation_height(protocol_arc.hashcover_activation_height());
+        }
         let metrics_arc = Arc::new(MetricsCollector::new());
         let profiler_arc = Arc::new(PerformanceProfiler::new(1000));
         let rpc = RpcManager::new(rpc_addr)
@@ -374,9 +379,9 @@ impl Node {
         self.config = Some(config.clone());
 
         // Apply RPC config (max request size, request timeouts, connection limits).
-        // `self.network` was just replaced above; re-wire RPC so MiningRpc/NetworkRpc use the same
-        // NetworkManager instance that receives `network.start()` and peer connections (otherwise
-        // e.g. `generatetoaddress` P2P broadcast targets a stale manager with no peers).
+        // `self.network` and `self.protocol` may have been replaced above; re-wire RPC and
+        // MiningCoordinator so every component observes the configured protocol engine and
+        // NetworkManager instance.
         self.rpc = self
             .rpc
             .with_max_request_size(config.max_request_size_bytes())
@@ -384,18 +389,22 @@ impl Node {
             .with_batch_rate_multiplier_cap(config.rpc_batch_rate_multiplier_cap())
             .with_connection_rate_limit_window(config.rpc_connection_rate_limit_window_seconds())
             .with_request_timeouts(config.request_timeouts.clone())
-            .with_network_manager(Arc::clone(&self.network));
+            .with_network_manager(Arc::clone(&self.network))
+            .with_protocol_engine(Arc::clone(&self.protocol));
+        self.mining_coordinator
+            .set_protocol_engine(Arc::clone(&self.protocol));
 
         // Apply RBF and mempool policy configurations to mempool manager
         // Uses interior mutability so we can set configs even when mempool is in an Arc
+        let effective_hashcover = self.protocol.hashcover_activation_height();
         self.mempool_manager
-            .set_hashcover_activation_height(config.hashcover_activation_height());
+            .set_hashcover_activation_height(effective_hashcover);
         self.mempool_manager
             .set_max_standard_tapscript_stack_item_size(
                 config.effective_max_standard_tapscript_stack_item_size(),
             );
         if let Some(pm) = self.storage.pruning() {
-            pm.set_hashcover_activation_height(config.hashcover_activation_height());
+            pm.set_hashcover_activation_height(effective_hashcover);
         }
         if let Some(ref rbf_config) = config.rbf {
             self.mempool_manager
@@ -3342,5 +3351,86 @@ mod resume_snapshot_tests {
         let ahead_tree = storage.open_tree("ibd_utxos_ckpt_b").unwrap();
         let ahead_key = crate::storage::disk_utxo::outpoint_to_key(&ahead);
         assert!(ahead_tree.get(&ahead_key).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn with_config_propagates_protocol_engine_to_rpc_miner_mempool_and_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = NodeConfig::default();
+        cfg.protocol_version = Some("regtest".to_string());
+        cfg.consensus_activations = Some(crate::config::ConsensusActivationsConfig {
+            hashcover: Some(100),
+            allow_mainnet_experimental: false,
+        });
+
+        let node = Node::new(
+            dir.path().to_str().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            Some(ProtocolVersion::Regtest),
+        )
+        .unwrap()
+        .with_config(cfg)
+        .unwrap();
+
+        assert_eq!(node.protocol().hashcover_activation_height(), Some(100));
+        assert_eq!(
+            node.rpc()
+                .protocol_engine()
+                .and_then(|p| p.hashcover_activation_height()),
+            Some(100)
+        );
+        assert_eq!(
+            node.mining_coordinator
+                .protocol_engine()
+                .and_then(|p| p.hashcover_activation_height()),
+            Some(100)
+        );
+        assert_eq!(
+            node.mempool_manager.hashcover_activation_height(),
+            Some(100)
+        );
+        if let Some(pm) = node.storage().pruning() {
+            assert_eq!(pm.hashcover_activation_height(), Some(100));
+        }
+
+        let info = node
+            .rpc()
+            .blockchain_rpc()
+            .get_blockchain_info()
+            .await
+            .unwrap();
+        assert_eq!(info["softforks"]["p2mr"]["type"], "buried");
+        assert_eq!(info["softforks"]["p2mr"]["height"], 100);
+        assert_eq!(info["softforks"]["p2mr"]["active"], false);
+
+        // Regtest with no explicit consensus_activations keeps network default height 1.
+        let dir_default = tempfile::tempdir().unwrap();
+        let mut default_cfg = NodeConfig::default();
+        default_cfg.protocol_version = Some("regtest".to_string());
+        let default_node = Node::new(
+            dir_default.path().to_str().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            Some(ProtocolVersion::Regtest),
+        )
+        .unwrap()
+        .with_config(default_cfg)
+        .unwrap();
+        assert_eq!(
+            default_node.protocol().hashcover_activation_height(),
+            Some(1)
+        );
+        assert_eq!(
+            default_node.mempool_manager.hashcover_activation_height(),
+            Some(1)
+        );
+        let default_info = default_node
+            .rpc()
+            .blockchain_rpc()
+            .get_blockchain_info()
+            .await
+            .unwrap();
+        assert_eq!(default_info["softforks"]["p2mr"]["height"], 1);
     }
 }

@@ -1221,7 +1221,7 @@ pub(crate) fn maybe_purge_jemalloc_retained(reason: &str) -> bool {
         rcs.push((format!("per_arena_ok={purged_ok}"), 0));
         rcs.push((format!("per_arena_err={purged_err}"), 0));
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::malloc_trim(0);
     }

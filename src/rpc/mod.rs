@@ -388,10 +388,20 @@ impl RpcManager {
         mempool: Arc<MempoolManager>,
     ) -> Self {
         // Update all RPC handlers with dependencies
-        self.mining_rpc =
+        let mut mining_rpc =
             mining::MiningRpc::with_dependencies(Arc::clone(&storage), Arc::clone(&mempool))
                 .with_commons_gbt(self.commons_gbt.clone());
-        self.blockchain_rpc = blockchain::BlockchainRpc::with_dependencies(Arc::clone(&storage));
+        if let Some(ref pe) = self.protocol_engine {
+            mining_rpc = mining_rpc.with_protocol_engine(Arc::clone(pe));
+        }
+        self.mining_rpc = mining_rpc;
+        self.blockchain_rpc = match self.protocol_engine {
+            Some(ref pe) => blockchain::BlockchainRpc::with_dependencies_and_protocol(
+                Arc::clone(&storage),
+                Arc::clone(pe),
+            ),
+            None => blockchain::BlockchainRpc::with_dependencies(Arc::clone(&storage)),
+        };
         // Note: mempool_rpc is created later in with_dependencies_auth_and_metrics if needed
         // This early creation was unused - removed to avoid warning
         let _rawtx_rpc = rawtx::RawTxRpc::with_dependencies(
@@ -452,10 +462,32 @@ impl RpcManager {
         self
     }
 
-    /// Set protocol engine (enables `generatetoaddress` on regtest).
+    /// Set protocol engine (enables `generatetoaddress` on regtest and softfork/consensus reporting).
     pub fn with_protocol_engine(mut self, engine: Arc<BitcoinProtocolEngine>) -> Self {
+        if let Some(ref storage) = self.storage {
+            self.blockchain_rpc = blockchain::BlockchainRpc::with_dependencies_and_protocol(
+                Arc::clone(storage),
+                Arc::clone(&engine),
+            );
+            if let Some(ref mempool) = self.mempool {
+                self.mining_rpc =
+                    mining::MiningRpc::with_dependencies(Arc::clone(storage), Arc::clone(mempool))
+                        .with_commons_gbt(self.commons_gbt.clone())
+                        .with_protocol_engine(Arc::clone(&engine));
+            }
+        }
         self.protocol_engine = Some(engine);
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn protocol_engine(&self) -> Option<&Arc<BitcoinProtocolEngine>> {
+        self.protocol_engine.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn blockchain_rpc(&self) -> &blockchain::BlockchainRpc {
+        &self.blockchain_rpc
     }
 
     /// Create a new RPC manager with both TCP and QUIC transports
@@ -579,9 +611,15 @@ impl RpcManager {
             (self.storage.as_ref(), self.mempool.as_ref())
         {
             let blockchain = Arc::new(
-                blockchain::BlockchainRpc::with_dependencies(Arc::clone(storage))
-                    .with_event_publisher(self.event_publisher.clone())
-                    .with_request_timeouts(self.request_timeouts.clone()),
+                match self.protocol_engine {
+                    Some(ref pe) => blockchain::BlockchainRpc::with_dependencies_and_protocol(
+                        Arc::clone(storage),
+                        Arc::clone(pe),
+                    ),
+                    None => blockchain::BlockchainRpc::with_dependencies(Arc::clone(storage)),
+                }
+                .with_event_publisher(self.event_publisher.clone())
+                .with_request_timeouts(self.request_timeouts.clone()),
             );
             let mempool_rpc = Arc::new(mempool::MempoolRpc::with_dependencies(
                 Arc::clone(mempool),
@@ -760,8 +798,14 @@ impl RpcManager {
                 self.rest_api_shutdown_tx = Some(rest_api_shutdown_tx);
 
                 let blockchain = Arc::new(
-                    blockchain::BlockchainRpc::with_dependencies(Arc::clone(storage))
-                        .with_event_publisher(self.event_publisher.clone()),
+                    match self.protocol_engine {
+                        Some(ref pe) => blockchain::BlockchainRpc::with_dependencies_and_protocol(
+                            Arc::clone(storage),
+                            Arc::clone(pe),
+                        ),
+                        None => blockchain::BlockchainRpc::with_dependencies(Arc::clone(storage)),
+                    }
+                    .with_event_publisher(self.event_publisher.clone()),
                 );
                 let mempool_rpc = Arc::new(mempool::MempoolRpc::with_dependencies(
                     Arc::clone(mempool),
