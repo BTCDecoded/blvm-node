@@ -970,7 +970,7 @@ fn checkpoint_export_trim() -> u64 {
     unsafe {
         libmimalloc_sys::mi_collect(true);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::malloc_trim(0);
     }
@@ -1220,7 +1220,7 @@ pub fn watermark_export(
     unsafe {
         libmimalloc_sys::mi_collect(true);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::malloc_trim(0);
     }

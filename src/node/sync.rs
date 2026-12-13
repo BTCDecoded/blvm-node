@@ -1199,7 +1199,10 @@ pub async fn run_utxo_commitments_initial_sync(
         .collect::<Vec<_>>();
 
     let client = UtxoCommitmentsClient::new(std::sync::Arc::clone(&network_manager));
-    let initial_sync = InitialSync::from_config(config.clone(), network);
+    let mut initial_sync = InitialSync::from_config(config.clone(), network);
+    if let Some(protocol) = network_manager.protocol_engine() {
+        initial_sync = initial_sync.with_protocol_engine(protocol);
+    }
     crate::network::utxo_commitments_client::begin_snapshot_capture(std::sync::Arc::clone(
         &storage,
     ))?;

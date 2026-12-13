@@ -73,6 +73,9 @@ impl PruningManager {
     /// Set the network for consensus-sensitive operations (e.g. UTXO reconstruction).
     pub fn with_network(mut self, network: blvm_protocol::types::Network) -> Self {
         self.network = network;
+        self.set_hashcover_activation_height(
+            blvm_consensus::activation::default_hashcover_activation(network),
+        );
         self
     }
 

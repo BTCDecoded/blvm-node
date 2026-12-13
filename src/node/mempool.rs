@@ -689,9 +689,73 @@ const TAPROOT_ANNEX_TAG: u8 = 0x50;
 /// The witness script and the control block are not under this limit.
 const MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE: usize = 80;
 
+/// Maximum standard tapscript witness data item size when Hashcover is active and the
+/// tapscript leaf contains an `OP_CHECKSHRINCS*` opcode (stateless signature + 1-byte
+/// optional sighash type, matching `bitcoin-hashcover/bitcoin`).
+const MAX_STANDARD_SHRINCS_STACK_ITEM_SIZE: usize =
+    blvm_consensus::shrincs::STATELESS_SIGNATURE_SIZE + 1;
+
 /// Low bit of a control-block header is the output-key parity. The rest is the leaf version.
 const TAPROOT_LEAF_MASK: u8 = 0xfe;
 const TAPROOT_LEAF_TAPSCRIPT: u8 = 0xc0;
+
+/// Returns `true` if `script` contains an `OP_CHECKSHRINCS`, `OP_CHECKSHRINCSVERIFY`,
+/// or `OP_CHECKSHRINCSADD` opcode outside of pushdata payloads.
+fn tapscript_contains_checkshrincs(script: &[u8]) -> bool {
+    use blvm_protocol::opcodes::{OP_CHECKSHRINCS, OP_CHECKSHRINCSADD, OP_CHECKSHRINCSVERIFY};
+
+    let mut i = 0;
+    while i < script.len() {
+        let op = script[i];
+        i += 1;
+        match op {
+            0x01..=0x4b => {
+                let n = op as usize;
+                if i.checked_add(n).is_none_or(|end| end > script.len()) {
+                    return false;
+                }
+                i += n;
+            }
+            0x4c => {
+                if i >= script.len() {
+                    return false;
+                }
+                let n = script[i] as usize;
+                i += 1;
+                if i.checked_add(n).is_none_or(|end| end > script.len()) {
+                    return false;
+                }
+                i += n;
+            }
+            0x4d => {
+                if i + 2 > script.len() {
+                    return false;
+                }
+                let n = u16::from_le_bytes([script[i], script[i + 1]]) as usize;
+                i += 2;
+                if i.checked_add(n).is_none_or(|end| end > script.len()) {
+                    return false;
+                }
+                i += n;
+            }
+            0x4e => {
+                if i + 4 > script.len() {
+                    return false;
+                }
+                let n = u32::from_le_bytes([script[i], script[i + 1], script[i + 2], script[i + 3]])
+                    as usize;
+                i += 4;
+                if i.checked_add(n).is_none_or(|end| end > script.len()) {
+                    return false;
+                }
+                i += n;
+            }
+            OP_CHECKSHRINCS | OP_CHECKSHRINCSVERIFY | OP_CHECKSHRINCSADD => return true,
+            _ => {}
+        }
+    }
+    false
+}
 
 fn is_taproot_output(script: &[u8]) -> bool {
     script.len() == 34 && script[0] == 0x51 && script[1] == 0x20
@@ -758,10 +822,16 @@ fn tapscript_data_item_exceeds(
             return false;
         }
         let data_items = stack.len() - 2;
+        let leaf_script = &stack[data_items];
+        let effective_max = if hashcover_active && tapscript_contains_checkshrincs(leaf_script) {
+            max_item_size.max(MAX_STANDARD_SHRINCS_STACK_ITEM_SIZE)
+        } else {
+            max_item_size
+        };
         stack
             .iter()
             .take(data_items)
-            .any(|item| item.len() > max_item_size)
+            .any(|item| item.len() > effective_max)
     })
 }
 
@@ -5008,12 +5078,107 @@ mod tests;
 
 #[cfg(test)]
 mod replacement_count_tests {
-    use super::next_replacement_count;
+    use super::{
+        InputPrevout, MAX_STANDARD_SHRINCS_STACK_ITEM_SIZE, MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
+        next_replacement_count, tapscript_contains_checkshrincs, tapscript_data_item_exceeds,
+    };
+    use std::borrow::Cow;
 
     #[test]
     fn stored_count_follows_the_highest_direct_conflict() {
         assert_eq!(next_replacement_count([0, 4]), 5);
         assert_eq!(next_replacement_count([4, 0]), 5);
         assert_eq!(next_replacement_count([0]), 1);
+    }
+
+    #[test]
+    fn tapscript_contains_checkshrincs_skips_pushdata() {
+        // Real opcodes 0xd2, 0xd3, 0xd4 are detected.
+        assert!(tapscript_contains_checkshrincs(&[0x51, 0xd2]));
+        assert!(tapscript_contains_checkshrincs(&[0xd3]));
+        assert!(tapscript_contains_checkshrincs(&[0x01, 0xaa, 0xd4]));
+
+        // Pushdata payloads containing 0xd2/0xd3/0xd4 are NOT false positives.
+        assert!(!tapscript_contains_checkshrincs(&[0x01, 0xd2, 0x51]));
+        assert!(!tapscript_contains_checkshrincs(&[0x4c, 0x02, 0xd2, 0xd3]));
+        assert!(!tapscript_contains_checkshrincs(&[
+            0x4d, 0x02, 0x00, 0xd3, 0xd4
+        ]));
+        assert!(!tapscript_contains_checkshrincs(&[
+            0x4e, 0x01, 0x00, 0x00, 0x00, 0xd2
+        ]));
+        // Truncated pushdata returns false without panicking.
+        assert!(!tapscript_contains_checkshrincs(&[0x05, 0xd2]));
+        assert!(!tapscript_contains_checkshrincs(&[0x4c]));
+        assert!(!tapscript_contains_checkshrincs(&[0x4d, 0x01]));
+        assert!(!tapscript_contains_checkshrincs(&[0x4e, 0x01, 0x00]));
+    }
+
+    #[test]
+    fn tapscript_item_size_cap_relaxes_only_for_active_shrincs_leaves() {
+        let mut p2tr_spk = vec![0x51, 0x20];
+        p2tr_spk.extend_from_slice(&[0x11; 32]);
+        let mut p2mr_spk = vec![0x52, 0x20];
+        p2mr_spk.extend_from_slice(&[0x22; 32]);
+        let control = vec![0xc0; 33];
+
+        let shrincs_leaf = vec![0x51, 0xd2];
+        let push_d2_leaf = vec![0x01, 0xd2, 0xac];
+
+        let make_wit = |item_len: usize, leaf: &[u8]| {
+            vec![vec![vec![0xaa; item_len], leaf.to_vec(), control.clone()]]
+        };
+
+        let p2mr_prev = [Some(InputPrevout {
+            value: 10_000,
+            script: Cow::Borrowed(&p2mr_spk),
+        })];
+        let p2tr_prev = [Some(InputPrevout {
+            value: 10_000,
+            script: Cow::Borrowed(&p2tr_spk),
+        })];
+
+        // Active Hashcover + OP_CHECKSHRINCS leaf: up to 5,778 bytes passes under default 80-byte cap.
+        assert_eq!(MAX_STANDARD_SHRINCS_STACK_ITEM_SIZE, 5778);
+        assert!(!tapscript_data_item_exceeds(
+            &p2mr_prev,
+            Some(&make_wit(5778, &shrincs_leaf)),
+            MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
+            true,
+        ));
+        assert!(tapscript_data_item_exceeds(
+            &p2mr_prev,
+            Some(&make_wit(5779, &shrincs_leaf)),
+            MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
+            true,
+        ));
+        assert!(!tapscript_data_item_exceeds(
+            &p2tr_prev,
+            Some(&make_wit(5778, &shrincs_leaf)),
+            MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
+            true,
+        ));
+
+        // Active Hashcover + non-SHRINCS leaf (including 0xd2 inside pushdata): stays capped at 80.
+        assert!(!tapscript_data_item_exceeds(
+            &p2mr_prev,
+            Some(&make_wit(80, &push_d2_leaf)),
+            MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
+            true,
+        ));
+        assert!(tapscript_data_item_exceeds(
+            &p2mr_prev,
+            Some(&make_wit(81, &push_d2_leaf)),
+            MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
+            true,
+        ));
+
+        // Pre-activation: P2TR leaf with 0xd2 stays capped at 80.
+        assert!(tapscript_data_item_exceeds(
+            &p2tr_prev,
+            Some(&make_wit(81, &shrincs_leaf)),
+            MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
+            false,
+        ));
     }
 }

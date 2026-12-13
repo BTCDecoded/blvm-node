@@ -1194,6 +1194,8 @@ pub fn try_activate_heavier_fork(
         }
         Some(headers)
     };
+    let hashcover_activation = protocol.hashcover_activation_height();
+    let signet_challenge = protocol.get_network_params().signet_challenge.clone();
     let mut connect_context = move |_height: u64,
                                     recent_headers: Option<&[BlockHeader]>,
                                     network_time: u64,
@@ -1203,7 +1205,9 @@ pub fn try_activate_heavier_fork(
             recent_headers,
             network_time,
             net,
-        );
+        )
+        .with_hashcover_activation(hashcover_activation);
+        ctx.signet_challenge = signet_challenge.clone();
         let mtp_store = mtp_store.clone();
         let mtp_headers = mtp_headers.clone();
         ctx.sequence_prev_mtp = Some(Arc::new(move |height| {
@@ -2133,5 +2137,240 @@ mod snapshot_delta_tests {
             actual_muhash.serialize_running_state(),
             expected_muhash.serialize_running_state()
         );
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn reorg_enforces_protocol_hashcover_activation_on_heavier_fork() {
+        use blvm_protocol::block::calculate_tx_id;
+        use blvm_protocol::mining::calculate_merkle_root;
+        use blvm_protocol::pow::check_proof_of_work;
+        use blvm_protocol::{
+            BitcoinProtocolEngine, Block, BlockHeader, OutPoint, ProtocolVersion, Transaction,
+            TransactionInput, TransactionOutput, UTXO, UtxoSet,
+        };
+
+        fn coinbase_tx(height: u64, tag: u8) -> Transaction {
+            let script_sig = vec![0x50 + height as u8, tag, 0, 0];
+            Transaction {
+                version: 2,
+                inputs: vec![TransactionInput {
+                    prevout: OutPoint {
+                        hash: [0u8; 32],
+                        index: 0xffff_ffff,
+                    },
+                    script_sig,
+                    sequence: 0xffff_ffff,
+                }]
+                .into(),
+                outputs: vec![TransactionOutput {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51],
+                }]
+                .into(),
+                lock_time: 0,
+            }
+        }
+
+        fn mine_regtest_block(
+            prev_hash: [u8; 32],
+            timestamp: u64,
+            transactions: Vec<Transaction>,
+        ) -> Block {
+            let merkle_root = calculate_merkle_root(&transactions).unwrap();
+            let mut header = BlockHeader {
+                version: 0x2000_0000,
+                prev_block_hash: prev_hash,
+                merkle_root,
+                timestamp,
+                bits: 0x207f_ffff,
+                nonce: 0,
+            };
+            while !check_proof_of_work(&header).unwrap_or(false) {
+                header.nonce = header.nonce.wrapping_add(1);
+            }
+            Block {
+                header,
+                transactions: transactions.into(),
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::new(dir.path()).unwrap();
+        let protocol_active = BitcoinProtocolEngine::new(ProtocolVersion::Regtest)
+            .unwrap()
+            .with_hashcover_activation_height(Some(1));
+        let protocol_disabled = BitcoinProtocolEngine::new(ProtocolVersion::Regtest)
+            .unwrap()
+            .with_hashcover_activation_height(None);
+
+        let genesis = protocol_active.get_network_params().genesis_block.clone();
+        let genesis_hash = storage.blocks().get_block_hash(&genesis);
+        use crate::storage::block_index::BlockIndexStatus;
+        storage.blocks().store_block(&genesis).unwrap();
+        storage
+            .blocks()
+            .store_witness(&genesis_hash, &[vec![vec![]]])
+            .unwrap();
+        storage.blocks().store_height(0, &genesis_hash).unwrap();
+        storage.chain().initialize(&genesis.header).unwrap();
+        storage
+            .chain()
+            .block_index()
+            .insert(&genesis_hash, 0, &[0u8; 32], BlockIndexStatus::Valid)
+            .unwrap();
+        storage
+            .chain()
+            .cache_block_chainwork(&genesis_hash, &genesis.header, 0)
+            .unwrap();
+
+        // Pre-existing P2MR witness v2 UTXO (OP_2 PUSH32 <32 bytes>) at height 0.
+        let p2mr_outpoint = OutPoint {
+            hash: [0x42; 32],
+            index: 0,
+        };
+        let mut p2mr_spk = vec![0x52, 0x20];
+        p2mr_spk.extend_from_slice(&[0x11; 32]);
+        let p2mr_utxo = Arc::new(UTXO {
+            value: 50_000,
+            script_pubkey: p2mr_spk.into(),
+            height: 0,
+            is_coinbase: false,
+        });
+
+        // Active chain: genesis -> block 1a (coinbase only).
+        let block_1a = mine_regtest_block(
+            genesis_hash,
+            genesis.header.timestamp + 60,
+            vec![coinbase_tx(1, 0xaa)],
+        );
+        let hash_1a = storage.blocks().get_block_hash(&block_1a);
+        let mut utxo_set = UtxoSet::default();
+        utxo_set.insert(p2mr_outpoint, Arc::clone(&p2mr_utxo));
+
+        let ctx_1a = protocol_active.connect_block_validation_context(
+            Some(&[genesis.header.clone()]),
+            block_1a.header.timestamp,
+        );
+        let (res_1a, new_utxo_set, undo_1a) =
+            blvm_consensus::block::connect_block(&block_1a, &[vec![vec![]]], utxo_set, 1, &ctx_1a)
+                .unwrap();
+        assert!(
+            matches!(res_1a, blvm_protocol::ValidationResult::Valid),
+            "block 1a failed validation: {res_1a:?}"
+        );
+        utxo_set = new_utxo_set;
+
+        storage.blocks().store_block(&block_1a).unwrap();
+        storage
+            .blocks()
+            .store_witness(&hash_1a, &[vec![vec![]]])
+            .unwrap();
+        storage.blocks().store_height(1, &hash_1a).unwrap();
+        storage.blocks().store_undo_log(&hash_1a, &undo_1a).unwrap();
+        storage
+            .chain()
+            .block_index()
+            .insert(&hash_1a, 1, &genesis_hash, BlockIndexStatus::Valid)
+            .unwrap();
+        storage
+            .chain()
+            .cache_block_chainwork(&hash_1a, &block_1a.header, 1)
+            .unwrap();
+        storage
+            .chain()
+            .update_tip(&hash_1a, &block_1a.header, 1)
+            .unwrap();
+
+        // Heavier fork: genesis -> block 1b (spends P2MR UTXO with empty witness) -> block 2b.
+        // An empty-witness spend of a 34-byte witness v2 output is valid pre-activation
+        // (anyone-can-spend unknown witness program) and invalid once Hashcover is active.
+        let p2mr_spend = Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout: p2mr_outpoint,
+                script_sig: vec![],
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 49_000,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let _ = calculate_tx_id(&p2mr_spend);
+        let block_1b = mine_regtest_block(
+            genesis_hash,
+            genesis.header.timestamp + 120,
+            vec![coinbase_tx(1, 0xbb), p2mr_spend],
+        );
+        let hash_1b = storage.blocks().get_block_hash(&block_1b);
+        storage.blocks().store_block(&block_1b).unwrap();
+        storage
+            .blocks()
+            .store_witness(&hash_1b, &[vec![vec![]], vec![vec![]]])
+            .unwrap();
+        storage
+            .chain()
+            .block_index()
+            .insert(&hash_1b, 1, &genesis_hash, BlockIndexStatus::Valid)
+            .unwrap();
+        storage
+            .chain()
+            .cache_block_chainwork(&hash_1b, &block_1b.header, 1)
+            .unwrap();
+
+        let block_2b = mine_regtest_block(
+            hash_1b,
+            genesis.header.timestamp + 180,
+            vec![coinbase_tx(2, 0xcc)],
+        );
+        let hash_2b = storage.blocks().get_block_hash(&block_2b);
+        storage.blocks().store_block(&block_2b).unwrap();
+        storage
+            .blocks()
+            .store_witness(&hash_2b, &[vec![vec![]]])
+            .unwrap();
+        storage
+            .chain()
+            .block_index()
+            .insert(&hash_2b, 2, &hash_1b, BlockIndexStatus::Valid)
+            .unwrap();
+        storage
+            .chain()
+            .cache_block_chainwork(&hash_2b, &block_2b.header, 2)
+            .unwrap();
+
+        // With Hashcover active at height 1, reorg MUST reject the heavier fork and preserve tip 1a.
+        let err = try_activate_heavier_fork(
+            &storage,
+            storage.blocks().as_ref(),
+            &protocol_active,
+            &hash_2b,
+            &mut utxo_set,
+            None,
+            None,
+        );
+        assert!(
+            err.is_err(),
+            "reorg must reject invalid empty-witness P2MR spend when Hashcover is active: {err:?}"
+        );
+        assert_eq!(storage.chain().get_tip_hash().unwrap(), Some(hash_1a));
+
+        // With Hashcover disabled on protocol, the exact same heavier fork activates cleanly.
+        let activated = try_activate_heavier_fork(
+            &storage,
+            storage.blocks().as_ref(),
+            &protocol_disabled,
+            &hash_2b,
+            &mut utxo_set,
+            None,
+            None,
+        )
+        .expect("reorg with Hashcover disabled should succeed on pre-activation v2 witness");
+        assert!(activated);
+        assert_eq!(storage.chain().get_tip_hash().unwrap(), Some(hash_2b));
     }
 }

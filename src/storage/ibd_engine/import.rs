@@ -115,7 +115,7 @@ fn release_seed_allocator() {
         libmimalloc_sys::mi_collect(true);
     }
     crate::node::parallel_ibd::memory::purge_jemalloc_arenas();
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::malloc_trim(0);
     }

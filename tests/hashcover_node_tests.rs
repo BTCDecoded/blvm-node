@@ -213,7 +213,9 @@ fn mempool_gates_p2mr_activation_and_tapscript_item_size_cap() {
 
     // 3. At height 200:
     //    - secp256k1 P2MR spend (64-byte sig <= 80) is ACCEPTED.
-    //    - SHRINCS P2MR spend (548-byte sig > 80) is REJECTED under default 80-byte cap.
+    //    - SHRINCS P2MR spend (548-byte sig in an OP_CHECKSHRINCS* tapscript) is ACCEPTED
+    //      automatically under default 80-byte cap (reference policy allows up to 5,778 bytes
+    //      for SHRINCS tapscripts when Hashcover is active).
     //    - P2MR annex spend is REJECTED by standardness.
     mempool.set_chain_tip(200, 0);
     assert!(
@@ -221,19 +223,12 @@ fn mempool_gates_p2mr_activation_and_tapscript_item_size_cap() {
         "secp256k1 P2MR spend must pass standard mempool script checks once Hashcover is active"
     );
     assert!(
-        mempool.script_rejects(&tx_shrincs, Some(&wit_shrincs), &utxos_shrincs),
-        "SHRINCS P2MR spend must be rejected under default 80-byte tapscript stack item cap"
+        !mempool.script_rejects(&tx_shrincs, Some(&wit_shrincs), &utxos_shrincs),
+        "SHRINCS P2MR spend must pass under default config once Hashcover is active"
     );
     assert!(
         mempool.script_rejects(&tx_annex, Some(&wit_annex), &utxos_annex),
         "P2MR spend with annex must be rejected as non-standard"
-    );
-
-    // 4. Raising max_standard_tapscript_stack_item_size to 6000 admits SHRINCS P2MR spend!
-    mempool.set_max_standard_tapscript_stack_item_size(6000);
-    assert!(
-        !mempool.script_rejects(&tx_shrincs, Some(&wit_shrincs), &utxos_shrincs),
-        "SHRINCS P2MR spend must pass once max_standard_tapscript_stack_item_size = 6000"
     );
 }
 
@@ -250,8 +245,8 @@ async fn rpc_p2mr_address_and_getblockchaininfo_softfork() {
     assert_eq!(spk[1], 0x20);
     assert_eq!(&spk[2..], root.as_slice());
 
-    // Default engine omits "p2mr" from getblockchaininfo softforks.
-    let engine_off = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap());
+    // Default Mainnet engine omits "p2mr" from getblockchaininfo softforks.
+    let engine_off = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::BitcoinV1).unwrap());
     let rpc_off = BlockchainRpc::with_dependencies_and_protocol(
         Arc::new(blvm_node::storage::Storage::new(tempfile::tempdir().unwrap().path()).unwrap()),
         engine_off,
@@ -261,6 +256,17 @@ async fn rpc_p2mr_address_and_getblockchaininfo_softfork() {
         info_off["softforks"].get("p2mr").is_none(),
         "softforks.p2mr must be omitted when Hashcover is disabled"
     );
+
+    // Default Regtest engine activates Hashcover at height 1.
+    let engine_regtest = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap());
+    let rpc_regtest = BlockchainRpc::with_dependencies_and_protocol(
+        Arc::new(blvm_node::storage::Storage::new(tempfile::tempdir().unwrap().path()).unwrap()),
+        engine_regtest,
+    );
+    let info_regtest = rpc_regtest.get_blockchain_info().await.unwrap();
+    assert_eq!(info_regtest["softforks"]["p2mr"]["type"], "buried");
+    assert_eq!(info_regtest["softforks"]["p2mr"]["height"], 1);
+    assert_eq!(info_regtest["softforks"]["p2mr"]["active"], false);
 
     // Configured engine exposes "p2mr" with buried height & active status.
     let engine_on = Arc::new(

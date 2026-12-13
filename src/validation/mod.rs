@@ -37,6 +37,11 @@ pub struct ParallelBlockValidator {
     /// Maximum parallel validation depth
     /// Blocks beyond this depth from tip are validated in parallel
     max_parallel_depth: usize,
+    /// Optional Hashcover activation height override (`None` = use network default,
+    /// `Some(h)` = override activation height to `h`).
+    hashcover_activation_height: Option<Option<u64>>,
+    /// Optional signet challenge script override.
+    signet_challenge: Option<Vec<u8>>,
 }
 
 impl Default for ParallelBlockValidator {
@@ -49,7 +54,50 @@ impl Default for ParallelBlockValidator {
 impl ParallelBlockValidator {
     /// Create a new parallel block validator
     pub fn new(max_parallel_depth: usize) -> Self {
-        Self { max_parallel_depth }
+        Self {
+            max_parallel_depth,
+            hashcover_activation_height: None,
+            signet_challenge: None,
+        }
+    }
+
+    /// Override the Hashcover (BIP 360 P2MR + `OP_CHECKSHRINCS*`) activation height.
+    pub fn with_hashcover_activation_height(mut self, height: Option<u64>) -> Self {
+        self.hashcover_activation_height = Some(height);
+        self
+    }
+
+    /// Override the signet challenge script used for block validation.
+    pub fn with_signet_challenge(mut self, script: Option<Vec<u8>>) -> Self {
+        self.signet_challenge = script;
+        self
+    }
+
+    /// Inherit consensus overrides (Hashcover activation height and signet challenge) from a
+    /// configured protocol engine.
+    pub fn with_protocol_engine(mut self, protocol: &blvm_protocol::BitcoinProtocolEngine) -> Self {
+        self.hashcover_activation_height = Some(protocol.hashcover_activation_height());
+        self.signet_challenge = protocol.get_network_params().signet_challenge.clone();
+        self
+    }
+
+    fn build_consensus_context(
+        &self,
+        network_time: u64,
+        network: Network,
+    ) -> blvm_protocol::block::BlockValidationContext {
+        let mut consensus_ctx = blvm_protocol::block::block_validation_context_for_connect_ibd(
+            None::<&[BlockHeader]>,
+            network_time,
+            network,
+        );
+        if let Some(height) = self.hashcover_activation_height {
+            consensus_ctx = consensus_ctx.with_hashcover_activation(height);
+        }
+        if let Some(ref script) = self.signet_challenge {
+            consensus_ctx.signet_challenge = Some(script.clone());
+        }
+        consensus_ctx
     }
 
     /// Validate a single block (sequential)
@@ -60,11 +108,7 @@ impl ParallelBlockValidator {
     ) -> Result<(ValidationResult, UtxoSet)> {
         let witnesses = &context.witnesses;
         let network_time = current_timestamp();
-        let consensus_ctx = blvm_protocol::block::block_validation_context_for_connect_ibd(
-            None::<&[BlockHeader]>,
-            network_time,
-            network,
-        );
+        let consensus_ctx = self.build_consensus_context(network_time, network);
         let (result, new_utxo_set, _undo_log) = connect_block(
             &context.block,
             witnesses,
@@ -106,12 +150,7 @@ impl ParallelBlockValidator {
                 .map(|context| {
                     let witnesses = &context.witnesses;
                     let network_time = current_timestamp();
-                    let consensus_ctx =
-                        blvm_protocol::block::block_validation_context_for_connect_ibd(
-                            None::<&[BlockHeader]>,
-                            network_time,
-                            network,
-                        );
+                    let consensus_ctx = self.build_consensus_context(network_time, network);
                     let (result, new_utxo_set, _undo_log) = connect_block(
                         &context.block,
                         witnesses.as_slice(),
@@ -132,12 +171,7 @@ impl ParallelBlockValidator {
                 .map(|context| {
                     let witnesses = &context.witnesses;
                     let network_time = current_timestamp();
-                    let consensus_ctx =
-                        blvm_protocol::block::block_validation_context_for_connect_ibd(
-                            None::<&[BlockHeader]>,
-                            network_time,
-                            network,
-                        );
+                    let consensus_ctx = self.build_consensus_context(network_time, network);
                     let (result, new_utxo_set, _undo_log) = connect_block(
                         &context.block,
                         witnesses.as_slice(),
@@ -169,11 +203,7 @@ impl ParallelBlockValidator {
         for context in contexts {
             let witnesses = &context.witnesses;
             let network_time = current_timestamp();
-            let consensus_ctx = blvm_protocol::block::block_validation_context_for_connect_ibd(
-                None::<&[BlockHeader]>,
-                network_time,
-                network,
-            );
+            let consensus_ctx = self.build_consensus_context(network_time, network);
             let (result, new_utxo_set, _undo_log) = connect_block(
                 &context.block,
                 witnesses,
@@ -234,5 +264,30 @@ mod tests {
         let contexts = vec![]; // Empty contexts
         let results = validator.validate_blocks_sequential(&contexts, Network::Mainnet);
         assert!(results.is_ok());
+    }
+
+    #[test]
+    fn parallel_validator_propagates_protocol_hashcover_and_signet() {
+        use blvm_protocol::activation::IsForkActive;
+        use blvm_protocol::{BitcoinProtocolEngine, ProtocolVersion};
+
+        // Without explicit override, Regtest uses network default (1) and Mainnet is off.
+        let default_validator = ParallelBlockValidator::default();
+        let reg_ctx = default_validator.build_consensus_context(0, Network::Regtest);
+        assert!(!reg_ctx.is_hashcover_active(0));
+        assert!(reg_ctx.is_hashcover_active(1));
+        let main_ctx = default_validator.build_consensus_context(0, Network::Mainnet);
+        assert!(!main_ctx.is_hashcover_active(1_000_000));
+
+        // With protocol engine, custom Hashcover height and signet challenge propagate.
+        let engine = BitcoinProtocolEngine::new(ProtocolVersion::Signet)
+            .unwrap()
+            .with_hashcover_activation_height(Some(250))
+            .with_signet_challenge(Some(vec![0x51, 0x52]));
+        let configured = ParallelBlockValidator::default().with_protocol_engine(&engine);
+        let ctx = configured.build_consensus_context(0, Network::Signet);
+        assert!(!ctx.is_hashcover_active(249));
+        assert!(ctx.is_hashcover_active(250));
+        assert_eq!(ctx.signet_challenge.as_deref(), Some(&[0x51, 0x52][..]));
     }
 }

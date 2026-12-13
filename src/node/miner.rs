@@ -1020,6 +1020,13 @@ impl MiningCoordinator {
         self.protocol = Some(protocol);
     }
 
+    #[cfg(test)]
+    pub(crate) fn protocol_engine(
+        &self,
+    ) -> Option<&std::sync::Arc<blvm_protocol::BitcoinProtocolEngine>> {
+        self.protocol.as_ref()
+    }
+
     pub fn set_event_publisher(
         &mut self,
         publisher: Option<std::sync::Arc<crate::node::event_publisher::EventPublisher>>,
