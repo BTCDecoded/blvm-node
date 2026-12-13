@@ -2684,38 +2684,25 @@ impl MempoolManager {
             .is_none_or(|policy| policy.require_standard);
         let max_tapscript_item_size = self.max_standard_tapscript_stack_item_size();
         let hashcover_active = self.is_hashcover_active_for_next_block();
-        if require_standard
-            && p2wsh_data_item_exceeds(tx, &self.script_prevouts(tx, utxo_set), witnesses)
-        {
+        let prevouts = self.script_prevouts(tx, utxo_set);
+        if require_standard && p2wsh_data_item_exceeds(tx, &prevouts, witnesses) {
             return true;
         }
-        if require_standard
-            && p2wsh_script_exceeds(tx, &self.script_prevouts(tx, utxo_set), witnesses)
-        {
+        if require_standard && p2wsh_script_exceeds(tx, &prevouts, witnesses) {
             return true;
         }
-        if require_standard
-            && p2wsh_stack_count_exceeds(tx, &self.script_prevouts(tx, utxo_set), witnesses)
-        {
+        if require_standard && p2wsh_stack_count_exceeds(tx, &prevouts, witnesses) {
             return true;
         }
-        if require_standard
-            && pay_to_anchor_witness_present(&self.script_prevouts(tx, utxo_set), witnesses)
-        {
+        if require_standard && pay_to_anchor_witness_present(&prevouts, witnesses) {
             return true;
         }
-        if require_standard
-            && taproot_annex_present(
-                &self.script_prevouts(tx, utxo_set),
-                witnesses,
-                hashcover_active,
-            )
-        {
+        if require_standard && taproot_annex_present(&prevouts, witnesses, hashcover_active) {
             return true;
         }
         if require_standard
             && tapscript_data_item_exceeds(
-                &self.script_prevouts(tx, utxo_set),
+                &prevouts,
                 witnesses,
                 max_tapscript_item_size,
                 hashcover_active,
@@ -2723,13 +2710,7 @@ impl MempoolManager {
         {
             return true;
         }
-        if consensus_checks_reject(
-            tx,
-            witnesses,
-            &self.script_prevouts(tx, utxo_set),
-            require_standard,
-            hashcover_active,
-        ) {
+        if consensus_checks_reject(tx, witnesses, &prevouts, require_standard, hashcover_active) {
             return true;
         }
         self.admit_vsize(tx, witnesses, utxo_set).1
@@ -3422,19 +3403,17 @@ impl MempoolManager {
             return Ok(false);
         }
         let hashcover_active = self.is_hashcover_active_for_next_block();
+        let prevouts = self.script_prevouts(&tx, &utxo_snapshot);
         if effective_policy.require_standard
-            && self
-                .script_prevouts(&tx, &utxo_snapshot)
-                .iter()
-                .any(|prevout| {
-                    prevout.as_ref().is_some_and(|prevout| {
-                        let script = prevout.script.as_ref();
-                        blvm_protocol::witness::is_upgradable_witness_program(script)
-                            && !blvm_protocol::witness::is_pay_to_anchor(script)
-                            && !(hashcover_active
-                                && blvm_protocol::witness::is_p2mr_witness_program(script))
-                    })
+            && prevouts.iter().any(|prevout| {
+                prevout.as_ref().is_some_and(|prevout| {
+                    let script = prevout.script.as_ref();
+                    blvm_protocol::witness::is_upgradable_witness_program(script)
+                        && !blvm_protocol::witness::is_pay_to_anchor(script)
+                        && !(hashcover_active
+                            && blvm_protocol::witness::is_p2mr_witness_program(script))
                 })
+            })
         {
             warn!(
                 "Transaction {} rejected: spent witness program is undefined",
@@ -3443,10 +3422,7 @@ impl MempoolManager {
             return Ok(false);
         }
         if effective_policy.require_standard
-            && pay_to_anchor_witness_present(
-                &self.script_prevouts(&tx, &utxo_snapshot),
-                witness_ref,
-            )
+            && pay_to_anchor_witness_present(&prevouts, witness_ref)
         {
             warn!(
                 "Transaction {} rejected: pay-to-anchor witness is not empty",
@@ -3455,17 +3431,14 @@ impl MempoolManager {
             return Ok(false);
         }
         if effective_policy.require_standard
-            && self
-                .script_prevouts(&tx, &utxo_snapshot)
-                .iter()
-                .any(|prevout| {
-                    prevout.as_ref().is_some_and(|prevout| {
-                        !spent_script_is_standard(
-                            prevout.script.as_ref(),
-                            effective_policy.max_op_return_script_bytes,
-                        )
-                    })
+            && prevouts.iter().any(|prevout| {
+                prevout.as_ref().is_some_and(|prevout| {
+                    !spent_script_is_standard(
+                        prevout.script.as_ref(),
+                        effective_policy.max_op_return_script_bytes,
+                    )
                 })
+            })
         {
             warn!(
                 "Transaction {} rejected: spent script is not standard",
@@ -3473,8 +3446,7 @@ impl MempoolManager {
             );
             return Ok(false);
         }
-        if effective_policy.require_standard
-            && p2wsh_data_item_exceeds(&tx, &self.script_prevouts(&tx, &utxo_snapshot), witness_ref)
+        if effective_policy.require_standard && p2wsh_data_item_exceeds(&tx, &prevouts, witness_ref)
         {
             warn!(
                 "Transaction {} rejected: P2WSH witness data item exceeds {} bytes",
@@ -3483,9 +3455,7 @@ impl MempoolManager {
             );
             return Ok(false);
         }
-        if effective_policy.require_standard
-            && p2wsh_script_exceeds(&tx, &self.script_prevouts(&tx, &utxo_snapshot), witness_ref)
-        {
+        if effective_policy.require_standard && p2wsh_script_exceeds(&tx, &prevouts, witness_ref) {
             warn!(
                 "Transaction {} rejected: P2WSH witness script exceeds {} bytes",
                 hex::encode(tx_hash),
@@ -3494,11 +3464,7 @@ impl MempoolManager {
             return Ok(false);
         }
         if effective_policy.require_standard
-            && p2wsh_stack_count_exceeds(
-                &tx,
-                &self.script_prevouts(&tx, &utxo_snapshot),
-                witness_ref,
-            )
+            && p2wsh_stack_count_exceeds(&tx, &prevouts, witness_ref)
         {
             warn!(
                 "Transaction {} rejected: P2WSH witness has more than {} stack items",
@@ -3508,11 +3474,7 @@ impl MempoolManager {
             return Ok(false);
         }
         if effective_policy.require_standard
-            && taproot_annex_present(
-                &self.script_prevouts(&tx, &utxo_snapshot),
-                witness_ref,
-                hashcover_active,
-            )
+            && taproot_annex_present(&prevouts, witness_ref, hashcover_active)
         {
             warn!(
                 "Transaction {} rejected: Taproot annex is non-standard",
@@ -3523,7 +3485,7 @@ impl MempoolManager {
         let max_tapscript_item_size = self.max_standard_tapscript_stack_item_size();
         if effective_policy.require_standard
             && tapscript_data_item_exceeds(
-                &self.script_prevouts(&tx, &utxo_snapshot),
+                &prevouts,
                 witness_ref,
                 max_tapscript_item_size,
                 hashcover_active,
@@ -3539,7 +3501,7 @@ impl MempoolManager {
         if consensus_checks_reject(
             &tx,
             witness_ref,
-            &self.script_prevouts(&tx, &utxo_snapshot),
+            &prevouts,
             effective_policy.require_standard,
             hashcover_active,
         ) {
