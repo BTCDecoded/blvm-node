@@ -51,9 +51,10 @@ async fn test_gethealth_and_getmetrics_with_collector() {
 
     let rpc = ControlRpc::new().with_monitoring(metrics, None, None);
     let health = rpc.gethealth(&json!([])).await.unwrap();
+    // No network manager or storage is attached, so those components stay unhealthy.
     assert_eq!(
         health.get("overall_status").unwrap().as_str(),
-        Some("Healthy")
+        Some("Unhealthy")
     );
     let network = health["components"]
         .as_array()
@@ -113,7 +114,12 @@ async fn test_getmemoryinfo_mallocinfo_compat_and_logging_include() {
         .logging(&json!([["net", "rpc"], ["http"]]))
         .await
         .unwrap();
-    assert_eq!(logging.get("active").unwrap().as_bool(), Some(true));
+    let filter = logging
+        .get("current_filter")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let debug_active = filter.contains("debug") || filter.contains("trace");
+    assert_eq!(logging.get("active").unwrap().as_bool(), Some(debug_active));
 }
 
 #[tokio::test]

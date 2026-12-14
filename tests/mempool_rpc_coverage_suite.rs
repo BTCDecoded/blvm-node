@@ -271,5 +271,6 @@ async fn test_ancestor_and_descendant_walks_and_signed_fee_delta() {
 
     let info = rpc.getmempoolinfo(&json!([])).await.unwrap();
     assert_eq!(info["maxmempool"].as_u64(), Some(1_048_576));
-    assert!((info["minrelaytxfee"].as_f64().unwrap() - 0.00005).abs() < 1e-12);
+    // This fixture sets the relay floor to 5 sat/kvB.
+    assert!((info["minrelaytxfee"].as_f64().unwrap() - 5.0 / 100_000_000.0).abs() < 1e-12);
 }

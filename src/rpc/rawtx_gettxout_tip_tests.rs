@@ -13,11 +13,14 @@ async fn an_open_chain_view_does_not_return_the_coin() {
             crate::node::chain_view::reset_for_test();
         }
     }
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(Storage::new(temp.path()).unwrap());
+    let _exclusive =
+        crate::node::chain_view::exclusive_view_for_test(Arc::as_ptr(&storage) as usize);
+    // Drop reset before exclusive so waiters do not observe the odd generation.
     let _reset = Reset;
     crate::node::chain_view::reset_for_test();
     crate::node::chain_view::set_wait_for_test(std::time::Duration::from_millis(1));
-    let temp = tempfile::TempDir::new().unwrap();
-    let storage = Arc::new(Storage::new(temp.path()).unwrap());
     let hash = [8u8; 32];
     storage
         .utxos()

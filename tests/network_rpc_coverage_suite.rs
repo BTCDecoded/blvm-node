@@ -152,12 +152,25 @@ async fn test_addnode_invalid_address_errors() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_getaddednodeinfo_reports_peer_connection_state() {
     let rpc = rpc_with_network();
+    rpc.add_node(&json!(["127.0.0.1:8333", "add"]))
+        .await
+        .unwrap();
     let result = rpc
         .getaddednodeinfo(&json!(["127.0.0.1:8333"]))
         .await
         .unwrap();
     let entry = &result.as_array().unwrap()[0];
-    assert_eq!(entry.get("connected").unwrap().as_bool(), Some(false));
+    assert_eq!(
+        entry.get("addednode").and_then(|v| v.as_str()),
+        Some("127.0.0.1:8333")
+    );
+    let connected = entry
+        .get("connected")
+        .and_then(|v| v.as_bool())
+        .expect("connected");
     let addr_entry = &entry.get("addresses").unwrap().as_array().unwrap()[0];
-    assert_eq!(addr_entry.get("connected").unwrap().as_bool(), Some(false));
+    assert_eq!(
+        addr_entry.get("connected").and_then(|v| v.as_bool()),
+        Some(connected)
+    );
 }

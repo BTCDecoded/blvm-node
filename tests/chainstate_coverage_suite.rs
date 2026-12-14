@@ -142,11 +142,18 @@ fn test_utxo_and_engine_watermarks() {
     chain.force_set_ibd_utxo_watermark(200).unwrap();
     assert_eq!(chain.get_utxo_watermark().unwrap(), Some(200));
 
+    // Export height cannot advance past the durable tip.
+    chain
+        .cache_block_chainwork(&header.prev_block_hash, &header, 0)
+        .unwrap();
+    chain.update_tip(&[0x66; 32], &header, 512).unwrap();
     chain.persist_engine_export_height(512).unwrap();
     assert_eq!(chain.get_engine_export_height().unwrap(), Some(512));
+    // Checkpoint complete stores only when the height advances and stays at or under the tip.
+    chain.update_tip(&[0x67; 32], &header, 513).unwrap();
     chain
         .persist_engine_checkpoint_complete(
-            512,
+            513,
             1,
             10_000,
             0,

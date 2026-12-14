@@ -96,7 +96,8 @@ mod tests {
         node_api.set_sync_coordinator(coordinator);
         node_api.set_metrics_manager(Arc::new(MetricsManager::new()), "cov-wrap".to_string());
         node_api.set_event_manager(Arc::new(EventManager::new()), "cov-wrap".to_string());
-        let module_dir = std::path::PathBuf::from("data/modules/cov-wrap");
+        // Handshake roots the sandbox at data/modules/<module_name>.
+        let module_dir = std::path::PathBuf::from("data/modules/Wrapper");
         std::fs::create_dir_all(&module_dir).unwrap();
         std::fs::write(module_dir.join("note.txt"), b"seed").unwrap();
         let node_api = Arc::new(node_api);
@@ -243,11 +244,8 @@ mod tests {
             .unwrap();
         h.api
             .publish_event(
-                EventType::NewBlock,
-                EventPayload::NewBlock {
-                    block_hash: [0x43; 32],
-                    height: 8,
-                },
+                EventType::ModuleEvent,
+                EventPayload::module_event("coverage", vec![0x43]),
             )
             .await
             .unwrap();
