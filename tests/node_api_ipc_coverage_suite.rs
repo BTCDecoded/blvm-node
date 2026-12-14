@@ -71,6 +71,38 @@ mod tests {
         use blvm_protocol::block::calculate_tx_id;
         let mempool_tx_hash = calculate_tx_id(&tx);
         mempool.add_transaction(tx.clone()).unwrap();
+        let mut fees = blvm_node::FeeEstimatorConfig::default();
+        fees.health_required = Some(false);
+        fees.projection_full_threshold = 0.0;
+        fees.recompute_interval_secs = 1;
+        mempool.set_fee_estimator(Some(Arc::new(
+            blvm_node::node::fee_estimator::FeeEstimator::new(fees, true),
+        )));
+        let mut policy = blvm_node::config::mempool::MempoolPolicyConfig::default();
+        policy.require_standard = false;
+        policy.min_tx_fee = 0;
+        policy.min_relay_fee_rate = 0;
+        mempool.set_policy_config(Some(policy));
+        let funding = OutPoint {
+            hash: [4u8; 32],
+            index: 0,
+        };
+        let fee_tx = common::TestTransactionBuilder::new()
+            .add_input(funding)
+            .add_output(49_000, vec![0x51].into())
+            .build();
+        let mut coins = blvm_protocol::UtxoSet::default();
+        coins.insert(
+            funding,
+            Arc::new(UTXO {
+                value: 50_000,
+                script_pubkey: vec![0x51].into(),
+                height: 0,
+                is_coinbase: false,
+            }),
+        );
+        mempool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(coins)));
+        assert!(mempool.add_transaction(fee_tx).unwrap());
         let tip = storage.chain().get_tip_hash().unwrap().unwrap_or([0u8; 32]);
         storage
             .transactions()
@@ -84,7 +116,8 @@ mod tests {
         api.set_sync_coordinator(coordinator);
         api.set_metrics_manager(Arc::new(MetricsManager::new()), "cov-test".to_string());
         api.set_event_manager(Arc::new(EventManager::new()), "cov-test".to_string());
-        let module_dir = std::path::PathBuf::from("data/modules/cov-test");
+        // Handshake roots the sandbox at data/modules/<module_name>.
+        let module_dir = std::path::PathBuf::from("data/modules/Coverage");
         std::fs::create_dir_all(&module_dir).unwrap();
         std::fs::write(module_dir.join("note.txt"), b"seed").unwrap();
         (
@@ -178,7 +211,7 @@ mod tests {
             .unwrap();
         assert!(resp.success);
         match resp.payload {
-            Some(ResponsePayload::MempoolSize(size)) => assert_eq!(size.transaction_count, 1),
+            Some(ResponsePayload::MempoolSize(size)) => assert_eq!(size.transaction_count, 2),
             other => panic!("expected MempoolSize, got {other:?}"),
         }
         server.abort();
@@ -386,16 +419,25 @@ mod tests {
         let mut client = ipc_harness::wait_bound_then_connect(&socket_path, &mut server).await;
         handshake(&mut client).await;
 
-        let id = client.next_correlation_id();
-        let resp = client
-            .request(RequestMessage {
-                correlation_id: id,
-                request_type: MessageType::GetFeeEstimate,
-                payload: RequestPayload::GetFeeEstimate { target_blocks: 6 },
-            })
-            .await
-            .unwrap();
-        assert!(resp.success);
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let mut resp = None;
+        for _ in 0..20 {
+            let id = client.next_correlation_id();
+            let current = client
+                .request(RequestMessage {
+                    correlation_id: id,
+                    request_type: MessageType::GetFeeEstimate,
+                    payload: RequestPayload::GetFeeEstimate { target_blocks: 6 },
+                })
+                .await
+                .unwrap();
+            if current.success {
+                resp = Some(current);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let resp = resp.expect("fee estimate became available");
         match resp.payload {
             Some(ResponsePayload::FeeEstimate(_)) => {}
             other => panic!("expected FeeEstimate, got {other:?}"),
@@ -455,8 +497,7 @@ mod tests {
         assert!(resp.success);
         match resp.payload {
             Some(ResponsePayload::MempoolTransactions(hashes)) => {
-                assert_eq!(hashes.len(), 1);
-                assert_eq!(hashes[0], tx_hash);
+                assert!(hashes.contains(&tx_hash));
             }
             other => panic!("expected MempoolTransactions, got {other:?}"),
         }

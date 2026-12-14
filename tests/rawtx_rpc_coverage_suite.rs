@@ -20,7 +20,7 @@ fn rpc_with_mempool() -> (TempDir, RawTxRpc, String) {
     let mempool = Arc::new(MempoolManager::new());
     let tx = valid_transaction();
     use blvm_protocol::block::calculate_tx_id;
-    let txid = hex::encode(calculate_tx_id(&tx));
+    let txid = blvm_node::storage::hashing::hash_to_rpc_hex(&calculate_tx_id(&tx));
     mempool.add_transaction(tx.clone()).unwrap();
     let rpc = RawTxRpc::with_dependencies(storage, mempool, None, None);
     (temp_dir, rpc, txid)
@@ -55,10 +55,21 @@ async fn test_testmempoolaccept_with_mempool_fixture() {
 async fn test_gettxout_with_indexed_utxo() {
     let temp_dir = TempDir::new().unwrap();
     let storage = Arc::new(Storage::new(temp_dir.path()).unwrap());
+    storage
+        .chain()
+        .initialize(&blvm_protocol::BlockHeader {
+            version: 1,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [0u8; 32],
+            timestamp: 1_231_006_505,
+            bits: 0x0f00ffff,
+            nonce: 1,
+        })
+        .unwrap();
     let tx = valid_transaction();
     use blvm_protocol::block::calculate_tx_id;
     let tx_hash = calculate_tx_id(&tx);
-    let txid_hex = hex::encode(tx_hash);
+    let txid_hex = blvm_node::storage::hashing::hash_to_rpc_hex(&tx_hash);
     storage
         .transactions()
         .index_transaction(&tx, &[0xab; 32], 0, 0)
@@ -114,7 +125,7 @@ async fn test_getrawtransaction_verbose_from_index() {
     let tx = valid_transaction();
     use blvm_protocol::block::calculate_tx_id;
     let tx_hash = calculate_tx_id(&tx);
-    let txid = hex::encode(tx_hash);
+    let txid = blvm_node::storage::hashing::hash_to_rpc_hex(&tx_hash);
     storage
         .transactions()
         .index_transaction(&tx, &[0xde; 32], 0, 0)
@@ -146,7 +157,7 @@ async fn test_gettxoutproof_and_verifytxoutproof_on_chain() {
 
     let tx = valid_transaction();
     use blvm_protocol::block::calculate_tx_id;
-    let txid = hex::encode(calculate_tx_id(&tx));
+    let txid = blvm_node::storage::hashing::hash_to_rpc_hex(&calculate_tx_id(&tx));
 
     let tip = storage.chain().get_height().unwrap().unwrap_or(0);
     let prev_hash = storage.blocks().get_hash_by_height(tip).unwrap().unwrap();
@@ -181,7 +192,7 @@ async fn test_gettxoutproof_and_verifytxoutproof_on_chain() {
         .unwrap()
         .to_string();
 
-    let blockhash_hex = hex::encode(block_hash);
+    let blockhash_hex = blvm_node::storage::hashing::hash_to_rpc_hex(&block_hash);
     let verified = rpc
         .verifytxoutproof(&json!([proof, blockhash_hex]))
         .await

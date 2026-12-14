@@ -147,6 +147,72 @@ pub fn refused(seen: u64) -> bool {
     seen % 2 == 1 || now != seen
 }
 
+/// Parallel lib tests share one chain-view gate. A gettxout that is not the
+/// open-view test waits while that test holds the gate odd.
+#[cfg(test)]
+mod test_view_isolation {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+
+    static STATE: Mutex<usize> = Mutex::new(0);
+    static WRITER: AtomicBool = AtomicBool::new(false);
+    static MARKED: AtomicUsize = AtomicUsize::new(0);
+    static CV: Condvar = Condvar::new();
+
+    pub struct ShareGuard;
+
+    impl Drop for ShareGuard {
+        fn drop(&mut self) {
+            let mut readers = STATE.lock().unwrap_or_else(|err| err.into_inner());
+            *readers = readers.saturating_sub(1);
+            CV.notify_all();
+        }
+    }
+
+    pub struct ExclusiveGuard;
+
+    impl Drop for ExclusiveGuard {
+        fn drop(&mut self) {
+            MARKED.store(0, Ordering::SeqCst);
+            WRITER.store(false, Ordering::SeqCst);
+            CV.notify_all();
+        }
+    }
+
+    pub fn share(storage_ptr: usize) -> Option<ShareGuard> {
+        if storage_ptr != 0 && MARKED.load(Ordering::SeqCst) == storage_ptr {
+            return None;
+        }
+        let mut readers = STATE.lock().unwrap_or_else(|err| err.into_inner());
+        while WRITER.load(Ordering::SeqCst) {
+            readers = CV.wait(readers).unwrap_or_else(|err| err.into_inner());
+        }
+        *readers += 1;
+        Some(ShareGuard)
+    }
+
+    pub fn exclusive(storage_ptr: usize) -> ExclusiveGuard {
+        WRITER.store(true, Ordering::SeqCst);
+        let mut readers = STATE.lock().unwrap_or_else(|err| err.into_inner());
+        while *readers > 0 {
+            readers = CV.wait(readers).unwrap_or_else(|err| err.into_inner());
+        }
+        drop(readers);
+        MARKED.store(storage_ptr, Ordering::SeqCst);
+        ExclusiveGuard
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn share_view_for_test(storage_ptr: usize) -> Option<test_view_isolation::ShareGuard> {
+    test_view_isolation::share(storage_ptr)
+}
+
+#[cfg(test)]
+pub(crate) fn exclusive_view_for_test(storage_ptr: usize) -> test_view_isolation::ExclusiveGuard {
+    test_view_isolation::exclusive(storage_ptr)
+}
+
 #[cfg(test)]
 pub(crate) fn set_wait_for_test(wait: Duration) {
     let _excl = test_excl::exclude();

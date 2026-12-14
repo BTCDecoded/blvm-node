@@ -151,6 +151,10 @@ async fn test_verify_chain_reports_missing_witnesses() {
     let hash = storage.blocks().get_block_hash(&block);
     storage.blocks().store_block(&block).unwrap();
     storage.blocks().store_height(0, &hash).unwrap();
+    storage
+        .blocks()
+        .store_undo_log(&hash, &blvm_consensus::reorganization::BlockUndoLog::new())
+        .unwrap();
     storage.chain().initialize(&block.header).unwrap();
 
     let block1 = blvm_node::Block {
@@ -168,13 +172,18 @@ async fn test_verify_chain_reports_missing_witnesses() {
     storage.blocks().store_block(&block1).unwrap();
     storage.blocks().store_height(1, &hash1).unwrap();
     storage
+        .blocks()
+        .store_undo_log(&hash1, &blvm_consensus::reorganization::BlockUndoLog::new())
+        .unwrap();
+    storage
         .chain()
         .update_tip(&hash1, &block1.header, 1)
         .unwrap();
 
     let protocol = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap());
     let rpc = BlockchainRpc::with_dependencies_and_protocol(storage, protocol);
-    let result = rpc.verify_chain(Some(1), Some(1)).await.unwrap();
+    // Witness rows are loaded at checklevel 4. The fixture stores no witness data.
+    let result = rpc.verify_chain(Some(4), Some(1)).await.unwrap();
     assert_eq!(result.get("valid").and_then(|v| v.as_bool()), Some(false));
     let errors = result.get("errors").unwrap().as_array().unwrap();
     assert!(
@@ -439,7 +448,9 @@ async fn test_get_block_filter_chains_from_parent_header() {
         .get_block_filter(&serde_json::json!([child_hex, 0]))
         .await
         .unwrap();
-    let mut chained = hex::decode(child_filter["filter"].as_str().unwrap()).unwrap();
+    let child_filter_bytes = hex::decode(child_filter["filter"].as_str().unwrap()).unwrap();
+    let filter_hash = blvm_node::storage::hashing::double_sha256(&child_filter_bytes);
+    let mut chained = Vec::from(filter_hash);
     chained.extend_from_slice(&genesis_header);
     let expected = blvm_node::storage::hashing::double_sha256(&chained);
     let got = hex::decode(child_filter["header"].as_str().unwrap()).unwrap();
@@ -548,7 +559,20 @@ async fn test_load_txoutset_installs_outputs_and_rejects_other_base_hash() {
             }),
         );
     }
-    let snapshot_hash = [0x22; 32];
+    let snapshot_block = blvm_node::Block {
+        header: blvm_protocol::BlockHeader {
+            version: 1,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [0u8; 32],
+            timestamp: 1_231_006_505,
+            bits: 0x0f00ffff,
+            nonce: 9,
+        },
+        transactions: vec![].into_boxed_slice(),
+    };
+    let snapshot_hash = storage.blocks().get_block_hash(&snapshot_block);
+    storage.blocks().store_block(&snapshot_block).unwrap();
+    storage.blocks().store_height(9, &snapshot_hash).unwrap();
     manager
         .create_snapshot(&utxo_set, snapshot_hash, 9)
         .unwrap();

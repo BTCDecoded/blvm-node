@@ -1261,6 +1261,10 @@ impl RawTxRpc {
         };
 
         if let Some(ref storage) = self.storage {
+            #[cfg(test)]
+            let _view_isolation = crate::node::chain_view::share_view_for_test(
+                std::sync::Arc::as_ptr(storage) as usize,
+            );
             let settle0 = tokio::task::spawn_blocking(crate::node::chain_view::wait_for_settle)
                 .await
                 .map_err(|error| {

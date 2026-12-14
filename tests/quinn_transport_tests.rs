@@ -48,19 +48,29 @@ mod tests {
 
         let mut listener = transport.listen(addr).await.unwrap();
         let local_addr = listener.local_addr().unwrap();
-
-        // Spawn a task to connect
         let connect_addr = TransportAddr::Quinn(local_addr);
         let transport_clone = QuinnTransport::new().unwrap();
-        tokio::spawn(async move {
-            let _ = transport_clone.connect(connect_addr).await;
-        });
 
-        // Accept connection (with timeout)
-        let result =
-            tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept()).await;
+        // Production builds refuse outbound Quinn TLS until certificate pinning exists.
+        #[cfg(feature = "production")]
+        {
+            let err = transport_clone.connect(connect_addr).await;
+            assert!(err.is_err());
+            let accepted =
+                tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
+                    .await;
+            assert!(accepted.is_err());
+        }
 
-        let accepted = result.expect("accept within 5s");
-        accepted.expect("handshake");
+        #[cfg(not(feature = "production"))]
+        {
+            tokio::spawn(async move {
+                let _ = transport_clone.connect(connect_addr).await;
+            });
+            let result =
+                tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept()).await;
+            let accepted = result.expect("accept within 5s");
+            accepted.expect("handshake");
+        }
     }
 }
