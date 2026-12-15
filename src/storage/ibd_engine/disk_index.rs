@@ -2953,61 +2953,93 @@ impl DiskIndex {
         Ok(tee_merged.load(Ordering::Relaxed))
     }
 
-    /// Batch query all disk segments (oldest-to-newest) for unresolved keys.
+    /// Batch query all disk segments (newest-to-oldest) for unresolved keys.
     ///
     /// Only called for keys with `ids[i] == OutputId::MAX` after all memory ages.
     /// Keys with `OUTPUT_ID_DELETED` are skipped (already resolved as spent in memory).
     pub fn batch_query(&self, keys: &[[u8; 36]], ids: &mut [OutputId], before: i32) {
+        thread_local! {
+            static TLS_DISK_UNRESOLVED: std::cell::RefCell<Vec<usize>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        TLS_DISK_UNRESOLVED.with(|cell| {
+            let mut unresolved = cell.borrow_mut();
+            unresolved.clear();
+            unresolved.extend(
+                ids.iter()
+                    .enumerate()
+                    .filter_map(|(idx, &id)| (id == OutputId::MAX).then_some(idx)),
+            );
+            self.batch_query_indexed(keys, ids, &mut unresolved, before);
+        });
+    }
+
+    /// Indexed batch query across pending spills and disk segments (newest-to-oldest),
+    /// visiting only indices in `unresolved` and compacting `unresolved` in-place.
+    ///
+    /// Eliminates per-segment `ids.contains(&OutputId::MAX)` scans and per-call
+    /// `Vec<&DiskSegment>` heap allocations.
+    pub fn batch_query_indexed(
+        &self,
+        keys: &[[u8; 36]],
+        ids: &mut [OutputId],
+        unresolved: &mut Vec<usize>,
+        before: i32,
+    ) {
+        debug_assert_eq!(keys.len(), ids.len());
         // F5a: attribute pread fan-out for HOTPATH timers (reset every query).
         super::disk_segment::reset_disk_io_stats();
         // Skip segment lookup when all keys are already resolved (none remaining as MAX).
-        if ids.contains(&OutputId::MAX) {
+        if !unresolved.is_empty() {
             // HP-M3: pending async spills are newer than on-disk segments — query first.
             {
                 let pending = self.pending_spills.read();
                 for run in pending.iter().rev() {
-                    if !ids.contains(&OutputId::MAX) {
+                    if unresolved.is_empty() {
                         break;
                     }
-                    run.batch_lookup(keys, ids, 0, before);
+                    run.batch_lookup_indexed(keys, ids, unresolved, 0, before);
                 }
             }
-            let snapshot = Arc::clone(&*super::timed_segments_read(&self.segments));
+            if !unresolved.is_empty() {
+                let snapshot = Arc::clone(&*super::timed_segments_read(&self.segments));
 
-            // Query newest-to-oldest: last segment first (most recent overflow data).
-            // Hot segments resolve immediately in RAM (filtering out keys before cold I/O),
-            // while contiguous runs of >= 2 cold segments execute in ONE cross-segment
-            // `io_uring` batch instead of N sequential NVMe round-trips.
-            let rev_segs: Vec<&DiskSegment> = snapshot.iter().rev().map(Arc::as_ref).collect();
-            let mut i = 0usize;
-            while i < rev_segs.len() {
-                if !ids.contains(&OutputId::MAX) {
-                    break;
-                }
-                if rev_segs[i].is_cold_uring_eligible() {
-                    let start = i;
-                    while i < rev_segs.len() && rev_segs[i].is_cold_uring_eligible() {
-                        i += 1;
-                    }
-                    if i - start >= 2 {
-                        if let Err(e) = DiskSegment::batch_lookup_cold_multi(
-                            &rev_segs[start..i],
-                            keys,
-                            ids,
-                            0,
-                            before,
-                        ) {
-                            tracing::error!("DiskIndex: cross-segment read error: {}", e);
+                // Query newest-to-oldest directly over `snapshot` (no temporary Vec alloc):
+                // last segment first (most recent overflow data). Hot segments resolve
+                // immediately in RAM (shrinking `unresolved` before cold I/O), while
+                // contiguous runs of >= 2 cold segments execute in ONE cross-segment
+                // `io_uring` batch instead of N sequential NVMe round-trips.
+                let mut end = snapshot.len();
+                while end > 0 && !unresolved.is_empty() {
+                    let newest_idx = end - 1;
+                    if snapshot[newest_idx].is_cold_uring_eligible() {
+                        let mut start = newest_idx;
+                        while start > 0 && snapshot[start - 1].is_cold_uring_eligible() {
+                            start -= 1;
                         }
-                        continue;
+                        if end - start >= 2 {
+                            if let Err(e) = DiskSegment::batch_lookup_cold_multi_rev_indexed(
+                                &snapshot[start..end],
+                                keys,
+                                ids,
+                                unresolved,
+                                0,
+                                before,
+                            ) {
+                                tracing::error!("DiskIndex: cross-segment read error: {}", e);
+                            }
+                            end = start;
+                            continue;
+                        }
                     }
-                    i = start;
+                    if let Err(e) =
+                        snapshot[newest_idx].batch_lookup_indexed(keys, ids, unresolved, 0, before)
+                    {
+                        tracing::error!("DiskIndex: segment read error: {}", e);
+                        // Continue — partial results are better than none.
+                    }
+                    end = newest_idx;
                 }
-                if let Err(e) = rev_segs[i].batch_lookup(keys, ids, 0, before) {
-                    tracing::error!("DiskIndex: segment read error: {}", e);
-                    // Continue — partial results are better than none.
-                }
-                i += 1;
             }
         }
 

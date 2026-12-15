@@ -1517,7 +1517,30 @@ impl DiskSegment {
         since: i32,
         before: i32,
     ) -> anyhow::Result<()> {
-        if self.height_range.1 < since || self.height_range.0 >= before {
+        let mut unresolved: Vec<usize> = ids
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &id)| (id == OutputId::MAX).then_some(idx))
+            .collect();
+        self.batch_lookup_indexed(keys, ids, &mut unresolved, since, before)
+    }
+
+    /// Batch lookup visiting only indices in `unresolved` and compacting `unresolved`
+    /// in-place as keys resolve.
+    ///
+    /// Avoids scanning already-resolved keys on every segment when callers (such as
+    /// `UtxoIndex::batch_query` -> `DiskIndex::batch_query_indexed`) already maintain
+    /// the remaining unresolved index list.
+    pub fn batch_lookup_indexed(
+        &self,
+        keys: &[[u8; 36]],
+        ids: &mut [OutputId],
+        unresolved: &mut Vec<usize>,
+        since: i32,
+        before: i32,
+    ) -> anyhow::Result<()> {
+        debug_assert_eq!(keys.len(), ids.len());
+        if unresolved.is_empty() || self.height_range.1 < since || self.height_range.0 >= before {
             return Ok(());
         }
 
@@ -1525,10 +1548,11 @@ impl DiskSegment {
         {
             let guard = self.hot_body.read();
             if let Some(body) = guard.as_ref() {
-                return self.batch_lookup_hot(
+                return self.batch_lookup_hot_indexed(
                     body.as_slice(self.entry_count),
                     keys,
                     ids,
+                    unresolved,
                     since,
                     before,
                 );
@@ -1536,38 +1560,16 @@ impl DiskSegment {
         }
 
         // Phase 1–3 use TLS shells (C7): candidates / ranges / decode buffers.
-        TLS_CANDIDATES.with(|cand_cell| {
+        let res: anyhow::Result<bool> = TLS_CANDIDATES.with(|cand_cell| {
             TLS_RANGES.with(|range_cell| {
                 let mut candidates = cand_cell.borrow_mut();
                 let mut ranges = range_cell.borrow_mut();
                 candidates.clear();
                 ranges.clear();
 
-                for (idx, (key, id)) in keys.iter().zip(ids.iter()).enumerate() {
-                    if *id != OutputId::MAX {
-                        continue;
-                    }
-                    if let Some((min_k, max_k)) = &self.key_range
-                        && (key < min_k || key > max_k)
-                    {
-                        continue;
-                    }
-                    if !self.filter.may_contain(key) {
-                        continue;
-                    }
-                    let (lo, hi) = self.directory.lookup_range(key);
-                    if lo >= hi || hi > self.entry_count {
-                        continue;
-                    }
-                    candidates.push(Candidate {
-                        lo,
-                        hi,
-                        idx,
-                        key: *key,
-                    });
-                }
+                self.collect_cold_candidates(keys, ids, unresolved, &mut candidates);
                 if candidates.is_empty() {
-                    return Ok(());
+                    return Ok(false);
                 }
                 ACC_DISK_SEGS.with(|c| c.set(c.get() + 1));
                 ACC_DISK_CANDS.with(|c| c.set(c.get() + candidates.len() as u64));
@@ -1611,7 +1613,7 @@ impl DiskSegment {
                             resolve_key_in_slice(slice, &c.key, c.idx, ids, since, before);
                         }
                     }
-                    return Ok(());
+                    return Ok(true);
                 }
 
                 let parallel =
@@ -1653,7 +1655,7 @@ impl DiskSegment {
                             resolve_key_in_slice(slice, &c.key, c.idx, ids, since, before);
                         }
                     }
-                    return Ok(());
+                    return Ok(true);
                 }
                 let _ = parallel;
                 TLS_BUCKET.with(|bucket_cell| {
@@ -1753,9 +1755,14 @@ impl DiskSegment {
                         }
                         Ok(())
                     })
-                })
+                })?;
+                Ok(true)
             })
-        })
+        });
+        if matches!(res, Ok(true)) {
+            unresolved.retain(|&idx| ids[idx] == OutputId::MAX);
+        }
+        res.map(|_| ())
     }
 
     /// Batch lookup across a contiguous run of cold segments (`segs` in newest-to-oldest order)
@@ -1771,13 +1778,65 @@ impl DiskSegment {
         since: i32,
         before: i32,
     ) -> anyhow::Result<()> {
+        let mut unresolved: Vec<usize> = ids
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &id)| (id == OutputId::MAX).then_some(idx))
+            .collect();
+        Self::batch_lookup_cold_multi_core(segs, false, keys, ids, &mut unresolved, since, before)
+    }
+
+    /// Indexed cross-segment cold lookup over an oldest-to-newest `Arc<DiskSegment>` slice,
+    /// queried in reverse (newest-to-oldest) order without allocating a temporary `Vec`.
+    /// Visits only `unresolved` indices and compacts `unresolved` in-place after resolving.
+    pub(super) fn batch_lookup_cold_multi_rev_indexed(
+        segs_oldest_first: &[Arc<DiskSegment>],
+        keys: &[[u8; 36]],
+        ids: &mut [OutputId],
+        unresolved: &mut Vec<usize>,
+        since: i32,
+        before: i32,
+    ) -> anyhow::Result<()> {
+        Self::batch_lookup_cold_multi_core(
+            segs_oldest_first,
+            true,
+            keys,
+            ids,
+            unresolved,
+            since,
+            before,
+        )
+    }
+
+    fn batch_lookup_cold_multi_core<S: std::borrow::Borrow<DiskSegment>>(
+        segs: &[S],
+        reverse: bool,
+        keys: &[[u8; 36]],
+        ids: &mut [OutputId],
+        unresolved: &mut Vec<usize>,
+        since: i32,
+        before: i32,
+    ) -> anyhow::Result<()> {
+        debug_assert_eq!(keys.len(), ids.len());
+        if unresolved.is_empty() {
+            return Ok(());
+        }
+        let seg_at = |order_idx: usize| -> &DiskSegment {
+            let raw_idx = if reverse {
+                segs.len() - 1 - order_idx
+            } else {
+                order_idx
+            };
+            segs[raw_idx].borrow()
+        };
+
         #[cfg(not(target_os = "linux"))]
         {
-            for seg in segs {
-                if !ids.contains(&OutputId::MAX) {
+            for order_idx in 0..segs.len() {
+                if unresolved.is_empty() {
                     break;
                 }
-                seg.batch_lookup(keys, ids, since, before)?;
+                seg_at(order_idx).batch_lookup_indexed(keys, ids, unresolved, since, before)?;
             }
             return Ok(());
         }
@@ -1787,17 +1846,17 @@ impl DiskSegment {
             use std::os::unix::io::AsRawFd;
 
             if segs.len() < 2 || disk_parallel_pread_from_env() {
-                for seg in segs {
-                    if !ids.contains(&OutputId::MAX) {
+                for order_idx in 0..segs.len() {
+                    if unresolved.is_empty() {
                         break;
                     }
-                    seg.batch_lookup(keys, ids, since, before)?;
+                    seg_at(order_idx).batch_lookup_indexed(keys, ids, unresolved, since, before)?;
                 }
                 return Ok(());
             }
 
             struct SegPlan {
-                seg_idx: usize,
+                order_idx: usize,
                 candidates: Vec<Candidate>,
                 ranges: Vec<Range>,
                 probe_flags: Vec<bool>,
@@ -1812,35 +1871,14 @@ impl DiskSegment {
             let mut uring_spans: Vec<MultiUringSpan> = Vec::new();
 
             // Phase 1 (pure RAM): collect bloom+directory candidates across all cold
-            // segments in the run and coalesce adjacent bucket spans per segment.
-            for (seg_idx, seg) in segs.iter().enumerate() {
+            // segments in the run (newest-to-oldest) for unresolved indices only.
+            for order_idx in 0..segs.len() {
+                let seg = seg_at(order_idx);
                 if seg.height_range.1 < since || seg.height_range.0 >= before {
                     continue;
                 }
                 let mut candidates: Vec<Candidate> = Vec::new();
-                for (idx, (key, id)) in keys.iter().zip(ids.iter()).enumerate() {
-                    if *id != OutputId::MAX {
-                        continue;
-                    }
-                    if let Some((min_k, max_k)) = &seg.key_range
-                        && (key < min_k || key > max_k)
-                    {
-                        continue;
-                    }
-                    if !seg.filter.may_contain(key) {
-                        continue;
-                    }
-                    let (lo, hi) = seg.directory.lookup_range(key);
-                    if lo >= hi || hi > seg.entry_count {
-                        continue;
-                    }
-                    candidates.push(Candidate {
-                        lo,
-                        hi,
-                        idx,
-                        key: *key,
-                    });
-                }
+                seg.collect_cold_candidates(keys, ids, unresolved, &mut candidates);
                 if candidates.is_empty() {
                     continue;
                 }
@@ -1892,7 +1930,7 @@ impl DiskSegment {
                 }
                 let slab_slots = vec![None; ranges.len()];
                 plans.push(SegPlan {
-                    seg_idx,
+                    order_idx,
                     candidates,
                     ranges,
                     probe_flags,
@@ -1906,7 +1944,7 @@ impl DiskSegment {
 
             // Phase 2 (ONE concurrent io_uring wave across all segment fds) +
             // Phase 3 (pure RAM resolve in exact newest-to-oldest order).
-            TLS_BUCKET.with(|bucket_cell| {
+            let res = TLS_BUCKET.with(|bucket_cell| {
                 let mut bucket = bucket_cell.borrow_mut();
                 TLS_URING_SLAB.with(|slab_cell| -> anyhow::Result<()> {
                     let mut slab = slab_cell.borrow_mut();
@@ -1920,7 +1958,7 @@ impl DiskSegment {
                     }
 
                     for plan in &plans {
-                        let seg = segs[plan.seg_idx];
+                        let seg = seg_at(plan.order_idx);
                         for (ri, r) in plan.ranges.iter().enumerate() {
                             if plan.probe_flags[ri] {
                                 for c in &plan.candidates[r.ci..r.cj] {
@@ -2004,42 +2042,170 @@ impl DiskSegment {
                     }
                     Ok(())
                 })
-            })
+            });
+            unresolved.retain(|&idx| ids[idx] == OutputId::MAX);
+            res
         }
     }
 
-    /// Hot-pin path: bloom + directory, then binary search in pinned `OutputKV` body.
-    fn batch_lookup_hot(
+    /// Phase 1 candidate collection for cold segments: walk only `unresolved` indices,
+    /// using a 16-deep Bloom software prefetch ring when `unresolved.len() > 16` to hide
+    /// DRAM latency across large multi-segment Bloom filters.
+    fn collect_cold_candidates(
         &self,
-        body: &[OutputKV],
         keys: &[[u8; 36]],
-        ids: &mut [OutputId],
-        since: i32,
-        before: i32,
-    ) -> anyhow::Result<()> {
-        debug_assert_eq!(body.len(), self.entry_count);
-        let mut touched = false;
-        let mut cands = 0u64;
-        for (idx, key) in keys.iter().enumerate() {
+        ids: &[OutputId],
+        unresolved: &[usize],
+        candidates: &mut Vec<Candidate>,
+    ) {
+        const PREFETCH_DIST: usize = 16;
+        let n = unresolved.len();
+        if n <= PREFETCH_DIST {
+            for &idx in unresolved {
+                if ids[idx] != OutputId::MAX {
+                    continue;
+                }
+                let key = &keys[idx];
+                if let Some((min_k, max_k)) = &self.key_range
+                    && (key < min_k || key > max_k)
+                {
+                    continue;
+                }
+                if !self.filter.may_contain(key) {
+                    continue;
+                }
+                let (lo, hi) = self.directory.lookup_range(key);
+                if lo >= hi || hi > self.entry_count {
+                    continue;
+                }
+                candidates.push(Candidate {
+                    lo,
+                    hi,
+                    idx,
+                    key: *key,
+                });
+            }
+            return;
+        }
+        let mut ring = [(0usize, 0u64); PREFETCH_DIST];
+        for (slot, &idx) in ring.iter_mut().zip(unresolved.iter().take(PREFETCH_DIST)) {
+            *slot = self.filter.prehash_and_prefetch(&keys[idx]);
+        }
+        for (read, &idx) in unresolved.iter().enumerate() {
+            let (block_idx, word_bits) = ring[read & (PREFETCH_DIST - 1)];
+            let pf = read + PREFETCH_DIST;
+            if pf < n {
+                ring[pf & (PREFETCH_DIST - 1)] =
+                    self.filter.prehash_and_prefetch(&keys[unresolved[pf]]);
+            }
             if ids[idx] != OutputId::MAX {
                 continue;
             }
+            let key = &keys[idx];
             if let Some((min_k, max_k)) = &self.key_range
                 && (key < min_k || key > max_k)
             {
                 continue;
             }
-            if !self.filter.may_contain(key) {
+            if !self.filter.may_contain_prehashed(block_idx, word_bits) {
                 continue;
             }
             let (lo, hi) = self.directory.lookup_range(key);
-            if lo >= hi || hi > body.len() {
+            if lo >= hi || hi > self.entry_count {
                 continue;
             }
-            touched = true;
-            cands += 1;
-            resolve_key_in_slice(&body[lo..hi], key, idx, ids, since, before);
+            candidates.push(Candidate {
+                lo,
+                hi,
+                idx,
+                key: *key,
+            });
         }
+    }
+
+    /// Hot-pin path: bloom + directory, then binary search in pinned `OutputKV` body,
+    /// walking only `unresolved` indices and compacting `unresolved` in-place.
+    fn batch_lookup_hot_indexed(
+        &self,
+        body: &[OutputKV],
+        keys: &[[u8; 36]],
+        ids: &mut [OutputId],
+        unresolved: &mut Vec<usize>,
+        since: i32,
+        before: i32,
+    ) -> anyhow::Result<()> {
+        debug_assert_eq!(body.len(), self.entry_count);
+        const PREFETCH_DIST: usize = 16;
+        let mut touched = false;
+        let mut cands = 0u64;
+        let n = unresolved.len();
+
+        if n <= PREFETCH_DIST {
+            let mut write = 0usize;
+            for read in 0..n {
+                let idx = unresolved[read];
+                if ids[idx] != OutputId::MAX {
+                    continue;
+                }
+                let key = &keys[idx];
+                let in_range = match &self.key_range {
+                    Some((min_k, max_k)) => key >= min_k && key <= max_k,
+                    None => true,
+                };
+                if in_range && self.filter.may_contain(key) {
+                    let (lo, hi) = self.directory.lookup_range(key);
+                    if lo < hi && hi <= body.len() {
+                        touched = true;
+                        cands += 1;
+                        resolve_key_in_slice(&body[lo..hi], key, idx, ids, since, before);
+                        if ids[idx] != OutputId::MAX {
+                            continue;
+                        }
+                    }
+                }
+                unresolved[write] = idx;
+                write += 1;
+            }
+            unresolved.truncate(write);
+        } else {
+            let mut ring = [(0usize, 0u64); PREFETCH_DIST];
+            for (slot, &idx) in ring.iter_mut().zip(unresolved.iter().take(PREFETCH_DIST)) {
+                *slot = self.filter.prehash_and_prefetch(&keys[idx]);
+            }
+            let mut write = 0usize;
+            for read in 0..n {
+                let idx = unresolved[read];
+                let (block_idx, word_bits) = ring[read & (PREFETCH_DIST - 1)];
+                let pf = read + PREFETCH_DIST;
+                if pf < n {
+                    ring[pf & (PREFETCH_DIST - 1)] =
+                        self.filter.prehash_and_prefetch(&keys[unresolved[pf]]);
+                }
+                if ids[idx] != OutputId::MAX {
+                    continue;
+                }
+                let key = &keys[idx];
+                let in_range = match &self.key_range {
+                    Some((min_k, max_k)) => key >= min_k && key <= max_k,
+                    None => true,
+                };
+                if in_range && self.filter.may_contain_prehashed(block_idx, word_bits) {
+                    let (lo, hi) = self.directory.lookup_range(key);
+                    if lo < hi && hi <= body.len() {
+                        touched = true;
+                        cands += 1;
+                        resolve_key_in_slice(&body[lo..hi], key, idx, ids, since, before);
+                        if ids[idx] != OutputId::MAX {
+                            continue;
+                        }
+                    }
+                }
+                unresolved[write] = idx;
+                write += 1;
+            }
+            unresolved.truncate(write);
+        }
+
         if touched {
             // Count as a seg touch for HOTPATH attribution; preads stay 0.
             ACC_DISK_SEGS.with(|c| c.set(c.get() + 1));
