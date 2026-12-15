@@ -161,6 +161,37 @@ pub(crate) fn fold_block_engine_muhash(
     session: &crate::storage::ibd_engine::SpendSession,
     acc: &mut MuHash3072,
 ) {
+    fold_block_engine_muhash_with(block, tx_ids, height, acc, |key| {
+        session
+            .key_to_idx
+            .get(key)
+            .map(|&idx| &session.details[idx].utxo)
+            .or_else(|| session.local_spends.get(key).map(|d| &d.utxo))
+    });
+}
+
+/// Engine IBD (`P5`): fold MuHash using a map-free [`SortedSpendSession`].
+pub(crate) fn fold_block_engine_muhash_sorted(
+    block: &blvm_protocol::Block,
+    tx_ids: &[[u8; 32]],
+    height: u64,
+    session: &crate::storage::ibd_engine::SortedSpendSession,
+    acc: &mut MuHash3072,
+) {
+    fold_block_engine_muhash_with(block, tx_ids, height, acc, |key| {
+        session.get_by_key_including_local(key)
+    });
+}
+
+fn fold_block_engine_muhash_with<'a, F>(
+    block: &blvm_protocol::Block,
+    tx_ids: &[[u8; 32]],
+    height: u64,
+    acc: &mut MuHash3072,
+    lookup: F,
+) where
+    F: Fn(&crate::storage::ibd_engine::OutputKey) -> Option<&'a UTXO>,
+{
     use crate::storage::ibd_engine::types::outpoint_to_output_key;
     use blvm_protocol::transaction::is_coinbase;
 
@@ -194,12 +225,7 @@ pub(crate) fn fold_block_engine_muhash(
         for input in &tx.inputs {
             let op = input.prevout;
             let key = outpoint_to_output_key(&op);
-            let utxo_ref = session
-                .key_to_idx
-                .get(&key)
-                .map(|&idx| &session.details[idx].utxo)
-                .or_else(|| session.local_spends.get(&key).map(|d| &d.utxo));
-            if let Some(u) = utxo_ref {
+            if let Some(u) = lookup(&key) {
                 acc.remove_mut(&utxo_muhash_preimage(&op, u));
             }
         }
