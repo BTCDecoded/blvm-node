@@ -1772,6 +1772,96 @@ impl NetworkManager {
         pm.peer_socket_addresses_for_ibd()
     }
 
+    /// Snapshot of connected full-history IBD peers alongside their outbound role and whether
+    /// the Bitcoin handshake (`VerAck`) has completed. Used by the frontier IBD scheduler to
+    /// classify permanent vs temporary helper peers without blocking on `block_in_place`.
+    pub(crate) async fn get_ibd_peers_with_roles(
+        &self,
+    ) -> Vec<(SocketAddr, Option<crate::network::peer::OutboundRole>, bool)> {
+        let addrs_and_roles: Vec<(SocketAddr, Option<crate::network::peer::OutboundRole>)> = {
+            let pm = self.peer_manager.lock().await;
+            let addrs = pm.peer_socket_addresses_for_ibd();
+            addrs
+                .into_iter()
+                .map(|sa| {
+                    let role = pm
+                        .find_transport_addr_by_socket(sa)
+                        .and_then(|ta| pm.get_peer(&ta))
+                        .and_then(|p| p.outbound_role());
+                    (sa, role)
+                })
+                .collect()
+        };
+        let states = self.peer_states().read().await;
+        addrs_and_roles
+            .into_iter()
+            .map(|(sa, role)| {
+                let ready = states.get(&sa).is_some_and(|s| s.handshake_complete);
+                (sa, role, ready)
+            })
+            .collect()
+    }
+
+    /// Non-blocking disconnect of a single slow temporary IBD helper peer (`BlockRelayOnly`).
+    ///
+    /// Marks its IP session-evicted so it is not immediately redialed during this IBD session,
+    /// triggers `PeerDisconnected` (cancelling pending block requests), and lets the caller or
+    /// roster top-up dial a replacement asynchronously. Never called on permanent peers.
+    pub(crate) fn disconnect_ibd_helper_peer(&self, peer_addr: SocketAddr) {
+        if !crate::network::ibd_peers_pinned()
+            && let Ok(mut evicted) = self.ibd_evicted_ips.write()
+        {
+            evicted.insert(peer_addr.ip());
+        }
+        let _ = self
+            .peer_tx
+            .send(NetworkMessage::PeerDisconnected(TransportAddr::Tcp(
+                peer_addr,
+            )));
+    }
+
+    /// Close temporary `BlockRelayOnly` IBD helper peers above the steady-state
+    /// `BLOCK_RELAY_ONLY_OUTBOUND` (`2`) budget when IBD exits.
+    pub(crate) async fn close_temporary_ibd_helpers(&self) -> usize {
+        use crate::network::peer::OutboundRole;
+        use crate::network::peer_connections::BLOCK_RELAY_ONLY_OUTBOUND;
+
+        if crate::network::ibd_peers_pinned() {
+            return 0;
+        }
+        let block_relay_addrs: Vec<SocketAddr> = {
+            let pm = self.peer_manager.lock().await;
+            pm.peers()
+                .iter()
+                .filter_map(|(ta, p)| {
+                    if p.outbound_role() == Some(OutboundRole::BlockRelayOnly) {
+                        match ta {
+                            TransportAddr::Tcp(sa) => Some(*sa),
+                            #[cfg(feature = "quinn")]
+                            TransportAddr::Quinn(sa) => Some(*sa),
+                            #[cfg(feature = "iroh")]
+                            TransportAddr::Iroh(_) => None,
+                        }
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if block_relay_addrs.len() <= BLOCK_RELAY_ONLY_OUTBOUND {
+            return 0;
+        }
+        let mut sorted = block_relay_addrs;
+        sorted.sort_unstable();
+        let excess = &sorted[BLOCK_RELAY_ONLY_OUTBOUND..];
+        for &sa in excess {
+            let _ = self
+                .peer_tx
+                .send(NetworkMessage::PeerDisconnected(TransportAddr::Tcp(sa)));
+        }
+        excess.len()
+    }
+
     /// Get peer addresses suitable for IBD full-history block download.
     ///
     /// Excludes peers advertising `NODE_NETWORK_LIMITED` (BIP159 pruned nodes), which

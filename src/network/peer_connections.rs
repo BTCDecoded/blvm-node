@@ -55,6 +55,13 @@ pub(crate) const FULL_RELAY_OUTBOUND: usize = 8;
 /// Block-relay-only outbound dials. They are not full-relay slots.
 pub(crate) const BLOCK_RELAY_ONLY_OUTBOUND: usize = 2;
 
+/// Temporary `BlockRelayOnly` helper peers added during IBD when `BLVM_IBD_SCHEDULER=frontier`
+/// is enabled (matching Core's 8 helpers above 8 full-relay + 2 steady block-relay = 18 total).
+pub(crate) const IBD_FRONTIER_HELPER_OUTBOUND: usize = 8;
+
+/// Concurrent dial fan-out cap for frontier IBD helper peers (non-blocking 4-at-a-time batching).
+pub(crate) const IBD_FRONTIER_HELPER_DIAL_CONCURRENCY: usize = 4;
+
 /// Mean feeler interval, in microseconds.
 pub(crate) const FEELER_DELAY_MEAN_MICROS: u64 = 120_000_000;
 
@@ -137,6 +144,22 @@ pub(crate) fn open_outbound_roles(
         }
     }
     open
+}
+
+/// Outbound slots to fill when `BLVM_IBD_SCHEDULER=frontier` is active:
+///
+/// Keeps steady-state `8 FullRelay + 2 BlockRelayOnly` (`10` permanent outbound), and while
+/// `ibd_active` is true opens up to `helper_cap` (default `8`) temporary `BlockRelayOnly`
+/// helper slots (`18` total outbound, clamped by `max_peers`).
+pub(crate) fn open_outbound_roles_for_frontier(
+    existing_roles: &[peer::OutboundRole],
+    ibd_active: bool,
+    helper_cap: usize,
+    max_peers: usize,
+) -> Vec<peer::OutboundRole> {
+    let steady_total = FULL_RELAY_OUTBOUND + BLOCK_RELAY_ONLY_OUTBOUND;
+    let frontier_target = steady_total.saturating_add(helper_cap);
+    open_outbound_roles(existing_roles, ibd_active, frontier_target, max_peers)
 }
 
 fn claim_feeler_attempt(now: std::time::Instant) -> bool {
@@ -389,6 +412,8 @@ impl NetworkManager {
         };
         let ibd_active = crate::node::parallel_ibd::PARALLEL_IBD_SESSION_ACTIVE
             .load(std::sync::atomic::Ordering::Acquire);
+        let frontier_active =
+            ibd_active && crate::node::parallel_ibd::frontier_driver::frontier_scheduler_enabled();
         let open_roles = {
             let pm = self.peer_manager_mutex().lock().await;
             let filled: Vec<peer::OutboundRole> = pm
@@ -396,7 +421,16 @@ impl NetworkManager {
                 .values()
                 .filter_map(|peer| peer.outbound_role())
                 .collect();
-            open_outbound_roles(&filled, ibd_active, target_count, pm.max_peers())
+            if frontier_active {
+                open_outbound_roles_for_frontier(
+                    &filled,
+                    ibd_active,
+                    crate::node::parallel_ibd::frontier_driver::frontier_helper_cap(),
+                    pm.max_peers(),
+                )
+            } else {
+                open_outbound_roles(&filled, ibd_active, target_count, pm.max_peers())
+            }
         };
         let needed = open_roles.len();
         if needed == 0 {
@@ -526,8 +560,14 @@ impl NetworkManager {
             return Ok(0);
         }
 
-        let (mut connected, roles_filled) =
-            self.dial_outbound_candidates(sockets, open_roles).await;
+        let dial_concurrency = if frontier_active {
+            IBD_FRONTIER_HELPER_DIAL_CONCURRENCY
+        } else {
+            24
+        };
+        let (mut connected, roles_filled) = self
+            .dial_outbound_candidates(sockets, open_roles, dial_concurrency)
+            .await;
 
         info!("Connected to {} new peers from address database", connected);
 
@@ -557,6 +597,7 @@ impl NetworkManager {
         &self,
         sockets: Vec<SocketAddr>,
         open_roles: Vec<peer::OutboundRole>,
+        concurrency: usize,
     ) -> (usize, bool) {
         use futures::StreamExt as _;
         let mut remaining_roles = std::collections::VecDeque::from(open_roles);
@@ -565,7 +606,7 @@ impl NetworkManager {
         {
             let mut stream = futures::stream::iter(sockets)
                 .map(|socket| async move { (socket, self.connect_to_peer(socket).await) })
-                .buffer_unordered(24);
+                .buffer_unordered(concurrency.max(1));
 
             while let Some((socket, result)) = stream.next().await {
                 match result {
@@ -1251,6 +1292,39 @@ mod tests {
     }
 
     #[test]
+    fn open_outbound_roles_for_frontier_caps_temporary_helpers_at_8_and_tears_down_after_ibd() {
+        use crate::network::peer::OutboundRole::{BlockRelayOnly, FullRelay};
+
+        let steady_full = [
+            vec![FullRelay; FULL_RELAY_OUTBOUND],
+            vec![BlockRelayOnly; BLOCK_RELAY_ONLY_OUTBOUND],
+        ]
+        .concat();
+
+        // After IBD ends, no temporary helpers are opened.
+        assert!(
+            open_outbound_roles_for_frontier(
+                &steady_full,
+                false,
+                IBD_FRONTIER_HELPER_OUTBOUND,
+                100
+            )
+            .is_empty()
+        );
+
+        // During IBD, opens exactly 8 temporary BlockRelayOnly helpers (18 total).
+        let helpers =
+            open_outbound_roles_for_frontier(&steady_full, true, IBD_FRONTIER_HELPER_OUTBOUND, 100);
+        assert_eq!(helpers.len(), IBD_FRONTIER_HELPER_OUTBOUND);
+        assert!(helpers.iter().all(|r| *r == BlockRelayOnly));
+
+        // Respects max_peers ceiling below 18.
+        let capped =
+            open_outbound_roles_for_frontier(&steady_full, true, IBD_FRONTIER_HELPER_OUTBOUND, 14);
+        assert_eq!(capped.len(), 4);
+    }
+
+    #[test]
     fn select_outbound_with_fallback_uses_new_when_tried_only_has_connected_peers() {
         use crate::network::address_db::AddressDatabase;
         use crate::network::protocol::NetworkAddress;
@@ -1462,6 +1536,7 @@ mod tests {
                     peer::OutboundRole::FullRelay,
                     peer::OutboundRole::BlockRelayOnly,
                 ],
+                24,
             ),
         )
         .await;

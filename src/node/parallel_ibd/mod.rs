@@ -19,6 +19,7 @@ pub(crate) use env_latch::latch_env;
 pub(crate) mod body_dup;
 mod feeder;
 mod feeder_miss;
+pub(crate) mod frontier_driver;
 pub(crate) mod frontier_scheduler;
 pub(crate) mod headers;
 mod headers_presync;
@@ -1450,6 +1451,19 @@ impl Drop for ParallelIbdSessionGuard {
         if let Some(network) = self.network.take() {
             network.set_ibd_tx_relay_suppressed(false);
             network.clear_ibd_evicted_ips();
+            if frontier_driver::frontier_scheduler_enabled()
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                handle.spawn(async move {
+                    let closed = network.close_temporary_ibd_helpers().await;
+                    if closed > 0 {
+                        info!(
+                            "[IBD_FRONTIER] closed {} temporary BlockRelayOnly helper peer(s) on IBD exit",
+                            closed
+                        );
+                    }
+                });
+            }
         }
     }
 }
@@ -9540,9 +9554,18 @@ impl ParallelIBD {
         // → `Connected to 64`) and never replaced during IBD; evicted / gone / never-ready
         // peers thinned `ready` every run. Re-run `connect_peers_from_database` while the
         // session is live and the connected count is under target. Pinned peers: skip.
+        let effective_roster_target = if frontier_driver::frontier_scheduler_enabled()
+            && std::env::var("BLVM_IBD_ROSTER_TARGET").is_err()
+        {
+            Some(frontier_driver::frontier_outbound_target())
+        } else {
+            ibd_roster_target()
+        };
         if let Some(ref net) = network
-            && let (Some(target), false) =
-                (ibd_roster_target(), skip_ibd_archive_dns_seed_for(peer_ids))
+            && let (Some(target), false) = (
+                effective_roster_target,
+                skip_ibd_archive_dns_seed_for(peer_ids),
+            )
         {
             let net_clone = Arc::clone(net);
             let session_id = PARALLEL_IBD_SESSION_ID.load(Ordering::Acquire) + 1;
@@ -10626,181 +10649,217 @@ impl ParallelIBD {
             );
         }
 
-        for peer_id in &filtered_peers {
-            let priority = scored_peers
-                .iter()
-                .find(|(p, _)| p == peer_id)
-                .map(|(_, s)| *s)
-                .unwrap_or(1.0);
-            // WAN multi-peer: 1 worker/peer by default; 2 when sticky dual-worker enabled
-            // (see sticky_dual_worker_enabled) so dual-pipe can arm.
-            // Sole-tip priority (Mode T / dual loopback): must match total_download_workers
-            // above — tc167 logged workers=1 then spawned clamp(2,6)=6 (channel sized for 1).
-            // Synth bulk local-disk: single worker — dual workers raced the same tip span
-            // (complete→clear→W28c reassign) and amplified the H6 DEDUP storm.
-            let worker_count = if wan_multi_peer {
-                if sticky_dual_worker_enabled() { 2 } else { 1 }
-            } else if sole_tip_priority_enabled() {
-                // Match total_download_workers (tc167 tip90≈54.4 > tc169 spawn=1).
-                ((2.0 * priority) as usize).clamp(2, 6)
-            } else if synthetic_wan::bulk_local_disk_stream() {
-                1
-            } else {
-                ((2.0 * priority) as usize).clamp(2, 6)
-            };
-
+        if frontier_driver::frontier_scheduler_enabled() {
             info!(
-                "IBD: {} worker(s) for peer {} (priority: {:.2})",
-                worker_count, peer_id, priority
+                "[IBD_FRONTIER] BLVM_IBD_SCHEDULER=frontier active — replacing ChunkAssigner workers with event-driven FrontierScheduler actor"
             );
-
-            for _worker_idx in 0..worker_count {
-                let peer_id = peer_id.clone();
-                let semaphore = self
-                    .peer_semaphores
-                    .get(&peer_id)
-                    .map(|r| Arc::clone(&*r))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("Peer {peer_id} not found in peer_semaphores")
-                    })?;
-                let ctx = IbdWorkerCtx {
-                    peer_id: peer_id.clone(),
-                    config: self.config.clone(),
-                    blockstore: Arc::clone(&blockstore),
-                    network: network.clone(),
-                    tx: block_tx.clone(),
-                    peer_scorer: Arc::clone(&self.peer_scorer),
-                    assigner: Arc::clone(&assigner),
-                    workers_current_chunks: Arc::clone(&workers_current_chunks),
-                    num_peers,
-                    peer_blocks_semaphores: Arc::clone(&self.peer_blocks_semaphores),
-                    max_ahead_live: Arc::clone(&max_ahead_live),
-                    ibd_pv: ibd_protocol_version,
-                    stall_rx: stall_tx.subscribe(),
-                    semaphore,
-                    validation_height: Arc::clone(&validation_height),
-                    confirmed_body_height: confirmed_body_height_at_start,
-                    ibd_start_height: start_height,
-                    wan_multi_peer,
+            // Frontier actor drives tip progress directly without a chunk-0 bootstrap boundary.
+            assigner.mark_bootstrap_complete();
+            let pinned_peers = crate::network::ibd_pin_peers();
+            let frontier_ctx = frontier_driver::FrontierDriverCtx {
+                start_height,
+                initial_target_height: effective_end_height,
+                initial_peers: filtered_peers.clone(),
+                pinned_peers,
+                blockstore: Arc::clone(&blockstore),
+                network: network.clone(),
+                peer_scorer: Arc::clone(&self.peer_scorer),
+                block_tx,
+                validation_height: Arc::clone(&validation_height),
+                effective_end_live: Arc::clone(&effective_end_live),
+                max_ahead_live: Arc::clone(&max_ahead_live),
+                protocol_version: ibd_protocol_version,
+                confirmed_body_height: confirmed_body_height_at_start,
+            };
+            let handle = tokio::spawn(async move {
+                if let Err(e) = frontier_driver::run_frontier_download_driver(frontier_ctx).await {
+                    warn!("[IBD_FRONTIER] download driver exited with error: {e:#}");
+                }
+            });
+            download_handles.push((0, handle));
+        } else {
+            for peer_id in &filtered_peers {
+                let priority = scored_peers
+                    .iter()
+                    .find(|(p, _)| p == peer_id)
+                    .map(|(_, s)| *s)
+                    .unwrap_or(1.0);
+                // WAN multi-peer: 1 worker/peer by default; 2 when sticky dual-worker enabled
+                // (see sticky_dual_worker_enabled) so dual-pipe can arm.
+                // Sole-tip priority (Mode T / dual loopback): must match total_download_workers
+                // above — tc167 logged workers=1 then spawned clamp(2,6)=6 (channel sized for 1).
+                // Synth bulk local-disk: single worker — dual workers raced the same tip span
+                // (complete→clear→W28c reassign) and amplified the H6 DEDUP storm.
+                let worker_count = if wan_multi_peer {
+                    if sticky_dual_worker_enabled() { 2 } else { 1 }
+                } else if sole_tip_priority_enabled() {
+                    // Match total_download_workers (tc167 tip90≈54.4 > tc169 spawn=1).
+                    ((2.0 * priority) as usize).clamp(2, 6)
+                } else if synthetic_wan::bulk_local_disk_stream() {
+                    1
+                } else {
+                    ((2.0 * priority) as usize).clamp(2, 6)
                 };
-                let handle = tokio::spawn(async move {
-                    if let Err(e) = run_ibd_download_worker(ctx).await {
-                        warn!("IBD worker exited with error: {e:#}");
-                    }
-                });
 
-                download_handles.push((0, handle));
+                info!(
+                    "IBD: {} worker(s) for peer {} (priority: {:.2})",
+                    worker_count, peer_id, priority
+                );
+
+                for _worker_idx in 0..worker_count {
+                    let peer_id = peer_id.clone();
+                    let semaphore = self
+                        .peer_semaphores
+                        .get(&peer_id)
+                        .map(|r| Arc::clone(&*r))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Peer {peer_id} not found in peer_semaphores")
+                        })?;
+                    let ctx = IbdWorkerCtx {
+                        peer_id: peer_id.clone(),
+                        config: self.config.clone(),
+                        blockstore: Arc::clone(&blockstore),
+                        network: network.clone(),
+                        tx: block_tx.clone(),
+                        peer_scorer: Arc::clone(&self.peer_scorer),
+                        assigner: Arc::clone(&assigner),
+                        workers_current_chunks: Arc::clone(&workers_current_chunks),
+                        num_peers,
+                        peer_blocks_semaphores: Arc::clone(&self.peer_blocks_semaphores),
+                        max_ahead_live: Arc::clone(&max_ahead_live),
+                        ibd_pv: ibd_protocol_version,
+                        stall_rx: stall_tx.subscribe(),
+                        semaphore,
+                        validation_height: Arc::clone(&validation_height),
+                        confirmed_body_height: confirmed_body_height_at_start,
+                        ibd_start_height: start_height,
+                        wan_multi_peer,
+                    };
+                    let handle = tokio::spawn(async move {
+                        if let Err(e) = run_ibd_download_worker(ctx).await {
+                            warn!("IBD worker exited with error: {e:#}");
+                        }
+                    });
+
+                    download_handles.push((0, handle));
+                }
             }
-        }
 
-        // Keep one extra block_tx clone alive for the peer watcher so the channel
-        // stays open until replacement workers also finish.
-        let block_tx_for_watcher = block_tx.clone();
-        // Drop the original sender so only workers + watcher hold the channel alive.
-        drop(block_tx);
+            // Keep one extra block_tx clone alive for the peer watcher so the channel
+            // stays open until replacement workers also finish.
+            let block_tx_for_watcher = block_tx.clone();
+            // Drop the original sender so only workers + watcher hold the channel alive.
+            drop(block_tx);
 
-        // Peer watcher: every 15 s, check whether the network manager has connected
-        // new full-history peers (to replace evicted pruned ones) and spawn IBD
-        // workers for them.  Holds `block_tx_for_watcher` so the download→coordinator
-        // channel stays open until all replacement workers also finish.
-        {
-            let network_for_watcher = network.clone();
-            let assigner_for_watcher = Arc::clone(&assigner);
-            let config_for_watcher = self.config.clone();
-            let blockstore_for_watcher = Arc::clone(&blockstore);
-            let peer_scorer_for_watcher = Arc::clone(&self.peer_scorer);
-            let workers_current_for_watcher = Arc::clone(&workers_current_chunks);
-            let peer_blocks_sems_for_watcher = Arc::clone(&self.peer_blocks_semaphores);
-            let peer_sems_for_watcher = Arc::clone(&self.peer_semaphores);
-            let max_ahead_for_watcher = Arc::clone(&max_ahead_live);
-            let validation_height_for_watcher = Arc::clone(&validation_height);
-            let stall_tx_for_watcher = stall_tx.clone();
-            let ibd_pv_for_watcher = ibd_protocol_version;
-            let confirmed_body_height_for_watcher = confirmed_body_height_at_start;
-            let wan_multi_peer_for_watcher = wan_multi_peer;
-            let max_concurrent_for_watcher = self.config.max_concurrent_per_peer;
-            let max_blocks_transit_for_watcher = self.config.max_blocks_in_transit_per_peer;
-            let initial_peers_set: HashSet<String> = filtered_peers.iter().cloned().collect();
-            let num_initial_peers = num_peers;
+            // Peer watcher: every 15 s, check whether the network manager has connected
+            // new full-history peers (to replace evicted pruned ones) and spawn IBD
+            // workers for them.  Holds `block_tx_for_watcher` so the download→coordinator
+            // channel stays open until all replacement workers also finish.
+            {
+                let network_for_watcher = network.clone();
+                let assigner_for_watcher = Arc::clone(&assigner);
+                let config_for_watcher = self.config.clone();
+                let blockstore_for_watcher = Arc::clone(&blockstore);
+                let peer_scorer_for_watcher = Arc::clone(&self.peer_scorer);
+                let workers_current_for_watcher = Arc::clone(&workers_current_chunks);
+                let peer_blocks_sems_for_watcher = Arc::clone(&self.peer_blocks_semaphores);
+                let peer_sems_for_watcher = Arc::clone(&self.peer_semaphores);
+                let max_ahead_for_watcher = Arc::clone(&max_ahead_live);
+                let validation_height_for_watcher = Arc::clone(&validation_height);
+                let stall_tx_for_watcher = stall_tx.clone();
+                let ibd_pv_for_watcher = ibd_protocol_version;
+                let confirmed_body_height_for_watcher = confirmed_body_height_at_start;
+                let wan_multi_peer_for_watcher = wan_multi_peer;
+                let max_concurrent_for_watcher = self.config.max_concurrent_per_peer;
+                let max_blocks_transit_for_watcher = self.config.max_blocks_in_transit_per_peer;
+                let initial_peers_set: HashSet<String> = filtered_peers.iter().cloned().collect();
+                let num_initial_peers = num_peers;
 
-            if network_for_watcher.is_some() {
-                tokio::spawn(async move {
-                    let mut known_peers: HashSet<String> = initial_peers_set;
-                    loop {
-                        tokio::time::sleep(Duration::from_secs(8)).await;
-                        if assigner_for_watcher.is_done() {
-                            info!("[IBD] Peer watcher exiting: all chunks complete");
-                            break;
-                        }
-                        let Some(ref net) = network_for_watcher else {
-                            break;
-                        };
-                        let current_peers = net.peer_addresses_for_ibd();
-                        let new_peers: Vec<String> = {
-                            let evicted = net.ibd_evicted_ips.read().unwrap();
-                            current_peers
-                                .iter()
-                                .map(|a| a.to_string())
-                                .filter(|s| !known_peers.contains(s))
-                                .filter(|s| {
-                                    s.parse::<std::net::SocketAddr>()
-                                        .map(|sa| !evicted.contains(&sa.ip()))
-                                        .unwrap_or(false)
-                                })
-                                .collect()
-                        };
-                        for peer_str in new_peers {
-                            info!(
-                                "[IBD] Peer watcher: new peer {} — spawning replacement worker",
-                                peer_str
-                            );
-                            known_peers.insert(peer_str.clone());
-                            // Tip-owner / OPEN_STALL / mid-clear gate on assigner.workers.
-                            // Spawning without register left ready>0 but ready_active_ok=0/0
-                            // (wan10k-c4 freeze @438479: CHEESE + preferred=None forever).
-                            assigner_for_watcher.register_download_worker(&peer_str);
-                            let chunk_sem = Arc::new(Semaphore::new(max_concurrent_for_watcher));
-                            let blocks_sem =
-                                Arc::new(Semaphore::new(max_blocks_transit_for_watcher));
-                            peer_sems_for_watcher.insert(peer_str.clone(), Arc::clone(&chunk_sem));
-                            peer_blocks_sems_for_watcher
-                                .insert(peer_str.clone(), Arc::clone(&blocks_sem));
-
-                            let num_total = known_peers.len().max(num_initial_peers).max(2);
-                            let ctx = IbdWorkerCtx {
-                                peer_id: peer_str.clone(),
-                                config: config_for_watcher.clone(),
-                                blockstore: Arc::clone(&blockstore_for_watcher),
-                                network: network_for_watcher.clone(),
-                                tx: block_tx_for_watcher.clone(),
-                                peer_scorer: Arc::clone(&peer_scorer_for_watcher),
-                                assigner: Arc::clone(&assigner_for_watcher),
-                                workers_current_chunks: Arc::clone(&workers_current_for_watcher),
-                                num_peers: num_total,
-                                peer_blocks_semaphores: Arc::clone(&peer_blocks_sems_for_watcher),
-                                max_ahead_live: Arc::clone(&max_ahead_for_watcher),
-                                ibd_pv: ibd_pv_for_watcher,
-                                stall_rx: stall_tx_for_watcher.subscribe(),
-                                semaphore: chunk_sem,
-                                validation_height: Arc::clone(&validation_height_for_watcher),
-                                confirmed_body_height: confirmed_body_height_for_watcher,
-                                ibd_start_height: 0, // bootstrap is long past for replacement workers
-                                wan_multi_peer: wan_multi_peer_for_watcher,
+                if network_for_watcher.is_some() {
+                    tokio::spawn(async move {
+                        let mut known_peers: HashSet<String> = initial_peers_set;
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(8)).await;
+                            if assigner_for_watcher.is_done() {
+                                info!("[IBD] Peer watcher exiting: all chunks complete");
+                                break;
+                            }
+                            let Some(ref net) = network_for_watcher else {
+                                break;
                             };
-                            tokio::spawn(async move {
-                                if let Err(e) = run_ibd_download_worker(ctx).await {
-                                    warn!("IBD replacement worker error: {e:#}");
-                                }
-                            });
+                            let current_peers = net.peer_addresses_for_ibd();
+                            let new_peers: Vec<String> = {
+                                let evicted = net.ibd_evicted_ips.read().unwrap();
+                                current_peers
+                                    .iter()
+                                    .map(|a| a.to_string())
+                                    .filter(|s| !known_peers.contains(s))
+                                    .filter(|s| {
+                                        s.parse::<std::net::SocketAddr>()
+                                            .map(|sa| !evicted.contains(&sa.ip()))
+                                            .unwrap_or(false)
+                                    })
+                                    .collect()
+                            };
+                            for peer_str in new_peers {
+                                info!(
+                                    "[IBD] Peer watcher: new peer {} — spawning replacement worker",
+                                    peer_str
+                                );
+                                known_peers.insert(peer_str.clone());
+                                // Tip-owner / OPEN_STALL / mid-clear gate on assigner.workers.
+                                // Spawning without register left ready>0 but ready_active_ok=0/0
+                                // (wan10k-c4 freeze @438479: CHEESE + preferred=None forever).
+                                assigner_for_watcher.register_download_worker(&peer_str);
+                                let chunk_sem =
+                                    Arc::new(Semaphore::new(max_concurrent_for_watcher));
+                                let blocks_sem =
+                                    Arc::new(Semaphore::new(max_blocks_transit_for_watcher));
+                                peer_sems_for_watcher
+                                    .insert(peer_str.clone(), Arc::clone(&chunk_sem));
+                                peer_blocks_sems_for_watcher
+                                    .insert(peer_str.clone(), Arc::clone(&blocks_sem));
+
+                                let num_total = known_peers.len().max(num_initial_peers).max(2);
+                                let ctx = IbdWorkerCtx {
+                                    peer_id: peer_str.clone(),
+                                    config: config_for_watcher.clone(),
+                                    blockstore: Arc::clone(&blockstore_for_watcher),
+                                    network: network_for_watcher.clone(),
+                                    tx: block_tx_for_watcher.clone(),
+                                    peer_scorer: Arc::clone(&peer_scorer_for_watcher),
+                                    assigner: Arc::clone(&assigner_for_watcher),
+                                    workers_current_chunks: Arc::clone(
+                                        &workers_current_for_watcher,
+                                    ),
+                                    num_peers: num_total,
+                                    peer_blocks_semaphores: Arc::clone(
+                                        &peer_blocks_sems_for_watcher,
+                                    ),
+                                    max_ahead_live: Arc::clone(&max_ahead_for_watcher),
+                                    ibd_pv: ibd_pv_for_watcher,
+                                    stall_rx: stall_tx_for_watcher.subscribe(),
+                                    semaphore: chunk_sem,
+                                    validation_height: Arc::clone(&validation_height_for_watcher),
+                                    confirmed_body_height: confirmed_body_height_for_watcher,
+                                    ibd_start_height: 0, // bootstrap is long past for replacement workers
+                                    wan_multi_peer: wan_multi_peer_for_watcher,
+                                };
+                                tokio::spawn(async move {
+                                    if let Err(e) = run_ibd_download_worker(ctx).await {
+                                        warn!("IBD replacement worker error: {e:#}");
+                                    }
+                                });
+                            }
                         }
-                    }
-                    info!("[IBD] Peer watcher: exiting, releasing block_tx hold");
-                    // block_tx_for_watcher dropped here → channel closes when all workers done
-                });
-            } else {
-                // No network, no peer replacement possible. Drop the extra sender
-                // so the channel closes purely from worker lifetimes.
-                drop(block_tx_for_watcher);
+                        info!("[IBD] Peer watcher: exiting, releasing block_tx hold");
+                        // block_tx_for_watcher dropped here → channel closes when all workers done
+                    });
+                } else {
+                    // No network, no peer replacement possible. Drop the extra sender
+                    // so the channel closes purely from worker lifetimes.
+                    drop(block_tx_for_watcher);
+                }
             }
         }
 
