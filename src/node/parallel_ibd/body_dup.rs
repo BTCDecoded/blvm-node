@@ -1,5 +1,8 @@
-//! R-303: read-only body receive / discard accounting. No control-flow change
-//! at the call sites beyond counting.
+//! R-303: read-only body receive / duplicate-discard accounting.
+//!
+//! Accounting only — this module counts received and discarded bodies per height and logs
+//! periodic summaries; it does **not** trigger hedging, re-requests, or any download control-flow
+//! change.
 
 use dashmap::DashMap;
 use dashmap::DashSet;

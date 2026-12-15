@@ -9,7 +9,7 @@
 //!   └── UtxoIndex   — 7-age UTXO index (ages[0]=newest, ages[6]=oldest)
 //!         ├── MemoryAge[0..2]  — mutable (accepts appends from orchestrator)
 //!         ├── MemoryAge[3..6]  — frozen (compacter-only appends)
-//!         └── Compacter        — 7 shared threads, one crossbeam channel
+//!         └── Compacter        — 2–5 shared threads (`compacter_threads_for_cpus`), one crossbeam channel
 //!               each thread: take N runs from one age → merge → push to next age
 //! ```
 //!

@@ -2765,10 +2765,18 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             let prep_deferred = engine_append.prep_deferred;
             let t_disp_txid = std::time::Instant::now();
             if tx_ids_precomputed_d.is_empty() && !prep_deferred {
-                crate::storage::disk_utxo::compute_tx_ids_only(
-                    block_arc_d.as_ref(),
-                    &mut tx_ids_precomputed_d,
-                );
+                if let Some(precomputed) = super::wire_txids::take_wire_tx_ids(
+                    h,
+                    block_arc_d.header.merkle_root,
+                    block_arc_d.transactions.len(),
+                ) {
+                    tx_ids_precomputed_d = precomputed;
+                } else {
+                    crate::storage::disk_utxo::compute_tx_ids_only(
+                        block_arc_d.as_ref(),
+                        &mut tx_ids_precomputed_d,
+                    );
+                }
             }
             let disp_txid_us = t_disp_txid.elapsed().as_micros() as u64;
             super::tip_stage::finish_validated(h);
