@@ -9,12 +9,15 @@
 //! - `IdCodec` packs `{offset: 44 bits, length: 20 bits}` into a single `u64` table id.
 
 use blvm_protocol::types::SharedByteString;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+#[cfg(feature = "alloc-counters")]
+use std::sync::atomic::Ordering;
 
-/// Cumulative count of `output_detail_from_parts` calls = total Arc<UTXO> ever created.
-/// Divide by elapsed blocks to get Arc<UTXO> creation rate per block.
+/// Cumulative count of `output_detail_from_parts` calls.
+/// Only updated when the `alloc-counters` feature is enabled (off in release builds).
 pub static OUTPUT_DETAIL_CREATED: AtomicU64 = AtomicU64::new(0);
 /// Currently live `OutputDetail` instances (incremented at construction, decremented at Drop).
+/// Only updated when the `alloc-counters` feature is enabled (off in release builds).
 pub static OUTPUT_DETAIL_LIVE: AtomicU64 = AtomicU64::new(0);
 
 /// 36-byte UTXO key: txid (32 bytes) || vout (u32 big-endian, 4 bytes).
@@ -165,33 +168,41 @@ impl PartialOrd for OutputKV {
     }
 }
 
-/// Decoded UTXO detail from the flat table. Consumed by `session_to_utxo_set`.
+/// Decoded UTXO detail from the flat table. Consumed directly by `SpendSessionLookup` and
+/// checkpoint export with zero per-input `Arc<UTXO>` heap allocation; `session_fill_utxo_set`
+/// wraps `utxo` in an `Arc` only on the opt-out fill path.
 ///
 /// Script bytes live only on `utxo.script_pubkey`. Export and import read that field.
 #[derive(Debug, Clone)]
 pub struct OutputDetail {
     pub header: OutputHeader,
-    /// Built once at fetch; `session_fill_utxo_set` clones this `Arc` into `UtxoSet`.
-    pub utxo: std::sync::Arc<blvm_protocol::UTXO>,
+    /// Inline consensus `UTXO` (no per-input `Arc` heap allocation on the lookup/export paths).
+    pub utxo: blvm_protocol::UTXO,
 }
 
 impl Drop for OutputDetail {
+    #[inline]
     fn drop(&mut self) {
+        #[cfg(feature = "alloc-counters")]
         OUTPUT_DETAIL_LIVE.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-/// Build `OutputDetail`, moving `script` into the consensus `UTXO`.
+/// Build `OutputDetail`, moving `script` directly into the inline consensus `UTXO`.
+#[inline]
 pub fn output_detail_from_parts(header: OutputHeader, script: SharedByteString) -> OutputDetail {
     use blvm_protocol::UTXO;
-    OUTPUT_DETAIL_CREATED.fetch_add(1, Ordering::Relaxed);
-    OUTPUT_DETAIL_LIVE.fetch_add(1, Ordering::Relaxed);
-    let utxo = std::sync::Arc::new(UTXO {
+    #[cfg(feature = "alloc-counters")]
+    {
+        OUTPUT_DETAIL_CREATED.fetch_add(1, Ordering::Relaxed);
+        OUTPUT_DETAIL_LIVE.fetch_add(1, Ordering::Relaxed);
+    }
+    let utxo = UTXO {
         value: header.amount,
         script_pubkey: script,
         height: header.height as u64,
         is_coinbase: header.is_coinbase(),
-    });
+    };
     OutputDetail { header, utxo }
 }
 
@@ -332,5 +343,96 @@ mod tests {
             amount: 5000,
         };
         assert!(!h2.is_coinbase());
+    }
+
+    #[test]
+    fn output_detail_inline_and_alloc_counters_feature_gate() {
+        use std::sync::atomic::Ordering;
+
+        let created_before = OUTPUT_DETAIL_CREATED.load(Ordering::Relaxed);
+        let live_before = OUTPUT_DETAIL_LIVE.load(Ordering::Relaxed);
+        let hdr = OutputHeader {
+            height: 850_000,
+            flags: 1,
+            amount: 50_000,
+        };
+        let detail = output_detail_from_parts(hdr, SharedByteString::from([0x51u8; 22].as_slice()));
+        assert_eq!(detail.utxo.value, 50_000);
+        assert_eq!(detail.utxo.height, 850_000);
+        assert!(detail.utxo.is_coinbase);
+        assert_eq!(detail.utxo.script_pubkey.as_ref(), &[0x51u8; 22]);
+
+        #[cfg(feature = "alloc-counters")]
+        {
+            assert_eq!(
+                OUTPUT_DETAIL_CREATED.load(Ordering::Relaxed),
+                created_before + 1
+            );
+            assert_eq!(OUTPUT_DETAIL_LIVE.load(Ordering::Relaxed), live_before + 1);
+        }
+        #[cfg(not(feature = "alloc-counters"))]
+        {
+            assert_eq!(
+                OUTPUT_DETAIL_CREATED.load(Ordering::Relaxed),
+                created_before
+            );
+            assert_eq!(OUTPUT_DETAIL_LIVE.load(Ordering::Relaxed), live_before);
+        }
+        drop(detail);
+        assert_eq!(OUTPUT_DETAIL_LIVE.load(Ordering::Relaxed), live_before);
+    }
+
+    /// P4 release microbenchmark: 16 worker threads building and dropping `OutputDetail`
+    /// batches (11,500 inputs/block × 200 blocks/thread = 3,200 blocks / 36.8M OutputDetails,
+    /// mirroring M1 >800k `Δod_total/blk = 11,574`).
+    ///
+    /// Run with:
+    /// `cargo test --release --lib --features production p4_bench_output_detail_alloc_and_counters -- --ignored --nocapture`
+    #[ignore]
+    #[test]
+    fn p4_bench_output_detail_alloc_and_counters() {
+        use std::hint::black_box;
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+
+        const THREADS: usize = 16;
+        const PER_BLOCK: usize = 11_500;
+        const BLOCKS_PER_THREAD: usize = 200;
+
+        let script = [0x00u8; 22]; // P2WPKH (inline in both baseline and P4 primitives)
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            for tid in 0..THREADS {
+                s.spawn(move || {
+                    let mut sum: i64 = 0;
+                    let mut buf: Vec<OutputDetail> = Vec::with_capacity(PER_BLOCK);
+                    for b in 0..BLOCKS_PER_THREAD {
+                        buf.clear();
+                        let h = OutputHeader {
+                            height: 850_000 + b as i32,
+                            flags: 0,
+                            amount: 100_000 + tid as i64,
+                        };
+                        for _ in 0..PER_BLOCK {
+                            buf.push(output_detail_from_parts(
+                                h,
+                                SharedByteString::from(script.as_slice()),
+                            ));
+                        }
+                        sum = sum.wrapping_add(buf[b % PER_BLOCK].utxo.value);
+                    }
+                    black_box(sum);
+                });
+            }
+        });
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let total_blocks = (THREADS * BLOCKS_PER_THREAD) as f64;
+        eprintln!(
+            "[P4_OD_BENCH] output_detail_16t {:>6.3} ms/blk_wall  (total {:>7.1} ms over {} blks, od_total={})",
+            elapsed_ms / total_blocks,
+            elapsed_ms,
+            THREADS * BLOCKS_PER_THREAD,
+            OUTPUT_DETAIL_CREATED.load(Ordering::Relaxed)
+        );
     }
 }

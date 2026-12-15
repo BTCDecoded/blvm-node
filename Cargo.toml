@@ -257,6 +257,9 @@ rayon = ["dep:rayon"]
 production = ["blvm-protocol/production", "dep:blvm-consensus", "rayon"]
 # Profiling: IBD_PROFILE, PERF, BATCH logs. NOT for production.
 profile = ["blvm-protocol/profile", "dep:blvm-consensus"]
+# Track per-allocation global atomic counters (`OUTPUT_DETAIL_CREATED`, `OUTPUT_DETAIL_LIVE`).
+# Disabled in default and production release builds to avoid cross-core cache-line bouncing.
+alloc-counters = []
 # Lab / rematch only: synthetic WAN harness + destructive IBD examples.
 # Not in default. Rematch: `cargo build -p blvm --features ibd-dev`.
 ibd-dev = []

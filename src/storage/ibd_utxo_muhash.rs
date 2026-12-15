@@ -197,8 +197,8 @@ pub(crate) fn fold_block_engine_muhash(
             let utxo_ref = session
                 .key_to_idx
                 .get(&key)
-                .map(|&idx| session.details[idx].utxo.as_ref())
-                .or_else(|| session.local_spends.get(&key).map(|d| d.utxo.as_ref()));
+                .map(|&idx| &session.details[idx].utxo)
+                .or_else(|| session.local_spends.get(&key).map(|d| &d.utxo));
             if let Some(u) = utxo_ref {
                 acc.remove_mut(&utxo_muhash_preimage(&op, u));
             }
