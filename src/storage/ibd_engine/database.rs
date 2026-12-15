@@ -580,22 +580,27 @@ impl UtxoDatabase {
         APPEND_TX_ID_SET.with(|cell| {
             let mut tx_id_set = cell.borrow_mut();
             tx_id_set.clear();
-            tx_id_set.extend(tx_ids[1..].iter().copied());
 
-            for tx in block.transactions.iter() {
+            for (spending_idx, tx) in block.transactions.iter().enumerate() {
                 if is_coinbase(tx) {
                     continue;
                 }
                 for input in tx.inputs.iter() {
                     let key = outpoint_to_output_key(&input.prevout);
                     if tx_id_set.contains(&input.prevout.hash) {
-                        // Intra-block spend: capture its relative OutputId directly and drop the
-                        // Add from `entries` so it never enters the persistent UTXO index.
+                        // Intra-block spend of an earlier non-coinbase transaction's output:
+                        // capture its relative OutputId directly and drop the Add from `entries`
+                        // so it never enters the persistent UTXO index.
                         intra_block_keys.push(key);
                     } else {
                         external_keys.push(key);
                         entries.push(OutputKV::new_delete(key, height));
                     }
+                }
+                // Insert after processing this transaction's inputs so neither forward
+                // spends nor self-spends are classified as intra-block.
+                if spending_idx < tx_ids.len() {
+                    tx_id_set.insert(tx_ids[spending_idx]);
                 }
             }
         });
