@@ -232,6 +232,85 @@ fn fold_block_engine_muhash_with<'a, F>(
     }
 }
 
+/// Zero-copy `FlatBlock` variant of [`fold_block_engine_muhash`] (`P7` Phase A).
+///
+/// Hashes output scripts directly from `FlatBlock`'s wire-backed `Arc<[u8]>` without allocating
+/// temporary `UTXO` / `SharedByteString` / `Vec<u8>` clones per created output.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn fold_block_engine_muhash_flat(
+    flat: &blvm_primitives::FlatBlock,
+    tx_ids: &[[u8; 32]],
+    height: u64,
+    session: &crate::storage::ibd_engine::SpendSession,
+    acc: &mut MuHash3072,
+) {
+    fold_block_engine_muhash_flat_with(flat, tx_ids, height, acc, |key| {
+        session
+            .key_to_idx
+            .get(key)
+            .map(|&idx| &session.details[idx].utxo)
+            .or_else(|| session.local_spends.get(key).map(|d| &d.utxo))
+    });
+}
+
+/// Zero-copy `FlatBlock` + map-free [`SortedSpendSession`] MuHash fold (`P5` + `P7` Phase A).
+pub(crate) fn fold_block_engine_muhash_flat_sorted(
+    flat: &blvm_primitives::FlatBlock,
+    tx_ids: &[[u8; 32]],
+    height: u64,
+    session: &crate::storage::ibd_engine::SortedSpendSession,
+    acc: &mut MuHash3072,
+) {
+    fold_block_engine_muhash_flat_with(flat, tx_ids, height, acc, |key| {
+        session.get_by_key_including_local(key)
+    });
+}
+
+fn fold_block_engine_muhash_flat_with<'a, F>(
+    flat: &blvm_primitives::FlatBlock,
+    tx_ids: &[[u8; 32]],
+    height: u64,
+    acc: &mut MuHash3072,
+    lookup: F,
+) where
+    F: Fn(&crate::storage::ibd_engine::OutputKey) -> Option<&'a UTXO>,
+{
+    use crate::storage::ibd_engine::types::outpoint_to_output_key;
+
+    for (ti, tx) in flat.txs().enumerate() {
+        if ti >= tx_ids.len() {
+            break;
+        }
+        let tx_id = tx_ids[ti];
+        let is_cb = tx.is_coinbase();
+        for (oi, out) in tx.outputs().enumerate() {
+            let script = out.script_pubkey();
+            if crate::storage::ibd_engine::types::is_provably_unspendable(script) {
+                continue;
+            }
+            let preimage = serialize_coin_for_muhash(
+                &tx_id,
+                oi as u32,
+                height as u32,
+                is_cb,
+                out.value(),
+                script,
+            );
+            acc.insert_mut(&preimage);
+        }
+    }
+
+    for tx in flat.txs().skip(1) {
+        for input in tx.inputs() {
+            let op = input.prevout();
+            let key = outpoint_to_output_key(&op);
+            if let Some(u) = lookup(&key) {
+                acc.remove_mut(&utxo_muhash_preimage(&op, u));
+            }
+        }
+    }
+}
+
 /// Full-tree scan vs persisted rolling MuHash (optional integrity check).
 pub(crate) fn verify_ibd_utxo_muhash_startup(storage: &Storage) -> Result<()> {
     let chain = storage.chain();

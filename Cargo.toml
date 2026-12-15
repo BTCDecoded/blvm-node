@@ -40,6 +40,7 @@ feature_no_longer_enables_feature = "allow"
 [dependencies]
 # Protocol / consensus from crates.io (monorepo: checkout siblings for local iteration).
 blvm-protocol = { version = "0.1" }
+blvm-primitives = { version = "0.1" }
 blvm-consensus = { version = "0.1", optional = true }
 # crates.io releases use 0.1 semver; sibling [patch.crates-io] path for monorepo work.
 # Node requires current MuHash APIs (running-state serde, insert_mut/remove_mut hot path).
@@ -254,7 +255,7 @@ libc = ["dep:libc"]
 # `dep:rayon` is the actual crate; `rayon = []` enables parallel paths in blvm-consensus.
 rayon = ["dep:rayon"]
 # Production optimizations (parallel block validation, etc.)
-production = ["blvm-protocol/production", "dep:blvm-consensus", "rayon"]
+production = ["blvm-protocol/production", "blvm-primitives/production", "dep:blvm-consensus", "rayon"]
 # Profiling: IBD_PROFILE, PERF, BATCH logs. NOT for production.
 profile = ["blvm-protocol/profile", "dep:blvm-consensus"]
 # Track per-allocation global atomic counters (`OUTPUT_DETAIL_CREATED`, `OUTPUT_DETAIL_LIVE`).

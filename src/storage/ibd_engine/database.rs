@@ -129,10 +129,10 @@ pub struct UtxoDatabase {
 /// [`UtxoDatabase::commit_prepared_append`].
 pub struct PreparedAppend {
     pub height: i32,
-    local_buf: Vec<u8>,
-    entries: Vec<OutputKV>,
-    external_keys: Vec<OutputKey>,
-    intra_block_rel_ids: Vec<(OutputKey, OutputId)>,
+    pub(crate) local_buf: Vec<u8>,
+    pub(crate) entries: Vec<OutputKV>,
+    pub(crate) external_keys: Vec<OutputKey>,
+    pub(crate) intra_block_rel_ids: Vec<(OutputKey, OutputId)>,
     prebuilt_accel: Option<(super::memory_run::Directory, super::memory_run::BloomFilter)>,
 }
 
@@ -686,6 +686,97 @@ impl UtxoDatabase {
         // and `BloomFilter` in parallel here — both depend only on `kv.key` and sort order,
         // never on `kv.id`. `commit_prepared_append` then pushes a frozen `MemoryRun` in O(1)
         // without cloning/merging a 35k mutable run or running `freeze()` serially.
+        let prebuilt_accel = if entries.len() >= DIRECT_FROZEN_MIN_ENTRIES {
+            Some((
+                super::memory_run::Directory::build(&entries),
+                super::memory_run::BloomFilter::build(&entries),
+            ))
+        } else {
+            None
+        };
+
+        PreparedAppend {
+            height,
+            local_buf,
+            entries,
+            external_keys,
+            intra_block_rel_ids,
+            prebuilt_accel,
+        }
+    }
+
+    /// Zero-copy `FlatBlock` variant of [`Self::prepare_append`] (`P7` Phase A).
+    ///
+    /// Reads outputs and input prevouts directly from `FlatBlock`'s wire-backed `Arc<[u8]>`,
+    /// enforcing strict earlier-tx intra-block spend ordering (`prev_tx_idx < tx_idx`, single-use
+    /// per created output) so forward, self, and duplicate intra-block spends cannot bypass
+    /// consensus checks.
+    pub fn prepare_append_flat(
+        flat: &blvm_primitives::FlatBlock,
+        tx_ids: &[[u8; 32]],
+        height: i32,
+    ) -> PreparedAppend {
+        debug_assert_eq!(flat.tx_count(), tx_ids.len());
+        let mut entries: Vec<OutputKV> =
+            Vec::with_capacity(flat.total_outputs() + flat.total_inputs());
+
+        // Phase 1: encode outputs directly from wire spans → Add entries with relative offsets.
+        let local_buf = UtxoTable::encode_outputs_prepared_flat(flat, tx_ids, height, &mut entries);
+
+        // Phase 2: classify inputs enforcing strict tx position order (`prev_tx_idx < tx_idx`).
+        let mut tx_idx_by_id: rustc_hash::FxHashMap<[u8; 32], usize> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(
+                tx_ids.len().saturating_sub(1),
+                Default::default(),
+            );
+        for (idx, txid) in tx_ids.iter().enumerate().skip(1) {
+            tx_idx_by_id.entry(*txid).or_insert(idx);
+        }
+
+        let mut external_keys: Vec<OutputKey> = Vec::new();
+        let mut intra_block_keys: Vec<OutputKey> = Vec::new();
+        let mut intra_seen: rustc_hash::FxHashSet<OutputKey> = rustc_hash::FxHashSet::default();
+
+        for (tx_idx, tx) in flat.txs().enumerate() {
+            if tx.is_coinbase() {
+                continue;
+            }
+            for input in tx.inputs() {
+                let prev_hash = input.prevout_hash();
+                let mut key: OutputKey = [0u8; 36];
+                key[..32].copy_from_slice(prev_hash);
+                key[32..36].copy_from_slice(&input.prevout_index().to_be_bytes());
+                let is_earlier_intra = tx_idx_by_id
+                    .get(prev_hash)
+                    .is_some_and(|&producer_idx| producer_idx < tx_idx);
+                if is_earlier_intra && intra_seen.insert(key) {
+                    intra_block_keys.push(key);
+                } else {
+                    external_keys.push(key);
+                    entries.push(OutputKV::new_delete(key, height));
+                }
+            }
+        }
+
+        let mut intra_block_rel_ids: Vec<(OutputKey, OutputId)> = Vec::new();
+        if !intra_block_keys.is_empty() {
+            let intra_set: rustc_hash::FxHashSet<OutputKey> =
+                intra_block_keys.into_iter().collect();
+            intra_block_rel_ids.reserve(intra_set.len());
+            entries.retain(|kv| {
+                if kv.is_add() && intra_set.contains(&kv.key) {
+                    intra_block_rel_ids.push((kv.key, kv.id));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
+        super::memory_run::sort_external_keys(&mut external_keys);
+        external_keys.dedup();
+        entries.sort_unstable();
+
         let prebuilt_accel = if entries.len() >= DIRECT_FROZEN_MIN_ENTRIES {
             Some((
                 super::memory_run::Directory::build(&entries),

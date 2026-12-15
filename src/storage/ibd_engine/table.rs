@@ -656,6 +656,50 @@ impl UtxoTable {
         local_buf
     }
 
+    /// Zero-copy `FlatBlock` variant of [`Self::encode_outputs_prepared`] (`P7` Phase A).
+    ///
+    /// Reads output scripts and values directly from the wire-backed `Arc<[u8]>` without
+    /// traversing owned `Transaction` / `Vec<u8>` allocations. Produces bit-for-bit identical
+    /// `local_buf` bytes and `OutputKV` `Add` entries.
+    pub fn encode_outputs_prepared_flat(
+        flat: &blvm_primitives::FlatBlock,
+        tx_ids: &[[u8; 32]],
+        height: i32,
+        entries: &mut Vec<OutputKV>,
+    ) -> Vec<u8> {
+        debug_assert_eq!(flat.tx_count(), tx_ids.len());
+
+        let mut local_buf: Vec<u8> = Vec::with_capacity(flat.tx_count() * 64);
+
+        for (tx_idx, (tx, txid)) in flat.txs().zip(tx_ids.iter()).enumerate() {
+            for (vout, output) in tx.outputs().enumerate() {
+                let script: &[u8] = output.script_pubkey();
+                if super::types::is_provably_unspendable(script) {
+                    continue;
+                }
+                let rel_offset = local_buf.len() as u64;
+                let header = OutputHeader {
+                    height,
+                    flags: if tx_idx == 0 { 1 } else { 0 },
+                    amount: output.value(),
+                };
+                encode_utxo_record(&header, script, &mut local_buf);
+                let entry_len = local_buf.len() - rel_offset as usize;
+
+                let mut key: OutputKey = [0u8; 36];
+                key[..32].copy_from_slice(txid);
+                key[32..36].copy_from_slice(&(vout as u32).to_be_bytes());
+                entries.push(OutputKV::new_add(
+                    key,
+                    height,
+                    IdCodec::encode(rel_offset, entry_len),
+                ));
+            }
+        }
+
+        local_buf
+    }
+
     /// Commit a pre-encoded block output buffer onto the in-memory tail, assigning its global
     /// byte offset (`block_base`). Serial/in-order step paired with [`Self::encode_outputs_prepared`].
     pub fn commit_encoded_outputs(&self, local_buf: Vec<u8>, height: i32) -> u64 {

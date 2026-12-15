@@ -19,6 +19,8 @@ pub(crate) use env_latch::latch_env;
 pub(crate) mod body_dup;
 mod feeder;
 mod feeder_miss;
+#[cfg(feature = "production")]
+pub(crate) mod flat_block_stage;
 pub(crate) mod frontier_driver;
 pub(crate) mod frontier_scheduler;
 pub(crate) mod headers;
@@ -1448,6 +1450,8 @@ impl Drop for ParallelIbdSessionGuard {
         PARALLEL_IBD_SESSION_ACTIVE.store(false, Ordering::Release);
         memory::reset_ibd_pressure_on_session_end();
         wire_txids::clear_wire_tx_ids();
+        #[cfg(feature = "production")]
+        flat_block_stage::clear_flat_block_stash();
         if let Some(network) = self.network.take() {
             network.set_ibd_tx_relay_suppressed(false);
             network.clear_ibd_evicted_ips();
