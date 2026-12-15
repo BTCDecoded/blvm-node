@@ -474,6 +474,124 @@ pub(crate) fn discard_nonextending_successor(
     Ok(true)
 }
 
+/// Mark `failed_hash` at `height` consensus-invalid and, if `blockstore` already
+/// holds a valid alternate header chain extending `height - 1`, switch the active
+/// `height_index` onto the heaviest valid alternate chain and clear stale invalid
+/// descendants.
+///
+/// Returns `Ok(Some(alt_tip_height))` when switched to an alternate header chain,
+/// or `Ok(None)` when no valid alternate header chain exists (leaving `failed_hash`
+/// marked invalid in `height_index[height]` so catch-up / startup will not loop).
+pub(crate) fn handle_consensus_invalid_block(
+    storage: &crate::storage::Storage,
+    blockstore: &crate::storage::blockstore::BlockStore,
+    height: u64,
+    failed_hash: &blvm_protocol::Hash,
+) -> Result<Option<u64>> {
+    storage.chain().mark_invalid(failed_hash)?;
+    if height == 0 {
+        return Ok(None);
+    }
+    let parent_hash = match blockstore.get_hash_by_height(height - 1)? {
+        Some(h) => h,
+        None => match storage.chain().get_tip_hash()? {
+            Some(h) if storage.chain().get_height()?.unwrap_or(0) == height - 1 => h,
+            _ => return Ok(None),
+        },
+    };
+
+    // Collect valid stored headers at heights >= `height` indexed by prev_block_hash.
+    // Filtering by height first avoids deserializing historical headers below the failure.
+    let mut children_by_parent: std::collections::HashMap<
+        blvm_protocol::Hash,
+        Vec<(blvm_protocol::Hash, BlockHeader, u64)>,
+    > = std::collections::HashMap::new();
+    let hash_to_height = blockstore.hash_to_height_tree()?;
+    for item in hash_to_height.iter() {
+        let (k, v) = item?;
+        if k.len() != 32 || v.len() != 8 {
+            continue;
+        }
+        let h = u64::from_be_bytes([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]);
+        if h < height {
+            continue;
+        }
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&k);
+        if hash == *failed_hash || storage.chain().is_invalid(&hash)? {
+            continue;
+        }
+        let Some(hdr) = blockstore.get_header(&hash)? else {
+            continue;
+        };
+        children_by_parent
+            .entry(hdr.prev_block_hash)
+            .or_default()
+            .push((hash, hdr, h));
+    }
+
+    let Some(first_candidates) = children_by_parent.get(&parent_hash) else {
+        return Ok(None);
+    };
+
+    // Walk valid branches starting at `(parent_hash -> height)` and pick the heaviest one.
+    let mut best_work = blvm_consensus::pow::U256::zero();
+    let mut best_chain: Vec<(u64, blvm_protocol::Hash)> = Vec::new();
+    let mut stack: Vec<(
+        blvm_protocol::Hash,
+        u64,
+        blvm_consensus::pow::U256,
+        Vec<(u64, blvm_protocol::Hash)>,
+    )> = Vec::new();
+    for (hash, hdr, h) in first_candidates {
+        if *h != height {
+            continue;
+        }
+        let w = blvm_consensus::pow::get_block_proof(hdr.bits)
+            .unwrap_or_else(|_| blvm_consensus::pow::U256::zero());
+        stack.push((*hash, *h, w, vec![(*h, *hash)]));
+    }
+
+    while let Some((cur_hash, cur_h, cur_work, cur_path)) = stack.pop() {
+        let mut extended = false;
+        if let Some(children) = children_by_parent.get(&cur_hash) {
+            for (ch_hash, ch_hdr, ch_h) in children {
+                if *ch_h != cur_h + 1 {
+                    continue;
+                }
+                extended = true;
+                let w = blvm_consensus::pow::get_block_proof(ch_hdr.bits)
+                    .unwrap_or_else(|_| blvm_consensus::pow::U256::zero());
+                let mut next_path = cur_path.clone();
+                next_path.push((*ch_h, *ch_hash));
+                stack.push((*ch_hash, *ch_h, cur_work.saturating_add(w), next_path));
+            }
+        }
+        if !extended
+            && (best_chain.is_empty()
+                || cur_work > best_work
+                || (cur_work == best_work && cur_path.len() > best_chain.len()))
+        {
+            best_work = cur_work;
+            best_chain = cur_path;
+        }
+    }
+
+    if best_chain.is_empty() {
+        return Ok(None);
+    }
+
+    let alt_tip = best_chain.last().map(|(h, _)| *h).unwrap_or(height);
+    let old_highest = blockstore.highest_stored_height()?.unwrap_or(alt_tip);
+    for (h, hash) in &best_chain {
+        blockstore.store_height(*h, hash)?;
+    }
+    for stale_h in (alt_tip + 1)..=old_highest {
+        blockstore.clear_height_index(stale_h)?;
+    }
+    Ok(Some(alt_tip))
+}
+
 /// H08: child links to the parent this walk has already accepted.
 ///
 /// A stored row at `height - 1` is that parent only when its hash is `last_hash`.

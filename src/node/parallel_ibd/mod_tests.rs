@@ -4544,3 +4544,587 @@ mod intra_block_spend_c1_tests {
         );
     }
 }
+
+#[cfg(feature = "production")]
+mod invalid_block_marking_c2_tests {
+    use super::*;
+    use crate::node::parallel_ibd::chunk_assigner::ChunkAssigner;
+    use crate::node::parallel_ibd::feeder::new_feeder_state;
+    use crate::node::parallel_ibd::memory::MemoryGuard;
+    use crate::node::parallel_ibd::validation_loop::{ValidationParams, run_validation_loop};
+    use crate::storage::Storage;
+    use crate::storage::ibd_engine::UtxoDatabase;
+    use crate::storage::ibd_utxo_store::{EvictionStrategy, IbdUtxoStore};
+    use blvm_protocol::constants::SEQUENCE_FINAL;
+    use blvm_protocol::types::{
+        Block, BlockHeader, Hash, OutPoint, Transaction, TransactionInput, TransactionOutput,
+        UtxoSet, Witness,
+    };
+    use blvm_protocol::{BitcoinProtocolEngine, ProtocolVersion};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    fn regtest_coinbase(height: u64, tag: u8, script_pubkey: Vec<u8>) -> Transaction {
+        let mut sig = blvm_consensus::bip_validation::encode_bip34_coinbase_script(height);
+        sig.push(tag);
+        Transaction {
+            version: 1,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: [0u8; 32],
+                    index: 0xffff_ffff,
+                },
+                script_sig: sig,
+                sequence: SEQUENCE_FINAL as u64,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 5_000_000_000,
+                script_pubkey,
+            }]
+            .into(),
+            lock_time: 0,
+        }
+    }
+
+    fn mine_regtest_block(
+        prev_hash: Hash,
+        timestamp: u64,
+        transactions: Vec<Transaction>,
+    ) -> (Block, Hash) {
+        let merkle_root =
+            blvm_consensus::mining::calculate_merkle_root(&transactions).expect("merkle root");
+        let mut header = BlockHeader {
+            version: 4,
+            prev_block_hash: prev_hash,
+            merkle_root,
+            timestamp,
+            bits: 0x207fffff,
+            nonce: 0,
+        };
+        while !blvm_consensus::pow::check_proof_of_work(&header).unwrap_or(false) {
+            header.nonce = header.nonce.wrapping_add(1);
+        }
+        let hash = blvm_consensus::block::block_header_hash(&header);
+        (
+            Block {
+                header,
+                transactions: transactions.into_boxed_slice(),
+            },
+            hash,
+        )
+    }
+
+    fn build_script_invalid_fixture_chain() -> (
+        Block,
+        Hash,
+        Vec<(u64, Block, Hash)>,
+        (Block, Hash),
+        (Block, Hash),
+        (Block, Hash),
+    ) {
+        let genesis = blvm_protocol::genesis::regtest_genesis();
+        let genesis_hash = blvm_consensus::block::block_header_hash(&genesis.header);
+        let base_ts = genesis.header.timestamp + 60;
+
+        let mut valid_blocks: Vec<(u64, Block, Hash)> = Vec::with_capacity(100);
+        let mut prev_hash = genesis_hash;
+        let mut height1_cb_txid = [0u8; 32];
+
+        for h in 1..=100u64 {
+            // Height 1 creates an OP_FALSE (0x00) output so any spend of it is script-invalid.
+            let spk = if h == 1 { vec![0x00] } else { vec![0x51] };
+            let cb = regtest_coinbase(h, 0, spk);
+            if h == 1 {
+                height1_cb_txid = blvm_consensus::block::calculate_tx_id(&cb);
+            }
+            let (blk, hash) = mine_regtest_block(prev_hash, base_ts + h * 10, vec![cb]);
+            valid_blocks.push((h, blk, hash));
+            prev_hash = hash;
+        }
+
+        // Height 101 (bad): spends height-1's mature OP_FALSE output -> fails script verification.
+        let bad_spend = Transaction {
+            version: 1,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: height1_cb_txid,
+                    index: 0,
+                },
+                script_sig: vec![],
+                sequence: SEQUENCE_FINAL as u64,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 4_999_999_000,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let bad_cb_101 = regtest_coinbase(101, 0xba, vec![0x51]);
+        let (bad_101, bad_101_hash) =
+            mine_regtest_block(prev_hash, base_ts + 101 * 10, vec![bad_cb_101, bad_spend]);
+
+        // Height 102 (bad descendant): makes 101_bad -> 102_bad the most-work header chain.
+        let bad_cb_102 = regtest_coinbase(102, 0xbb, vec![0x51]);
+        let (bad_102, bad_102_hash) =
+            mine_regtest_block(bad_101_hash, base_ts + 102 * 10, vec![bad_cb_102]);
+
+        // Height 101 (good alternate): valid coinbase-only block extending height 100.
+        let good_cb_101 = regtest_coinbase(101, 0x01, vec![0x51]);
+        let (good_101, good_101_hash) =
+            mine_regtest_block(prev_hash, base_ts + 101 * 10 + 1, vec![good_cb_101]);
+
+        (
+            genesis,
+            genesis_hash,
+            valid_blocks,
+            (bad_101, bad_101_hash),
+            (bad_102, bad_102_hash),
+            (good_101, good_101_hash),
+        )
+    }
+
+    fn run_loop_over_blocks(
+        storage: Arc<Storage>,
+        engine_path: &std::path::Path,
+        start_height: u64,
+        end_height: u64,
+        blocks_to_feed: &[(u64, Block)],
+    ) -> anyhow::Result<()> {
+        let blockstore = storage.blocks();
+        let protocol = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::Regtest)?);
+        let parallel_ibd = Arc::new(ParallelIBD::new(ParallelIBDConfig {
+            network: blvm_protocol::types::Network::Regtest,
+            ..ParallelIBDConfig::default()
+        }));
+        let feeder_state = new_feeder_state();
+        {
+            let mut g = feeder_state.0.lock();
+            for (h, blk) in blocks_to_feed {
+                let witnesses: Vec<Vec<Witness>> = blk
+                    .transactions
+                    .iter()
+                    .map(|tx| vec![Vec::new(); tx.inputs.len()])
+                    .collect();
+                let item = (
+                    Arc::new(blk.clone()),
+                    Arc::new(witnesses),
+                    Vec::new(),
+                    types::PrefetchedUtxoMap::default(),
+                    Vec::new(),
+                    Arc::new(UtxoSet::default()),
+                    1024usize,
+                );
+                g.0.insert(*h, item);
+            }
+            g.1 = true; // Channel closed after pre-loading all test blocks.
+        }
+        let tree = storage.open_tree("utxos")?;
+        let ibd_store = Arc::new(IbdUtxoStore::new_with_options(
+            tree,
+            10_000,
+            false,
+            100_000,
+            EvictionStrategy::Fifo,
+            start_height.saturating_sub(1),
+            storage.utxo_value_codec(),
+        ));
+        let utxo_engine = Some(Arc::new(UtxoDatabase::open(engine_path, 4096)?));
+        let validation_height = Arc::new(AtomicU64::new(start_height.saturating_sub(1)));
+        let assigner = Arc::new(ChunkAssigner::new(
+            vec![(start_height, end_height)],
+            vec!["local-test".into()],
+            Arc::clone(&validation_height),
+            end_height,
+            true,
+        ));
+        let (stall_tx, _stall_rx) = tokio::sync::broadcast::channel(16);
+        let params = ValidationParams {
+            feeder_state,
+            ibd_store,
+            blockstore,
+            storage,
+            parallel_ibd,
+            protocol,
+            utxo_mutex: Arc::new(std::sync::Mutex::new(UtxoSet::default())),
+            effective_end_live: Arc::new(AtomicU64::new(end_height)),
+            start_height,
+            validation_height,
+            mem_guard: MemoryGuard::new(),
+            max_ahead_live: Arc::new(AtomicU64::new(64)),
+            nominal_max_ahead: 64,
+            utxo_nominal_max_entries: 100_000,
+            utxo_prefetch_lookahead: 4,
+            stall_tx,
+            utxo_engine,
+            checkpoint_tx: None,
+            local_replay_max_height: 0,
+            engine_gap_export_defer_until: None,
+            assigner,
+        };
+        run_validation_loop(params)
+    }
+
+    #[test]
+    fn ibd_marks_script_invalid_block_stops_at_h_minus_1_and_does_not_loop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(dir.path()).unwrap());
+        let (
+            genesis,
+            genesis_hash,
+            valid_blocks,
+            (bad_101, bad_101_hash),
+            (bad_102, bad_102_hash),
+            _,
+        ) = build_script_invalid_fixture_chain();
+
+        storage.chain().initialize(&genesis.header).unwrap();
+        storage
+            .blocks()
+            .store_header(&genesis_hash, &genesis.header)
+            .unwrap();
+        storage.blocks().store_height(0, &genesis_hash).unwrap();
+
+        let mut feed: Vec<(u64, Block)> = Vec::new();
+        for (h, blk, hash) in &valid_blocks {
+            storage.blocks().store_header(hash, &blk.header).unwrap();
+            storage.blocks().store_height(*h, hash).unwrap();
+            feed.push((*h, blk.clone()));
+        }
+        storage
+            .blocks()
+            .store_header(&bad_101_hash, &bad_101.header)
+            .unwrap();
+        storage.blocks().store_height(101, &bad_101_hash).unwrap();
+        storage
+            .blocks()
+            .store_header(&bad_102_hash, &bad_102.header)
+            .unwrap();
+        storage.blocks().store_height(102, &bad_102_hash).unwrap();
+        feed.push((101, bad_101.clone()));
+        feed.push((102, bad_102.clone()));
+
+        let engine_path = dir.path().join("ibd_engine").join("utxo.db");
+        std::fs::create_dir_all(engine_path.parent().unwrap()).unwrap();
+
+        let err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 102, &feed)
+            .expect_err("script-invalid block at height 101 must fail IBD validation");
+        assert!(
+            err.to_string().contains("height 101"),
+            "unexpected error: {err:#}"
+        );
+
+        // Tip must stop cleanly at h - 1 = 100.
+        assert_eq!(storage.chain().get_height().unwrap(), Some(100));
+        assert_eq!(
+            storage.chain().get_tip_hash().unwrap(),
+            Some(valid_blocks[99].2)
+        );
+        // Script-invalid block at height 101 MUST be marked invalid so catch-up does not loop.
+        assert!(
+            storage.chain().is_invalid(&bad_101_hash).unwrap(),
+            "script-invalid block at height 101 was NOT marked invalid"
+        );
+        // Must NOT trip local UTXO autorepair flag for a consensus-invalid block.
+        assert!(
+            !crate::storage::ibd_autorepair::ibd_utxo_repair_flag_present(dir.path()),
+            "consensus script failure must not request UTXO autorepair"
+        );
+        // Next height after tip (101) is marked invalid -> catch-up / startup will NOT loop.
+        let next_hash = storage.blocks().get_hash_by_height(101).unwrap().unwrap();
+        assert!(storage.chain().is_invalid(&next_hash).unwrap());
+    }
+
+    #[test]
+    fn ibd_moves_to_alternate_header_chain_when_most_work_block_is_script_invalid() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(dir.path()).unwrap());
+        let (
+            genesis,
+            genesis_hash,
+            valid_blocks,
+            (bad_101, bad_101_hash),
+            (bad_102, bad_102_hash),
+            (good_101, good_101_hash),
+        ) = build_script_invalid_fixture_chain();
+
+        storage.chain().initialize(&genesis.header).unwrap();
+        storage
+            .blocks()
+            .store_header(&genesis_hash, &genesis.header)
+            .unwrap();
+        storage.blocks().store_height(0, &genesis_hash).unwrap();
+
+        let mut feed: Vec<(u64, Block)> = Vec::new();
+        for (h, blk, hash) in &valid_blocks {
+            storage.blocks().store_header(hash, &blk.header).unwrap();
+            storage.blocks().store_height(*h, hash).unwrap();
+            feed.push((*h, blk.clone()));
+        }
+        // Most-work header chain (101_bad -> 102_bad) currently occupies height_index[101..=102].
+        storage
+            .blocks()
+            .store_header(&bad_101_hash, &bad_101.header)
+            .unwrap();
+        storage.blocks().store_height(101, &bad_101_hash).unwrap();
+        storage
+            .blocks()
+            .store_header(&bad_102_hash, &bad_102.header)
+            .unwrap();
+        storage.blocks().store_height(102, &bad_102_hash).unwrap();
+        // Alternate valid header chain (101_good) is also present in headers + hash_to_height.
+        storage
+            .blocks()
+            .store_header(&good_101_hash, &good_101.header)
+            .unwrap();
+        storage
+            .blocks()
+            .store_hash_height(101, &good_101_hash)
+            .unwrap();
+
+        feed.push((101, bad_101.clone()));
+        feed.push((102, bad_102.clone()));
+
+        let engine_path = dir.path().join("ibd_engine").join("utxo.db");
+        std::fs::create_dir_all(engine_path.parent().unwrap()).unwrap();
+
+        let _err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 102, &feed)
+            .expect_err("script-invalid block at height 101 must fail");
+
+        assert_eq!(storage.chain().get_height().unwrap(), Some(100));
+        assert!(storage.chain().is_invalid(&bad_101_hash).unwrap());
+
+        // Active height_index MUST have switched to the valid alternate chain (good_101)
+        // and cleared stale height 102 from the invalid branch.
+        assert_eq!(
+            storage.blocks().get_hash_by_height(101).unwrap(),
+            Some(good_101_hash),
+            "height_index[101] must switch to valid alternate header"
+        );
+        assert_eq!(
+            storage.blocks().get_hash_by_height(102).unwrap(),
+            None,
+            "stale descendant height_index[102] of invalid chain must be cleared"
+        );
+
+        // Next IBD pass from height 101 validates good_101 cleanly and reaches tip = good_101.
+        run_loop_over_blocks(
+            Arc::clone(&storage),
+            &engine_path,
+            101,
+            101,
+            &[(101, good_101.clone())],
+        )
+        .expect("alternate valid chain at height 101 must validate cleanly");
+        assert_eq!(storage.chain().get_height().unwrap(), Some(101));
+        assert_eq!(storage.chain().get_tip_hash().unwrap(), Some(good_101_hash));
+    }
+
+    #[test]
+    fn should_mark_block_invalid_distinguishes_consensus_from_local_errors() {
+        use crate::node::parallel_ibd::{ConsensusBlockInvalid, should_mark_block_invalid};
+        use crate::storage::ibd_autorepair::DOUBLE_SPEND_OF_CONNECTED_BLOCK;
+
+        // Genuine consensus failures MUST mark the block invalid.
+        let script_err = anyhow::Error::new(ConsensusBlockInvalid {
+            height: 101,
+            reason: "Script verification failed for tx 1 input 0".to_string(),
+        });
+        assert!(should_mark_block_invalid(&script_err));
+
+        let bip30_err = anyhow::Error::new(ConsensusBlockInvalid {
+            height: 101,
+            reason: "BIP30: duplicate transaction id".to_string(),
+        });
+        assert!(should_mark_block_invalid(&bip30_err));
+
+        let ecdsa_err = anyhow::Error::new(ConsensusBlockInvalid {
+            height: 101,
+            reason: "ECDSA wave: signature verification failed".to_string(),
+        });
+        assert!(should_mark_block_invalid(&ecdsa_err));
+
+        let double_spend_err = anyhow::Error::new(ConsensusBlockInvalid {
+            height: 101,
+            reason: "UTXO not found for input 0 (prevout 0000:0 tx_idx=1)".to_string(),
+        })
+        .context(DOUBLE_SPEND_OF_CONNECTED_BLOCK);
+        assert!(should_mark_block_invalid(&double_spend_err));
+
+        // Local / I/O / engine / snapshot / stale-body failures MUST NOT mark the block invalid.
+        let engine_err = anyhow::anyhow!("SpendSession::append failed at height 101: disk full");
+        assert!(!should_mark_block_invalid(&engine_err));
+
+        let phase2_err = anyhow::anyhow!("IBD engine Phase 2 failed at height 101: io error");
+        assert!(!should_mark_block_invalid(&phase2_err));
+
+        let io_err = anyhow::Error::new(std::io::Error::other("ENOSPC"));
+        assert!(!should_mark_block_invalid(&io_err));
+
+        let wave_disc = anyhow::anyhow!("ECDSA wave disconnected");
+        assert!(!should_mark_block_invalid(&wave_disc));
+
+        let unverified_utxo_miss = anyhow::Error::new(ConsensusBlockInvalid {
+            height: 101,
+            reason: "UTXO not found for input 0 (prevout 0000:0 tx_idx=1)".to_string(),
+        });
+        assert!(!should_mark_block_invalid(&unverified_utxo_miss));
+
+        let missing_ancestor = anyhow::Error::new(ConsensusBlockInvalid {
+            height: 101,
+            reason: "missing ancestor header at height 50".to_string(),
+        });
+        assert!(!should_mark_block_invalid(&missing_ancestor));
+
+        let bad_prev = anyhow::Error::new(ConsensusBlockInvalid {
+            height: 101,
+            reason: "prev_block_hash does not match parent".to_string(),
+        });
+        assert!(!should_mark_block_invalid(&bad_prev));
+    }
+
+    #[test]
+    fn handle_consensus_invalid_block_picks_heaviest_valid_alternate_chain_and_ignores_invalid_forks()
+     {
+        use crate::node::parallel_ibd::headers::handle_consensus_invalid_block;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(dir.path()).unwrap());
+        let genesis = blvm_protocol::genesis::regtest_genesis();
+        let genesis_hash = blvm_consensus::block::block_header_hash(&genesis.header);
+        storage.chain().initialize(&genesis.header).unwrap();
+        storage
+            .blocks()
+            .store_header(&genesis_hash, &genesis.header)
+            .unwrap();
+        storage.blocks().store_height(0, &genesis_hash).unwrap();
+
+        let base_ts = genesis.header.timestamp + 60;
+        let (bad_1, bad_1_hash) = mine_regtest_block(
+            genesis_hash,
+            base_ts,
+            vec![regtest_coinbase(1, 0x10, vec![0x51])],
+        );
+        let (bad_2, bad_2_hash) = mine_regtest_block(
+            bad_1_hash,
+            base_ts + 10,
+            vec![regtest_coinbase(2, 0x11, vec![0x51])],
+        );
+        let (bad_3, bad_3_hash) = mine_regtest_block(
+            bad_2_hash,
+            base_ts + 20,
+            vec![regtest_coinbase(3, 0x12, vec![0x51])],
+        );
+
+        // Shorter valid alternate (1 block).
+        let (alt_short_1, alt_short_1_hash) = mine_regtest_block(
+            genesis_hash,
+            base_ts + 1,
+            vec![regtest_coinbase(1, 0x20, vec![0x51])],
+        );
+
+        // Heavier valid alternate (2 blocks).
+        let (alt_heavy_1, alt_heavy_1_hash) = mine_regtest_block(
+            genesis_hash,
+            base_ts + 2,
+            vec![regtest_coinbase(1, 0x30, vec![0x51])],
+        );
+        let (alt_heavy_2, alt_heavy_2_hash) = mine_regtest_block(
+            alt_heavy_1_hash,
+            base_ts + 12,
+            vec![regtest_coinbase(2, 0x31, vec![0x51])],
+        );
+
+        // Active height_index holds bad_1 -> bad_2 -> bad_3.
+        storage
+            .blocks()
+            .store_header(&bad_1_hash, &bad_1.header)
+            .unwrap();
+        storage.blocks().store_height(1, &bad_1_hash).unwrap();
+        storage
+            .blocks()
+            .store_header(&bad_2_hash, &bad_2.header)
+            .unwrap();
+        storage.blocks().store_height(2, &bad_2_hash).unwrap();
+        storage
+            .blocks()
+            .store_header(&bad_3_hash, &bad_3.header)
+            .unwrap();
+        storage.blocks().store_height(3, &bad_3_hash).unwrap();
+
+        // Store both alternates in headers + hash_to_height.
+        storage
+            .blocks()
+            .store_header(&alt_short_1_hash, &alt_short_1.header)
+            .unwrap();
+        storage
+            .blocks()
+            .store_hash_height(1, &alt_short_1_hash)
+            .unwrap();
+        storage
+            .blocks()
+            .store_header(&alt_heavy_1_hash, &alt_heavy_1.header)
+            .unwrap();
+        storage
+            .blocks()
+            .store_hash_height(1, &alt_heavy_1_hash)
+            .unwrap();
+        storage
+            .blocks()
+            .store_header(&alt_heavy_2_hash, &alt_heavy_2.header)
+            .unwrap();
+        storage
+            .blocks()
+            .store_hash_height(2, &alt_heavy_2_hash)
+            .unwrap();
+
+        // Invalidate bad_1 -> must pick heavier valid alternate (alt_heavy_1 -> alt_heavy_2) and clear height 3.
+        let switched =
+            handle_consensus_invalid_block(&storage, storage.blocks().as_ref(), 1, &bad_1_hash)
+                .unwrap();
+        assert_eq!(switched, Some(2));
+        assert!(storage.chain().is_invalid(&bad_1_hash).unwrap());
+        assert_eq!(
+            storage.blocks().get_hash_by_height(1).unwrap(),
+            Some(alt_heavy_1_hash)
+        );
+        assert_eq!(
+            storage.blocks().get_hash_by_height(2).unwrap(),
+            Some(alt_heavy_2_hash)
+        );
+        assert_eq!(storage.blocks().get_hash_by_height(3).unwrap(), None);
+
+        // Now invalidate alt_heavy_1 -> must fall back to remaining valid alternate alt_short_1 and clear height 2.
+        let switched2 = handle_consensus_invalid_block(
+            &storage,
+            storage.blocks().as_ref(),
+            1,
+            &alt_heavy_1_hash,
+        )
+        .unwrap();
+        assert_eq!(switched2, Some(1));
+        assert!(storage.chain().is_invalid(&alt_heavy_1_hash).unwrap());
+        assert_eq!(
+            storage.blocks().get_hash_by_height(1).unwrap(),
+            Some(alt_short_1_hash)
+        );
+        assert_eq!(storage.blocks().get_hash_by_height(2).unwrap(), None);
+
+        // Invalidate the last valid alternate -> returns None and leaves alt_short_1 marked invalid at height 1.
+        let switched3 = handle_consensus_invalid_block(
+            &storage,
+            storage.blocks().as_ref(),
+            1,
+            &alt_short_1_hash,
+        )
+        .unwrap();
+        assert_eq!(switched3, None);
+        assert!(storage.chain().is_invalid(&alt_short_1_hash).unwrap());
+        assert_eq!(
+            storage.blocks().get_hash_by_height(1).unwrap(),
+            Some(alt_short_1_hash)
+        );
+    }
+}

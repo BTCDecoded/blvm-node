@@ -975,3 +975,90 @@ async fn heavier_sibling_at_tip_plus_one_triggers_fork_body_sync() {
         Some(stale_hash)
     );
 }
+
+#[tokio::test]
+async fn store_headers_linking_to_tip_skips_invalid_and_replaces_invalid_slot_with_valid_alternate()
+{
+    let dir = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(Storage::new(dir.path()).unwrap());
+    let genesis = blvm_protocol::genesis::regtest_genesis();
+    storage.chain().initialize(&genesis.header).unwrap();
+    let genesis_hash = blvm_consensus::block::block_header_hash(&genesis.header);
+    storage
+        .blocks()
+        .store_headers_batch(&[(genesis_hash, genesis.header.clone(), 0)])
+        .unwrap();
+
+    let tip_header = with_proof(BlockHeader {
+        version: 4,
+        prev_block_hash: genesis_hash,
+        merkle_root: [1u8; 32],
+        timestamp: 1_700_000_000,
+        bits: 0x207fffff,
+        nonce: 0,
+    });
+    let tip_hash = blvm_consensus::block::block_header_hash(&tip_header);
+    connect_tip(&storage, &tip_hash, &tip_header, 1);
+
+    let bad = with_proof(BlockHeader {
+        version: 4,
+        prev_block_hash: tip_hash,
+        merkle_root: [0xba; 32],
+        timestamp: 1_700_000_010,
+        bits: 0x207fffff,
+        nonce: 0,
+    });
+    let bad_hash = blvm_consensus::block::block_header_hash(&bad);
+    let bad_child = with_proof(BlockHeader {
+        version: 4,
+        prev_block_hash: bad_hash,
+        merkle_root: [0xbb; 32],
+        timestamp: 1_700_000_020,
+        bits: 0x207fffff,
+        nonce: 0,
+    });
+    let bad_child_hash = blvm_consensus::block::block_header_hash(&bad_child);
+    storage
+        .blocks()
+        .store_headers_batch(&[
+            (bad_hash, bad.clone(), 2),
+            (bad_child_hash, bad_child.clone(), 3),
+        ])
+        .unwrap();
+    storage.chain().mark_invalid(&bad_hash).unwrap();
+
+    let protocol = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap());
+    let nm = NetworkManager::new("127.0.0.1:0".parse().unwrap()).with_dependencies(
+        protocol,
+        Arc::clone(&storage),
+        Arc::new(MempoolManager::new()),
+    );
+
+    // Re-announcing the invalid header chain must be ignored (stores 0 headers).
+    let res_bad = nm.store_headers_linking_to_tip(tip_hash, 1, &[bad, bad_child]);
+    assert_eq!(res_bad.stored, 0);
+    assert_eq!(
+        storage.blocks().get_hash_by_height(2).unwrap(),
+        Some(bad_hash)
+    );
+
+    // A valid alternate header extending tip replaces the invalid slot at height 2
+    // and clears the stale invalid descendant at height 3.
+    let good = with_proof(BlockHeader {
+        version: 4,
+        prev_block_hash: tip_hash,
+        merkle_root: [0x01; 32],
+        timestamp: 1_700_000_015,
+        bits: 0x207fffff,
+        nonce: 0,
+    });
+    let good_hash = blvm_consensus::block::block_header_hash(&good);
+    let res_good = nm.store_headers_linking_to_tip(tip_hash, 1, &[good]);
+    assert_eq!(res_good.stored, 1);
+    assert_eq!(res_good.last_height, Some(2));
+    assert_eq!(
+        storage.blocks().get_hash_by_height(2).unwrap(),
+        Some(good_hash)
+    );
+    assert_eq!(storage.blocks().get_hash_by_height(3).unwrap(), None);
+}

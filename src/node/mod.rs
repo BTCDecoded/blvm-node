@@ -1145,27 +1145,37 @@ impl Node {
             );
         }
 
-        let next_header_extends = match self
+        let next_header_ok = match self
             .storage
             .blocks()
             .get_hash_by_height(ibd_first_block_height)
         {
             Ok(Some(next_hash)) => {
-                crate::node::parallel_ibd::headers::stored_height_extends_active_parent(
-                    self.storage.blocks().as_ref(),
-                    ibd_first_block_height,
-                    &next_hash,
-                )
-                .unwrap_or(false)
+                if self.storage.chain().is_invalid(&next_hash).unwrap_or(false) {
+                    warn!(
+                        "[START_COMPONENTS] height {ibd_first_block_height} ({}) is marked invalid — not starting parallel IBD",
+                        hex::encode(next_hash)
+                    );
+                    false
+                } else {
+                    let extends =
+                        crate::node::parallel_ibd::headers::stored_height_extends_active_parent(
+                            self.storage.blocks().as_ref(),
+                            ibd_first_block_height,
+                            &next_hash,
+                        )
+                        .unwrap_or(false);
+                    if !extends && is_ibd {
+                        warn!(
+                            "[START_COMPONENTS] height {ibd_first_block_height} does not extend the tip — not starting parallel IBD"
+                        );
+                    }
+                    extends
+                }
             }
             _ => true,
         };
-        if is_ibd && !next_header_extends {
-            warn!(
-                "[START_COMPONENTS] height {ibd_first_block_height} does not extend the tip — not starting parallel IBD"
-            );
-        }
-        if is_ibd && next_header_extends {
+        if is_ibd && next_header_ok {
             info!(
                 "[START_COMPONENTS] Need to sync (synced_tip {} < target {}), checking for parallel IBD support...",
                 synced_tip, target_height
@@ -2428,7 +2438,7 @@ impl Node {
         {
             if self.storage.chain().is_invalid(&next_hash).unwrap_or(false) {
                 warn!(
-                    "[CATCH_UP] not retrying height {} — {} is marked invalid (double-spend of the connected chain)",
+                    "[CATCH_UP] not retrying height {} — {} is marked invalid",
                     synced_tip.saturating_add(1),
                     hex::encode(next_hash)
                 );

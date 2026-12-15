@@ -289,8 +289,11 @@ pub(crate) fn verify_and_update_bip30_index(
     )
     .map_err(|e| anyhow::anyhow!("BIP30 check error at height {height}: {e}"))?;
     if !bip30_ok {
-        return Err(anyhow::anyhow!(
-            "Block validation failed at height {height}: BIP30: duplicate transaction id"
+        return Err(anyhow::Error::new(
+            crate::node::parallel_ibd::ConsensusBlockInvalid {
+                height,
+                reason: "BIP30: duplicate transaction id".to_string(),
+            },
         ));
     }
     if !blvm_consensus::activation::IsForkActive::is_fork_active(
@@ -3512,6 +3515,47 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 utxo_delta_opt.as_ref(),
                 false,
             ) {
+                #[cfg(feature = "production")]
+                let _ = skip_undo_flusher.close_and_join(&mut pending_skip_undos);
+                for handle in utxo_flush_handles.lock().drain(..) {
+                    let _ = handle.join();
+                }
+                for handle in flush_handles.drain(..) {
+                    let _ = handle.join();
+                }
+                if !skip_storage && !pending_blocks.is_empty() {
+                    let _ = parallel_ibd.flush_pending_blocks_with_opts(
+                        &blockstore,
+                        Some(&storage_clone),
+                        &mut pending_blocks,
+                        IbdBlockFlushOpts::shutdown_sync(),
+                    );
+                }
+                if crate::node::parallel_ibd::should_mark_block_invalid(&e) {
+                    let failed_hash = blockstore.get_block_hash(block_arc.as_ref());
+                    match crate::node::parallel_ibd::headers::handle_consensus_invalid_block(
+                        &storage_clone,
+                        blockstore.as_ref(),
+                        vres.height,
+                        &failed_hash,
+                    ) {
+                        Ok(Some(alt_tip)) => warn!(
+                            "[IBD_INVALID_BLOCK] height={} hash={} marked invalid — switched to alternate header chain up to height {}",
+                            vres.height,
+                            hex::encode(failed_hash),
+                            alt_tip
+                        ),
+                        Ok(None) => warn!(
+                            "[IBD_INVALID_BLOCK] height={} hash={} marked invalid — no alternate header chain available",
+                            vres.height,
+                            hex::encode(failed_hash)
+                        ),
+                        Err(mark_e) => warn!(
+                            "Could not mark consensus-invalid block at height {} invalid: {mark_e:#}",
+                            vres.height
+                        ),
+                    }
+                }
                 return match retire_thread_shutdown(&mut _retire_dispatcher, &retire_err) {
                     Ok(()) => Err(e),
                     Err(e2) => Err(e2),
@@ -4365,7 +4409,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                                         &parent, &txid, vout,
                                     ) =>
                                 {
-                                    let failed_hash = blockstore.get_block_hash(block_arc.as_ref());
                                     warn!(
                                         "[IBD_DOUBLE_SPEND] height={} prevout {}:{} already spent in connected parent {} — not a snapshot repair",
                                         next_height,
@@ -4373,13 +4416,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                                         vout,
                                         hex::encode(parent_hash)
                                     );
-                                    if let Err(mark_e) =
-                                        storage_clone.chain().mark_invalid(&failed_hash)
-                                    {
-                                        warn!(
-                                            "Could not mark double-spend block invalid: {mark_e:#}"
-                                        );
-                                    }
                                     {
                                         use anyhow::Context;
                                         Err::<(), _>(e)
@@ -4397,6 +4433,31 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 } else {
                     e
                 };
+                if crate::node::parallel_ibd::should_mark_block_invalid(&e) {
+                    let failed_hash = blockstore.get_block_hash(block_arc.as_ref());
+                    match crate::node::parallel_ibd::headers::handle_consensus_invalid_block(
+                        &storage_clone,
+                        blockstore.as_ref(),
+                        next_height,
+                        &failed_hash,
+                    ) {
+                        Ok(Some(alt_tip)) => warn!(
+                            "[IBD_INVALID_BLOCK] height={} hash={} marked invalid — switched to alternate header chain up to height {}",
+                            next_height,
+                            hex::encode(failed_hash),
+                            alt_tip
+                        ),
+                        Ok(None) => warn!(
+                            "[IBD_INVALID_BLOCK] height={} hash={} marked invalid — no alternate header chain available",
+                            next_height,
+                            hex::encode(failed_hash)
+                        ),
+                        Err(mark_e) => warn!(
+                            "Could not mark consensus-invalid block at height {} invalid: {mark_e:#}",
+                            next_height
+                        ),
+                    }
+                }
                 if crate::storage::ibd_autorepair::validation_error_suggests_utxo_repair(&e)
                     && let Some(dir) = storage_clone.data_dir()
                     && let Err(flag_e) =

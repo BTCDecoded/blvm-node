@@ -597,6 +597,9 @@ impl NetworkManager {
             height = next_height;
             pending.push((height, header.bits, header.timestamp));
             let hash = blvm_consensus::block::block_header_hash(header);
+            if storage.chain().is_invalid(&hash).unwrap_or(false) {
+                break;
+            }
             batch.push((hash, header.clone(), height));
             prev = hash;
         }
@@ -606,6 +609,7 @@ impl NetworkManager {
             return StoredProbeHeaders::none();
         }
         let mut on_active = Vec::new();
+        let mut replaced_invalid_from: Option<u64> = None;
         // The first header is on the active chain only when its prev is the active
         // hash at the previous height. A child of a side header at that height is
         // not. Once a header is off the active chain, later headers in this batch
@@ -632,8 +636,17 @@ impl NetworkManager {
         });
         for (hash, header, height) in &batch {
             let occupied = storage.blocks().get_hash_by_height(*height).ok().flatten();
-            let claim = extends_active && occupied.is_none_or(|existing| existing == *hash);
+            let replaces_invalid = occupied
+                .as_ref()
+                .is_some_and(|existing| storage.chain().is_invalid(existing).unwrap_or(false));
+            let claim = extends_active
+                && (occupied.is_none_or(|existing| existing == *hash)
+                    || replaces_invalid
+                    || replaced_invalid_from.is_some());
             if claim {
+                if replaces_invalid && replaced_invalid_from.is_none() {
+                    replaced_invalid_from = Some(*height);
+                }
                 on_active.push((*hash, header.clone(), *height));
                 extends_active = true;
             } else {
@@ -647,6 +660,20 @@ impl NetworkManager {
                 }
                 if let Err(e) = storage.blocks().store_hash_height(*height, hash) {
                     warn!("probe headers failed to store: {e}");
+                    return StoredProbeHeaders::none();
+                }
+            }
+        }
+        if let Some(from_h) = replaced_invalid_from {
+            let old_highest = storage
+                .blocks()
+                .highest_stored_height()
+                .ok()
+                .flatten()
+                .unwrap_or(from_h);
+            for stale_h in from_h..=old_highest {
+                if let Err(e) = storage.blocks().clear_height_index(stale_h) {
+                    warn!("probe headers failed to clear invalid height {stale_h}: {e}");
                     return StoredProbeHeaders::none();
                 }
             }
