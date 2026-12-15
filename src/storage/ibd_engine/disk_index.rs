@@ -70,33 +70,64 @@ fn disk_fan_in_from_env() -> usize {
     }
 }
 
-/// HP-M3: write mega DiskIndex spills on a background thread so age-tier `is_merging`
-/// can clear after ~merge_ms instead of merge+write (~14s+12s). Pending `MemoryRun`s
-/// stay queryable until the segment is registered. Default off (sync write).
+/// Parse `BLVM_IBD_ASYNC_DISK_SPILL` with an explicit default.
+///
+/// Production builds default to `true` (P2: async spill on dedicated `ibd-disk-spill`
+/// threads); set `0`/`false`/`no`/`off` to opt out.
+pub(crate) fn parse_async_disk_spill_env(val: Option<&str>, default: bool) -> bool {
+    match val.map(str::trim) {
+        Some("1") | Some("true") | Some("yes") | Some("on") => true,
+        Some("0") | Some("false") | Some("no") | Some("off") => false,
+        _ => default,
+    }
+}
+
+/// P2 (HP-M3): write DiskIndex spills on dedicated background `ibd-disk-spill` threads
+/// so age-tier `is_merging` clears after merge instead of merge+write (~14s+12s).
+/// Pending `MemoryRun`s stay queryable until the segment is registered.
+/// Production default: **on** (opt-out via `BLVM_IBD_ASYNC_DISK_SPILL=0`).
+/// Unit tests default off unless `BLVM_IBD_ASYNC_DISK_SPILL=1` is set so deterministic
+/// segment-count assertions remain synchronous.
 fn async_disk_spill_from_env() -> bool {
     #[cfg(not(test))]
     {
         static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *CACHED.get_or_init(|| {
-            matches!(
-                std::env::var("BLVM_IBD_ASYNC_DISK_SPILL")
-                    .ok()
-                    .as_deref()
-                    .map(str::trim),
-                Some("1") | Some("true") | Some("yes") | Some("on")
+            parse_async_disk_spill_env(
+                std::env::var("BLVM_IBD_ASYNC_DISK_SPILL").ok().as_deref(),
+                true,
             )
         })
     }
     #[cfg(test)]
     {
-        matches!(
-            std::env::var("BLVM_IBD_ASYNC_DISK_SPILL")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("1") | Some("true") | Some("yes") | Some("on")
+        parse_async_disk_spill_env(
+            std::env::var("BLVM_IBD_ASYNC_DISK_SPILL").ok().as_deref(),
+            false,
         )
     }
+}
+
+/// Dedicated `ibd-disk-spill` writer thread count (`BLVM_IBD_SPILL_WRITER_THREADS`,
+/// default 2 on `>= 4` CPUs, else 1; clamped `1..=4`).
+pub(crate) fn spill_writer_threads_for_cpus(cpus: usize, env_override: Option<&str>) -> usize {
+    let default_n = if cpus >= 4 { 2 } else { 1 };
+    env_override
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(default_n)
+        .clamp(1, 4)
+}
+
+fn spill_writer_threads_from_env() -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    spill_writer_threads_for_cpus(
+        cpus,
+        std::env::var("BLVM_IBD_SPILL_WRITER_THREADS")
+            .ok()
+            .as_deref(),
+    )
 }
 
 /// HP-M4: cap each DiskIndex spill segment by entry count. `0` = disabled (one segment
@@ -249,6 +280,207 @@ fn note_compact_write_input(n: usize) {
     }
 }
 
+struct SpillWriteJob {
+    seq: u64,
+    disk: Arc<DiskIndex>,
+    run: Arc<MemoryRun>,
+}
+
+struct CompletedSpill {
+    run: Arc<MemoryRun>,
+    seg: Option<Arc<DiskSegment>>,
+    pin: bool,
+    hot_pin: bool,
+}
+
+/// Strict-sequence reorder buffer for concurrent `ibd-disk-spill` writes.
+///
+/// Multiple writer threads run `DiskSegment::write_from_slice` in parallel, while
+/// registration into `DiskIndex::segments` (and removal from `pending_spills`)
+/// commits in exact enqueue `seq` order so newer deletes can never jump ahead of
+/// older pending adds.
+struct SpillOrderState {
+    next_seq: u64,
+    next_publish_seq: u64,
+    completed: std::collections::BTreeMap<u64, CompletedSpill>,
+}
+
+/// Dedicated persistent background pool (`ibd-disk-spill`) for async `DiskSegment` writes.
+///
+/// Bounded concurrency (`max_in_flight = threads.len()`, default 1–2) keeps in-flight
+/// `pending_spills` RAM strictly bounded inside the RSS budget while preventing spill
+/// writes from blocking `MemoryAge` compacter threads.
+struct SpillWriterPool {
+    tx: Option<crossbeam_channel::Sender<SpillWriteJob>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl SpillWriterPool {
+    fn start(n_threads: usize) -> anyhow::Result<Self> {
+        let n_threads = n_threads.clamp(1, 4);
+        // Zero-buffer rendezvous channel (capacity 0) or bounded(n_threads):
+        // bounded(1) lets the next spill queue while `n_threads` write concurrently,
+        // bounding peak pending RAM cleanly.
+        let (tx, rx) = crossbeam_channel::bounded::<SpillWriteJob>(1);
+        let mut threads = Vec::with_capacity(n_threads);
+        for worker_idx in 0..n_threads {
+            let rx = rx.clone();
+            let handle = std::thread::Builder::new()
+                .name(format!("ibd-disk-spill-{worker_idx}"))
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        execute_async_spill_job(job.seq, job.disk, job.run);
+                    }
+                })
+                .map_err(|e| anyhow::anyhow!("spawn ibd-disk-spill-{worker_idx}: {e}"))?;
+            threads.push(handle);
+        }
+        Ok(Self {
+            tx: Some(tx),
+            threads,
+        })
+    }
+}
+
+impl Drop for SpillWriterPool {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        let me = std::thread::current().id();
+        for h in self.threads.drain(..) {
+            if h.thread().id() != me {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+fn finish_ordered_async_spill(disk: &Arc<DiskIndex>, seq: u64, done: CompletedSpill) {
+    let mut ready = Vec::new();
+    {
+        let mut order = disk.spill_order.lock();
+        order.completed.insert(seq, done);
+        loop {
+            let next = order.next_publish_seq;
+            let Some(item) = order.completed.remove(&next) else {
+                break;
+            };
+            order.next_publish_seq = next.saturating_add(1);
+            ready.push(item);
+        }
+    }
+    let mut published_any = false;
+    for item in ready {
+        if let Some(seg) = item.seg {
+            if item.hot_pin {
+                disk.trim_hot_pins_for_new(super::disk_segment::hot_pin_max_segs());
+            }
+            // Publish segment BEFORE dropping pending — otherwise queries see a gap
+            // (HP-M3 MISSING_UTXO @ first async spill, h=349546).
+            {
+                let mut p = disk.pending_spills.write();
+                let mut w = disk.segments.write();
+                if let Some(i) = p.iter().position(|r| Arc::ptr_eq(r, &item.run)) {
+                    p.remove(i);
+                }
+                Arc::make_mut(&mut *w).push(Arc::clone(&seg));
+            }
+            published_any = true;
+            if item.pin {
+                if super::disk_segment::hot_body_mmap_from_env() {
+                    drop(item.run);
+                    if let Err(e) = seg.attach_hot_body_from_disk() {
+                        tracing::warn!("DiskIndex: async spill mmap hot-body failed: {e:#}");
+                    }
+                } else {
+                    match Arc::try_unwrap(item.run) {
+                        Ok(mut owned) => {
+                            let entries = std::mem::take(&mut owned.entries);
+                            seg.attach_hot_pin(entries);
+                        }
+                        Err(shared) => {
+                            tracing::warn!(
+                                "DiskIndex: async spill hot-pin skipped (run still shared, strong={})",
+                                Arc::strong_count(&shared)
+                            );
+                        }
+                    }
+                }
+            } else {
+                drop(item.run);
+            }
+        } else {
+            let mut p = disk.pending_spills.write();
+            if let Some(i) = p.iter().position(|r| Arc::ptr_eq(r, &item.run)) {
+                p.remove(i);
+            }
+            drop(p);
+            if let Ok(owned) = Arc::try_unwrap(item.run)
+                && let Err(e2) = disk.push_run_no_compact_sync(owned)
+            {
+                tracing::error!("DiskIndex: async spill sync fallback failed: {e2:#}");
+            }
+        }
+    }
+    if published_any {
+        disk.compact_oldest_async();
+    }
+}
+
+fn execute_async_spill_job(seq: u64, disk: Arc<DiskIndex>, run: Arc<MemoryRun>) {
+    let _io = disk.begin_spill_write();
+    let t0 = std::time::Instant::now();
+    let entry_count = run.len();
+    let height_range = run.height_range();
+    let idx = disk.next_idx.fetch_add(1, Ordering::Relaxed);
+    let hot_pin = super::disk_segment::hot_pin_eligible(entry_count);
+    let view_ram_pin =
+        !hot_pin && disk.reserve_view_ram_for_new(entry_count.saturating_mul(OutputKV::SIZE));
+    let pin = hot_pin || view_ram_pin;
+    let write_res = DiskSegment::write_from_slice(&disk.seg_dir, idx, height_range, &run.entries);
+    match write_res {
+        Ok(seg) => {
+            let write_ms = t0.elapsed().as_millis() as u64;
+            tracing::info!(
+                "DiskIndex: evicted segment {} — {} entries, heights {}–{} \
+                 (write_ms={} hot_pin={} async=1 seq={})",
+                idx,
+                entry_count,
+                height_range.0,
+                height_range.1,
+                write_ms,
+                pin,
+                seq,
+            );
+            finish_ordered_async_spill(
+                &disk,
+                seq,
+                CompletedSpill {
+                    run,
+                    seg: Some(Arc::new(seg)),
+                    pin,
+                    hot_pin,
+                },
+            );
+        }
+        Err(e) => {
+            tracing::error!(
+                "DiskIndex: async spill FAILED — re-queue as sync risk; data may be lost: {e:#}"
+            );
+            finish_ordered_async_spill(
+                &disk,
+                seq,
+                CompletedSpill {
+                    run,
+                    seg: None,
+                    pin: false,
+                    hot_pin: false,
+                },
+            );
+        }
+    }
+    disk.async_spill_in_flight.fetch_sub(1, Ordering::Release);
+}
+
 pub struct DiskIndex {
     /// Segments oldest-to-newest. New segments are pushed to the back.
     /// Outer `Arc` lets readers snapshot with one refcount bump (batch_query / export scan).
@@ -261,11 +493,15 @@ pub struct DiskIndex {
     next_idx: AtomicUsize,
     /// CAS guard: only one compaction runs at a time.
     is_compacting: AtomicBool,
-    /// At most one background mega-spill write (avoid 2× ~100M-entry RAM).
-    async_spill_busy: AtomicBool,
-    /// True while any DiskIndex segment file write is in progress (sync, split, or async).
+    /// Number of background spills currently queued or writing on `spill_pool`.
+    async_spill_in_flight: AtomicUsize,
+    /// Dedicated persistent background spill writer pool (lazily initialized on first async spill).
+    spill_pool: parking_lot::Mutex<Option<SpillWriterPool>>,
+    /// Sequence reorder state ensuring concurrent async spills commit in strict enqueue order.
+    spill_order: parking_lot::Mutex<SpillOrderState>,
+    /// Active segment file write refcount (sync, split, or async).
     /// Used by `BLVM_IBD_SPILL_IO_GATE` to park validation dispatch during mega writes.
-    spill_write_busy: AtomicBool,
+    spill_write_active: AtomicUsize,
     /// GC fence applied by the last successful `compact_for_checkpoint_sync` pass.
     /// Used to skip redundant re-compaction when segment count is already 1.
     last_checkpoint_compact_fence: AtomicI32,
@@ -290,12 +526,12 @@ pub struct DiskIndex {
     deferred_unlink: parking_lot::Mutex<Vec<PathBuf>>,
 }
 
-/// RAII: holds `spill_write_busy` for the duration of a segment file write.
-struct SpillWriteGuard<'a>(&'a AtomicBool);
+/// RAII: holds an active count in `spill_write_active` for the duration of a segment file write.
+struct SpillWriteGuard<'a>(&'a AtomicUsize);
 
 impl Drop for SpillWriteGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -400,8 +636,14 @@ impl DiskIndex {
                 seg_dir: seg_dir.to_owned(),
                 next_idx: AtomicUsize::new(next_idx),
                 is_compacting: AtomicBool::new(false),
-                async_spill_busy: AtomicBool::new(false),
-                spill_write_busy: AtomicBool::new(false),
+                async_spill_in_flight: AtomicUsize::new(0),
+                spill_pool: parking_lot::Mutex::new(None),
+                spill_order: parking_lot::Mutex::new(SpillOrderState {
+                    next_seq: 0,
+                    next_publish_seq: 0,
+                    completed: std::collections::BTreeMap::new(),
+                }),
+                spill_write_active: AtomicUsize::new(0),
                 last_checkpoint_compact_fence: AtomicI32::new(-1),
                 last_fanin_gc_fence: AtomicI32::new(i32::MIN),
                 view_ram_budget_bytes: AtomicUsize::new(0),
@@ -560,14 +802,14 @@ impl DiskIndex {
     }
 
     fn begin_spill_write(&self) -> SpillWriteGuard<'_> {
-        self.spill_write_busy.store(true, Ordering::Release);
-        SpillWriteGuard(&self.spill_write_busy)
+        self.spill_write_active.fetch_add(1, Ordering::AcqRel);
+        SpillWriteGuard(&self.spill_write_active)
     }
 
     /// True while a DiskIndex spill segment file is being written (HP-M5 gate).
     pub fn spill_io_busy(&self) -> bool {
-        self.spill_write_busy.load(Ordering::Acquire)
-            || self.async_spill_busy.load(Ordering::Acquire)
+        self.spill_write_active.load(Ordering::Acquire) > 0
+            || self.async_spill_in_flight.load(Ordering::Acquire) > 0
     }
 
     /// Write a pre-sorted entry Vec directly to a new disk segment.
@@ -702,7 +944,6 @@ impl DiskIndex {
         cold_by_budget_or_pressure
             && !super::disk_segment::hot_pin_from_env()
             && spill_max_entries_from_env() == 0
-            && !async_disk_spill_from_env()
     }
 
     /// Stream K-way merged + GC'd `runs` straight into a cold `DiskSegment` without
@@ -741,13 +982,21 @@ impl DiskIndex {
         if max > 0 && run.entries.len() > max {
             return self.push_run_no_compact_split(run, max);
         }
-        if async_disk_spill_from_env()
-            && self
-                .async_spill_busy
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            return self.push_run_no_compact_async(run);
+        // P2: enqueue onto dedicated `ibd-disk-spill` writer pool when async spill is
+        // enabled and RSS pressure is below Critical. Bounded concurrency (`max_in_flight`)
+        // falls back to sync write under backpressure so `pending_spills` RAM stays bounded.
+        let pressure_u8 = crate::node::parallel_ibd::memory::ibd_pressure_level_snapshot() as u8;
+        if async_disk_spill_from_env() && pressure_u8 < 2 {
+            match self.try_enqueue_async_spill(run) {
+                None => return Ok(()),
+                Some(returned_run) => {
+                    self.wait_pending_spills();
+                    return self.push_run_no_compact_sync(returned_run);
+                }
+            }
+        }
+        if self.async_spill_in_flight.load(Ordering::Acquire) > 0 {
+            self.wait_pending_spills();
         }
         self.push_run_no_compact_sync(run)
     }
@@ -848,118 +1097,74 @@ impl DiskIndex {
         Ok(())
     }
 
-    fn push_run_no_compact_async(self: &Arc<Self>, run: MemoryRun) -> anyhow::Result<()> {
-        let run = Arc::new(run);
-        let entry_count = run.len();
-        let height_range = run.height_range();
-        {
-            self.pending_spills.write().push(Arc::clone(&run));
-        }
-        tracing::info!(
-            "DiskIndex: async spill queued — {} entries, heights {}–{}",
-            entry_count,
-            height_range.0,
-            height_range.1,
-        );
-        let disk = Arc::clone(self);
-        let run_for_err = Arc::clone(&run);
-        let spawn_res = std::thread::Builder::new()
-            .name("ibd-async-spill".into())
-            .spawn(move || {
-                let t0 = std::time::Instant::now();
-                let idx = disk.next_idx.fetch_add(1, Ordering::Relaxed);
-                let hot_pin = super::disk_segment::hot_pin_eligible(entry_count);
-                let view_ram_pin = !hot_pin
-                    && disk.reserve_view_ram_for_new(entry_count.saturating_mul(OutputKV::SIZE));
-                let pin = hot_pin || view_ram_pin;
-                let write_res = DiskSegment::write_from_slice(
-                    &disk.seg_dir,
-                    idx,
-                    height_range,
-                    &run.entries,
-                );
-                match write_res {
-                    Ok(seg) => {
-                        let seg = Arc::new(seg);
-                        // Publish segment BEFORE dropping pending — otherwise queries see a
-                        // gap (HP-M3 MISSING_UTXO @ first async spill, h=349546).
-                        if hot_pin {
-                            disk.trim_hot_pins_for_new(super::disk_segment::hot_pin_max_segs());
-                        }
-                        {
-                            let mut p = disk.pending_spills.write();
-                            let mut w = disk.segments.write();
-                            if let Some(i) = p.iter().position(|r| Arc::ptr_eq(r, &run)) {
-                                p.remove(i);
-                            }
-                            Arc::make_mut(&mut *w).push(Arc::clone(&seg));
-                        }
-                        // HotPin after publish (pread path already serves the segment).
-                        if pin {
-                            if super::disk_segment::hot_body_mmap_from_env() {
-                                drop(run);
-                                if let Err(e) = seg.attach_hot_body_from_disk() {
-                                    tracing::warn!(
-                                        "DiskIndex: async spill mmap hot-body failed: {e:#}"
-                                    );
-                                }
-                            } else {
-                                match Arc::try_unwrap(run) {
-                                    Ok(mut owned) => {
-                                        let entries = std::mem::take(&mut owned.entries);
-                                        seg.attach_hot_pin(entries);
-                                    }
-                                    Err(shared) => {
-                                        tracing::warn!(
-                                            "DiskIndex: async spill hot-pin skipped (run still shared, strong={})",
-                                            Arc::strong_count(&shared)
-                                        );
-                                    }
-                                }
-                            }
-                        } else {
-                            drop(run);
-                        }
-                        let write_ms = t0.elapsed().as_millis() as u64;
-                        tracing::info!(
-                            "DiskIndex: evicted segment {} — {} entries, heights {}–{} \
-                             (write_ms={} hot_pin={} async=1)",
-                            idx,
-                            entry_count,
-                            height_range.0,
-                            height_range.1,
-                            write_ms,
-                            pin,
-                        );
-                        disk.compact_oldest_async();
-                    }
+    /// Hand `run` off to the dedicated `ibd-disk-spill` pool.
+    ///
+    /// Bounded channel (`bounded(1)` + `N` dedicated writers) provides natural
+    /// backpressure when all writers are busy while preserving strict enqueue
+    /// ordering via `spill_order`. Returns `None` if enqueued, or `Some(run)`
+    /// only if the pool could not be initialized.
+    fn try_enqueue_async_spill(self: &Arc<Self>, run: MemoryRun) -> Option<MemoryRun> {
+        let tx = {
+            let mut pool_guard = self.spill_pool.lock();
+            if pool_guard.is_none() {
+                let n = spill_writer_threads_from_env();
+                match SpillWriterPool::start(n) {
+                    Ok(pool) => *pool_guard = Some(pool),
                     Err(e) => {
-                        tracing::error!(
-                            "DiskIndex: async spill FAILED — re-queue as sync risk; data may be lost: {e:#}"
-                        );
-                        {
-                            let mut p = disk.pending_spills.write();
-                            if let Some(i) = p.iter().position(|r| Arc::ptr_eq(r, &run)) {
-                                p.remove(i);
-                            }
-                        }
-                        if let Ok(owned) = Arc::try_unwrap(run)
-                            && let Err(e2) = disk.push_run_no_compact_sync(owned) {
-                                tracing::error!("DiskIndex: async spill sync fallback failed: {e2:#}");
-                            }
+                        tracing::warn!("DiskIndex: failed to start spill writer pool: {e:#}");
+                        return Some(run);
                     }
                 }
-                disk.async_spill_busy.store(false, Ordering::Release);
-            });
-        if let Err(e) = spawn_res {
-            self.async_spill_busy.store(false, Ordering::Release);
-            {
-                let mut p = self.pending_spills.write();
-                p.retain(|r| !Arc::ptr_eq(r, &run_for_err));
             }
-            return Err(anyhow::anyhow!("spawn ibd-async-spill: {e}"));
+            match pool_guard.as_ref().and_then(|p| p.tx.as_ref()) {
+                Some(tx) => tx.clone(),
+                None => return Some(run),
+            }
+        };
+
+        let entry_count = run.len();
+        let height_range = run.height_range();
+        let run_arc = Arc::new(run);
+        let seq = {
+            let mut order = self.spill_order.lock();
+            let seq = order.next_seq;
+            order.next_seq = order.next_seq.saturating_add(1);
+            self.pending_spills.write().push(Arc::clone(&run_arc));
+            self.async_spill_in_flight.fetch_add(1, Ordering::AcqRel);
+            seq
+        };
+        match tx.send(SpillWriteJob {
+            seq,
+            disk: Arc::clone(self),
+            run: Arc::clone(&run_arc),
+        }) {
+            Ok(()) => {
+                tracing::info!(
+                    "DiskIndex: async spill queued — {} entries, heights {}–{} (seq={} in_flight={})",
+                    entry_count,
+                    height_range.0,
+                    height_range.1,
+                    seq,
+                    self.async_spill_in_flight.load(Ordering::Relaxed),
+                );
+                None
+            }
+            Err(_) => {
+                // Channel closed: undo sequence reservation cleanly via ordered no-op publish.
+                finish_ordered_async_spill(
+                    self,
+                    seq,
+                    CompletedSpill {
+                        run: Arc::clone(&run_arc),
+                        seg: None,
+                        pin: false,
+                        hot_pin: false,
+                    },
+                );
+                self.async_spill_in_flight.fetch_sub(1, Ordering::Release);
+                None
+            }
         }
-        Ok(())
     }
 
     /// Block until in-flight async spills finish (checkpoint / wipe paths).
@@ -967,16 +1172,16 @@ impl DiskIndex {
         for _ in 0..6000 {
             // up to ~60s
             if self.pending_spills.read().is_empty()
-                && !self.async_spill_busy.load(Ordering::Acquire)
+                && self.async_spill_in_flight.load(Ordering::Acquire) == 0
             {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         tracing::warn!(
-            "DiskIndex: wait_pending_spills timed out (pending={} busy={})",
+            "DiskIndex: wait_pending_spills timed out (pending={} in_flight={})",
             self.pending_spills.read().len(),
-            self.async_spill_busy.load(Ordering::Relaxed)
+            self.async_spill_in_flight.load(Ordering::Relaxed)
         );
     }
 

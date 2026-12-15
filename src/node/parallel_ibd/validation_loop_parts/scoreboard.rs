@@ -210,6 +210,82 @@ impl Drop for CommitSealWorker {
     }
 }
 
+/// Soft run-count threshold (1.25× fan-in=8) above which proportional compaction
+/// slowdown engages instead of cliff-halting dispatch (P2).
+pub(crate) const COMPACTER_SOFT_RUNS: usize = 10;
+/// Hard safety-ceiling run count under calm/Elevated RAM pressure (4× fan-in).
+pub(crate) const COMPACTER_HARD_RUNS_CALM: usize = 32;
+/// Hard safety-ceiling run count under Critical RAM pressure.
+pub(crate) const COMPACTER_HARD_RUNS_CRITICAL: usize = 20;
+/// Hard safety-ceiling run count under Emergency RAM pressure.
+pub(crate) const COMPACTER_HARD_RUNS_EMERGENCY: usize = 16;
+
+/// Proportional compaction backpressure decision (P2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CompacterThrottlePlan {
+    /// Scaled validation pipeline depth (`1..=base_depth`).
+    pub effective_pipeline_depth: usize,
+    /// Per-tick proportional pacing delay in milliseconds (`0` when healthy).
+    pub pace_delay_ms: u64,
+    /// True only when backlog breaches the pressure-aware safety ceiling.
+    pub hard_pause: bool,
+    /// Resume target when `hard_pause` is active.
+    pub hard_resume_runs: usize,
+}
+
+/// Compute proportional compaction backpressure from age-2 / spill-tier run counts
+/// and live `MemoryGuard` pressure (P2).
+///
+/// Replaces the legacy binary 16-run pause cliff with:
+/// - `backlog <= 10`: full pipeline depth, 0ms pacing.
+/// - `10 < backlog <= hard_ceiling`: linear pipeline-depth taper down to 25% (min 2)
+///   plus 1–25ms proportional pacing so validation stays warm while compacters drain.
+/// - `backlog > hard_ceiling`: bounded safety pause backstop (32 calm, 20 Critical,
+///   16 Emergency) so RSS never runs away on slow disks.
+pub(crate) fn compacter_throttle_plan(
+    a2_runs: usize,
+    spill_runs: usize,
+    pressure: super::memory::PressureLevel,
+    base_depth: usize,
+) -> CompacterThrottlePlan {
+    use super::memory::PressureLevel;
+    let base_depth = base_depth.max(1);
+    let (hard_ceiling, hard_resume) = match pressure {
+        PressureLevel::None | PressureLevel::Elevated => (COMPACTER_HARD_RUNS_CALM, 24),
+        PressureLevel::Critical => (COMPACTER_HARD_RUNS_CRITICAL, 12),
+        PressureLevel::Emergency => (COMPACTER_HARD_RUNS_EMERGENCY, 8),
+    };
+    let backlog = a2_runs.max(spill_runs);
+    if backlog <= COMPACTER_SOFT_RUNS {
+        return CompacterThrottlePlan {
+            effective_pipeline_depth: base_depth,
+            pace_delay_ms: 0,
+            hard_pause: false,
+            hard_resume_runs: hard_resume,
+        };
+    }
+    let min_depth = (base_depth / 4).max(2).min(base_depth);
+    if backlog > hard_ceiling {
+        return CompacterThrottlePlan {
+            effective_pipeline_depth: min_depth,
+            pace_delay_ms: 0,
+            hard_pause: true,
+            hard_resume_runs: hard_resume,
+        };
+    }
+    let span = hard_ceiling.saturating_sub(COMPACTER_SOFT_RUNS).max(1);
+    let excess = backlog.saturating_sub(COMPACTER_SOFT_RUNS);
+    let depth_drop = (base_depth.saturating_sub(min_depth) * excess) / span;
+    let effective_pipeline_depth = base_depth.saturating_sub(depth_drop).max(min_depth);
+    let pace_delay_ms = (1 + (24 * excess as u64) / span as u64).min(25);
+    CompacterThrottlePlan {
+        effective_pipeline_depth,
+        pace_delay_ms,
+        hard_pause: false,
+        hard_resume_runs: hard_resume,
+    }
+}
+
 /// Heights where a duplicate coinbase must update the index before the next block is dispatched.
 pub(crate) fn duplicate_coinbase_serial_height(height: u64) -> bool {
     height == 91842 || height == 91880
@@ -2261,14 +2337,17 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     // while the compacter drains at ~1.4/sec — barely any margin. Any hiccup causes runaway
     // accumulation (observed: 5→77 runs in 60 sec → 14 GB jemalloc growth → OOM).
     //
-    // The gate is checked every COMPACTER_GATE_INTERVAL blocks (cheap: one read-lock len()).
-    // When a2 run count exceeds COMPACTER_PAUSE_RUNS, block dispatch sleeps until a2 drains
-    // below COMPACTER_RESUME_RUNS. This lets the 5 compacter threads catch up without new
-    // input, bounding a2 to ≤COMPACTER_PAUSE_RUNS × ~25 MB ≈ 400 MB maximum.
-    const COMPACTER_PAUSE_RUNS: usize = 16; // 2× fan_in — compacter is clearly behind
-    const COMPACTER_RESUME_RUNS: usize = 8; // 1× fan_in — healthy steady state
-    const COMPACTER_GATE_INTERVAL: u64 = 32; // check every 32 blocks (very cheap)
+    // P2: Proportional compaction backpressure (replaces binary 16-run pause cliff).
+    // Checked every COMPACTER_GATE_INTERVAL iterations when calm, and every iteration
+    // while proportional throttling is active so dispatch recovers immediately once drained.
+    const COMPACTER_GATE_INTERVAL: u64 = 16;
     let mut compacter_gate_check_block: u64 = 0;
+    let mut compacter_throttle_active = false;
+    let mut compacter_throttle_last_log = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(60))
+        .unwrap_or_else(std::time::Instant::now);
+    let mut compacter_gate_total_pause_ms: u64 = 0;
+    let mut compacter_depth_cap: usize = usize::MAX;
     // HP-M5: park validation dispatch while DiskIndex is writing a spill segment so tip
     // query preads do not contend with mega writes. Opt-in via BLVM_IBD_SPILL_IO_GATE=1.
     let spill_io_gate = matches!(
@@ -2432,14 +2511,15 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             }
         }
 
-        // === COMPACTER GATE ===
-        // Pause dispatch when age-2 OR the spill tier (eviction_age-1, typically age-3) has
-        // too many runs. Age-2 alone was insufficient: with eviction_age=4, a2→a3 merges are
-        // cheap while a3→disk takes 20–30s; a3 piled to 58 runs / 12GB with a2 still healthy.
-        // Skip while shutting down — we only drain in-flight, not grow the pipeline.
+        // === COMPACTER BACKPRESSURE (P2: proportional slowdown + safety backstop) ===
+        // Smoothly tapers pipeline depth and applies gentle pacing above COMPACTER_SOFT_RUNS (10)
+        // while kicking dedicated RAM + spill compacters (without faking Critical pressure).
+        // Hard pause engages only above the pressure-aware safety ceiling (32 calm / 20 Critical / 16 Emergency).
         if !shutdown_now && let Some(db) = utxo_engine.as_deref() {
             compacter_gate_check_block = compacter_gate_check_block.wrapping_add(1);
-            if compacter_gate_check_block.is_multiple_of(COMPACTER_GATE_INTERVAL) {
+            if compacter_throttle_active
+                || compacter_gate_check_block.is_multiple_of(COMPACTER_GATE_INTERVAL)
+            {
                 let a2_runs = db.age_run_count(2);
                 let spill_age = db.eviction_age_live().saturating_sub(1);
                 let spill_runs = if spill_age >= 3 {
@@ -2447,21 +2527,32 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 } else {
                     0
                 };
-                let spill_pause = COMPACTER_PAUSE_RUNS; // same 16-run threshold
-                let spill_resume = COMPACTER_RESUME_RUNS;
-                let a2_blocked = a2_runs > COMPACTER_PAUSE_RUNS;
-                let spill_blocked = spill_runs > spill_pause;
-                if a2_blocked || spill_blocked {
+                let pressure_now = memory::ibd_pressure_level_snapshot();
+                let base_depth_now = pipeline_depth_for_pressure_and_height(
+                    pressure_now,
+                    n_pipeline_depth,
+                    next_validation_height,
+                    memory::live_rss_limit_mb_snapshot(),
+                );
+                let plan = compacter_throttle_plan(
+                    a2_runs,
+                    spill_runs,
+                    pressure_now,
+                    base_depth_now,
+                );
+                if plan.hard_pause {
+                    compacter_throttle_active = true;
+                    compacter_depth_cap = plan.effective_pipeline_depth;
                     warn!(
                         "[COMPACTER_GATE] h={} a2_runs={} spill_age={} spill_runs={} \
-                         (pause_a2={} pause_spill={}) spill_merging={} disk_compact={} \
-                         disk_segs={} — pausing dispatch to let compacter drain",
+                         pressure={:?} resume<={} spill_merging={} disk_compact={} \
+                         disk_segs={} — safety backstop pause to keep RSS inside budget",
                         next_validation_height,
                         a2_runs,
                         spill_age,
                         spill_runs,
-                        COMPACTER_PAUSE_RUNS,
-                        spill_pause,
+                        pressure_now,
+                        plan.hard_resume_runs,
                         if spill_age >= 3 {
                             db.age_is_merging(spill_age)
                         } else {
@@ -2477,32 +2568,29 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         {
                             break;
                         }
-                        // Explicitly kick the compacter — pausing the dispatcher stops
-                        // UtxoIndex::append() calls, which are normally the only source of
-                        // compacter enqueue notifications. Without this, compacter threads
-                        // would drain the channel and block on recv(), never processing the
-                        // stalled runs. memory_pressure_tick(2) enqueues all merge-ready
-                        // ages so compacter threads have work even with dispatch paused.
-                        db.memory_pressure_tick(2);
-                        std::thread::sleep(std::time::Duration::from_millis(200));
-                        paused_ms += 200;
+                        db.kick_compacter();
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        paused_ms += 50;
                         let current_a2 = db.age_run_count(2);
                         let current_spill = if spill_age >= 3 {
                             db.age_run_count(spill_age)
                         } else {
                             0
                         };
-                        let a2_ok = current_a2 <= COMPACTER_RESUME_RUNS;
-                        let spill_ok = current_spill <= spill_resume;
-                        if a2_ok && spill_ok {
+                        if current_a2 <= plan.hard_resume_runs
+                            && current_spill <= plan.hard_resume_runs
+                        {
+                            compacter_gate_total_pause_ms =
+                                compacter_gate_total_pause_ms.saturating_add(paused_ms as u64);
                             info!(
                                 "[COMPACTER_GATE] resumed h={} a2_runs={} spill_age={} spill_runs={} \
-                                 after {}ms disk_compact={} disk_segs={}",
+                                 after {}ms (total_pause={}ms) disk_compact={} disk_segs={}",
                                 next_validation_height,
                                 current_a2,
                                 spill_age,
                                 current_spill,
                                 paused_ms,
+                                compacter_gate_total_pause_ms,
                                 db.disk_is_compacting(),
                                 db.disk_segment_count(),
                             );
@@ -2528,6 +2616,50 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             );
                         }
                     }
+                } else if plan.pace_delay_ms > 0 {
+                    let entered = !compacter_throttle_active;
+                    compacter_throttle_active = true;
+                    compacter_depth_cap = plan.effective_pipeline_depth;
+                    db.kick_compacter();
+                    if entered
+                        || compacter_throttle_last_log.elapsed()
+                            >= std::time::Duration::from_secs(5)
+                    {
+                        compacter_throttle_last_log = std::time::Instant::now();
+                        info!(
+                            "[COMPACTER_THROTTLE] h={} a2_runs={} spill_age={} spill_runs={} \
+                             depth={}→{} pace={}ms total_pause={}ms spill_merging={} disk_segs={}",
+                            next_validation_height,
+                            a2_runs,
+                            spill_age,
+                            spill_runs,
+                            base_depth_now,
+                            plan.effective_pipeline_depth,
+                            plan.pace_delay_ms,
+                            compacter_gate_total_pause_ms,
+                            if spill_age >= 3 {
+                                db.age_is_merging(spill_age)
+                            } else {
+                                false
+                            },
+                            db.disk_segment_count(),
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(plan.pace_delay_ms));
+                } else {
+                    if compacter_throttle_active {
+                        info!(
+                            "[COMPACTER_THROTTLE] cleared h={} a2_runs={} spill_age={} spill_runs={} \
+                             total_pause={}ms",
+                            next_validation_height,
+                            a2_runs,
+                            spill_age,
+                            spill_runs,
+                            compacter_gate_total_pause_ms,
+                        );
+                    }
+                    compacter_throttle_active = false;
+                    compacter_depth_cap = usize::MAX;
                 }
             }
         }
@@ -2583,6 +2715,8 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 next_validation_height,
                 memory::live_rss_limit_mb_snapshot(),
             )
+            .min(compacter_depth_cap)
+            .max(1)
         };
 
         // Backpressure: when retire is stalling (e.g. during a durability flush_disk call),
