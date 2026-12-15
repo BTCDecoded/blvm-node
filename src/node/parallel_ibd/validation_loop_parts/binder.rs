@@ -886,7 +886,15 @@ fn engine_prep_deferred(
     tx_ids: &mut Vec<Hash>,
 ) -> Option<Arc<rustc_hash::FxHashMap<blvm_consensus::OutPoint, Arc<blvm_consensus::UTXO>>>> {
     if tx_ids.is_empty() {
-        crate::storage::disk_utxo::compute_tx_ids_only(block, tx_ids);
+        if let Some(precomputed) = super::wire_txids::take_wire_tx_ids(
+            height,
+            block.header.merkle_root,
+            block.transactions.len(),
+        ) {
+            *tx_ids = precomputed;
+        } else {
+            crate::storage::disk_utxo::compute_tx_ids_only(block, tx_ids);
+        }
     }
     // Queued jobs must not hold the output map. Connect builds it and drops it.
     let _ = (height, assume_valid_height);

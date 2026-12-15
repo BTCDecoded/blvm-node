@@ -32,6 +32,7 @@ mod ms_breakdown;
 mod muhash_fold;
 pub(crate) mod persist_lane;
 pub(crate) mod wire_hash_gate;
+pub(crate) mod wire_txids;
 pub(crate) fn note_block_parse(ms: u64, offload: bool) {
     ms_breakdown::note_block_parse(ms, offload);
 }
@@ -1445,6 +1446,7 @@ impl Drop for ParallelIbdSessionGuard {
     fn drop(&mut self) {
         PARALLEL_IBD_SESSION_ACTIVE.store(false, Ordering::Release);
         memory::reset_ibd_pressure_on_session_end();
+        wire_txids::clear_wire_tx_ids();
         if let Some(network) = self.network.take() {
             network.set_ibd_tx_relay_suppressed(false);
             network.clear_ibd_evicted_ips();
@@ -3079,7 +3081,7 @@ pub struct ParallelIBDConfig {
     pub network: blvm_protocol::types::Network,
     /// Number of parallel workers (default: CPU count)
     pub num_workers: usize,
-    /// Chunk size in blocks (default: 16)
+    /// Chunk size in blocks (default: 128, clamped to 16..=2000)
     pub chunk_size: u64,
     /// Maximum concurrent downloads per peer (default: 64)
     pub max_concurrent_per_peer: usize,

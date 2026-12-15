@@ -2111,35 +2111,46 @@ pub(crate) async fn download_chunk(
                 // `data.mdb`, or admitting into the IBD pipeline. A malicious/corrupt peer
                 // can otherwise serve a valid 80-byte header with corrupt transactions,
                 // poisoning local storage and aborting validation (live h=379921).
-                if !from_local
-                    && !crate::node::parallel_ibd::local_block::verify_block_merkle_root(&block)
-                {
-                    warn!(
-                        "[IBD_BAD_MERKLE] height {}: peer {} sent block whose merkle root does not match transactions — rejecting, evicting peer, and aborting chunk",
-                        height, peer_id
-                    );
-                    peer_scorer.record_failure(peer_addr);
-                    peer_scorer.record_failure(peer_addr);
-                    peer_scorer.record_failure(peer_addr);
-                    let net_evict = Arc::clone(&network);
-                    tokio::task::spawn_blocking(move || net_evict.evict_ibd_peer(peer_addr));
-                    for &h in &in_flight_heights {
-                        if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                            network.cancel_block_request(peer_addr, h_hash);
+                if !from_local {
+                    if let Some(verified_tx_ids) =
+                        crate::node::parallel_ibd::wire_txids::verify_block_merkle_root_and_tx_ids(
+                            &block,
+                            wire_payload.as_deref(),
+                        )
+                    {
+                        crate::node::parallel_ibd::wire_txids::stash_wire_tx_ids(
+                            height,
+                            block.header.merkle_root,
+                            verified_tx_ids,
+                        );
+                    } else {
+                        warn!(
+                            "[IBD_BAD_MERKLE] height {}: peer {} sent block whose merkle root does not match transactions — rejecting, evicting peer, and aborting chunk",
+                            height, peer_id
+                        );
+                        peer_scorer.record_failure(peer_addr);
+                        peer_scorer.record_failure(peer_addr);
+                        peer_scorer.record_failure(peer_addr);
+                        let net_evict = Arc::clone(&network);
+                        tokio::task::spawn_blocking(move || net_evict.evict_ibd_peer(peer_addr));
+                        for &h in &in_flight_heights {
+                            if let Some(&h_hash) = block_hash_by_height.get(&h) {
+                                network.cancel_block_request(peer_addr, h_hash);
+                            }
                         }
+                        flush_received_on_abort(
+                            &mut received,
+                            block_tx.as_ref(),
+                            start_height,
+                            end_height,
+                            next_to_send,
+                            validation_height.as_deref(),
+                        )
+                        .await;
+                        return Err(anyhow::anyhow!(
+                            "bad merkle root at height {height} from peer {peer_id} - chunk needs retry"
+                        ));
                     }
-                    flush_received_on_abort(
-                        &mut received,
-                        block_tx.as_ref(),
-                        start_height,
-                        end_height,
-                        next_to_send,
-                        validation_height.as_deref(),
-                    )
-                    .await;
-                    return Err(anyhow::anyhow!(
-                        "bad merkle root at height {height} from peer {peer_id} - chunk needs retry"
-                    ));
                 }
                 // Store hits carry no frame. Noting the approximation here widened
                 // the 1 MB tile (R-378: blk_kb 75, tile 13, wire still ~135 KB).

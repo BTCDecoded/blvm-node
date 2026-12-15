@@ -1252,8 +1252,11 @@ fn accept_loaded_block(
         return Err(LocalBlockMiss::HashMismatch { computed });
     }
     #[cfg(not(test))]
-    if !verify_block_merkle_root(&block) {
-        return Err(LocalBlockMiss::MerkleMismatch);
+    match super::wire_txids::verify_block_merkle_root_and_tx_ids(&block, None) {
+        Some(tx_ids) => {
+            super::wire_txids::stash_wire_tx_ids(height, block.header.merkle_root, tx_ids);
+        }
+        None => return Err(LocalBlockMiss::MerkleMismatch),
     }
     blockstore.cache_canonical_header_at_height(height, expected_hash, &block.header);
     let registry = cached_feature_registry(protocol_version);

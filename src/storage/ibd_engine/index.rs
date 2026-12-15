@@ -6,7 +6,8 @@
 //! - `K_FAN_IN = 8`: each age merges once it holds ≥8 runs.
 //! - `K_DISK_EVICTION_AGE = K_MUTABLE_AGES = 3`: merges from age 2 go to `DiskIndex` directly,
 //!   bounding RSS to ≈ (8 + 64 + 512) × 50k ≈ 1.7 GB max (GC reduces this further).
-//! - **Compacter**: 7 shared worker threads, one `crossbeam::channel<usize>` (age index).
+//! - **Compacter**: 2–5 shared worker threads (`compacter_threads_for_cpus`, clamped to
+//!   `2..=K_COMPACTER_THREADS_MAX`), one `crossbeam::channel<usize>` (age index).
 //!   Any thread handles any age; the thread re-enqueues cascaded merges as needed.
 //!
 //! `contiguous_length` is updated per-append so the Table flusher can use it as a stable
