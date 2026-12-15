@@ -9422,6 +9422,49 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
     }
 }
 
+/// Consensus rejection of a block during parallel IBD validation.
+///
+/// Used to distinguish genuine consensus-invalid blocks (which should be marked
+/// invalid via [`crate::storage::chainstate::ChainState::mark_invalid`]) from
+/// local I/O, storage, UTXO-engine, or worker-channel errors.
+#[derive(Debug, Clone)]
+pub(crate) struct ConsensusBlockInvalid {
+    pub height: u64,
+    pub reason: String,
+}
+
+impl std::fmt::Display for ConsensusBlockInvalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Block validation failed at height {}: {}",
+            self.height, self.reason
+        )
+    }
+}
+
+impl std::error::Error for ConsensusBlockInvalid {}
+
+/// Returns `true` only when `err` represents a consensus-invalid block that should
+/// be permanently marked invalid (not a local storage/I/O/engine/snapshot failure).
+pub(crate) fn should_mark_block_invalid(err: &anyhow::Error) -> bool {
+    if crate::storage::ibd_autorepair::validation_error_suggests_utxo_repair(err) {
+        return false;
+    }
+    let Some(invalid) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ConsensusBlockInvalid>())
+    else {
+        return false;
+    };
+    if invalid.reason.contains("missing ancestor header")
+        || invalid.reason.contains("prev_block_hash does not match")
+    {
+        return false;
+    }
+    true
+}
+
 impl ParallelIBD {
     /// Create a new parallel IBD coordinator
     pub fn new(config: ParallelIBDConfig) -> Self {
@@ -11245,9 +11288,9 @@ impl ParallelIBD {
                 );
                 Ok((tx_ids, utxo_delta, undo_log))
             }
-            ValidationResult::Invalid(reason) => Err(anyhow::anyhow!(
-                "Block validation failed at height {height}: {reason}"
-            )),
+            ValidationResult::Invalid(reason) => {
+                Err(anyhow::Error::new(ConsensusBlockInvalid { height, reason }))
+            }
         }
     }
 

@@ -322,10 +322,10 @@ fn pipeline_depth_for_pressure_and_height(
     };
     // Target share of live RSS limit for in-flight validation slots (permille).
     let permille: u64 = match level {
-        PressureLevel::None => 20,      // 2.0%
-        PressureLevel::Elevated => 15,  // 1.5%
-        PressureLevel::Critical => 10,  // 1.0%
-        PressureLevel::Emergency => 5,  // 0.5%
+        PressureLevel::None => 20,     // 2.0%
+        PressureLevel::Elevated => 15, // 1.5%
+        PressureLevel::Critical => 10, // 1.0%
+        PressureLevel::Emergency => 5, // 0.5%
     };
     let budget_kb = live_limit_mb.saturating_mul(1024).saturating_mul(permille) / 1000;
     let by_bytes = (budget_kb / est_slot_kb).max(2) as usize;
@@ -1080,7 +1080,12 @@ fn run_validation_worker_shared(
                     }
                     Ok(Err(e)) => {
                         let WavePending { mut vr, .. } = pending.swap_remove(i);
-                        vr.result = Err(anyhow::anyhow!("ECDSA wave: {e:?}"));
+                        vr.result = Err(anyhow::Error::new(
+                            crate::node::parallel_ibd::ConsensusBlockInvalid {
+                                height: vr.height,
+                                reason: format!("ECDSA wave: {e:?}"),
+                            },
+                        ));
                         let _ = out.send(vr);
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => i += 1,
@@ -1103,7 +1108,12 @@ fn run_validation_worker_shared(
                     let _ = out.send(vr);
                 }
                 Ok(Err(e)) => {
-                    vr.result = Err(anyhow::anyhow!("ECDSA wave: {e:?}"));
+                    vr.result = Err(anyhow::Error::new(
+                        crate::node::parallel_ibd::ConsensusBlockInvalid {
+                            height: vr.height,
+                            reason: format!("ECDSA wave: {e:?}"),
+                        },
+                    ));
                     let _ = out.send(vr);
                 }
                 Err(_) => {
