@@ -10322,9 +10322,10 @@ impl ParallelIBD {
                     )
                 })?
             } else {
-                crate::storage::ibd_engine::UtxoDatabase::open(
+                crate::storage::ibd_engine::UtxoDatabase::open_with_commit_mode(
                     &engine_path,
                     mem_guard.engine_avail_mb(),
+                    !resume_seed,
                 )
                 .with_context(|| format!("open IBD engine at {}", engine_path.display()))?
             };

@@ -1061,6 +1061,29 @@ impl MemoryAge {
         self.is_merging.store(false, Ordering::Release);
     }
 
+    /// Lowest block height present in this age (across both `dispatch_staging`
+    /// and live `runs`), or `None` when empty.
+    pub fn min_height(&self) -> Option<i32> {
+        let mut min_h: Option<i32> = None;
+        {
+            let staging = self.dispatch_staging.lock();
+            for kv in staging.iter() {
+                let h = kv.height();
+                min_h = Some(min_h.map_or(h, |cur| cur.min(h)));
+            }
+        }
+        {
+            let runs = self.runs.read();
+            for run in runs.iter() {
+                if !run.is_empty() {
+                    let lo = run.height_range.0;
+                    min_h = Some(min_h.map_or(lo, |cur| cur.min(lo)));
+                }
+            }
+        }
+        min_h
+    }
+
     /// Remove all entries with `height >= since` from mutable runs (reorg recovery).
     pub fn erase_since(&self, since: i32) {
         debug_assert!(self.is_mutable, "erase_since on frozen age");

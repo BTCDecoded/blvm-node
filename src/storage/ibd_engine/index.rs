@@ -1132,6 +1132,65 @@ impl UtxoIndex {
         self.compacter.eviction_age_live.load(Ordering::Relaxed)
     }
 
+    /// Minimum block height still residing in memory ages or in-flight async spills
+    /// (not yet durably materialized in `disk_index.segments`).
+    ///
+    /// Scans youngest-to-oldest (`ages[0..K_AGES]` → `pending_spills`). Because
+    /// `Compacter` pushes merged runs to `ages[i+1]` or `disk_index` *before*
+    /// `complete_merge` removes source runs from `ages[i]`, any height strictly
+    /// below the returned value is guaranteed to already be registered in
+    /// `disk_index.segments`. A second pass over `ages` also covers emergency
+    /// `fold_oldest` demotions where `dest < age_idx`.
+    pub fn min_unspilled_height(&self) -> Option<i32> {
+        let mut min_h: Option<i32> = None;
+        for _pass in 0..2 {
+            for age in self.ages.iter() {
+                if let Some(h) = age.min_height() {
+                    min_h = Some(min_h.map_or(h, |cur| cur.min(h)));
+                }
+            }
+        }
+        if let Some(h) = self.disk_index.min_pending_spill_height() {
+            min_h = Some(min_h.map_or(h, |cur| cur.min(h)));
+        }
+        min_h
+    }
+
+    /// Test helper: drain all currently resident memory-age runs into a single
+    /// `DiskSegment` using the exact same push-then-remove ordering as `Compacter`.
+    #[cfg(test)]
+    pub(super) fn flush_ages_to_disk_for_test(&self) -> anyhow::Result<usize> {
+        let mut all_runs: Vec<Arc<MemoryRun>> = Vec::new();
+        for age in self.ages.iter() {
+            let guard = age.runs.read();
+            for r in guard.iter() {
+                if !r.is_empty() {
+                    all_runs.push(Arc::clone(r));
+                }
+            }
+        }
+        if all_runs.is_empty() {
+            return Ok(0);
+        }
+        let merged = MemoryRun::merge(&all_runs);
+        let count = merged.len();
+        if !merged.is_empty() {
+            self.disk_index.push_run_no_compact(merged)?;
+        }
+        for age in self.ages.iter() {
+            let mut w = age.runs.write();
+            let ptrs: std::collections::HashSet<*const MemoryRun> =
+                all_runs.iter().map(Arc::as_ptr).collect();
+            let remaining: Vec<Arc<MemoryRun>> = w
+                .iter()
+                .filter(|r| !ptrs.contains(&Arc::as_ptr(r)))
+                .cloned()
+                .collect();
+            *w = Arc::new(remaining);
+        }
+        Ok(count)
+    }
+
     /// Query all ages for `key`. Returns `Some(id)` from the newest age that has it.
     ///
     /// Used by `UtxoDatabase::query` (sorted batch path). For single-key lookup during

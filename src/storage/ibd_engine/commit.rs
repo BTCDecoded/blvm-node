@@ -5,8 +5,10 @@
 //! file keeps the old resume path.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
 
 use sha2::{Digest, Sha256};
 
@@ -185,6 +187,15 @@ pub fn winning_height(dir: &Path) -> Option<i32> {
     }
 }
 
+/// Read both ping-pong commit slots (`.commit_a` and `.commit_b`) if valid.
+///
+/// Used to protect segments and WAL prefixes referenced by *either* the winning
+/// slot or the fallback slot so `demote_winner()` always has a complete view.
+pub fn load_both_slot_records(dir: &Path) -> (Option<CommitRecord>, Option<CommitRecord>) {
+    let (a, b) = commit_paths(dir);
+    (read_slot(&a), read_slot(&b))
+}
+
 /// Unlink the winning slot so the other generation becomes the tip.
 /// One file. The engine directory stays. Errors when there is no second slot,
 /// and does not unlink the only slot.
@@ -266,14 +277,176 @@ pub fn decode_kv(buf: &[u8; RECORD_SIZE]) -> OutputKV {
     }
 }
 
+/// Encode a block's `OutputKV` slice into a contiguous WAL byte buffer.
+///
+/// Safe to invoke on parallel `ibd-engine-prep` threads so the serial append
+/// thread never spends CPU encoding records or making per-record syscalls.
+pub fn encode_wal_entries(entries: &[OutputKV]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(entries.len().saturating_mul(RECORD_SIZE));
+    for e in entries {
+        buf.extend_from_slice(&encode_kv(e));
+    }
+    buf
+}
+
 pub fn append_wal(dir: &Path, entries: &[OutputKV]) -> anyhow::Result<u64> {
     let path = wal_path(dir);
     let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
-    for e in entries {
-        f.write_all(&encode_kv(e))?;
+    let bytes = encode_wal_entries(entries);
+    if !bytes.is_empty() {
+        f.write_all(&bytes)?;
     }
     f.flush()?;
     Ok(f.metadata()?.len())
+}
+
+/// Reclaim physical blocks in `[0 .. align_down_4k(safe_wal_start))` of `.commit_wal`
+/// without shifting logical file offsets (`FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`).
+///
+/// Returns the punched byte length (0 when below 4 KiB or unsupported on the platform/FS).
+#[cfg(target_os = "linux")]
+pub fn punch_wal_file_prefix(file: &File, safe_wal_start: u64) -> u64 {
+    use std::os::unix::io::AsRawFd;
+    const PAGE_SIZE: u64 = 4096;
+    let aligned = safe_wal_start & !(PAGE_SIZE - 1);
+    if aligned == 0 {
+        return 0;
+    }
+    let len = match libc::off_t::try_from(aligned) {
+        Ok(v) if v > 0 => v,
+        _ => return 0,
+    };
+    let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+    // SAFETY: `file` is a valid open writable file descriptor; `offset = 0` and
+    // `len > 0` are page-aligned. On filesystems that do not support hole punching
+    // (e.g. FAT/tmpfs quirks), `fallocate` returns EOPNOTSUPP and we ignore it safely.
+    let rc = unsafe { libc::fallocate(file.as_raw_fd(), mode, 0, len) };
+    if rc == 0 { aligned } else { 0 }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn punch_wal_file_prefix(_file: &File, _safe_wal_start: u64) -> u64 {
+    0
+}
+
+enum WalCmd {
+    Append(Vec<u8>),
+    FlushAndSync(mpsc::SyncSender<anyhow::Result<()>>),
+    PunchPrefix(u64),
+}
+
+/// Persistent buffered background writer for `.commit_wal`.
+///
+/// Replaces per-block `open + 10k write() + close` on the serial `ibd-engine-append`
+/// thread with an ordered single-thread `BufWriter<File>` (`ibd-commit-wal`).
+/// `seal_commit()` calls `flush_and_sync()` to establish a durability barrier before
+/// publishing the new commit slot.
+pub struct CommitWalWriter {
+    tx: Option<mpsc::SyncSender<WalCmd>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl CommitWalWriter {
+    pub fn open(table_path: &Path) -> anyhow::Result<Self> {
+        let path = wal_path(table_path);
+        std::fs::create_dir_all(parent_dir(table_path))?;
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let (tx, rx) = mpsc::sync_channel::<WalCmd>(256);
+        let handle = thread::Builder::new()
+            .name("ibd-commit-wal".to_string())
+            .spawn(move || {
+                let mut writer = BufWriter::with_capacity(2 * 1024 * 1024, file);
+                let mut sticky_err: Option<String> = None;
+                let mut punched_through: u64 = 0;
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        WalCmd::Append(bytes) => {
+                            if sticky_err.is_some() || bytes.is_empty() {
+                                continue;
+                            }
+                            if let Err(e) = writer.write_all(&bytes) {
+                                sticky_err = Some(format!("commit_wal write failed: {e}"));
+                            }
+                        }
+                        WalCmd::FlushAndSync(reply) => {
+                            let res = if let Some(ref msg) = sticky_err {
+                                Err(anyhow::anyhow!("{msg}"))
+                            } else {
+                                writer
+                                    .flush()
+                                    .and_then(|()| writer.get_ref().sync_all())
+                                    .map_err(|e| {
+                                        let msg = format!("commit_wal sync failed: {e}");
+                                        sticky_err = Some(msg.clone());
+                                        anyhow::anyhow!(msg)
+                                    })
+                            };
+                            let _ = reply.send(res);
+                        }
+                        WalCmd::PunchPrefix(safe_wal_start) => {
+                            if sticky_err.is_some() || safe_wal_start <= punched_through {
+                                continue;
+                            }
+                            if writer.flush().is_ok() {
+                                let punched =
+                                    punch_wal_file_prefix(writer.get_ref(), safe_wal_start);
+                                if punched > punched_through {
+                                    punched_through = punched;
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = writer.flush();
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        })
+    }
+
+    pub fn append_async(&self, bytes: Vec<u8>) -> anyhow::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("commit_wal writer closed"))?;
+        tx.send(WalCmd::Append(bytes))
+            .map_err(|_| anyhow::anyhow!("commit_wal writer thread exited"))
+    }
+
+    pub fn flush_and_sync(&self) -> anyhow::Result<()> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("commit_wal writer closed"))?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(WalCmd::FlushAndSync(reply_tx))
+            .map_err(|_| anyhow::anyhow!("commit_wal writer thread exited"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("commit_wal writer thread exited during flush"))?
+    }
+
+    pub fn punch_prefix(&self, safe_wal_start: u64) {
+        if safe_wal_start == 0 {
+            return;
+        }
+        if let Some(tx) = self.tx.as_ref() {
+            let _ = tx.send(WalCmd::PunchPrefix(safe_wal_start));
+        }
+    }
+}
+
+impl Drop for CommitWalWriter {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 pub fn wal_len(dir: &Path) -> u64 {
@@ -339,13 +512,7 @@ pub fn truncate_file(path: &Path, len: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn sync_wal_and_undo(dir: &Path) -> std::io::Result<()> {
-    if wal_path(dir).exists() {
-        OpenOptions::new()
-            .write(true)
-            .open(wal_path(dir))?
-            .sync_all()?;
-    }
+pub fn sync_undo(dir: &Path) -> std::io::Result<()> {
     if undo_path(dir).exists() {
         OpenOptions::new()
             .write(true)
@@ -353,6 +520,16 @@ pub fn sync_wal_and_undo(dir: &Path) -> std::io::Result<()> {
             .sync_all()?;
     }
     Ok(())
+}
+
+pub fn sync_wal_and_undo(dir: &Path) -> std::io::Result<()> {
+    if wal_path(dir).exists() {
+        OpenOptions::new()
+            .write(true)
+            .open(wal_path(dir))?
+            .sync_all()?;
+    }
+    sync_undo(dir)
 }
 
 pub fn truncate_logs(dir: &Path, record: &CommitRecord) -> std::io::Result<()> {

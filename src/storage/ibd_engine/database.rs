@@ -26,9 +26,9 @@ use super::types::{
 };
 use blvm_protocol::{Block, transaction::is_coinbase};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Action decided by the 1s background engine memory reactor (`ibd-engine-memguard`).
@@ -96,11 +96,12 @@ thread_local! {
         RefCell::new(rustc_hash::FxHashSet::default());
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct CommitPending {
     height: i32,
     wal_before: u64,
     table_before: u64,
+    table_after: u64,
     wal_after: u64,
 }
 
@@ -112,6 +113,10 @@ pub struct UtxoDatabase {
     /// True when this directory's coin tip is a commit file.
     commit_mode: AtomicBool,
     pending: Mutex<Vec<CommitPending>>,
+    /// Dedicated persistent buffered writer for `.commit_wal` (active when `commit_mode`).
+    wal_writer: Mutex<Option<super::commit::CommitWalWriter>>,
+    /// Logical byte length of `.commit_wal` tracked in memory by the serial append path.
+    wal_logical_len: AtomicU64,
     /// Intra-block `(key, OutputId)` pairs for a height whose `PartialSpendSession`
     /// is still open. Not a field on that public struct: adding one is a semver break.
     intra_block_ids: Mutex<HashMap<i32, Vec<(OutputKey, OutputId)>>>,
@@ -455,18 +460,32 @@ impl UtxoDatabase {
     }
 
     pub fn open(table_path: impl AsRef<Path>, avail_mb: u64) -> anyhow::Result<Self> {
-        Self::open_impl(table_path, avail_mb, true)
+        Self::open_impl(table_path, avail_mb, true, None)
+    }
+
+    /// Open with explicit commit-slot durability policy for fresh directories.
+    ///
+    /// If the directory already contains a commit file, `commit_mode` is always enabled.
+    /// On a fresh directory (`!commit_present`), `enable_on_fresh` enables ping-pong commit
+    /// slots in place of periodic LMDB checkpoint exports unless `BLVM_ENGINE_COMMIT=0`.
+    pub fn open_with_commit_mode(
+        table_path: impl AsRef<Path>,
+        avail_mb: u64,
+        enable_on_fresh: bool,
+    ) -> anyhow::Result<Self> {
+        Self::open_impl(table_path, avail_mb, true, Some(enable_on_fresh))
     }
 
     /// Open without loading on-disk segments (fast path before checkpoint re-seed).
     pub fn open_skip_segments(table_path: impl AsRef<Path>, avail_mb: u64) -> anyhow::Result<Self> {
-        Self::open_impl(table_path, avail_mb, false)
+        Self::open_impl(table_path, avail_mb, false, None)
     }
 
     fn open_impl(
         table_path: impl AsRef<Path>,
         avail_mb: u64,
         load_segments: bool,
+        enable_commit_on_fresh: Option<bool>,
     ) -> anyhow::Result<Self> {
         let avail_mb = if avail_mb > 0 {
             avail_mb
@@ -487,7 +506,15 @@ impl UtxoDatabase {
         if let Some(rec) = record.as_ref() {
             super::commit::truncate_logs(&table_path, rec)?;
         }
-        let commit_mode = record.is_some() || fresh_commit_dir(&table_path, record.is_some());
+        let commit_mode = if record.is_some() {
+            true
+        } else {
+            match enable_commit_on_fresh {
+                Some(true) => !commit_mode_disabled_by_env(),
+                Some(false) => fresh_commit_dir(&table_path, false),
+                None => fresh_commit_dir(&table_path, false),
+            }
+        };
         let mutable_window = UtxoTable::mutable_window_for_avail_mb(avail_mb);
         let table = UtxoTable::open_with_mutable_window(&table_path, mutable_window)?;
         if let Some(rec) = record.as_ref() {
@@ -504,6 +531,14 @@ impl UtxoDatabase {
         } else {
             DiskIndex::new_empty(&seg_dir)?
         };
+        if commit_mode && record.is_some() {
+            let (slot_a, slot_b) = super::commit::load_both_slot_records(&table_path);
+            let mut protected = HashSet::new();
+            for slot in [slot_a, slot_b].into_iter().flatten() {
+                protected.extend(slot.segments);
+            }
+            disk_index.seed_protected_segments(&protected);
+        }
         let index = UtxoIndex::open_with_disk(
             Arc::new(disk_index),
             avail_mb,
@@ -514,6 +549,16 @@ impl UtxoDatabase {
         if let Some(rec) = record.as_ref() {
             replay_wal(&index, &table_path, rec)?;
         }
+        let wal_logical_len = if commit_mode {
+            super::commit::wal_len(&table_path)
+        } else {
+            0
+        };
+        let wal_writer = if commit_mode {
+            Some(super::commit::CommitWalWriter::open(&table_path)?)
+        } else {
+            None
+        };
         Ok(Self {
             table,
             index,
@@ -521,6 +566,8 @@ impl UtxoDatabase {
             avail_mb,
             commit_mode: AtomicBool::new(commit_mode),
             pending: Mutex::new(Vec::new()),
+            wal_writer: Mutex::new(wal_writer),
+            wal_logical_len: AtomicU64::new(wal_logical_len),
             intra_block_ids: Mutex::new(HashMap::new()),
             bg_memguard: Mutex::new(None),
         })
@@ -661,14 +708,38 @@ impl UtxoDatabase {
         mut prepared: PreparedAppend,
     ) -> anyhow::Result<(Pin, Vec<OutputKey>, Vec<(OutputKey, OutputId)>)> {
         let height = prepared.height;
+        let commit_active = self.commit_mode.load(Ordering::Acquire);
+        let table_before = if commit_active {
+            self.table.append_offset()
+        } else {
+            0
+        };
         let block_base = self
             .table
             .commit_encoded_outputs(prepared.local_buf, height);
+        let table_after = if commit_active {
+            self.table.append_offset()
+        } else {
+            0
+        };
 
+        let mut wal_bytes = if commit_active {
+            Vec::with_capacity(
+                prepared
+                    .entries
+                    .len()
+                    .saturating_mul(super::commit::RECORD_SIZE),
+            )
+        } else {
+            Vec::new()
+        };
         for kv in &mut prepared.entries {
             if kv.is_add() {
                 let (rel_off, entry_len) = IdCodec::decode(kv.id);
                 kv.id = IdCodec::encode(block_base + rel_off, entry_len);
+            }
+            if commit_active {
+                wal_bytes.extend_from_slice(&super::commit::encode_kv(kv));
             }
         }
         for (_, id) in &mut prepared.intra_block_rel_ids {
@@ -676,10 +747,21 @@ impl UtxoDatabase {
             *id = IdCodec::encode(block_base + rel_off, entry_len);
         }
 
-        if self.commit_mode.load(Ordering::Acquire) {
-            let wal_before = super::commit::wal_len(&self.table_path);
-            let table_before = self.table.append_offset();
-            let wal_after = super::commit::append_wal(&self.table_path, &prepared.entries)?;
+        if commit_active {
+            let wal_len_delta = wal_bytes.len() as u64;
+            let wal_before = self
+                .wal_logical_len
+                .fetch_add(wal_len_delta, Ordering::AcqRel);
+            let wal_after = wal_before.saturating_add(wal_len_delta);
+            {
+                let mut writer_slot = self.wal_writer.lock().expect("commit wal writer");
+                if writer_slot.is_none() {
+                    *writer_slot = Some(super::commit::CommitWalWriter::open(&self.table_path)?);
+                }
+                if let Some(writer) = writer_slot.as_ref() {
+                    writer.append_async(wal_bytes)?;
+                }
+            }
             self.pending
                 .lock()
                 .expect("commit pending")
@@ -687,6 +769,7 @@ impl UtxoDatabase {
                     height,
                     wal_before,
                     table_before,
+                    table_after,
                     wal_after,
                 });
         }
@@ -769,9 +852,18 @@ impl UtxoDatabase {
         self.commit_mode.load(Ordering::Acquire)
     }
 
-    /// Durability for one accepted block. The caller has already made the
-    /// block body durable (`Database::flush` / heed `force_sync`). A failure
-    /// here leaves the previous slot in place.
+    /// Durability for an accepted height. The caller has already made block bodies
+    /// durable (`Database::flush` / heed `force_sync`). A failure here leaves the
+    /// previous ping-pong commit slot intact.
+    ///
+    /// Safe to invoke from a dedicated background `ibd-commit-seal` thread every `N`
+    /// blocks / `T` seconds while validation continues ahead:
+    /// - Flushes + fsyncs `.commit_wal` via `CommitWalWriter` and `utxo_table.bin`
+    ///   through `height`, recording the exact `table_after` offset for `height`.
+    /// - Protects all live `DiskSegment`s before publishing so compaction can never
+    ///   unlink a segment referenced by either commit slot.
+    /// - Advances `wal_start` monotonically to `min_unspilled_height()` and punches
+    ///   reclaimed prefix holes in `.commit_wal` once both slots are past them.
     pub fn seal_commit(
         &self,
         height: i32,
@@ -791,38 +883,118 @@ impl UtxoDatabase {
         let Some(pending) = pending else {
             anyhow::bail!("no commit wal for height {height}");
         };
-        let table_len = self.table.sync_through(height.saturating_add(1))?;
+        // 1. Durability barrier on `.commit_wal` (flush persistent BufWriter + fsync).
+        {
+            let writer_slot = self.wal_writer.lock().expect("commit wal writer");
+            if let Some(writer) = writer_slot.as_ref() {
+                writer.flush_and_sync()?;
+            } else {
+                super::commit::sync_wal_and_undo(&self.table_path)?;
+            }
+        }
+        // 2. Durability barrier on `utxo_table.bin` through `height`, recording exact
+        //    end offset of `height` (never leaking future heights that flushed ahead).
+        let synced_fence = self.table.sync_through(height.saturating_add(1))?;
+        let table_len = pending.table_after.min(synced_fence);
+        // 3. Append undo record + fsync `.commit_undo`.
         let pre = super::commit::Preimage {
             table_len: pending.table_before,
             wal_len: pending.wal_before,
             undo_len: super::commit::undo_len(&self.table_path),
         };
         let undo_end = super::commit::append_undo(&self.table_path, pre, undo_payload)?;
-        super::commit::sync_wal_and_undo(&self.table_path)?;
-        let mut seg_dir = self.table_path.as_os_str().to_owned();
-        seg_dir.push(".segs");
-        let segments = super::commit::segment_names(Path::new(&seg_dir));
+        super::commit::sync_undo(&self.table_path)?;
+        // 4. Monotone-handoff snapshot:
+        //    (A) Find minimum height still in RAM / pending spills.
+        //    (B) Snapshot & protect live DiskSegments with max_height <= height.
+        //    Because runs are pushed to DiskIndex *before* being removed from MemoryAges,
+        //    every height <= height is covered by either `segments` or WAL >= min_unprotected_h.
+        let min_mem_h = self.index.min_unspilled_height();
+        let (segments, excluded_seg_min_h) = self
+            .index
+            .disk_index
+            .snapshot_and_protect_live_segments(height);
+        let min_unprotected_h = match (min_mem_h, excluded_seg_min_h) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let prev_start = match super::commit::load(&self.table_path)? {
             super::commit::LoadCommit::Record(r) => r.wal_start,
             super::commit::LoadCommit::Absent => 0,
         };
+        let candidate_wal_start = {
+            let pend = self.pending.lock().expect("commit pending");
+            match min_unprotected_h {
+                None => pending.wal_after,
+                Some(mh) if mh > height => pending.wal_after,
+                Some(mh) => {
+                    if pend.first().is_some_and(|first| first.height <= mh) {
+                        pend.iter()
+                            .find(|p| p.height >= mh)
+                            .map(|p| p.wal_before)
+                            .unwrap_or(pending.wal_after)
+                    } else {
+                        // Unspilled runs predate this process (e.g., replayed WAL on resume):
+                        // keep previous `wal_start` until those runs spill to DiskIndex.
+                        prev_start
+                    }
+                }
+            }
+        };
+        let wal_start = prev_start.max(candidate_wal_start).min(pending.wal_after);
         let rec = super::commit::CommitRecord {
             generation: 0,
             height,
             tip_hash,
             table_len,
-            wal_start: prev_start,
+            wal_start,
             wal_len: pending.wal_after,
             undo_len: undo_end,
             segments,
         };
         let published = super::commit::publish(&self.table_path, rec)?;
+        // 5. Update two-slot segment protection (prev ∪ curr) so `demote_winner()` stays
+        //    valid, and unlink any compacted-away segments no longer referenced by either slot.
+        let (slot_a, slot_b) = super::commit::load_both_slot_records(&self.table_path);
+        let mut keep_segments = HashSet::new();
+        for slot in [&slot_a, &slot_b].into_iter().flatten() {
+            keep_segments.extend(slot.segments.iter().cloned());
+        }
+        self.index
+            .disk_index
+            .update_protected_segments(&keep_segments);
+        // 6. Reclaim dead `.commit_wal` prefix blocks below min(slot_a.wal_start, slot_b.wal_start).
+        let safe_punch = match (&slot_a, &slot_b) {
+            (Some(a), Some(b)) => a.wal_start.min(b.wal_start),
+            (Some(a), None) | (None, Some(a)) => a.wal_start,
+            (None, None) => 0,
+        };
+        if safe_punch > 0 {
+            let writer_slot = self.wal_writer.lock().expect("commit wal writer");
+            if let Some(writer) = writer_slot.as_ref() {
+                writer.punch_prefix(safe_punch);
+            }
+        }
         super::set_gc_fence(published.height);
+        let retain_floor = min_unprotected_h.unwrap_or(height.saturating_add(1));
         self.pending
             .lock()
             .expect("commit pending")
-            .retain(|p| p.height > height);
+            .retain(|p| p.height >= retain_floor || p.height > height);
         Ok(())
+    }
+
+    /// Number of live (unreclaimed) bytes in `.commit_wal` for the winning commit slot.
+    pub fn commit_wal_live_bytes(&self) -> u64 {
+        match super::commit::load(&self.table_path) {
+            Ok(super::commit::LoadCommit::Record(r)) => r.wal_len.saturating_sub(r.wal_start),
+            _ => self.wal_logical_len.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Number of compacted disk segments currently awaiting commit-slot retirement.
+    pub fn disk_deferred_unlink_len(&self) -> usize {
+        self.index.disk_index.deferred_unlink_len()
     }
 
     /// Reorg: remove all data at `height >= since` from mutable ages.
@@ -922,14 +1094,25 @@ impl UtxoDatabase {
     }
 }
 
+fn commit_mode_disabled_by_env() -> bool {
+    matches!(
+        std::env::var("BLVM_ENGINE_COMMIT")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0") | Some("false") | Some("no") | Some("off")
+    )
+}
+
 fn fresh_commit_dir(table_path: &Path, already: bool) -> bool {
     let _ = table_path;
     if already {
         return false;
     }
-    // A dirty reseed wipes the engine directory on purpose. An empty table is
-    // that wipe, not a request to publish a commit per block. Commit mode is
-    // opt-in so a failed resume cannot ratchet the coin tip.
+    // `UtxoDatabase::open()` keeps opt-in semantics for callers/tests that do not
+    // explicitly pass `open_with_commit_mode`. Production fresh IBD calls
+    // `open_with_commit_mode(..., true)` so commit slots are enabled by default
+    // (opt-out via `BLVM_ENGINE_COMMIT=0`).
     std::env::var("BLVM_ENGINE_COMMIT").ok().as_deref() == Some("1")
 }
 
@@ -2058,6 +2241,544 @@ mod tests {
         assert_eq!(details[0].header.amount, 5_000_000_000);
         assert_eq!(details[1].header.amount, 4_999_990_000);
         assert_eq!(details[1].utxo.script_pubkey.as_ref(), &[0x53, 0xbb, 0xcc]);
+    }
+
+    // ── P1: Commit-slot durability, compaction protection, bounded WAL, crash recovery ──
+
+    fn p1_chain_block(height: i32) -> (Block, Vec<[u8; 32]>, [u8; 32]) {
+        let mut tip_hash = [0u8; 32];
+        tip_hash[0..4].copy_from_slice(&height.to_le_bytes());
+        tip_hash[31] = 0xA5;
+
+        let mut cb_txid = [0u8; 32];
+        cb_txid[0..4].copy_from_slice(&height.to_le_bytes());
+        cb_txid[4] = 0x01;
+        let cb = Transaction {
+            version: 1,
+            inputs: vec![coinbase_input()].into(),
+            outputs: vec![
+                TransactionOutput {
+                    value: 5_000_000_000 - (height as i64) * 100,
+                    script_pubkey: vec![0x76, 0xa9, 0x14, (height & 0xff) as u8, 0x88, 0xac].into(),
+                },
+                TransactionOutput {
+                    value: 1_000_000 + (height as i64) * 17,
+                    script_pubkey: vec![0x51, (height & 0xff) as u8, ((height >> 8) & 0xff) as u8]
+                        .into(),
+                },
+            ]
+            .into(),
+            lock_time: 0,
+        };
+        let mut txs = vec![cb];
+        let mut txids = vec![cb_txid];
+
+        // Cross-block spend: spend output 0 of (height - 3)'s coinbase once height >= 4.
+        if height >= 4 {
+            let prev_h = height - 3;
+            let mut prev_cb_txid = [0u8; 32];
+            prev_cb_txid[0..4].copy_from_slice(&prev_h.to_le_bytes());
+            prev_cb_txid[4] = 0x01;
+
+            let mut sp1_txid = [0u8; 32];
+            sp1_txid[0..4].copy_from_slice(&height.to_le_bytes());
+            sp1_txid[4] = 0x02;
+            txs.push(Transaction {
+                version: 1,
+                inputs: vec![spend_input(prev_cb_txid, 0)].into(),
+                outputs: vec![
+                    TransactionOutput {
+                        value: 2_000_000_000 + (height as i64),
+                        script_pubkey: vec![0x00, 0x14, (height & 0xff) as u8, 0xee].into(),
+                    },
+                    TransactionOutput {
+                        value: 1_500_000_000,
+                        script_pubkey: vec![0x52, (height & 0xff) as u8].into(),
+                    },
+                ]
+                .into(),
+                lock_time: 0,
+            });
+            txids.push(sp1_txid);
+
+            // Intra-block spend: spend output 0 of sp1 in the same block.
+            let mut sp2_txid = [0u8; 32];
+            sp2_txid[0..4].copy_from_slice(&height.to_le_bytes());
+            sp2_txid[4] = 0x03;
+            txs.push(Transaction {
+                version: 1,
+                inputs: vec![spend_input(sp1_txid, 0)].into(),
+                outputs: vec![TransactionOutput {
+                    value: 1_999_000_000 + (height as i64),
+                    script_pubkey: vec![0x53, (height & 0xff) as u8, 0x77].into(),
+                }]
+                .into(),
+                lock_time: 0,
+            });
+            txids.push(sp2_txid);
+        }
+
+        // Longer-range spend across disk segments: spend output 1 of (height - 25)'s coinbase.
+        if height >= 26 {
+            let old_h = height - 25;
+            let mut old_cb_txid = [0u8; 32];
+            old_cb_txid[0..4].copy_from_slice(&old_h.to_le_bytes());
+            old_cb_txid[4] = 0x01;
+
+            let mut sp3_txid = [0u8; 32];
+            sp3_txid[0..4].copy_from_slice(&height.to_le_bytes());
+            sp3_txid[4] = 0x04;
+            txs.push(Transaction {
+                version: 1,
+                inputs: vec![spend_input(old_cb_txid, 1)].into(),
+                outputs: vec![TransactionOutput {
+                    value: 999_000 + (height as i64),
+                    script_pubkey: vec![0x54, (height & 0xff) as u8].into(),
+                }]
+                .into(),
+                lock_time: 0,
+            });
+            txids.push(sp3_txid);
+        }
+
+        let block = Block {
+            header: BlockHeader::default(),
+            transactions: txs.into(),
+        };
+        (block, txids, tip_hash)
+    }
+
+    /// Snapshot sorted live `(OutputKey, amount, height, is_coinbase, script)` AND compute
+    /// a `MuHash3072` commitment over every live coin in `db`.
+    fn p1_live_snapshot_and_muhash(
+        db: &UtxoDatabase,
+    ) -> (Vec<(OutputKey, i64, i32, bool, Vec<u8>)>, [u8; 32]) {
+        let mut live = db.scan_live();
+        live.sort_unstable_by_key(|kv| kv.key);
+        let ids: Vec<OutputId> = live.iter().map(|kv| kv.id).collect();
+        let mut details = Vec::with_capacity(ids.len());
+        if !ids.is_empty() {
+            db.fetch(&ids, &mut details).expect("fetch live outputs");
+        }
+        assert_eq!(live.len(), details.len());
+        let mut mh = blvm_muhash::MuHash3072::new();
+        let mut rows = Vec::with_capacity(live.len());
+        for (kv, det) in live.iter().zip(details.iter()) {
+            let mut coin_ser = Vec::with_capacity(36 + 16 + det.utxo.script_pubkey.len());
+            coin_ser.extend_from_slice(&kv.key);
+            coin_ser.extend_from_slice(&det.header.amount.to_le_bytes());
+            coin_ser.extend_from_slice(&det.header.height.to_le_bytes());
+            coin_ser.push(u8::from(det.header.is_coinbase()));
+            coin_ser.extend_from_slice(&det.utxo.script_pubkey);
+            mh = mh.insert(&coin_ser);
+            rows.push((
+                kv.key,
+                det.header.amount,
+                det.header.height,
+                det.header.is_coinbase(),
+                det.utxo.script_pubkey.to_vec(),
+            ));
+        }
+        (rows, mh.finalize())
+    }
+
+    #[serial_test::serial(ibd)]
+    #[test]
+    fn test_p1_compaction_protects_committed_segments_until_superseded() {
+        let dir = tempfile::tempdir().unwrap();
+        let table_path = dir.path().join("utxo_table.bin");
+        let seg_dir = dir.path().join("utxo_table.bin.segs");
+
+        let db = UtxoDatabase::open_with_commit_mode(&table_path, 4 * 1024, true).unwrap();
+        assert!(db.commit_mode());
+
+        // Append heights 1..=12, spilling a separate DiskSegment every 3 blocks -> 4 segments.
+        for h in 1..=12 {
+            let (blk, txids, _) = p1_chain_block(h);
+            let (_pin, _, _) = db.append_and_classify(&blk, &txids, h).unwrap();
+            if h % 3 == 0 {
+                db.index.flush_ages_to_disk_for_test().unwrap();
+            }
+        }
+        let (_, _, tip12) = p1_chain_block(12);
+        db.seal_commit(12, tip12, b"undo12").unwrap();
+
+        let rec1 = match super::super::commit::load(&table_path).unwrap() {
+            super::super::commit::LoadCommit::Record(r) => r,
+            super::super::commit::LoadCommit::Absent => panic!("missing commit 1"),
+        };
+        assert_eq!(rec1.segments.len(), 4, "expected 4 committed disk segments");
+        let (expected_rows, expected_mh) = p1_live_snapshot_and_muhash(&db);
+
+        // Force DiskIndex compaction to merge all 4 committed segments into 1 new segment.
+        db.compact_for_checkpoint_sync_with_sink(12, None::<fn(OutputKV) -> anyhow::Result<()>>)
+            .unwrap();
+        assert_eq!(
+            db.disk_deferred_unlink_len(),
+            4,
+            "all 4 committed segments must be deferred, not unlinked during compaction"
+        );
+        for seg_name in &rec1.segments {
+            assert!(
+                seg_dir.join(seg_name).exists(),
+                "committed segment {seg_name} was prematurely unlinked!"
+            );
+        }
+
+        // Simulate crash immediately after compaction (before next commit publish):
+        // reopening must load `rec1.segments` cleanly and match live state bit-for-bit.
+        drop(db);
+        let db2 = UtxoDatabase::open(&table_path, 4 * 1024).unwrap();
+        assert_eq!(db2.contiguous_length(), 12);
+        let (reopened_rows, reopened_mh) = p1_live_snapshot_and_muhash(&db2);
+        assert_eq!(reopened_rows, expected_rows);
+        assert_eq!(reopened_mh, expected_mh);
+
+        // Now compact again and advance TWO commits so both ping-pong slots supersede the old segments.
+        // Note: `db2` also queued the 1 orphan segment left behind by the pre-crash compaction
+        // into `deferred_unlink`, so after compacting the 4 committed segments we have 5 deferred.
+        db2.compact_for_checkpoint_sync_with_sink(12, None::<fn(OutputKV) -> anyhow::Result<()>>)
+            .unwrap();
+        assert_eq!(
+            db2.disk_deferred_unlink_len(),
+            5,
+            "4 committed segments + 1 pre-crash orphan segment must be queued in deferred_unlink"
+        );
+
+        let (b13, t13, tip13) = p1_chain_block(13);
+        let _ = db2.append_and_classify(&b13, &t13, 13).unwrap();
+        db2.seal_commit(13, tip13, b"undo13").unwrap();
+        // Seal #2 sweeps the pre-crash orphan segment immediately, while Slot A (h=12) is still
+        // the fallback slot for `demote_winner()`, so its 4 segments remain protected on disk!
+        assert_eq!(
+            db2.disk_deferred_unlink_len(),
+            4,
+            "orphan segment swept; 4 fallback commit slot segments must stay protected for demote_winner()"
+        );
+        for seg_name in &rec1.segments {
+            assert!(seg_dir.join(seg_name).exists());
+        }
+
+        let (b14, t14, tip14) = p1_chain_block(14);
+        let _ = db2.append_and_classify(&b14, &t14, 14).unwrap();
+        db2.seal_commit(14, tip14, b"undo14").unwrap();
+        // Now both ping-pong slots (h=13 and h=14) point to the compacted segment; the 4 old
+        // segments are superseded and must have been unlinked.
+        assert_eq!(
+            db2.disk_deferred_unlink_len(),
+            0,
+            "superseded deferred segments should be unlinked once both slots move past them"
+        );
+        for seg_name in &rec1.segments {
+            assert!(
+                !seg_dir.join(seg_name).exists(),
+                "superseded segment {seg_name} should have been removed"
+            );
+        }
+    }
+
+    #[serial_test::serial(ibd)]
+    #[test]
+    fn test_p1_table_len_records_exact_height_not_ahead_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let table_path = dir.path().join("utxo_table.bin");
+
+        let db = UtxoDatabase::open_with_commit_mode(&table_path, 4 * 1024, true).unwrap();
+        let mut expected_at_10 = None;
+        for h in 1..=20 {
+            let (blk, txids, _) = p1_chain_block(h);
+            let _ = db.append_and_classify(&blk, &txids, h).unwrap();
+            if h == 10 {
+                expected_at_10 = Some(p1_live_snapshot_and_muhash(&db));
+            }
+        }
+        // Flush utxo_table.bin all the way through height 20 BEFORE sealing height 10
+        // (simulating background `ibd-commit-seal` lagging behind the serial append thread).
+        db.flush_table_tail().unwrap();
+        let full_table_bytes = db.table_file_bytes();
+
+        let (_, _, tip10) = p1_chain_block(10);
+        db.seal_commit(10, tip10, b"undo10").unwrap();
+        let rec = match super::super::commit::load(&table_path).unwrap() {
+            super::super::commit::LoadCommit::Record(r) => r,
+            super::super::commit::LoadCommit::Absent => panic!("missing commit"),
+        };
+        assert_eq!(rec.height, 10);
+        assert!(
+            rec.table_len < full_table_bytes,
+            "rec.table_len ({}) must record height-10 offset, not height-20 flushed fence ({})",
+            rec.table_len,
+            full_table_bytes
+        );
+
+        drop(db);
+        let recovered = UtxoDatabase::open(&table_path, 4 * 1024).unwrap();
+        assert_eq!(recovered.contiguous_length(), 10);
+        assert_eq!(recovered.table_file_bytes(), rec.table_len);
+        let got_at_10 = p1_live_snapshot_and_muhash(&recovered);
+        assert_eq!(got_at_10, expected_at_10.unwrap());
+    }
+
+    #[serial_test::serial(ibd)]
+    #[test]
+    fn test_p1_wal_start_advances_and_demote_winner_stays_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let table_path = dir.path().join("utxo_table.bin");
+
+        let db = UtxoDatabase::open_with_commit_mode(&table_path, 4 * 1024, true).unwrap();
+        let mut snap_at_30 = None;
+        for h in 1..=50 {
+            let (blk, txids, tip) = p1_chain_block(h);
+            let _ = db.append_and_classify(&blk, &txids, h).unwrap();
+            if h == 15 || h == 30 || h == 45 {
+                db.index.flush_ages_to_disk_for_test().unwrap();
+                db.seal_commit(h, tip, format!("undo{h}").as_bytes())
+                    .unwrap();
+                if h == 30 {
+                    snap_at_30 = Some(p1_live_snapshot_and_muhash(&db));
+                }
+            }
+        }
+        let (slot_a, slot_b) = super::super::commit::load_both_slot_records(&table_path);
+        let a = slot_a.expect("slot a");
+        let b = slot_b.expect("slot b");
+        let (older, newer) = if a.generation < b.generation {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        assert_eq!(older.height, 30);
+        assert_eq!(newer.height, 45);
+        assert!(
+            older.wal_start > 0 && newer.wal_start > older.wal_start,
+            "wal_start must advance monotonically as memory ages spill to DiskIndex \
+             (older={}, newer={})",
+            older.wal_start,
+            newer.wal_start
+        );
+        assert_eq!(
+            newer.wal_len - newer.wal_start,
+            0,
+            "all runs flushed to DiskIndex => live WAL bytes should drop to 0"
+        );
+
+        drop(db);
+        // Demote winner (45 -> 30) and verify the fallback slot recovers height 30 bit-for-bit.
+        let kept_h = super::super::commit::demote_winner(&table_path).unwrap();
+        assert_eq!(kept_h, 30);
+        let demoted = UtxoDatabase::open(&table_path, 4 * 1024).unwrap();
+        assert_eq!(demoted.contiguous_length(), 30);
+        assert_eq!(p1_live_snapshot_and_muhash(&demoted), snap_at_30.unwrap());
+    }
+
+    #[serial_test::serial(ibd)]
+    #[test]
+    fn test_p1_twelve_sudden_crashes_match_clean_muhash() {
+        const TOTAL_HEIGHT: i32 = 150;
+
+        // 1. Clean uninterrupted reference sync.
+        let clean_dir = tempfile::tempdir().unwrap();
+        let clean_path = clean_dir.path().join("utxo_table.bin");
+        let (clean_rows, clean_mh) = {
+            let db = UtxoDatabase::open(&clean_path, 4 * 1024).unwrap();
+            for h in 1..=TOTAL_HEIGHT {
+                let (blk, txids, _) = p1_chain_block(h);
+                let _ = db.append_and_classify(&blk, &txids, h).unwrap();
+                if h % 23 == 0 {
+                    db.index.flush_ages_to_disk_for_test().unwrap();
+                }
+            }
+            p1_live_snapshot_and_muhash(&db)
+        };
+
+        // 2. Crash-recovery sync with 12 sudden crashes across random heights, active
+        //    spills, active compaction, and uncommitted trailing WAL/table blocks.
+        let crash_dir = tempfile::tempdir().unwrap();
+        let crash_path = crash_dir.path().join("utxo_table.bin");
+        let crash_heights: [i32; 12] = [7, 19, 31, 44, 58, 72, 83, 97, 111, 124, 136, 145];
+
+        let mut next_h = 1i32;
+        for (idx, &crash_at) in crash_heights.iter().enumerate() {
+            let db = UtxoDatabase::open_with_commit_mode(&crash_path, 4 * 1024, true).unwrap();
+            assert_eq!(
+                db.contiguous_length(),
+                if next_h == 1 { -1 } else { next_h - 1 }
+            );
+            // Seal `0..=3` blocks behind `crash_at` so uncommitted blocks stay in WAL + table.
+            let lag = (idx as i32) % 4;
+            let seal_h = (crash_at - lag).max(next_h);
+            for h in next_h..=crash_at {
+                let (blk, txids, tip) = p1_chain_block(h);
+                let _ = db.append_and_classify(&blk, &txids, h).unwrap();
+                if h % 11 == 0 {
+                    db.index.flush_ages_to_disk_for_test().unwrap();
+                }
+                if h == seal_h {
+                    db.seal_commit(h, tip, format!("u{h}").as_bytes()).unwrap();
+                }
+                // Exercise compaction AFTER sealing and RIGHT BEFORE crashing!
+                if h == crash_at && idx % 2 == 1 {
+                    let _ = db.compact_for_checkpoint_sync_with_sink(
+                        seal_h,
+                        None::<fn(OutputKV) -> anyhow::Result<()>>,
+                    );
+                }
+            }
+            // Abrupt drop (simulated crash without sealing `seal_h+1..=crash_at`).
+            drop(db);
+            next_h = seal_h + 1;
+        }
+
+        // Final resume through TOTAL_HEIGHT.
+        let final_db = UtxoDatabase::open(&crash_path, 4 * 1024).unwrap();
+        assert_eq!(final_db.contiguous_length(), next_h - 1);
+        for h in next_h..=TOTAL_HEIGHT {
+            let (blk, txids, tip) = p1_chain_block(h);
+            let _ = final_db.append_and_classify(&blk, &txids, h).unwrap();
+            if h == TOTAL_HEIGHT {
+                final_db.seal_commit(h, tip, b"final").unwrap();
+            }
+        }
+        let (resumed_rows, resumed_mh) = p1_live_snapshot_and_muhash(&final_db);
+        assert_eq!(
+            resumed_rows.len(),
+            clean_rows.len(),
+            "live UTXO count mismatch after 12 crashes"
+        );
+        assert_eq!(
+            resumed_rows, clean_rows,
+            "live UTXO set mismatch after 12 crashes"
+        );
+        assert_eq!(resumed_mh, clean_mh, "MuHash3072 mismatch after 12 crashes");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[serial_test::serial(ibd)]
+    #[test]
+    fn test_p1_real_sigkill_ten_crashes_match_clean_muhash() {
+        // Child mode: spawned by the parent below, appends + seals + spills + compacts,
+        // signals readiness, writes uncommitted trailing blocks, then sleeps until SIGKILL.
+        if let Ok(table_str) = std::env::var("BLVM_P1_SIGKILL_TABLE") {
+            let table_path = PathBuf::from(table_str);
+            let start_h: i32 = std::env::var("BLVM_P1_SIGKILL_START")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let seal_h: i32 = std::env::var("BLVM_P1_SIGKILL_SEAL")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let tail_h: i32 = std::env::var("BLVM_P1_SIGKILL_TAIL")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let ready_file = PathBuf::from(std::env::var("BLVM_P1_SIGKILL_READY").unwrap());
+
+            let db = UtxoDatabase::open_with_commit_mode(&table_path, 4 * 1024, true).unwrap();
+            for h in start_h..=tail_h {
+                let (blk, txids, tip) = p1_chain_block(h);
+                let _ = db.append_and_classify(&blk, &txids, h).unwrap();
+                if h % 8 == 0 {
+                    db.index.flush_ages_to_disk_for_test().unwrap();
+                }
+                if h == seal_h {
+                    db.seal_commit(h, tip, format!("sigkill-u{h}").as_bytes())
+                        .unwrap();
+                    if seal_h % 2 == 0 {
+                        let _ = db.compact_for_checkpoint_sync_with_sink(
+                            seal_h,
+                            None::<fn(OutputKV) -> anyhow::Result<()>>,
+                        );
+                    }
+                }
+            }
+            // Leave uncommitted trailing blocks flushed into utxo_table.bin & WAL, then
+            // wait for real `kill -9` (SIGKILL) from parent without any Drop running!
+            db.flush_table_tail().unwrap();
+            std::fs::write(&ready_file, b"ready").unwrap();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        }
+
+        const TOTAL_HEIGHT: i32 = 120;
+        let clean_dir = tempfile::tempdir().unwrap();
+        let clean_path = clean_dir.path().join("utxo_table.bin");
+        let (clean_rows, clean_mh) = {
+            let db = UtxoDatabase::open(&clean_path, 4 * 1024).unwrap();
+            for h in 1..=TOTAL_HEIGHT {
+                let (blk, txids, _) = p1_chain_block(h);
+                let _ = db.append_and_classify(&blk, &txids, h).unwrap();
+            }
+            p1_live_snapshot_and_muhash(&db)
+        };
+
+        let kill_dir = tempfile::tempdir().unwrap();
+        let kill_path = kill_dir.path().join("utxo_table.bin");
+        let exe = std::env::current_exe().expect("current test exe");
+        // 10 real OS SIGKILL (`kill -9`) crash-resume cycles at varied heights.
+        let seal_targets: [i32; 10] = [9, 21, 32, 45, 56, 68, 79, 91, 102, 113];
+        let mut next_h = 1i32;
+
+        for (i, &seal_h) in seal_targets.iter().enumerate() {
+            let tail_h = (seal_h + 1 + (i as i32 % 3)).min(TOTAL_HEIGHT);
+            let ready_file = kill_dir.path().join(format!("ready_{i}"));
+            let mut child = std::process::Command::new(&exe)
+                .arg("--exact")
+                .arg("storage::ibd_engine::database::tests::test_p1_real_sigkill_ten_crashes_match_clean_muhash")
+                .arg("--nocapture")
+                .env("BLVM_P1_SIGKILL_TABLE", &kill_path)
+                .env("BLVM_P1_SIGKILL_START", next_h.to_string())
+                .env("BLVM_P1_SIGKILL_SEAL", seal_h.to_string())
+                .env("BLVM_P1_SIGKILL_TAIL", tail_h.to_string())
+                .env("BLVM_P1_SIGKILL_READY", &ready_file)
+                .spawn()
+                .expect("spawn sigkill child");
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !ready_file.exists() {
+                if let Some(status) = child.try_wait().expect("try_wait child") {
+                    panic!("sigkill child exited early at cycle {i}: {status}");
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for sigkill child cycle {i}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // Real OS SIGKILL (kill -9) — no destructors, no buffer flushes.
+            let pid = child.id() as libc::pid_t;
+            // SAFETY: `pid` is our live child process not yet reaped.
+            let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
+            assert_eq!(rc, 0, "libc::kill(SIGKILL) failed");
+            let status = child.wait().expect("reap sigkilled child");
+            assert!(
+                !status.success(),
+                "child must have been terminated by SIGKILL"
+            );
+
+            next_h = seal_h + 1;
+        }
+
+        // Reopen after 10 consecutive real SIGKILLs, finish to TOTAL_HEIGHT, and verify MuHash.
+        let final_db = UtxoDatabase::open(&kill_path, 4 * 1024).unwrap();
+        assert_eq!(final_db.contiguous_length(), next_h - 1);
+        for h in next_h..=TOTAL_HEIGHT {
+            let (blk, txids, tip) = p1_chain_block(h);
+            let _ = final_db.append_and_classify(&blk, &txids, h).unwrap();
+            if h == TOTAL_HEIGHT {
+                final_db.seal_commit(h, tip, b"sigkill-final").unwrap();
+            }
+        }
+        let (resumed_rows, resumed_mh) = p1_live_snapshot_and_muhash(&final_db);
+        assert_eq!(
+            resumed_rows, clean_rows,
+            "UTXO set mismatch after 10 SIGKILLs"
+        );
+        assert_eq!(
+            resumed_mh, clean_mh,
+            "MuHash3072 mismatch after 10 SIGKILLs"
+        );
     }
 }
 
