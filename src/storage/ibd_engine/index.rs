@@ -374,15 +374,45 @@ fn proc_mem_total_mb() -> Option<u64> {
     None
 }
 
+/// Dedicated spill-tier compacter thread count (`BLVM_IBD_SPILL_COMPACT_THREADS`,
+/// default 2 on `>= 8` CPUs else 1; clamped `1..=2`).
+pub(crate) fn spill_compacter_threads_for_cpus(cpus: usize, env_override: Option<&str>) -> usize {
+    let default_n = if cpus >= 8 { 2 } else { 1 };
+    env_override
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(default_n)
+        .clamp(1, 2)
+}
+
+#[derive(Clone)]
+struct CompacterQueues {
+    ram_tx: crossbeam_channel::Sender<usize>,
+    spill_tx: crossbeam_channel::Sender<usize>,
+    eviction_age_live: Arc<AtomicUsize>,
+}
+
+impl CompacterQueues {
+    fn enqueue(&self, age_idx: usize) {
+        let eviction_age = self.eviction_age_live.load(Ordering::Acquire);
+        if age_idx + 1 >= eviction_age {
+            let _ = self.spill_tx.try_send(age_idx);
+        } else {
+            let _ = self.ram_tx.try_send(age_idx);
+        }
+    }
+}
+
 /// Manages background merges across all age tiers.
 ///
-/// One `crossbeam::channel` shared by all `K_COMPACTER_THREADS` worker threads.
-/// Any thread picks up any age index posted to the channel and runs its merge.
+/// P2: splits merge work across two dedicated channels so heavy spill-tier merges
+/// (`age_idx + 1 >= eviction_age`, e.g., age 3 → disk) run on dedicated
+/// `utxo-spill-compacter` thread(s) and never starve fast in-RAM tiers (`ages[0..2]`).
 struct Compacter {
-    tx: crossbeam_channel::Sender<usize>,
+    queues: CompacterQueues,
     /// Live eviction tier (ages at or above this spill to disk). Updated under memory pressure.
     eviction_age_live: Arc<AtomicUsize>,
-    _threads: Vec<std::thread::JoinHandle<()>>,
+    _ram_threads: Vec<std::thread::JoinHandle<()>>,
+    _spill_threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Compacter {
@@ -394,15 +424,27 @@ impl Compacter {
     ) -> Self {
         let eviction_age_live = Arc::new(AtomicUsize::new(boot_eviction_age));
         let merge_serial_lock = Arc::new(parking_lot::Mutex::new(()));
-        let (tx, rx) = crossbeam_channel::unbounded::<usize>();
+        let (ram_tx, ram_rx) = crossbeam_channel::unbounded::<usize>();
+        let (spill_tx, spill_rx) = crossbeam_channel::unbounded::<usize>();
+        let queues = CompacterQueues {
+            ram_tx: ram_tx.clone(),
+            spill_tx: spill_tx.clone(),
+            eviction_age_live: Arc::clone(&eviction_age_live),
+        };
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(K_COMPACTER_THREADS_MAX);
-        let n_threads = compacter_threads_for_cpus(cpus);
-        let mut threads = Vec::with_capacity(n_threads);
-        for _ in 0..n_threads {
-            let rx = rx.clone();
-            let tx = tx.clone();
+        let n_ram = compacter_threads_for_cpus(cpus);
+        let n_spill = spill_compacter_threads_for_cpus(
+            cpus,
+            std::env::var("BLVM_IBD_SPILL_COMPACT_THREADS")
+                .ok()
+                .as_deref(),
+        );
+        let mut ram_threads = Vec::with_capacity(n_ram);
+        for _ in 0..n_ram {
+            let rx = ram_rx.clone();
+            let queues = queues.clone();
             let ages = Arc::clone(&ages);
             let disk_index = Arc::clone(&disk_index);
             let eviction_age_live = Arc::clone(&eviction_age_live);
@@ -419,7 +461,7 @@ impl Compacter {
                             &ages,
                             age_idx,
                             &disk_index,
-                            &tx,
+                            &queues,
                             eviction_age,
                             avail_mb,
                             &merge_serial_lock,
@@ -427,21 +469,53 @@ impl Compacter {
                     }
                 })
                 .expect("spawn compacter thread");
-            threads.push(handle);
+            ram_threads.push(handle);
+        }
+        let mut spill_threads = Vec::with_capacity(n_spill);
+        for _ in 0..n_spill {
+            let rx = spill_rx.clone();
+            let queues = queues.clone();
+            let ages = Arc::clone(&ages);
+            let disk_index = Arc::clone(&disk_index);
+            let eviction_age_live = Arc::clone(&eviction_age_live);
+            let merge_serial_lock = Arc::clone(&merge_serial_lock);
+            let handle = std::thread::Builder::new()
+                .name("utxo-spill-compacter".to_string())
+                .spawn(move || {
+                    while let Ok(age_idx) = rx.recv() {
+                        if age_idx == usize::MAX {
+                            break; // shutdown sentinel
+                        }
+                        let eviction_age = eviction_age_live.load(Ordering::Acquire);
+                        run_merge_for_age(
+                            &ages,
+                            age_idx,
+                            &disk_index,
+                            &queues,
+                            eviction_age,
+                            avail_mb,
+                            &merge_serial_lock,
+                        );
+                    }
+                })
+                .expect("spawn spill compacter thread");
+            spill_threads.push(handle);
         }
         Self {
-            tx,
+            queues,
             eviction_age_live,
-            _threads: threads,
+            _ram_threads: ram_threads,
+            _spill_threads: spill_threads,
         }
     }
 
     fn enqueue(&self, age_idx: usize) {
-        let _ = self.tx.try_send(age_idx);
+        self.queues.enqueue(age_idx);
     }
 
     fn shutdown(&mut self) {
-        join_compacter_threads(&self.tx, &mut self._threads);
+        join_compacter_threads(&self.queues.ram_tx, &mut self._ram_threads);
+        join_compacter_threads(&self.queues.spill_tx, &mut self._spill_threads);
     }
 }
 
@@ -461,7 +535,7 @@ fn run_merge_for_age(
     ages: &[MemoryAge; K_AGES],
     age_idx: usize,
     disk_index: &Arc<DiskIndex>,
-    tx: &crossbeam_channel::Sender<usize>,
+    queues: &CompacterQueues,
     eviction_age: usize,
     avail_mb: u64,
     merge_serial_lock: &parking_lot::Mutex<()>,
@@ -547,7 +621,7 @@ fn run_merge_for_age(
             disk_index.compact_oldest_async();
         }
         if age.merge_ready() {
-            let _ = tx.send(age_idx);
+            queues.enqueue(age_idx);
         }
         return;
     }
@@ -584,7 +658,7 @@ fn run_merge_for_age(
             let dest = effective_eviction.saturating_sub(1).min(K_AGES - 1);
             ages[dest].push_frozen_run(Arc::new(merged));
             if ages[dest].merge_ready() {
-                let _ = tx.send(dest);
+                queues.enqueue(dest);
             }
         } else if next_idx < effective_eviction && !force_disk {
             // Push the already-built merged run to the next memory age BEFORE removing
@@ -596,7 +670,7 @@ fn run_merge_for_age(
             // it here, frozen ages accumulate runs indefinitely — Add+Delete pairs never cancel,
             // memory grows without bound, and disk eviction never fires.
             if ages[next_idx].merge_ready() {
-                let _ = tx.send(next_idx);
+                queues.enqueue(next_idx);
             }
         } else {
             // Spill tier → disk (or W52 size cap). Write the segment ONLY while holding
@@ -657,7 +731,7 @@ fn run_merge_for_age(
     // (e.g. 72 runs) would only drain one merge-fan-in (8 runs) per incoming push (~64
     // blocks apart), causing unbounded memory accumulation.
     if age.merge_ready() {
-        let _ = tx.send(age_idx);
+        queues.enqueue(age_idx);
     }
 }
 
@@ -1053,6 +1127,16 @@ impl UtxoIndex {
                 K_MUTABLE_AGES
             );
         }
+        for i in 0..K_AGES {
+            if self.ages[i].merge_ready() {
+                self.compacter.enqueue(i);
+            }
+        }
+    }
+
+    /// Enqueue every merge-ready age onto its compacter queue (RAM vs dedicated spill)
+    /// without altering memory pressure state or demoting `eviction_age`.
+    pub fn kick_compacter(&self) {
         for i in 0..K_AGES {
             if self.ages[i].merge_ready() {
                 self.compacter.enqueue(i);
@@ -1717,6 +1801,7 @@ impl CheckpointStream {
 impl Drop for UtxoIndex {
     fn drop(&mut self) {
         self.compacter.shutdown();
+        self.disk_index.wait_pending_spills();
     }
 }
 
@@ -2220,5 +2305,30 @@ mod tests {
         disk.batch_query(&[k_live, k_dead], &mut ids, 10);
         assert_eq!(ids[0], 200);
         assert_eq!(ids[1], OutputId::MAX);
+    }
+
+    #[serial_test::serial(ibd)]
+    #[test]
+    fn p2_dedicated_spill_compacter_threads_and_kick_without_pressure_demotion() {
+        use crate::node::parallel_ibd::memory::{
+            PressureLevel, ibd_pressure_level_snapshot, reset_ibd_pressure_on_session_end,
+        };
+        reset_ibd_pressure_on_session_end();
+
+        assert_eq!(spill_compacter_threads_for_cpus(4, None), 1);
+        assert_eq!(spill_compacter_threads_for_cpus(8, None), 2);
+        assert_eq!(spill_compacter_threads_for_cpus(16, Some("1")), 1);
+        assert_eq!(spill_compacter_threads_for_cpus(16, Some("9")), 2);
+
+        let idx = UtxoIndex::new_for_test();
+        let boot_evict = idx.eviction_age_live();
+        // `kick_compacter()` must never mutate pressure or demote `eviction_age_live`.
+        idx.kick_compacter();
+        assert_eq!(idx.eviction_age_live(), boot_evict);
+        assert_eq!(ibd_pressure_level_snapshot(), PressureLevel::None);
+        assert!(!idx.compacter._spill_threads.is_empty());
+        assert!(!idx.compacter._ram_threads.is_empty());
+
+        reset_ibd_pressure_on_session_end();
     }
 }

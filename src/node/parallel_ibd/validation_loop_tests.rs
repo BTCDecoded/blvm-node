@@ -656,3 +656,56 @@ fn skip_undo_flusher_drains_in_order_and_surfaces_errors() {
         .expect_err("barrier must propagate background write failure");
     assert!(err.to_string().contains("disk full"));
 }
+
+#[test]
+fn p2_compacter_throttle_plan_proportional_slowdown_and_pressure_backstop() {
+    use super::memory::PressureLevel;
+
+    // Healthy steady state (<= 10 runs): full pipeline depth, 0ms pacing, no pause.
+    let ok = compacter_throttle_plan(8, 10, PressureLevel::None, 48);
+    assert_eq!(ok.effective_pipeline_depth, 48);
+    assert_eq!(ok.pace_delay_ms, 0);
+    assert!(!ok.hard_pause);
+
+    // Proportional slowdown (11..=32 runs under calm RAM): smooth monotonic taper, NO hard pause!
+    let mut prev_depth = 48usize;
+    let mut prev_pace = 0u64;
+    for runs in 11..=32 {
+        let plan = compacter_throttle_plan(4, runs, PressureLevel::None, 48);
+        assert!(
+            !plan.hard_pause,
+            "runs={runs} must not hard-pause under calm RAM"
+        );
+        assert!(
+            plan.effective_pipeline_depth <= prev_depth && plan.effective_pipeline_depth >= 12,
+            "depth must taper smoothly from 48 down to 12 at runs={runs}, got {}",
+            plan.effective_pipeline_depth
+        );
+        assert!(
+            plan.pace_delay_ms >= prev_pace && plan.pace_delay_ms <= 25 && plan.pace_delay_ms >= 1,
+            "pace must rise smoothly 1..=25ms at runs={runs}, got {}",
+            plan.pace_delay_ms
+        );
+        prev_depth = plan.effective_pipeline_depth;
+        prev_pace = plan.pace_delay_ms;
+    }
+    assert_eq!(prev_depth, 12);
+    assert_eq!(prev_pace, 25);
+
+    // Safety backstop engages only above pressure-aware ceiling so RSS stays in budget.
+    let calm_backstop = compacter_throttle_plan(33, 0, PressureLevel::None, 48);
+    assert!(calm_backstop.hard_pause);
+    assert_eq!(calm_backstop.hard_resume_runs, 24);
+
+    // Critical pressure tightens safety backstop to >20 (resume <=12).
+    assert!(!compacter_throttle_plan(20, 0, PressureLevel::Critical, 48).hard_pause);
+    let crit_backstop = compacter_throttle_plan(21, 0, PressureLevel::Critical, 48);
+    assert!(crit_backstop.hard_pause);
+    assert_eq!(crit_backstop.hard_resume_runs, 12);
+
+    // Emergency pressure tightens safety backstop to >16 (resume <=8).
+    assert!(!compacter_throttle_plan(16, 0, PressureLevel::Emergency, 48).hard_pause);
+    let emerg_backstop = compacter_throttle_plan(17, 0, PressureLevel::Emergency, 48);
+    assert!(emerg_backstop.hard_pause);
+    assert_eq!(emerg_backstop.hard_resume_runs, 8);
+}

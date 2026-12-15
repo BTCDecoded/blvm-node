@@ -160,6 +160,12 @@ impl UtxoDatabase {
         self.index.memory_pressure_tick(level_u8);
     }
 
+    /// Wake idle compacter / spill-compacter workers for all merge-ready ages without
+    /// faking a memory pressure transition.
+    pub fn kick_compacter(&self) {
+        self.index.kick_compacter();
+    }
+
     /// Hard OOM-backstop / `[RSS_HARD_GATE]` cache shed: drops `ram_prefix`, `ram_tail`,
     /// **all** `DiskSegment` `hot_body` pins (including seed seg 0), and floors live
     /// index eviction age to `K_MUTABLE_AGES`.

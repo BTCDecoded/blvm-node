@@ -3210,3 +3210,113 @@ fn p3_bench_disk_lookup_loop() {
     run_case("all_hot_38seg_50mem_50disk", &blocks_init_50mem, 2);
     run_case("all_hot_38seg_100mem_0disk", &blocks_init_100mem, 5);
 }
+
+#[test]
+fn p2_async_spill_env_defaults_on_and_honors_opt_out() {
+    assert!(parse_async_disk_spill_env(None, true));
+    assert!(parse_async_disk_spill_env(Some("1"), true));
+    assert!(parse_async_disk_spill_env(Some("true"), true));
+    assert!(!parse_async_disk_spill_env(Some("0"), true));
+    assert!(!parse_async_disk_spill_env(Some("false"), true));
+    assert!(!parse_async_disk_spill_env(Some("off"), true));
+    assert_eq!(spill_writer_threads_for_cpus(2, None), 1);
+    assert_eq!(spill_writer_threads_for_cpus(4, None), 2);
+    assert_eq!(spill_writer_threads_for_cpus(16, None), 2);
+    assert_eq!(spill_writer_threads_for_cpus(16, Some("4")), 4);
+    assert_eq!(spill_writer_threads_for_cpus(16, Some("99")), 4);
+    assert_eq!(spill_writer_threads_for_cpus(16, Some("0")), 1);
+}
+
+#[serial_test::serial(ibd)]
+#[test]
+fn p2_dedicated_spill_writer_pool_concurrent_writes_preserve_height_order() {
+    let _guard = hot_pin_env_lock();
+    crate::node::parallel_ibd::memory::reset_ibd_pressure_on_session_end();
+    unsafe {
+        std::env::set_var("BLVM_IBD_ASYNC_DISK_SPILL", "1");
+        std::env::set_var("BLVM_IBD_SPILL_WRITER_THREADS", "2");
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (disk, _) = DiskIndex::new_empty(tmp.path()).expect("DiskIndex");
+    let disk = Arc::new(disk);
+    // Prevent background midband compaction from merging the 6 cold test segments
+    // before we assert their exact count and height order.
+    disk.checkpoint_waiting.store(true, Ordering::Release);
+
+    // First spill is large (slow write), second is tiny (fast write) and deletes key[0] from first:
+    // even if worker 1 finishes before worker 0, sorted insertion must keep oldest-to-newest order!
+    let mut shared_key = [0u8; 36];
+    shared_key[0] = 0xAA;
+    let mut big_entries = Vec::with_capacity(4_096);
+    big_entries.push(OutputKV::new_add(shared_key, 10, 1000));
+    for i in 1u32..4_096 {
+        let mut k = [0u8; 36];
+        k[0..4].copy_from_slice(&i.to_be_bytes());
+        big_entries.push(OutputKV::new_add(
+            k,
+            10 + (i % 5) as i32,
+            1000 + u64::from(i),
+        ));
+    }
+    let mut kept_key = [0u8; 36];
+    kept_key[0] = 0xBB;
+
+    disk.push_run_no_compact(MemoryRun::build(big_entries))
+        .expect("enqueue big spill 1");
+    disk.push_run_no_compact(MemoryRun::build(vec![
+        OutputKV::new_delete(shared_key, 25),
+        OutputKV::new_add(kept_key, 25, 2500),
+    ]))
+    .expect("enqueue small spill 2");
+    for s in 3i32..=6 {
+        let mut k = [0u8; 36];
+        k[0] = 0xC0 + s as u8;
+        disk.push_run_no_compact(MemoryRun::build(vec![OutputKV::new_add(
+            k,
+            s * 10,
+            s as u64 * 100,
+        )]))
+        .expect("enqueue spill");
+    }
+
+    // Queryable immediately while in-flight on the dedicated spill pool.
+    let mut keys = [shared_key, kept_key];
+    keys.sort_unstable();
+    let mut ids = [OutputId::MAX; 2];
+    disk.batch_query(&keys, &mut ids, 100);
+    let kept_pos = keys.iter().position(|k| *k == kept_key).unwrap();
+    let dead_pos = 1 - kept_pos;
+    assert_eq!(ids[kept_pos], 2500);
+    assert_eq!(
+        ids[dead_pos],
+        OutputId::MAX,
+        "newer delete must shadow older add"
+    );
+
+    disk.wait_pending_spills();
+    assert_eq!(disk.segment_count(), 6);
+    // Segments must be strictly oldest-to-newest by max height.
+    {
+        let segs = disk.segments.read();
+        for win in segs.windows(2) {
+            assert!(
+                win[0].height_range().1 <= win[1].height_range().1,
+                "segments out of height order: {:?} vs {:?}",
+                win[0].height_range(),
+                win[1].height_range()
+            );
+        }
+    }
+    // Re-query after registration to confirm Delete still shadows Add on disk.
+    let mut ids2 = [OutputId::MAX; 2];
+    disk.batch_query(&keys, &mut ids2, 100);
+    assert_eq!(ids2[kept_pos], 2500);
+    assert_eq!(ids2[dead_pos], OutputId::MAX);
+
+    unsafe {
+        std::env::remove_var("BLVM_IBD_ASYNC_DISK_SPILL");
+        std::env::remove_var("BLVM_IBD_SPILL_WRITER_THREADS");
+    }
+    crate::node::parallel_ibd::memory::reset_ibd_pressure_on_session_end();
+    std::mem::forget(tmp);
+}
