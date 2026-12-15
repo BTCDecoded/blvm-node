@@ -1166,23 +1166,27 @@ impl UtxoIndex {
         // the whole run list and bump tip `strong_count`, blocking in-place appends.
         // Early-exit: short-circuit `any(MAX)` (pre-N22 / champ path). N22 remaining
         // counter REVERT on synth S10 dens floor.
+        thread_local! {
+            static TLS_UNRESOLVED: std::cell::RefCell<Vec<usize>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
         let t_ages = Instant::now();
-        let any_unresolved_after_ages = if super::memory_run::query_rayon_enabled() {
-            for i in 0..K_AGES {
-                if !ids.contains(&OutputId::MAX) {
-                    break;
+        let (ages_ms, disk_ms) = TLS_UNRESOLVED.with(|cell| {
+            let mut unresolved = cell.borrow_mut();
+            unresolved.clear();
+            if super::memory_run::query_rayon_enabled() {
+                for i in 0..K_AGES {
+                    if !ids.contains(&OutputId::MAX) {
+                        break;
+                    }
+                    self.ages[i].batch_query(keys, ids, 0, before);
                 }
-                self.ages[i].batch_query(keys, ids, 0, before);
-            }
-            ids.contains(&OutputId::MAX)
-        } else {
-            thread_local! {
-                static TLS_UNRESOLVED: std::cell::RefCell<Vec<usize>> =
-                    const { std::cell::RefCell::new(Vec::new()) };
-            }
-            TLS_UNRESOLVED.with(|cell| {
-                let mut unresolved = cell.borrow_mut();
-                unresolved.clear();
+                unresolved.extend(
+                    ids.iter()
+                        .enumerate()
+                        .filter_map(|(idx, &id)| (id == OutputId::MAX).then_some(idx)),
+                );
+            } else {
                 unresolved.extend(
                     ids.iter()
                         .enumerate()
@@ -1194,25 +1198,26 @@ impl UtxoIndex {
                     }
                     self.ages[i].batch_query_indexed(keys, ids, &mut unresolved, 0, before);
                 }
-                !unresolved.is_empty()
-            })
-        };
-        let ages_ms = t_ages.elapsed().as_millis() as u64;
-        // Disk fallback — keys with OUTPUT_ID_DELETED are already resolved (spent in
-        // memory) so disk_index skips them. disk_index.batch_query also normalizes
-        // any remaining OUTPUT_ID_DELETED → OutputId::MAX before returning.
-        let t_disk = Instant::now();
-        if any_unresolved_after_ages {
-            self.disk_index.batch_query(keys, ids, before);
-        } else {
-            super::disk_segment::reset_disk_io_stats();
-            for id in ids.iter_mut() {
-                if *id == super::types::OUTPUT_ID_DELETED {
-                    *id = OutputId::MAX;
+            }
+            let ages_ms = t_ages.elapsed().as_millis() as u64;
+            // Disk fallback — keys with OUTPUT_ID_DELETED were already removed from
+            // `unresolved` (spent in memory) so disk_index skips them.
+            // `disk_index.batch_query_indexed` normalizes OUTPUT_ID_DELETED → OutputId::MAX.
+            let t_disk = Instant::now();
+            if !unresolved.is_empty() {
+                self.disk_index
+                    .batch_query_indexed(keys, ids, &mut unresolved, before);
+            } else {
+                super::disk_segment::reset_disk_io_stats();
+                for id in ids.iter_mut() {
+                    if *id == super::types::OUTPUT_ID_DELETED {
+                        *id = OutputId::MAX;
+                    }
                 }
             }
-        }
-        let disk_ms = t_disk.elapsed().as_millis() as u64;
+            let disk_ms = t_disk.elapsed().as_millis() as u64;
+            (ages_ms, disk_ms)
+        });
         LAST_QUERY_AGES_MS.with(|c| c.set(ages_ms));
         LAST_QUERY_DISK_MS.with(|c| c.set(disk_ms));
         let (preads, pread_kb, max_kb, cands, segs) = super::disk_segment::take_disk_io_stats();

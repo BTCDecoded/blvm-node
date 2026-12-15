@@ -2791,3 +2791,422 @@ fn wave21_shutdown_checkpoint_export_uses_teescan_without_rewriting_or_hotpinnin
     super::super::set_gc_fence(i32::MAX);
     std::mem::forget(tmp);
 }
+
+#[test]
+#[serial_test::serial(ibd)]
+fn p3_batch_query_indexed_matches_oracle_across_hot_cold_and_pending_spills() {
+    use super::super::types::OUTPUT_ID_DELETED;
+    use std::collections::HashMap;
+
+    let _guard = hot_pin_env_lock();
+
+    // Deterministic xorshift64 PRNG so every CI run tests the exact same rich corpus.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn gen_range(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (disk, _) = DiskIndex::new(tmp.path()).unwrap();
+    let mut rng = Rng(0x5033_1bd0_cafe_babe);
+
+    let key_for = |id: u32| -> [u8; 36] {
+        let mut k = [0u8; 36];
+        // Mix bytes across the 32-byte txid so bloom + directory buckets spread realistically.
+        let mut v = (id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for chunk in k[..32].chunks_exact_mut(8) {
+            v = v.wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(27);
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        k[32..36].copy_from_slice(&id.to_le_bytes());
+        k
+    };
+
+    const NUM_KEYS: usize = 2_000;
+    let universe: Vec<[u8; 36]> = (0..NUM_KEYS as u32).map(key_for).collect();
+
+    // Oracle records every layer oldest-to-newest: layer -> key -> latest visible entry (< before).
+    // Each segment / pending run is non-overlapping in height strictly increasing across layers.
+    let mut layer_entries: Vec<Vec<OutputKV>> = Vec::new();
+    // 8 disk segments with mixed cold/hot layout to exercise:
+    //   - contiguous cold runs of >= 2 (batch_lookup_cold_multi_rev_indexed)
+    //   - hot-pinned segments (batch_lookup_hot_indexed, both n <= 16 and n > 16 prefetch ring)
+    //   - single cold segment (batch_lookup_indexed)
+    let hot_flags = [false, false, false, true, false, false, true, false];
+    let mut next_oid: u64 = 100;
+
+    for (seg_idx, &want_hot) in hot_flags.iter().enumerate() {
+        disk.view_ram_budget_bytes.store(
+            if want_hot { 64 * 1024 * 1024 } else { 0 },
+            Ordering::Release,
+        );
+        let base_h = (seg_idx as i32) * 100 + 1;
+        let mut kvs: Vec<OutputKV> = Vec::with_capacity(600);
+        for _ in 0..500 {
+            let k = universe[rng.gen_range(NUM_KEYS)];
+            let h = base_h + (rng.gen_range(90) as i32);
+            let roll = rng.gen_range(10);
+            if roll < 6 {
+                next_oid += 1;
+                kvs.push(OutputKV::new_add(k, h, next_oid));
+            } else if roll < 9 {
+                kvs.push(OutputKV::new_delete(k, h));
+            } else {
+                // Same-height Add + Delete pair (cancels at that height).
+                next_oid += 1;
+                kvs.push(OutputKV::new_add(k, h, next_oid));
+                kvs.push(OutputKV::new_delete(k, h));
+            }
+        }
+        let run = MemoryRun::build(kvs);
+        layer_entries.push(run.entries.clone());
+        disk.push_run_no_compact_sync(run).unwrap();
+    }
+
+    // Verify our mixed cold/hot segment layout actually took effect.
+    {
+        let segs = disk.segments.read();
+        assert_eq!(segs.len(), hot_flags.len());
+        for (seg, &want_hot) in segs.iter().zip(hot_flags.iter()) {
+            assert_eq!(seg.has_hot_body(), want_hot);
+        }
+    }
+
+    // Add 2 pending async spills (newest layers, queried before disk segments).
+    for spill_idx in 0..2 {
+        let base_h = 900 + spill_idx * 100;
+        let mut kvs = Vec::with_capacity(150);
+        for _ in 0..120 {
+            let k = universe[rng.gen_range(NUM_KEYS)];
+            let h = base_h + (rng.gen_range(80) as i32);
+            if rng.gen_range(2) == 0 {
+                next_oid += 1;
+                kvs.push(OutputKV::new_add(k, h, next_oid));
+            } else {
+                kvs.push(OutputKV::new_delete(k, h));
+            }
+        }
+        let run = MemoryRun::build(kvs);
+        layer_entries.push(run.entries.clone());
+        disk.pending_spills.write().push(Arc::new(run));
+    }
+
+    // Oracle helper: exact newest-to-oldest lookup across all layers for a single key,
+    // matching `MemoryRun::scan_slice` / `resolve_key_in_slice` (including same-height
+    // Add+Delete cancellation continuing to older entries).
+    let oracle_lookup = |key: &[u8; 36], before: i32| -> OutputId {
+        for layer in layer_entries.iter().rev() {
+            let pos = layer.partition_point(|e| e.key < *key);
+            let mut i = pos;
+            while i < layer.len() && layer[i].key == *key {
+                let e = &layer[i];
+                if e.height() >= before {
+                    i += 1;
+                    continue;
+                }
+                if e.is_add() {
+                    if let Some(n) = layer.get(i + 1)
+                        && n.key == e.key
+                        && n.height() == e.height()
+                        && n.is_delete()
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    return e.id;
+                } else if e.is_delete() {
+                    return OutputId::MAX;
+                }
+                break;
+            }
+        }
+        OutputId::MAX
+    };
+
+    // Test multiple batch sizes (covering n <= 16 and n > 16 hot prefetch ring) and `before` bounds.
+    let batch_sizes = [8usize, 16, 64, 512, 2400];
+    let before_bounds = [50i32, 350, 750, 950, i32::MAX];
+
+    for &before in &before_bounds {
+        let mut oracle_cache: HashMap<[u8; 36], OutputId> = HashMap::new();
+        for &batch_size in &batch_sizes {
+            let mut keys: Vec<[u8; 36]> = Vec::with_capacity(batch_size);
+            let mut init_ids: Vec<OutputId> = Vec::with_capacity(batch_size);
+            for _ in 0..batch_size {
+                let k = if rng.gen_range(10) == 0 {
+                    // 10% keys never inserted anywhere.
+                    key_for(100_000 + rng.gen_range(50_000) as u32)
+                } else {
+                    universe[rng.gen_range(NUM_KEYS)]
+                };
+                keys.push(k);
+                // Simulate memory-age pre-resolution: 25% pre-resolved real id, 10% OUTPUT_ID_DELETED,
+                // 65% OutputId::MAX (unresolved -> must be queried on disk).
+                let roll = rng.gen_range(20);
+                let init = if roll < 5 {
+                    9_000_000 + (rng.next() & 0xffff)
+                } else if roll < 7 {
+                    OUTPUT_ID_DELETED
+                } else {
+                    OutputId::MAX
+                };
+                init_ids.push(init);
+            }
+
+            // Expected ids from oracle.
+            let expected: Vec<OutputId> = keys
+                .iter()
+                .zip(init_ids.iter())
+                .map(|(k, &init)| {
+                    if init == OUTPUT_ID_DELETED {
+                        OutputId::MAX
+                    } else if init != OutputId::MAX {
+                        init
+                    } else {
+                        *oracle_cache
+                            .entry(*k)
+                            .or_insert_with(|| oracle_lookup(k, before))
+                    }
+                })
+                .collect();
+
+            // Path A: DiskIndex::batch_query_indexed with explicit unresolved list.
+            let mut ids_indexed = init_ids.clone();
+            let mut unresolved: Vec<usize> = ids_indexed
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &id)| (id == OutputId::MAX).then_some(i))
+                .collect();
+            disk.batch_query_indexed(&keys, &mut ids_indexed, &mut unresolved, before);
+            assert_eq!(
+                ids_indexed, expected,
+                "batch_query_indexed mismatch (before={before}, batch_size={batch_size})"
+            );
+            // Every index remaining in `unresolved` MUST still be OutputId::MAX.
+            for &u in &unresolved {
+                assert_eq!(ids_indexed[u], OutputId::MAX);
+            }
+
+            // Path B: DiskIndex::batch_query wrapper must match identically.
+            let mut ids_wrapper = init_ids.clone();
+            disk.batch_query(&keys, &mut ids_wrapper, before);
+            assert_eq!(
+                ids_wrapper, expected,
+                "batch_query wrapper mismatch (before={before}, batch_size={batch_size})"
+            );
+        }
+    }
+}
+
+/// P3 before/after release benchmark: 38 disk segments × 200k entries (7.6M entries,
+/// ~360 MB Bloom filters exceeding L3, mirroring M1 850k–900k mainnet `segs = 38.7`)
+/// with 5,000 keys/block across hot, mixed (8 hot + 30 cold), cold (`io_uring`), and
+/// all-resolved-in-memory cases.
+///
+/// Run with:
+/// `cargo test --release --lib --features production p3_bench_disk_lookup_loop -- --ignored --nocapture`
+#[serial_test::serial(ibd)]
+#[ignore]
+#[test]
+fn p3_bench_disk_lookup_loop() {
+    use std::time::Instant;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn gen_range(&mut self, n: usize) -> usize {
+            ((self.next() >> 16) as usize) % n
+        }
+    }
+
+    fn key_for(seed: u64) -> [u8; 36] {
+        let mut k = [0u8; 36];
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for chunk in k.chunks_exact_mut(4) {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            let v = x.wrapping_mul(0x2545_f491_4f6c_dd1d) as u32;
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        k
+    }
+
+    const NUM_SEGS: usize = 38;
+    const ENTRIES_PER_SEG: usize = 200_000;
+    const BATCH_KEYS: usize = 5_000;
+
+    let _guard = hot_pin_env_lock();
+    unsafe {
+        std::env::remove_var("BLVM_IBD_HOT_PIN");
+    }
+
+    let tmp_root = std::path::Path::new("/mnt/data/tmp");
+    let tmp = if tmp_root.is_dir() {
+        tempfile::tempdir_in(tmp_root).expect("tempdir_in /mnt/data/tmp")
+    } else {
+        tempfile::tempdir().expect("tempdir")
+    };
+
+    // Build deterministic key pool for each segment so we can construct realistic batches.
+    let mut seg_sample_keys: Vec<Vec<[u8; 36]>> = Vec::with_capacity(NUM_SEGS);
+    let mut seg_runs: Vec<Vec<OutputKV>> = Vec::with_capacity(NUM_SEGS);
+    let t_build = Instant::now();
+    for s in 0..NUM_SEGS {
+        let mut kvs = Vec::with_capacity(ENTRIES_PER_SEG);
+        let mut samples = Vec::with_capacity(2_000);
+        let base_h = (s as i32) * 1000 + 1;
+        let base_id = (s as u64) * 1_000_000 + 1;
+        for i in 0..ENTRIES_PER_SEG {
+            let seed = (s as u64) * 10_000_000 + (i as u64) + 1;
+            let k = key_for(seed);
+            if i % 100 == 0 {
+                samples.push(k);
+            }
+            kvs.push(OutputKV::new_add(
+                k,
+                base_h + (i % 900) as i32,
+                base_id + i as u64,
+            ));
+        }
+        seg_sample_keys.push(samples);
+        seg_runs.push(kvs);
+    }
+    eprintln!(
+        "[P3_BENCH] generated {} segs x {} entries in {:.2}s",
+        NUM_SEGS,
+        ENTRIES_PER_SEG,
+        t_build.elapsed().as_secs_f64()
+    );
+
+    // Build 120 deterministic block batches (5,000 keys/block):
+    // 80% pre-resolved (memory-age hits), 16% distributed across the 38 disk segments
+    // (weighted slightly toward newer segments, plus older base segments), 4% misses.
+    let mut rng = Lcg(0x33_0000_BEEF_CAFE_u64);
+    let num_blocks = 120usize;
+    let mut blocks_keys: Vec<Vec<[u8; 36]>> = Vec::with_capacity(num_blocks);
+    let mut blocks_init_80mem: Vec<Vec<OutputId>> = Vec::with_capacity(num_blocks);
+    let mut blocks_init_50mem: Vec<Vec<OutputId>> = Vec::with_capacity(num_blocks);
+    let mut blocks_init_100mem: Vec<Vec<OutputId>> = Vec::with_capacity(num_blocks);
+
+    for b in 0..num_blocks {
+        let mut keys = Vec::with_capacity(BATCH_KEYS);
+        let mut init80 = Vec::with_capacity(BATCH_KEYS);
+        let mut init50 = Vec::with_capacity(BATCH_KEYS);
+        let mut init100 = Vec::with_capacity(BATCH_KEYS);
+        for j in 0..BATCH_KEYS {
+            let roll = rng.gen_range(100);
+            let k = if roll < 96 {
+                let s = rng.gen_range(NUM_SEGS);
+                let samp = &seg_sample_keys[s];
+                samp[rng.gen_range(samp.len())]
+            } else {
+                key_for(900_000_000 + (b * BATCH_KEYS + j) as u64)
+            };
+            keys.push(k);
+            let r80 = rng.gen_range(100);
+            init80.push(if r80 < 80 {
+                77_000_000 + (j as u64)
+            } else {
+                OutputId::MAX
+            });
+            init50.push(if r80 < 50 {
+                77_000_000 + (j as u64)
+            } else {
+                OutputId::MAX
+            });
+            init100.push(77_000_000 + (j as u64));
+        }
+        blocks_keys.push(keys);
+        blocks_init_80mem.push(init80);
+        blocks_init_50mem.push(init50);
+        blocks_init_100mem.push(init100);
+    }
+
+    // Build one DiskIndex on disk with all 38 segments (initially all cold).
+    let (disk, _) = DiskIndex::new_empty(tmp.path()).expect("DiskIndex");
+    let disk = Arc::new(disk);
+    disk.view_ram_budget_bytes.store(0, Ordering::Release);
+    let t_write = Instant::now();
+    for kvs in seg_runs {
+        disk.push_run_no_compact_sync(MemoryRun::build(kvs))
+            .expect("push seg");
+    }
+    eprintln!(
+        "[P3_BENCH] wrote {} segments to {} in {:.2}s",
+        NUM_SEGS,
+        tmp.path().display(),
+        t_write.elapsed().as_secs_f64()
+    );
+
+    let run_case = |label: &str, inits: &[Vec<OutputId>], reps: usize| {
+        // Warmup 10 blocks
+        for b in 0..10 {
+            let mut ids = inits[b].clone();
+            disk.batch_query(&blocks_keys[b], &mut ids, i32::MAX);
+        }
+        let mut checksum: u64 = 0;
+        let t0 = Instant::now();
+        let total_blocks = reps * num_blocks;
+        for _ in 0..reps {
+            for b in 0..num_blocks {
+                let mut ids = inits[b].clone();
+                disk.batch_query(&blocks_keys[b], &mut ids, i32::MAX);
+                for &id in &ids {
+                    checksum = checksum.wrapping_add(id.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                }
+            }
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[P3_BENCH] {:<32} {:>7.3} ms/blk  (total {:>7.1} ms over {:>4} blks, cksum={:#018x})",
+            label,
+            elapsed_ms / total_blocks as f64,
+            elapsed_ms,
+            total_blocks,
+            checksum
+        );
+    };
+
+    // Case 1: All 38 cold segments (io_uring multi-segment wave)
+    run_case("all_cold_38seg_80mem_20disk", &blocks_init_80mem, 1);
+    run_case("all_cold_38seg_50mem_50disk", &blocks_init_50mem, 1);
+    run_case("all_cold_38seg_100mem_0disk", &blocks_init_100mem, 5);
+
+    // Case 2: Mixed 8 hot-pinned (newest 8) + 30 cold segments
+    {
+        let segs = disk.segments.read();
+        for seg in segs.iter().skip(NUM_SEGS - 8) {
+            seg.attach_hot_body_from_disk().expect("pin hot");
+        }
+    }
+    run_case("mixed_8hot_30cold_80mem_20disk", &blocks_init_80mem, 1);
+    run_case("mixed_8hot_30cold_50mem_50disk", &blocks_init_50mem, 1);
+
+    // Case 3: All 38 hot-pinned segments (pure RAM)
+    {
+        let segs = disk.segments.read();
+        for seg in segs.iter().take(NUM_SEGS - 8) {
+            seg.attach_hot_body_from_disk().expect("pin hot");
+        }
+    }
+    run_case("all_hot_38seg_80mem_20disk", &blocks_init_80mem, 2);
+    run_case("all_hot_38seg_50mem_50disk", &blocks_init_50mem, 2);
+    run_case("all_hot_38seg_100mem_0disk", &blocks_init_100mem, 5);
+}
