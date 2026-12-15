@@ -1346,18 +1346,41 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         });
                         break 'recv;
                     }
-                    while let Some(job) = queue.pop_ready() {
+                    while let Some(mut job) = queue.pop_ready() {
                         let t_append = Instant::now();
                         let append_res = match job.prepared_append {
                             Some(prepared) => {
                                 SpendSession::append_prepared(Arc::clone(&job.db), prepared)
                             }
-                            None => SpendSession::append(
-                                Arc::clone(&job.db),
-                                job.block_arc.as_ref(),
-                                job.tx_ids.as_slice(),
-                                job.height as i32,
-                            ),
+                            None => {
+                                if job.flat_block.is_none()
+                                    && let Some((flat, stashed_tx_ids)) =
+                                        crate::node::parallel_ibd::flat_block_stage::take_flat_block(
+                                            job.height,
+                                            job.block_arc.header.merkle_root,
+                                            job.block_arc.transactions.len(),
+                                        )
+                                {
+                                    if job.tx_ids.is_empty() {
+                                        job.tx_ids = stashed_tx_ids;
+                                    }
+                                    job.flat_block = Some(flat);
+                                }
+                                match job.flat_block.as_ref() {
+                                    Some(flat) => SpendSession::append_flat(
+                                        Arc::clone(&job.db),
+                                        flat,
+                                        job.tx_ids.as_slice(),
+                                        job.height as i32,
+                                    ),
+                                    None => SpendSession::append(
+                                        Arc::clone(&job.db),
+                                        job.block_arc.as_ref(),
+                                        job.tx_ids.as_slice(),
+                                        job.height as i32,
+                                    ),
+                                }
+                            }
                         };
                         match append_res {
                             Ok(partial) => {
@@ -1375,6 +1398,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                                         partial_session: partial,
                                         engine_append_ms,
                                         ibd_block_outputs: job.ibd_block_outputs,
+                                        flat_block: job.flat_block,
                                     }))
                                     .is_err()
                                 {
@@ -1429,6 +1453,18 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         .spawn(move || {
                             while let Ok(mut job) = rx.recv() {
                                 let t_prep = Instant::now();
+                                if let Some((flat, stashed_tx_ids)) =
+                                    crate::node::parallel_ibd::flat_block_stage::take_flat_block(
+                                        job.height,
+                                        job.block_arc.header.merkle_root,
+                                        job.block_arc.transactions.len(),
+                                    )
+                                {
+                                    if job.tx_ids.is_empty() {
+                                        job.tx_ids = stashed_tx_ids;
+                                    }
+                                    job.flat_block = Some(flat);
+                                }
                                 if job.prep_deferred {
                                     job.ibd_block_outputs = engine_prep_deferred(
                                         job.block_arc.as_ref(),
@@ -1441,13 +1477,22 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                                 // so `ibd-engine-append` only assigns table offsets and appends
                                 // to `MemoryAge[0]` serially.
                                 if job.tx_ids.len() == job.block_arc.transactions.len() {
-                                    job.prepared_append = Some(
-                                        crate::storage::ibd_engine::database::UtxoDatabase::prepare_append(
-                                            job.block_arc.as_ref(),
-                                            job.tx_ids.as_slice(),
-                                            job.height as i32,
-                                        ),
-                                    );
+                                    job.prepared_append = Some(match job.flat_block.as_ref() {
+                                        Some(flat) => {
+                                            crate::storage::ibd_engine::database::UtxoDatabase::prepare_append_flat(
+                                                flat,
+                                                job.tx_ids.as_slice(),
+                                                job.height as i32,
+                                            )
+                                        }
+                                        None => {
+                                            crate::storage::ibd_engine::database::UtxoDatabase::prepare_append(
+                                                job.block_arc.as_ref(),
+                                                job.tx_ids.as_slice(),
+                                                job.height as i32,
+                                            )
+                                        }
+                                    });
                                 }
                                 crate::node::parallel_ibd::ms_breakdown::note_engine_prep_us(
                                     t_prep.elapsed().as_micros() as u64,
@@ -3331,17 +3376,39 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             ibd_block_outputs: ibd_block_outputs.clone(),
                             prep_deferred,
                             prepared_append: None,
+                            flat_block: None,
                         })
                         .map_err(|_| ())
                 } else {
                     let t_append = std::time::Instant::now();
                     super::ms_breakdown::wall_enter(super::ms_breakdown::WallState::EngineAppend);
-                    let partial = match SpendSession::append(
-                        Arc::clone(db),
-                        block_arc_d.as_ref(),
-                        tx_ids_precomputed_d.as_slice(),
-                        h as i32,
-                    ) {
+                    let mut tx_ids_sync = tx_ids_precomputed_d;
+                    let flat_block_sync =
+                        crate::node::parallel_ibd::flat_block_stage::take_flat_block(
+                            h,
+                            block_arc_d.header.merkle_root,
+                            block_arc_d.transactions.len(),
+                        )
+                        .map(|(flat, stashed_ids)| {
+                            if tx_ids_sync.is_empty() {
+                                tx_ids_sync = stashed_ids;
+                            }
+                            flat
+                        });
+                    let partial = match match flat_block_sync.as_ref() {
+                        Some(flat) => SpendSession::append_flat(
+                            Arc::clone(db),
+                            flat,
+                            tx_ids_sync.as_slice(),
+                            h as i32,
+                        ),
+                        None => SpendSession::append(
+                            Arc::clone(db),
+                            block_arc_d.as_ref(),
+                            tx_ids_sync.as_slice(),
+                            h as i32,
+                        ),
+                    } {
                         Ok(p) => p,
                         Err(e) => {
                             return match retire_thread_shutdown(
@@ -3364,12 +3431,13 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             witnesses_storage: Arc::clone(&witnesses_storage_d),
                             bip30_index: bip30_for_job,
                             recent_headers: recent_snap,
-                            tx_ids: tx_ids_precomputed_d,
+                            tx_ids: tx_ids_sync,
                             best_header_chainwork: header_chainwork_for_job,
                             cached_network_time,
                             partial_session: partial,
                             engine_append_ms,
                             ibd_block_outputs: ibd_block_outputs.clone(),
+                            flat_block: flat_block_sync,
                         }))
                         .map_err(|_| ())
                 }

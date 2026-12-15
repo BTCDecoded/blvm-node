@@ -2112,18 +2112,46 @@ pub(crate) async fn download_chunk(
                 // can otherwise serve a valid 80-byte header with corrupt transactions,
                 // poisoning local storage and aborting validation (live h=379921).
                 if !from_local {
-                    if let Some(verified_tx_ids) =
-                        crate::node::parallel_ibd::wire_txids::verify_block_merkle_root_and_tx_ids(
-                            &block,
-                            wire_payload.as_deref(),
-                        )
-                    {
-                        crate::node::parallel_ibd::wire_txids::stash_wire_tx_ids(
-                            height,
-                            block.header.merkle_root,
-                            verified_tx_ids,
-                        );
-                    } else {
+                    #[cfg(feature = "production")]
+                    let merkle_ok = match crate::node::parallel_ibd::flat_block_stage::parse_and_verify_flat_block(
+                        &block,
+                        wire_payload.as_deref(),
+                    ) {
+                        Some((Some(flat), verified_tx_ids)) => {
+                            crate::node::parallel_ibd::flat_block_stage::stash_flat_block(
+                                height,
+                                block.header.merkle_root,
+                                flat,
+                                verified_tx_ids,
+                            );
+                            true
+                        }
+                        Some((None, verified_tx_ids)) => {
+                            crate::node::parallel_ibd::wire_txids::stash_wire_tx_ids(
+                                height,
+                                block.header.merkle_root,
+                                verified_tx_ids,
+                            );
+                            true
+                        }
+                        None => false,
+                    };
+                    #[cfg(not(feature = "production"))]
+                    let merkle_ok = match crate::node::parallel_ibd::wire_txids::verify_block_merkle_root_and_tx_ids(
+                        &block,
+                        wire_payload.as_deref(),
+                    ) {
+                        Some(verified_tx_ids) => {
+                            crate::node::parallel_ibd::wire_txids::stash_wire_tx_ids(
+                                height,
+                                block.header.merkle_root,
+                                verified_tx_ids,
+                            );
+                            true
+                        }
+                        None => false,
+                    };
+                    if !merkle_ok {
                         warn!(
                             "[IBD_BAD_MERKLE] height {}: peer {} sent block whose merkle root does not match transactions — rejecting, evicting peer, and aborting chunk",
                             height, peer_id

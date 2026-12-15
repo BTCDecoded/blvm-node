@@ -407,6 +407,7 @@ dependencies = [
  "bitflags 2.13.2",
  "blvm-consensus",
  "blvm-muhash",
+ "blvm-primitives",
  "blvm-protocol",
  "blvm-secp256k1",
  "blvm-storage-fence",
@@ -476,9 +477,9 @@ dependencies = [
 
 [[package]]
 name = "blvm-primitives"
-version = "0.1.43"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c4efd3fe56a760e89ff9e949b64a4e6dba5802b25643f823375a24cfca8b0cc"
+checksum = "c229fe9874ac4eaa395f9d027bf24ed5e4dc5a117db42d7a43dfa0ad6cd8bcd1"
 dependencies = [
  "bitcoin_hashes",
  "ripemd",

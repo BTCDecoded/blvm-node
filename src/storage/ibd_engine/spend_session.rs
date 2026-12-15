@@ -475,6 +475,17 @@ impl SpendSession {
         Self::append_prepared(db, prepared)
     }
 
+    /// Zero-copy `FlatBlock` Phase 1 append (`P7` Phase A).
+    pub fn append_flat(
+        db: Arc<UtxoDatabase>,
+        flat: &blvm_primitives::FlatBlock,
+        tx_ids: &[[u8; 32]],
+        height: i32,
+    ) -> anyhow::Result<PartialSpendSession> {
+        let prepared = UtxoDatabase::prepare_append_flat(flat, tx_ids, height);
+        Self::append_prepared(db, prepared)
+    }
+
     /// Phase 1 commit for a block pre-encoded and classified off-thread by
     /// [`UtxoDatabase::prepare_append`] (e.g., on `ibd-engine-prep` threads).
     pub fn append_prepared(

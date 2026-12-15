@@ -473,6 +473,8 @@ struct EngineValidateJob {
     /// I2: pre-built block output Arc map (built once on dispatch; reused in connect overlay apply).
     ibd_block_outputs:
         Option<Arc<rustc_hash::FxHashMap<blvm_consensus::OutPoint, Arc<blvm_consensus::UTXO>>>>,
+    /// `P7` Phase A: wire-backed `FlatBlock` carried through to off-worker MuHash folding.
+    flat_block: Option<Arc<blvm_primitives::FlatBlock>>,
 }
 
 /// Pre-append payload for the serial engine-append thread (`BLVM_IBD_ASYNC_ENGINE_APPEND`).
@@ -495,6 +497,8 @@ struct EngineAppendJob {
     /// `ibd-engine-prep` threads so the serial `ibd-engine-append` thread only assigns
     /// offsets and appends to `UtxoTable` / `MemoryAge[0]`.
     prepared_append: Option<crate::storage::ibd_engine::database::PreparedAppend>,
+    /// `P7` Phase A: wire-backed `FlatBlock` taken from `flat_block_stage` on `ibd-engine-prep`.
+    flat_block: Option<Arc<blvm_primitives::FlatBlock>>,
 }
 
 /// R-361: the orchestrator held the **last** reference to every validated block (`[ARC_BLOCK_ENTRY_SC]
@@ -1004,6 +1008,7 @@ struct InFlightEntry {
 /// without delaying engine compaction.
 struct EngineMuHashJob {
     block_arc: Arc<Block>,
+    flat_block: Option<Arc<blvm_primitives::FlatBlock>>,
     tx_ids: Vec<Hash>,
     height: u64,
     session: SortedSpendSession,
@@ -1016,13 +1021,23 @@ fn run_engine_muhash_worker(
     while let Ok(job) = rx.recv() {
         let t_mh = std::time::Instant::now();
         let mut sub = blvm_muhash::MuHash3072::new();
-        crate::storage::ibd_utxo_muhash::fold_block_engine_muhash_sorted(
-            job.block_arc.as_ref(),
-            &job.tx_ids,
-            job.height,
-            &job.session,
-            &mut sub,
-        );
+        if let Some(flat) = job.flat_block.as_ref() {
+            crate::storage::ibd_utxo_muhash::fold_block_engine_muhash_flat_sorted(
+                flat,
+                &job.tx_ids,
+                job.height,
+                &job.session,
+                &mut sub,
+            );
+        } else {
+            crate::storage::ibd_utxo_muhash::fold_block_engine_muhash_sorted(
+                job.block_arc.as_ref(),
+                &job.tx_ids,
+                job.height,
+                &job.session,
+                &mut sub,
+            );
+        }
         let _ = mh_tx.send(super::muhash_fold::MuHashSub {
             height: job.height,
             sub,
@@ -1425,6 +1440,7 @@ fn run_validation_worker_shared(
                 if fold_muhash && let Some(ref job_tx) = mh_job_tx {
                     let _ = job_tx.send(EngineMuHashJob {
                         block_arc: ej.block_arc,
+                        flat_block: ej.flat_block,
                         tx_ids: ej.tx_ids,
                         height,
                         session,
