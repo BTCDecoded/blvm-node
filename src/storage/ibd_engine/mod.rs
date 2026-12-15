@@ -70,12 +70,13 @@ pub use meta::{
     write_contiguous_length_sidecar,
 };
 pub use spend_session::{
-    PartialSpendSession, SpendSession, hotpath_timer_sample, session_fill_coinbase_utxos,
-    session_fill_utxo_set, session_to_utxo_set,
+    PartialSpendSession, SortedSpendSession, SpendSession, hotpath_timer_sample,
+    session_fill_coinbase_utxos, session_fill_utxo_set, session_to_utxo_set,
 };
 #[cfg(feature = "production")]
 pub use spend_session::{
-    SpendSessionLookup, session_lookup_matches_fill, spend_session_lookup_enabled,
+    SortedSpendSessionLookup, SpendSessionLookup, session_lookup_matches_fill,
+    sorted_session_lookup_matches_fill, spend_session_lookup_enabled,
 };
 pub use types::{
     IdCodec, OUTPUT_ID_DELETED, OutputDetail, OutputHeader, OutputId, OutputKV, OutputKey,

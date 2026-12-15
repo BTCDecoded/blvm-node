@@ -120,7 +120,218 @@ pub struct SpendSession {
     pub map_ms: u64,
 }
 
+/// Resolved inputs for one block, stored in a map-free sorted layout (`P5`).
+///
+/// Built by [`PartialSpendSession::complete_sorted`] on the worker thread. Reuses the already-
+/// sorted `external_keys` slice from Phase 1 plus a flat `key_to_detail` index vector instead
+/// of allocating and hashing a per-block `FxHashMap<OutputKey, usize>`.
+pub struct SortedSpendSession {
+    /// Resolved external inputs (from prior blocks), in file-offset fetch order.
+    pub details: Vec<OutputDetail>,
+    /// Strictly sorted, deduplicated external input keys (moved from `PartialSpendSession`).
+    pub sorted_keys: Vec<OutputKey>,
+    /// Maps position `i` in `sorted_keys` to an index into `details`, or `u32::MAX` if unresolved.
+    pub key_to_detail: Vec<u32>,
+    /// Number of resolved external keys (`key_to_detail[i] != u32::MAX`).
+    pub resolved_external_count: usize,
+    /// Intra-block inputs (funded by earlier non-coinbase txs in the same block), sorted by key.
+    pub local_spends: Vec<(OutputKey, OutputDetail)>,
+    /// Phase-2 sub-timers (ms). Always filled; logged when `BLVM_IBD_HOTPATH_TIMERS` is set.
+    pub query_ms: u64,
+    /// Split of `query_ms`: in-RAM ages vs DiskIndex fallback (from `take_last_query_split_ms`).
+    pub ages_ms: u64,
+    pub disk_ms: u64,
+    /// F5a: DiskIndex I/O from the query that filled `disk_ms`.
+    pub disk_preads: u64,
+    pub disk_pread_kb: u64,
+    pub disk_max_pread_kb: u64,
+    pub disk_cands: u64,
+    pub disk_segs: u64,
+    pub fetch_ms: u64,
+    /// Map build time (ms). Always `0` for `SortedSpendSession` since no map is built.
+    pub map_ms: u64,
+}
+
+impl SortedSpendSession {
+    /// Look up a resolved **external** (pre-block) input by its 36-byte [`OutputKey`] via
+    /// binary search (zero hashing).
+    ///
+    /// Intra-block outputs (`local_spends`) are intentionally omitted here so the base view
+    /// preserves the `C1` invariant (no forward/self/duplicate intra-block spends or false
+    /// BIP30 collisions); use [`Self::get_by_key_including_local`] for MuHash cancellation.
+    #[inline]
+    pub fn get_by_key(&self, key: &OutputKey) -> Option<&UTXO> {
+        if let Ok(pos) = self.sorted_keys.binary_search(key) {
+            let detail_idx = self.key_to_detail[pos];
+            if detail_idx != u32::MAX {
+                return Some(&self.details[detail_idx as usize].utxo);
+            }
+        }
+        None
+    }
+
+    /// Look up a resolved input (external or intra-block) for MuHash spend cancellation.
+    #[inline]
+    pub fn get_by_key_including_local(&self, key: &OutputKey) -> Option<&UTXO> {
+        if let Some(u) = self.get_by_key(key) {
+            return Some(u);
+        }
+        if let Ok(pos) = self.local_spends.binary_search_by(|(k, _)| k.cmp(key)) {
+            return Some(&self.local_spends[pos].1.utxo);
+        }
+        None
+    }
+
+    /// Total resolved external (pre-block) inputs, matching [`SpendSessionLookup::len`].
+    #[inline]
+    pub fn resolved_len(&self) -> usize {
+        self.resolved_external_count
+    }
+
+    /// In-place `UtxoSet` fill matching [`session_fill_utxo_set`] (external pre-block coins only).
+    pub fn fill_utxo_set(&self, out: &mut blvm_protocol::UtxoSet) {
+        out.clear();
+        out.reserve(self.resolved_external_count);
+        for (key, &detail_idx) in self.sorted_keys.iter().zip(self.key_to_detail.iter()) {
+            if detail_idx != u32::MAX {
+                let op = output_key_to_outpoint(key);
+                out.insert(op, Arc::new(self.details[detail_idx as usize].utxo.clone()));
+            }
+        }
+    }
+
+    /// Copy only external coinbase prevouts into `out` (F75), matching [`session_fill_coinbase_utxos`].
+    pub fn fill_coinbase_utxos(&self, out: &mut blvm_protocol::UtxoSet) {
+        out.clear();
+        for (key, &detail_idx) in self.sorted_keys.iter().zip(self.key_to_detail.iter()) {
+            if detail_idx != u32::MAX {
+                let utxo = &self.details[detail_idx as usize].utxo;
+                if utxo.is_coinbase {
+                    out.insert(output_key_to_outpoint(key), Arc::new(utxo.clone()));
+                }
+            }
+        }
+    }
+}
+
 impl PartialSpendSession {
+    /// Phase 2 (map-free sorted layout, `P5`): query the index and fetch UTXO details on a
+    /// worker thread without allocating or hashing a per-block `FxHashMap`.
+    pub fn complete_sorted(self) -> anyhow::Result<SortedSpendSession> {
+        let stashed = self.db.take_intra_block_ids(self.height);
+        let PartialSpendSession {
+            pin,
+            mut external_keys,
+            intra_block_keys,
+            height,
+            db,
+        } = self;
+
+        // `UtxoDatabase::prepare_append` produces strictly sorted, deduplicated keys. Guard
+        // against synthetic external struct literals so `binary_search` always holds.
+        if !external_keys.windows(2).all(|w| w[0] < w[1]) {
+            external_keys.sort_unstable();
+            external_keys.dedup();
+        }
+
+        let t_query = Instant::now();
+        let (
+            query_ms,
+            ages_ms,
+            disk_ms,
+            disk_preads,
+            disk_pread_kb,
+            disk_max_pread_kb,
+            disk_cands,
+            disk_segs,
+            details,
+            key_to_detail,
+            resolved_external_count,
+            fetch_ms,
+        ) = IDS_SCRATCH.with(|ids_cell| {
+            FETCH_ORDER_SCRATCH.with(|order_cell| {
+                let mut ids = ids_cell.borrow_mut();
+                ids.clear();
+                ids.resize(external_keys.len(), OutputId::MAX);
+                db.query(&external_keys, &mut ids, height);
+                let query_ms = t_query.elapsed().as_millis() as u64;
+                let (ages_ms, disk_ms) = super::index::take_last_query_split_ms();
+                let (disk_preads, disk_pread_kb, disk_max_pread_kb, disk_cands, disk_segs) =
+                    super::index::take_last_disk_io_stats();
+
+                let t_fetch = Instant::now();
+                let mut fetch_order = order_cell.borrow_mut();
+                fetch_order.clear();
+                for (i, id) in ids.iter().enumerate() {
+                    if *id != OutputId::MAX && *id != OUTPUT_ID_DELETED {
+                        fetch_order.push((i, *id));
+                    }
+                }
+                fetch_order.sort_unstable_by_key(|&(_, id)| IdCodec::decode(id).0);
+
+                let mut raw_details: Vec<OutputDetail> = Vec::new();
+                FETCH_IDS_SCRATCH.with(|cell| {
+                    let mut fetch_ids = cell.borrow_mut();
+                    fetch_ids.clear();
+                    fetch_ids.reserve(fetch_order.len());
+                    fetch_ids.extend(fetch_order.iter().map(|&(_, id)| id));
+                    raw_details.reserve(fetch_ids.len());
+                    db.fetch(&fetch_ids, &mut raw_details)?;
+                    Ok::<(), anyhow::Error>(())
+                })?;
+                let fetch_ms = t_fetch.elapsed().as_millis() as u64;
+
+                let mut key_to_detail = vec![u32::MAX; external_keys.len()];
+                debug_assert!(fetch_order.len() < u32::MAX as usize);
+                for (fetch_rank, &(key_idx, _id)) in fetch_order.iter().enumerate() {
+                    key_to_detail[key_idx] = fetch_rank as u32;
+                }
+                let resolved_external_count = fetch_order.len();
+
+                Ok::<_, anyhow::Error>((
+                    query_ms,
+                    ages_ms,
+                    disk_ms,
+                    disk_preads,
+                    disk_pread_kb,
+                    disk_max_pread_kb,
+                    disk_cands,
+                    disk_segs,
+                    raw_details,
+                    key_to_detail,
+                    resolved_external_count,
+                    fetch_ms,
+                ))
+            })
+        })?;
+
+        let local_spends = match stashed {
+            Some(pairs) => resolve_intra_block_ids_sorted(&db, pairs)?,
+            None => resolve_intra_block_sorted(&db, intra_block_keys, height)?,
+        };
+
+        // Pin only protects query+fetch from merging away this height's Add entries.
+        drop(pin);
+
+        Ok(SortedSpendSession {
+            details,
+            sorted_keys: external_keys,
+            key_to_detail,
+            resolved_external_count,
+            local_spends,
+            query_ms,
+            ages_ms,
+            disk_ms,
+            disk_preads,
+            disk_pread_kb,
+            disk_max_pread_kb,
+            disk_cands,
+            disk_segs,
+            fetch_ms,
+            map_ms: 0,
+        })
+    }
+
     /// Phase 2: query the index and fetch UTXO details. Runs on a worker thread.
     ///
     /// Safe to call in parallel across workers because:
@@ -418,6 +629,83 @@ fn resolve_intra_block_ids(
     Ok(map)
 }
 
+/// Map-free sorted intra-block resolver when no id stash is present.
+fn resolve_intra_block_sorted(
+    db: &UtxoDatabase,
+    mut keys: Vec<OutputKey>,
+    height: i32,
+) -> anyhow::Result<Vec<(OutputKey, OutputDetail)>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let mut ids = vec![OutputId::MAX; keys.len()];
+    db.query(&keys, &mut ids, height + 1);
+    let mut fetch_pairs: Vec<(usize, OutputId)> = ids
+        .iter()
+        .enumerate()
+        .filter(|&(_, id)| *id != OutputId::MAX && *id != OUTPUT_ID_DELETED)
+        .map(|(i, id)| (i, *id))
+        .collect();
+    fetch_pairs.sort_unstable_by_key(|&(_, id)| IdCodec::decode(id).0);
+    let mut raw: Vec<OutputDetail> = Vec::new();
+    FETCH_IDS_SCRATCH.with(|cell| {
+        let mut fetch_ids = cell.borrow_mut();
+        fetch_ids.clear();
+        fetch_ids.reserve(fetch_pairs.len());
+        fetch_ids.extend(fetch_pairs.iter().map(|&(_, id)| id));
+        raw.reserve(fetch_ids.len());
+        db.fetch(&fetch_ids, &mut raw)?;
+        Ok::<(), anyhow::Error>(())
+    })?;
+    let mut out = Vec::with_capacity(fetch_pairs.len());
+    let mut raw_iter = raw.into_iter();
+    for &(key_idx, _) in fetch_pairs.iter() {
+        if let Some(detail) = raw_iter.next() {
+            out.push((keys[key_idx], detail));
+        }
+    }
+    out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    out.dedup_by(|a, b| a.0 == b.0);
+    Ok(out)
+}
+
+/// Map-free sorted intra-block `(key, OutputId)` resolver using one batch fetch.
+fn resolve_intra_block_ids_sorted(
+    db: &UtxoDatabase,
+    mut pairs: Vec<(OutputKey, OutputId)>,
+) -> anyhow::Result<Vec<(OutputKey, OutputDetail)>> {
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Sort by file offset for read locality.
+    pairs.sort_unstable_by_key(|&(_, id)| IdCodec::decode(id).0);
+
+    let mut raw: Vec<OutputDetail> = Vec::new();
+    FETCH_IDS_SCRATCH.with(|cell| {
+        let mut fetch_ids = cell.borrow_mut();
+        fetch_ids.clear();
+        fetch_ids.reserve(pairs.len());
+        fetch_ids.extend(pairs.iter().map(|&(_, id)| id));
+        raw.reserve(fetch_ids.len());
+        db.fetch(&fetch_ids, &mut raw)?;
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    let mut out = Vec::with_capacity(pairs.len());
+    let mut raw_iter = raw.into_iter();
+    for &(key, _) in pairs.iter() {
+        if let Some(d) = raw_iter.next() {
+            out.push((key, d));
+        }
+    }
+    out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    out.dedup_by(|a, b| a.0 == b.0);
+    Ok(out)
+}
+
 // ─── session_to_utxo_set ────────────────────────────────────────────────────
 
 /// Zero-copy [`UtxoLookup`] view over a completed [`SpendSession`] (W2-1).
@@ -443,6 +731,26 @@ impl UtxoLookup for SpendSessionLookup<'_> {
     #[inline]
     fn len(&self) -> usize {
         self.0.key_to_idx.len()
+    }
+}
+
+/// Zero-copy, map-free [`UtxoLookup`] view over a [`SortedSpendSession`] (`P5`).
+///
+/// Serves external (pre-block) coins only, matching [`SpendSessionLookup`] (`C1`).
+#[cfg(feature = "production")]
+pub struct SortedSpendSessionLookup<'a>(pub &'a SortedSpendSession);
+
+#[cfg(feature = "production")]
+impl UtxoLookup for SortedSpendSessionLookup<'_> {
+    #[inline]
+    fn get(&self, outpoint: &OutPoint) -> Option<&UTXO> {
+        let key = outpoint_to_output_key(outpoint);
+        self.0.get_by_key(&key)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.resolved_len()
     }
 }
 
@@ -499,20 +807,57 @@ pub fn session_lookup_matches_fill(session: &SpendSession) -> bool {
     true
 }
 
+/// Prove `SortedSpendSessionLookup` ≡ `SortedSpendSession::fill_utxo_set` for every key (`P5`).
+#[cfg(feature = "production")]
+pub fn sorted_session_lookup_matches_fill(session: &SortedSpendSession) -> bool {
+    let mut filled = blvm_protocol::UtxoSet::default();
+    session.fill_utxo_set(&mut filled);
+    let lookup = SortedSpendSessionLookup(session);
+    if lookup.len() != filled.len() {
+        return false;
+    }
+    for (op, arc) in filled.iter() {
+        match lookup.get(op) {
+            Some(u)
+                if std::ptr::eq(u as *const _, arc.as_ref() as *const _)
+                    || (u.value == arc.value
+                        && u.height == arc.height
+                        && u.is_coinbase == arc.is_coinbase
+                        && u.script_pubkey.as_ref() == arc.script_pubkey.as_ref()) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Zero-copy [`SpendSessionLookup`] path (default **on**; opt-out `BLVM_IBD_SPEND_LOOKUP=0`).
 ///
-/// Paired with `session_fill_coinbase_utxos` (preserving spent coinbase prevouts in `utxo_set`
+/// Paired with `fill_coinbase_utxos` (preserving spent coinbase prevouts in `utxo_set`
 /// for BIP30) and `undo_log_from_overlay` reading spent coins from `ibd_utxo_lookup`, this avoids
 /// building a per-block `UtxoSet` HashMap and cloning thousands of `Arc<UTXO>`s per block.
+///
+/// Cached in a `OnceLock` outside tests (`H1`) so workers do not lock the process environment on
+/// every block.
 #[cfg(feature = "production")]
 pub fn spend_session_lookup_enabled() -> bool {
-    !matches!(
-        std::env::var("BLVM_IBD_SPEND_LOOKUP")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
-    )
+    let parse = || {
+        !matches!(
+            std::env::var("BLVM_IBD_SPEND_LOOKUP")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
+        )
+    };
+    #[cfg(test)]
+    {
+        parse()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(parse)
+    }
 }
 
 #[cfg(not(feature = "production"))]
@@ -769,5 +1114,284 @@ mod tests {
                 None => std::env::remove_var("BLVM_IBD_SPEND_LOOKUP"),
             }
         }
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn test_sorted_spend_session_randomized_equivalence() {
+        let tmp_map = NamedTempFile::new().unwrap();
+        let tmp_sorted = NamedTempFile::new().unwrap();
+        let db_map = Arc::new(UtxoDatabase::open(tmp_map.path(), 0).unwrap());
+        let db_sorted = Arc::new(UtxoDatabase::open(tmp_sorted.path(), 0).unwrap());
+
+        // Deterministic xorshift64 RNG for zero-flake randomized equivalence.
+        let mut rng: u64 = 0x5EED_CAFE_BEEF_1234;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut live_outpoints: Vec<([u8; 32], u32)> = Vec::new();
+        let mut tx_seq: u64 = 1;
+
+        for height in 1i32..=25 {
+            let mut txs = Vec::new();
+            let mut tx_ids = Vec::new();
+
+            // Coinbase tx with 1..=2 outputs.
+            let cb_id = {
+                let mut id = [0u8; 32];
+                id[..8].copy_from_slice(&tx_seq.to_le_bytes());
+                tx_seq += 1;
+                id
+            };
+            let cb_out_count = 1 + (next_u64() % 2) as usize;
+            let mut cb_outs = Vec::with_capacity(cb_out_count);
+            for oi in 0..cb_out_count {
+                cb_outs.push(TransactionOutput {
+                    value: 5_000_000_000 + (oi as i64 * 1000) + height as i64,
+                    script_pubkey: vec![0x76, 0xa9, 0x14, (height as u8).wrapping_add(oi as u8)],
+                });
+                live_outpoints.push((cb_id, oi as u32));
+            }
+            txs.push(Transaction {
+                version: 1,
+                inputs: vec![TransactionInput {
+                    prevout: OutPoint {
+                        hash: [0u8; 32],
+                        index: 0xFFFF_FFFF,
+                    },
+                    sequence: 0xFFFF_FFFF,
+                    script_sig: vec![height as u8],
+                }]
+                .into(),
+                outputs: cb_outs.into(),
+                lock_time: 0,
+            });
+            tx_ids.push(cb_id);
+
+            let mut intra_created: Vec<([u8; 32], u32)> = Vec::new();
+            let num_txs = 4 + (next_u64() % 12) as usize;
+            for _ in 0..num_txs {
+                let mut inputs = Vec::new();
+                // 1..=3 external spends if available.
+                let ext_n = (1 + (next_u64() % 3) as usize).min(live_outpoints.len());
+                for _ in 0..ext_n {
+                    let pick = (next_u64() as usize) % live_outpoints.len();
+                    let (prev_hash, prev_vout) = live_outpoints.swap_remove(pick);
+                    inputs.push(TransactionInput {
+                        prevout: OutPoint {
+                            hash: prev_hash,
+                            index: prev_vout,
+                        },
+                        sequence: 0xFFFF_FFFF,
+                        script_sig: vec![],
+                    });
+                }
+                // Occasionally spend an intra-block output from an earlier non-coinbase tx.
+                if !intra_created.is_empty() && (next_u64() % 3 == 0) {
+                    let pick = (next_u64() as usize) % intra_created.len();
+                    let (prev_hash, prev_vout) = intra_created.swap_remove(pick);
+                    inputs.push(TransactionInput {
+                        prevout: OutPoint {
+                            hash: prev_hash,
+                            index: prev_vout,
+                        },
+                        sequence: 0xFFFF_FFFF,
+                        script_sig: vec![],
+                    });
+                }
+                // Occasionally include a non-existent prevout to exercise unresolved `u32::MAX` slots.
+                if next_u64() % 7 == 0 {
+                    let mut bogus = [0xEEu8; 32];
+                    bogus[..8].copy_from_slice(&next_u64().to_le_bytes());
+                    inputs.push(TransactionInput {
+                        prevout: OutPoint {
+                            hash: bogus,
+                            index: 99,
+                        },
+                        sequence: 0xFFFF_FFFF,
+                        script_sig: vec![],
+                    });
+                }
+                if inputs.is_empty() {
+                    continue;
+                }
+
+                let tid = {
+                    let mut id = [0u8; 32];
+                    id[..8].copy_from_slice(&tx_seq.to_le_bytes());
+                    tx_seq += 1;
+                    id
+                };
+                let out_n = 1 + (next_u64() % 3) as usize;
+                let mut outs = Vec::with_capacity(out_n);
+                for oi in 0..out_n {
+                    outs.push(TransactionOutput {
+                        value: 10_000 + (next_u64() % 1_000_000) as i64,
+                        script_pubkey: vec![0x00, 0x14, (tid[0]).wrapping_add(oi as u8)],
+                    });
+                    intra_created.push((tid, oi as u32));
+                }
+                txs.push(Transaction {
+                    version: 2,
+                    inputs: inputs.into(),
+                    outputs: outs.into(),
+                    lock_time: 0,
+                });
+                tx_ids.push(tid);
+            }
+            live_outpoints.extend(intra_created);
+
+            let block = make_block(txs);
+            let partial_map =
+                SpendSession::append(Arc::clone(&db_map), &block, &tx_ids, height).unwrap();
+            let partial_sorted =
+                SpendSession::append(Arc::clone(&db_sorted), &block, &tx_ids, height).unwrap();
+
+            let map_session = partial_map.complete().unwrap();
+            let sorted_session = partial_sorted.complete_sorted().unwrap();
+
+            assert_eq!(
+                sorted_session.map_ms, 0,
+                "SortedSpendSession must not spend time building a per-block HashMap"
+            );
+            assert!(
+                sorted_session_lookup_matches_fill(&sorted_session),
+                "SortedSpendSessionLookup must match fill_utxo_set at height {height}"
+            );
+
+            let map_lookup = SpendSessionLookup(&map_session);
+            let sorted_lookup = SortedSpendSessionLookup(&sorted_session);
+            assert_eq!(
+                sorted_lookup.len(),
+                map_lookup.len(),
+                "resolved input count mismatch at height {height}"
+            );
+
+            // Every input prevout in the block must match bit-for-bit.
+            for tx in block.transactions.iter().skip(1) {
+                for inp in &tx.inputs {
+                    let a = map_lookup.get(&inp.prevout);
+                    let b = sorted_lookup.get(&inp.prevout);
+                    assert_eq!(
+                        a.map(|u| (u.value, u.height, u.is_coinbase, u.script_pubkey.as_ref())),
+                        b.map(|u| (u.value, u.height, u.is_coinbase, u.script_pubkey.as_ref())),
+                        "lookup mismatch for {:?} at height {height}",
+                        inp.prevout
+                    );
+                }
+            }
+
+            // 50 random absent keys must return None in both.
+            for _ in 0..50 {
+                let mut h = [0u8; 32];
+                h[..8].copy_from_slice(&next_u64().to_le_bytes());
+                h[8..16].copy_from_slice(&next_u64().to_le_bytes());
+                let op = OutPoint {
+                    hash: h,
+                    index: (next_u64() % 10) as u32,
+                };
+                assert_eq!(
+                    map_lookup.get(&op).is_some(),
+                    sorted_lookup.get(&op).is_some()
+                );
+            }
+
+            // Coinbase fill equivalence.
+            let mut cb_map = blvm_protocol::UtxoSet::default();
+            let mut cb_sorted = blvm_protocol::UtxoSet::default();
+            session_fill_coinbase_utxos(&map_session, &mut cb_map);
+            sorted_session.fill_coinbase_utxos(&mut cb_sorted);
+            assert_eq!(cb_map.len(), cb_sorted.len());
+            for (op, u) in &cb_map {
+                let su = cb_sorted.get(op).expect("missing coinbase prevout");
+                assert_eq!(u.value, su.value);
+                assert_eq!(u.height, su.height);
+                assert_eq!(u.is_coinbase, su.is_coinbase);
+                assert_eq!(u.script_pubkey.as_ref(), su.script_pubkey.as_ref());
+            }
+
+            // MuHash fold equivalence.
+            let mut mh_map = blvm_muhash::MuHash3072::new();
+            let mut mh_sorted = blvm_muhash::MuHash3072::new();
+            crate::storage::ibd_utxo_muhash::fold_block_engine_muhash(
+                &block,
+                &tx_ids,
+                height as u64,
+                &map_session,
+                &mut mh_map,
+            );
+            crate::storage::ibd_utxo_muhash::fold_block_engine_muhash_sorted(
+                &block,
+                &tx_ids,
+                height as u64,
+                &sorted_session,
+                &mut mh_sorted,
+            );
+            assert_eq!(
+                mh_map.finalize(),
+                mh_sorted.finalize(),
+                "MuHash fold mismatch at height {height}"
+            );
+        }
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn test_sorted_spend_session_unsorted_external_keys_fallback() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Arc::new(UtxoDatabase::open(tmp.path(), 0).unwrap());
+
+        let txid1 = make_txid(10);
+        let txid2 = make_txid(20);
+        let b1 = make_block(vec![coinbase_tx(5_000_000_000)]);
+        let b2 = make_block(vec![coinbase_tx(4_000_000_000)]);
+        let _p1 = db.append(&b1, &[txid1], 1).unwrap();
+        let _p2 = db.append(&b2, &[txid2], 2).unwrap();
+
+        let k1 = outpoint_to_output_key(&OutPoint {
+            hash: txid1,
+            index: 0,
+        });
+        let k2 = outpoint_to_output_key(&OutPoint {
+            hash: txid2,
+            index: 0,
+        });
+        // Hand-construct a PartialSpendSession with reversed + duplicate external_keys.
+        let b3 = make_block(vec![coinbase_tx(3_000_000_000)]);
+        let pin = db.append(&b3, &[make_txid(30)], 3).unwrap();
+        let partial = PartialSpendSession {
+            pin,
+            external_keys: vec![k2, k1, k2],
+            intra_block_keys: Vec::new(),
+            height: 3,
+            db: Arc::clone(&db),
+        };
+        let sorted = partial.complete_sorted().unwrap();
+        let lookup = SortedSpendSessionLookup(&sorted);
+        assert_eq!(lookup.len(), 2);
+        assert_eq!(
+            lookup
+                .get(&OutPoint {
+                    hash: txid1,
+                    index: 0,
+                })
+                .unwrap()
+                .value,
+            5_000_000_000
+        );
+        assert_eq!(
+            lookup
+                .get(&OutPoint {
+                    hash: txid2,
+                    index: 0,
+                })
+                .unwrap()
+                .value,
+            4_000_000_000
+        );
     }
 }

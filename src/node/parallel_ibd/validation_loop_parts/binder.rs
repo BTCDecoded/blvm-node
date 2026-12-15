@@ -999,14 +999,14 @@ struct InFlightEntry {
 /// trivially fits in RAM).
 /// Owned payload for off-worker per-block MuHash folding.
 ///
-/// `SpendSession` releases its age-0 pin inside `complete()`, so handing it to a
+/// `SortedSpendSession` releases its age-0 pin inside `complete_sorted()`, so handing it to a
 /// dedicated MuHash worker pool keeps validation workers on script/UTXO verification
 /// without delaying engine compaction.
 struct EngineMuHashJob {
     block_arc: Arc<Block>,
     tx_ids: Vec<Hash>,
     height: u64,
-    session: crate::storage::ibd_engine::SpendSession,
+    session: SortedSpendSession,
 }
 
 fn run_engine_muhash_worker(
@@ -1016,7 +1016,7 @@ fn run_engine_muhash_worker(
     while let Ok(job) = rx.recv() {
         let t_mh = std::time::Instant::now();
         let mut sub = blvm_muhash::MuHash3072::new();
-        crate::storage::ibd_utxo_muhash::fold_block_engine_muhash(
+        crate::storage::ibd_utxo_muhash::fold_block_engine_muhash_sorted(
             job.block_arc.as_ref(),
             &job.tx_ids,
             job.height,
@@ -1286,7 +1286,7 @@ fn run_validation_worker_shared(
                 let t_view = std::time::Instant::now();
                 utxo_base.clear();
                 let t_complete = std::time::Instant::now();
-                let session = match ej.partial_session.complete() {
+                let session = match ej.partial_session.complete_sorted() {
                     Ok(s) => s,
                     Err(e) => {
                         let _ = tx.send(ValidateResult {
@@ -1302,14 +1302,13 @@ fn run_validation_worker_shared(
                         continue;
                     }
                 };
-                // N28: SpendSessionLookup opt-in via BLVM_IBD_SPEND_LOOKUP=1 after
-                // session_lookup_matches_fill gate. Default = fill (W2-1 resume-safe).
+                // SpendSessionLookup is on by default (opt-out via BLVM_IBD_SPEND_LOOKUP=0).
                 let use_lookup = crate::storage::ibd_engine::spend_session_lookup_enabled();
                 let t_fill = std::time::Instant::now();
                 let fill_ms = if use_lookup {
                     0u64
                 } else {
-                    session_fill_utxo_set(&session, &mut utxo_base);
+                    session.fill_utxo_set(&mut utxo_base);
                     t_fill.elapsed().as_millis() as u64
                 };
                 let engine_complete_ms = t_complete.elapsed().as_millis() as u64;
@@ -1332,17 +1331,17 @@ fn run_validation_worker_shared(
                         session.map_ms,
                         fill_ms,
                         engine_complete_ms,
-                        session.details.len() + session.local_spends.len()
+                        session.resolved_len()
                     );
                 }
 
                 let recent_opt = mtp_parent_headers(ej.height, ej.recent_headers.as_slice());
                 let t_val = std::time::Instant::now();
-                let lookup = crate::storage::ibd_engine::SpendSessionLookup(&session);
+                let lookup = crate::storage::ibd_engine::SortedSpendSessionLookup(&session);
                 let raw = match recent_opt {
                     Err(e) => Err(e),
                     Ok(headers) if use_lookup => {
-                        session_fill_coinbase_utxos(&session, &mut utxo_base);
+                        session.fill_coinbase_utxos(&mut utxo_base);
                         parallel_ibd.validate_block_only(
                             &blockstore,
                             protocol.as_ref(),
