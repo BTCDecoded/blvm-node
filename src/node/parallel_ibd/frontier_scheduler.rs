@@ -448,6 +448,33 @@ impl FrontierScheduler {
         self.peers.len()
     }
 
+    pub fn peer_ids(&self) -> Vec<PeerId> {
+        self.peers.keys().copied().collect()
+    }
+
+    pub fn peer_role(&self, peer: PeerId) -> Option<PeerRole> {
+        self.peers.get(&peer).map(|p| p.role)
+    }
+
+    /// Active window end (exclusive) currently tracked in the ring.
+    #[inline]
+    pub fn active_window_end_exclusive(&self) -> u64 {
+        self.active_end_exclusive()
+    }
+
+    /// Return the peer IDs currently owning `height` (at most 2).
+    pub fn slot_owner_peers(&self, height: u64) -> [Option<PeerId>; 2] {
+        if !self.in_active_window(height) {
+            return [None, None];
+        }
+        let s = &self.slots[(height as usize) & RING_MASK];
+        if s.height == height {
+            [s.owners[0].map(|o| o.peer), s.owners[1].map(|o| o.peer)]
+        } else {
+            [None, None]
+        }
+    }
+
     #[inline]
     pub fn slot_state(&self, height: u64) -> SlotState {
         if !self.in_active_window(height) {
@@ -592,6 +619,32 @@ impl FrontierScheduler {
         self.received_ahead_bytes = self
             .received_ahead_bytes
             .saturating_add(u64::from(actual_bytes));
+    }
+
+    /// Cancel a single in-flight request for `(peer, height)` while keeping `peer` connected
+    /// (e.g. send failure on one request, empty-witness rejection, or cancelled oneshot).
+    /// Preserves `ByteAccounting` and `StateConsistency`: if no owner remains, the slot returns
+    /// immediately to `Needed` for prompt reassignment.
+    pub fn on_request_cancelled(&mut self, peer: PeerId, height: u64) {
+        if !self.in_active_window(height) {
+            return;
+        }
+        let idx = (height as usize) & RING_MASK;
+        if self.slots[idx].height != height || self.slots[idx].state != SlotState::InFlight {
+            return;
+        }
+        if let Some(owner) = self.slots[idx].remove_owner(peer) {
+            self.global_inflight_bytes = self
+                .global_inflight_bytes
+                .saturating_sub(u64::from(owner.est_bytes));
+            if let Some(pm) = self.peers.get_mut(&peer) {
+                pm.inflight_bytes = pm.inflight_bytes.saturating_sub(u64::from(owner.est_bytes));
+                pm.inflight_blocks = pm.inflight_blocks.saturating_sub(1);
+            }
+            if self.slots[idx].owner_count() == 0 {
+                self.slots[idx].state = SlotState::Needed;
+            }
+        }
     }
 
     /// Record arrival of a valid block body for `height` from `peer`.
@@ -1709,6 +1762,20 @@ mod tests {
         for h in 1..=200 {
             assert_eq!(sched.slot_state(h), SlotState::Needed);
         }
+        sched.check_invariants();
+    }
+
+    #[test]
+    fn request_cancelled_returns_single_slot_to_needed_and_preserves_invariants() {
+        let mut sched = FrontierScheduler::new(1, 50, FrontierConfig::default(), 0);
+        sched.on_peer_connected(PeerId(1), PeerRole::Permanent, Some(25.0), 0);
+        let _ = sched.on_tick(0);
+        assert_eq!(sched.slot_state(1), SlotState::InFlight);
+        let inflight_before = sched.global_inflight_bytes();
+        sched.on_request_cancelled(PeerId(1), 1);
+        assert_eq!(sched.slot_state(1), SlotState::Needed);
+        assert!(sched.global_inflight_bytes() < inflight_before);
+        assert!(sched.peer(PeerId(1)).is_some());
         sched.check_invariants();
     }
 

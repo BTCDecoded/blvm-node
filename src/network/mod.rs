@@ -55,7 +55,7 @@ pub(crate) mod header_work;
 mod network_message_dispatch;
 mod package_messages;
 pub(crate) mod parse_offload;
-mod peer_connections;
+pub(crate) mod peer_connections;
 mod startup;
 mod tx_inflight;
 mod wire_dispatch;
