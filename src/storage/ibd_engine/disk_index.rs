@@ -282,6 +282,12 @@ pub struct DiskIndex {
     /// True once IBD shutdown is requested: halts background compaction, skips
     /// hot-pin re-promotion, and routes shutdown checkpoint export through TeeScan.
     shutdown_requested: AtomicBool,
+    /// Segment filenames (`seg_NNNNNN.bin`) referenced by the active commit slot(s)
+    /// or currently being sealed. Compaction must never unlink a protected file;
+    /// it moves it to `deferred_unlink` until superseded by a later commit publish.
+    protected_segments: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// Compacted-away segment paths waiting for their commit slot(s) to be superseded.
+    deferred_unlink: parking_lot::Mutex<Vec<PathBuf>>,
 }
 
 /// RAII: holds `spill_write_busy` for the duration of a segment file write.
@@ -383,6 +389,10 @@ impl DiskIndex {
                 );
             }
         }
+        let initial_protected: std::collections::HashSet<String> = only
+            .as_ref()
+            .map(|allow| allow.iter().map(|s| (*s).to_string()).collect())
+            .unwrap_or_default();
         Ok((
             Self {
                 segments: parking_lot::RwLock::new(Arc::new(loaded)),
@@ -397,9 +407,143 @@ impl DiskIndex {
                 view_ram_budget_bytes: AtomicUsize::new(0),
                 checkpoint_waiting: AtomicBool::new(false),
                 shutdown_requested: AtomicBool::new(false),
+                protected_segments: parking_lot::Mutex::new(initial_protected),
+                deferred_unlink: parking_lot::Mutex::new(Vec::new()),
             },
             max_height,
         ))
+    }
+
+    /// Seed the protected segment set (e.g., union of both commit slots on open)
+    /// and schedule any stray on-disk `seg_*.bin` files outside `keep_names` for
+    /// deferred unlink after the next commit publish.
+    pub fn seed_protected_segments(&self, keep_names: &std::collections::HashSet<String>) {
+        {
+            let mut prot = self.protected_segments.lock();
+            prot.extend(keep_names.iter().cloned());
+        }
+        if let Ok(entries) = std::fs::read_dir(&self.seg_dir) {
+            let mut orphans = Vec::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with("seg_") && name.ends_with(".bin") && !keep_names.contains(name)
+                {
+                    orphans.push(path);
+                }
+            }
+            if !orphans.is_empty() {
+                let mut def = self.deferred_unlink.lock();
+                def.extend(orphans);
+            }
+        }
+    }
+
+    /// Snapshot live on-disk segment filenames with `height_range.1 <= max_height`
+    /// and atomically insert them into `protected_segments` before `commit::publish()`.
+    ///
+    /// Returns `(protected_names, excluded_min_height)` where `excluded_min_height`
+    /// is the lowest `height_range.0` of any live segment excluded because it contains
+    /// entries above `max_height` (`None` when all live segments are `<= max_height`).
+    pub fn snapshot_and_protect_live_segments(
+        &self,
+        max_height: i32,
+    ) -> (Vec<String>, Option<i32>) {
+        let segs = self.segments.read();
+        let mut prot = self.protected_segments.lock();
+        let mut names = Vec::with_capacity(segs.len());
+        let mut excluded_min: Option<i32> = None;
+        for seg in segs.iter() {
+            let (lo, hi) = seg.height_range();
+            if hi > max_height {
+                excluded_min = Some(excluded_min.map_or(lo, |cur| cur.min(lo)));
+                continue;
+            }
+            if let Some(name) = seg.path.file_name().and_then(|n| n.to_str()) {
+                let owned = name.to_string();
+                prot.insert(owned.clone());
+                names.push(owned);
+            }
+        }
+        drop(prot);
+        drop(segs);
+        names.sort();
+        // Ensure segment directory entries are durable before the commit slot points at them.
+        if !names.is_empty()
+            && let Ok(dir) = std::fs::File::open(&self.seg_dir)
+        {
+            let _ = dir.sync_all();
+        }
+        (names, excluded_min)
+    }
+
+    /// Replace the protected set after `commit::publish()` (passing the union of
+    /// both ping-pong commit slots) and unlink any deferred compacted segments no
+    /// longer referenced by either slot. Returns the number of files unlinked.
+    pub fn update_protected_segments(
+        &self,
+        keep_names: &std::collections::HashSet<String>,
+    ) -> usize {
+        let to_remove: Vec<PathBuf> = {
+            let mut prot = self.protected_segments.lock();
+            *prot = keep_names.clone();
+            let mut def = self.deferred_unlink.lock();
+            let mut remaining = Vec::new();
+            let mut remove = Vec::new();
+            for path in def.drain(..) {
+                let keep = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| prot.contains(name));
+                if keep {
+                    remaining.push(path);
+                } else {
+                    remove.push(path);
+                }
+            }
+            *def = remaining;
+            remove
+        };
+        let mut unlinked = 0usize;
+        let mut seen = std::collections::HashSet::with_capacity(to_remove.len());
+        for path in to_remove {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => unlinked += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(
+                        "DiskIndex: could not remove superseded segment {:?}: {e}",
+                        path
+                    );
+                }
+            }
+        }
+        unlinked
+    }
+
+    /// Minimum `height_range.0` across in-flight async spills not yet registered in `segments`.
+    pub fn min_pending_spill_height(&self) -> Option<i32> {
+        let pending = self.pending_spills.read();
+        pending
+            .iter()
+            .filter(|r| !r.is_empty())
+            .map(|r| r.height_range.0)
+            .min()
+    }
+
+    /// Number of compacted segment paths currently awaiting commit-slot retirement.
+    pub fn deferred_unlink_len(&self) -> usize {
+        self.deferred_unlink.lock().len()
+    }
+
+    /// Current protected segment count (for diagnostics/tests).
+    pub fn protected_segment_count(&self) -> usize {
+        self.protected_segments.lock().len()
     }
 
     /// Signal IBD shutdown: background compactions yield after their current pass,
@@ -2810,12 +2954,26 @@ impl DiskIndex {
             .filter(|s| s.has_hot_body())
             .map(|s| s.body_bytes())
             .sum();
-        for seg in &to_compact {
-            if let Err(e) = std::fs::remove_file(&seg.path) {
-                tracing::warn!(
-                    "DiskIndex: could not remove old segment {:?}: {e}",
-                    seg.path
-                );
+        let mut to_unlink_now = Vec::with_capacity(to_compact.len());
+        {
+            let prot = self.protected_segments.lock();
+            let mut deferred = self.deferred_unlink.lock();
+            for seg in &to_compact {
+                let is_protected = seg
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| prot.contains(name));
+                if is_protected {
+                    deferred.push(seg.path.clone());
+                } else {
+                    to_unlink_now.push(seg.path.clone());
+                }
+            }
+        }
+        for path in &to_unlink_now {
+            if let Err(e) = std::fs::remove_file(path) {
+                tracing::warn!("DiskIndex: could not remove old segment {:?}: {e}", path);
             }
         }
         drop(to_compact);

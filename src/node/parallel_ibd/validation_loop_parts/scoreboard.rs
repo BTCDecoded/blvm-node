@@ -1,5 +1,215 @@
 use anyhow::Context;
 
+/// Work item for the dedicated `ibd-commit-seal` background thread (P1).
+struct CommitSealJob {
+    height: u64,
+    tip_hash: [u8; 32],
+    undo_log: blvm_consensus::reorganization::BlockUndoLog,
+    persist_tip: bool,
+}
+
+/// Dedicated background commit-slot sealer (`ibd-commit-seal`).
+///
+/// Replaces per-block synchronous `storage.flush()` + `db.seal_commit()` on the
+/// serial validation orchestrator with periodic seals every `N` blocks
+/// (`BLVM_IBD_COMMIT_INTERVAL_BLOCKS`, default 2,000) or `T` seconds
+/// (`BLVM_IBD_COMMIT_INTERVAL_SECS`, default 30), plus one final blocking seal
+/// after block bodies are drained on clean exit.
+struct CommitSealWorker {
+    tx: Option<std::sync::mpsc::SyncSender<CommitSealJob>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    interval_blocks: u64,
+    interval_secs: u64,
+    last_sealed_height: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    last_sealed_at: std::sync::Arc<parking_lot::Mutex<std::time::Instant>>,
+    last_flushed_candidate: std::sync::Arc<parking_lot::Mutex<Option<CommitSealJob>>>,
+}
+
+/// Shared handle passed into async block-flush threads to notify `CommitSealWorker`
+/// as soon as a block batch is durable in storage.
+#[derive(Clone)]
+struct CommitSealFlushHook {
+    tx: std::sync::mpsc::SyncSender<CommitSealJob>,
+    interval_blocks: u64,
+    interval_secs: u64,
+    last_sealed_height: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    last_sealed_at: std::sync::Arc<parking_lot::Mutex<std::time::Instant>>,
+    last_flushed_candidate: std::sync::Arc<parking_lot::Mutex<Option<CommitSealJob>>>,
+}
+
+impl CommitSealFlushHook {
+    fn is_due(&self, height: u64) -> bool {
+        let last_h = self
+            .last_sealed_height
+            .load(std::sync::atomic::Ordering::Acquire);
+        height.saturating_sub(last_h) >= self.interval_blocks
+            || self.last_sealed_at.lock().elapsed()
+                >= std::time::Duration::from_secs(self.interval_secs)
+    }
+
+    fn on_body_durable(&self, job: CommitSealJob) {
+        let due = self.is_due(job.height);
+        if due {
+            let h = job.height;
+            if let Err(std::sync::mpsc::TrySendError::Full(returned)) = self.tx.try_send(job) {
+                *self.last_flushed_candidate.lock() = Some(returned);
+            } else {
+                let mut guard = self.last_flushed_candidate.lock();
+                if guard.as_ref().is_some_and(|c| c.height <= h) {
+                    *guard = None;
+                }
+            }
+        } else {
+            let mut guard = self.last_flushed_candidate.lock();
+            if guard.as_ref().is_none_or(|c| job.height > c.height) {
+                *guard = Some(job);
+            }
+        }
+    }
+}
+
+impl CommitSealWorker {
+    fn spawn(
+        db: std::sync::Arc<crate::storage::ibd_engine::UtxoDatabase>,
+        storage: std::sync::Arc<crate::storage::Storage>,
+        start_height: u64,
+    ) -> Option<Self> {
+        if !db.commit_mode() {
+            return None;
+        }
+        let interval_blocks: u64 = std::env::var("BLVM_IBD_COMMIT_INTERVAL_BLOCKS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(2_000);
+        let interval_secs: u64 = std::env::var("BLVM_IBD_COMMIT_INTERVAL_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(30);
+        let last_sealed_height = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+            start_height.saturating_sub(1),
+        ));
+        let last_sealed_at =
+            std::sync::Arc::new(parking_lot::Mutex::new(std::time::Instant::now()));
+        let last_flushed_candidate = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<CommitSealJob>(2);
+        let sealed_h_bg = std::sync::Arc::clone(&last_sealed_height);
+        let sealed_at_bg = std::sync::Arc::clone(&last_sealed_at);
+        let handle = std::thread::Builder::new()
+            .name("ibd-commit-seal".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    if job.height <= sealed_h_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        continue;
+                    }
+                    let t0 = std::time::Instant::now();
+                    if let Err(e) = storage.flush() {
+                        tracing::warn!(
+                            "IBD engine: body flush before commit at h={} failed: {e:#}",
+                            job.height
+                        );
+                        continue;
+                    }
+                    let payload = bincode::serialize(&job.undo_log).unwrap_or_default();
+                    if let Err(e) = db.seal_commit(job.height as i32, job.tip_hash, &payload) {
+                        tracing::warn!(
+                            "IBD engine: commit seal failed at h={} (previous slot kept): {e:#}",
+                            job.height
+                        );
+                        continue;
+                    }
+                    sealed_h_bg.store(job.height, std::sync::atomic::Ordering::Release);
+                    *sealed_at_bg.lock() = std::time::Instant::now();
+                    if job.persist_tip
+                        && let Err(e) = storage
+                            .chain()
+                            .persist_engine_validation_tip(job.height)
+                    {
+                        tracing::warn!(
+                            "IBD engine: failed to persist validation tip at h={}: {e:#}",
+                            job.height
+                        );
+                    }
+                    tracing::info!(
+                        "[IBD_COMMIT_SEAL] height={} elapsed_ms={} wal_live_mb={:.1} deferred_segs={}",
+                        job.height,
+                        t0.elapsed().as_millis(),
+                        db.commit_wal_live_bytes() as f64 / (1024.0 * 1024.0),
+                        db.disk_deferred_unlink_len(),
+                    );
+                }
+            })
+            .ok()?;
+        tracing::info!(
+            "[IBD_COMMIT_SEAL] background sealer active (interval_blocks={interval_blocks}, interval_secs={interval_secs})"
+        );
+        Some(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+            interval_blocks,
+            interval_secs,
+            last_sealed_height,
+            last_sealed_at,
+            last_flushed_candidate,
+        })
+    }
+
+    fn flush_hook(&self) -> Option<CommitSealFlushHook> {
+        self.tx.as_ref().map(|tx| CommitSealFlushHook {
+            tx: tx.clone(),
+            interval_blocks: self.interval_blocks,
+            interval_secs: self.interval_secs,
+            last_sealed_height: std::sync::Arc::clone(&self.last_sealed_height),
+            last_sealed_at: std::sync::Arc::clone(&self.last_sealed_at),
+            last_flushed_candidate: std::sync::Arc::clone(&self.last_flushed_candidate),
+        })
+    }
+
+    fn is_due(&self, height: u64) -> bool {
+        let last_h = self
+            .last_sealed_height
+            .load(std::sync::atomic::Ordering::Acquire);
+        height.saturating_sub(last_h) >= self.interval_blocks
+            || self.last_sealed_at.lock().elapsed()
+                >= std::time::Duration::from_secs(self.interval_secs)
+    }
+
+    fn record_already_durable(&self, job: CommitSealJob) {
+        if let Some(hook) = self.flush_hook() {
+            hook.on_body_durable(job);
+        }
+    }
+
+    fn finish_and_seal(&mut self, final_job: Option<CommitSealJob>) {
+        let chosen = match (final_job, self.last_flushed_candidate.lock().take()) {
+            (Some(a), Some(b)) => Some(if a.height >= b.height { a } else { b }),
+            (a, b) => a.or(b),
+        };
+        if let (Some(tx), Some(job)) = (self.tx.as_ref(), chosen)
+            && job.height
+                > self
+                    .last_sealed_height
+                    .load(std::sync::atomic::Ordering::Acquire)
+        {
+            let _ = tx.send(job);
+        }
+        drop(self.tx.take());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for CommitSealWorker {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Heights where a duplicate coinbase must update the index before the next block is dispatched.
 pub(crate) fn duplicate_coinbase_serial_height(height: u64) -> bool {
     height == 91842 || height == 91880
@@ -679,6 +889,13 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
          see adapt_max_pending_ops_tick)",
         max_pending_ops_nominal
     );
+
+    // P1: dedicated background commit-slot sealer (`ibd-commit-seal`) sealing every
+    // N blocks / T seconds after block bodies are durable, instead of blocking the
+    // serial validation orchestrator on every block.
+    let mut commit_seal_worker = utxo_engine
+        .as_ref()
+        .and_then(|db| CommitSealWorker::spawn(Arc::clone(db), Arc::clone(&storage_clone), start_height));
 
     // Background retire dispatcher: 1..N retire threads, sharded by `height % N`.
     // Each shard runs the same retire loop body as before; only the cursor wiring
@@ -3388,30 +3605,9 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
         // R-361: the undo log either rides into `pending_blocks` (flush path) or goes to the
         // `ibd-drop` thread with the block (skip path) — never freed on this thread.
         let mut undo_log_opt = Some(vres.undo_log);
-        if utxo_engine.as_ref().is_some_and(|db| db.commit_mode()) {
-            // Body durability first, then the engine slot, then engine_validation_tip.
-            // A seal error leaves the previous commit and does not advance the persisted tip.
-            if let Err(e) = storage_clone.flush() {
-                warn!("IBD engine: body flush before commit at h={next_height} failed: {e:#}");
-            } else if let Some(db) = utxo_engine.as_ref() {
-                let tip_hash = blockstore.get_block_hash(entry.block_arc.as_ref());
-                let payload =
-                    bincode::serialize(undo_log_opt.as_ref().expect("undo")).unwrap_or_default();
-                if let Err(e) = db.seal_commit(next_height as i32, tip_hash, &payload) {
-                    warn!(
-                        "IBD engine: commit seal failed at h={next_height} (previous slot kept): {e:#}"
-                    );
-                } else if deferred_commit_persist_tip
-                    && let Err(e) = storage_clone
-                        .chain()
-                        .persist_engine_validation_tip(next_height)
-                {
-                    warn!(
-                        "IBD engine: failed to persist validation tip at h={next_height}: {e:#}"
-                    );
-                }
-            }
-        }
+        // P1: commit sealing runs asynchronously on `ibd-commit-seal` every N blocks / T secs
+        // after block bodies are flushed to storage (never synchronously per block here).
+        let commit_persist_tip_for_block = deferred_commit_persist_tip;
 
         #[cfg(feature = "profile")]
         let ibd_log_this_height =
@@ -3644,6 +3840,21 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     pending_blocks_bytes_atomic
                         .store(pending_storage_bytes as usize, Ordering::Relaxed);
                 } else {
+                    if let Some(worker) = commit_seal_worker.as_ref()
+                        && (worker.is_due(next_height) || next_height >= effective_end_height())
+                    {
+                        let tip_hash = blockstore.get_block_hash(block_arc.as_ref());
+                        let undo_for_seal = undo_log_opt
+                            .as_ref()
+                            .cloned()
+                            .unwrap_or_else(blvm_consensus::reorganization::BlockUndoLog::new);
+                        worker.record_already_durable(CommitSealJob {
+                            height: next_height,
+                            tip_hash,
+                            undo_log: undo_for_seal,
+                            persist_tip: commit_persist_tip_for_block,
+                        });
+                    }
                     // The body was stored before this connect, so the flush that writes
                     // undo never runs. Keep the undo this connect just built within the
                     // reorg/undo horizon so a tip reorg can disconnect the block.
@@ -3919,15 +4130,34 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             pending_blocks_count_atomic.store(0, Ordering::Relaxed);
                             pending_blocks_bytes_atomic.store(0, Ordering::Relaxed);
                             let to_flush_count = to_flush.len();
+                            let seal_after_flush = commit_seal_worker.as_ref().and_then(|w| {
+                                let hook = w.flush_hook()?;
+                                let (blk, _, h, undo) = to_flush.last()?;
+                                Some((
+                                    hook,
+                                    CommitSealJob {
+                                        height: *h,
+                                        tip_hash: blockstore.get_block_hash(blk.as_ref()),
+                                        undo_log: undo.clone(),
+                                        persist_tip: true,
+                                    },
+                                ))
+                            });
                             let blockstore_clone = Arc::clone(&blockstore);
                             let storage_for_flush = storage_clone.clone();
                             flush_handles.push_back(std::thread::spawn(move || {
-                                ParallelIBD::do_flush_to_storage(
+                                let res = ParallelIBD::do_flush_to_storage(
                                     blockstore_clone.as_ref(),
                                     Some(&storage_for_flush),
                                     to_flush,
                                     IbdBlockFlushOpts::default(),
-                                )
+                                );
+                                if res.is_ok()
+                                    && let Some((hook, job)) = seal_after_flush
+                                {
+                                    hook.on_body_durable(job);
+                                }
+                                res
                             }));
                             block_flush_in_flight.fetch_add(1, Ordering::Relaxed);
                             (flush_start.elapsed().as_millis() as u64, to_flush_count)
@@ -3939,6 +4169,19 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         pending_storage_bytes = 0;
                         pending_blocks_count_atomic.store(0, Ordering::Relaxed);
                         pending_blocks_bytes_atomic.store(0, Ordering::Relaxed);
+                        let seal_after_flush = commit_seal_worker.as_ref().and_then(|w| {
+                            let hook = w.flush_hook()?;
+                            let (blk, _, h, undo) = to_flush.last()?;
+                            Some((
+                                hook,
+                                CommitSealJob {
+                                    height: *h,
+                                    tip_hash: blockstore.get_block_hash(blk.as_ref()),
+                                    undo_log: undo.clone(),
+                                    persist_tip: true,
+                                },
+                            ))
+                        });
                         let blockstore_clone = Arc::clone(&blockstore);
                         let storage_for_flush = storage_clone.clone();
                         let to_flush_count = to_flush.len();
@@ -3954,12 +4197,18 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             );
                         }
                         flush_handles.push_back(std::thread::spawn(move || {
-                            ParallelIBD::do_flush_to_storage(
+                            let res = ParallelIBD::do_flush_to_storage(
                                 blockstore_clone.as_ref(),
                                 Some(&storage_for_flush),
                                 to_flush,
                                 IbdBlockFlushOpts::default(),
-                            )
+                            );
+                            if res.is_ok()
+                                && let Some((hook, job)) = seal_after_flush
+                            {
+                                hook.on_body_durable(job);
+                            }
+                            res
                         }));
                         block_flush_in_flight.fetch_add(1, Ordering::Relaxed);
                         let flush_elapsed = flush_start.elapsed().as_millis() as u64;
@@ -4587,6 +4836,18 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             }
         }
     }
+    let final_commit_job = if commit_seal_worker.is_some() {
+        pending_blocks
+            .last()
+            .map(|(blk, _, h, undo)| CommitSealJob {
+                height: *h,
+                tip_hash: blockstore.get_block_hash(blk.as_ref()),
+                undo_log: undo.clone(),
+                persist_tip: true,
+            })
+    } else {
+        None
+    };
     if !skip_storage && !pending_blocks.is_empty() {
         info!(
             "Flushing final {} pending blocks (before watermark)",
@@ -4601,6 +4862,9 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     }
     crate::node::reliability_decisions::shutdown_step(storage_clone.flush())
         .context("IBD shutdown: storage.flush after block drain failed")?;
+    if let Some(mut worker) = commit_seal_worker.take() {
+        worker.finish_and_seal(final_commit_job);
+    }
 
     // Same order as a periodic checkpoint: spends are durable before the watermark.
     // A crash after the spend flush and before the watermark replays those blocks.
