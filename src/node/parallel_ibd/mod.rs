@@ -19,6 +19,7 @@ pub(crate) use env_latch::latch_env;
 pub(crate) mod body_dup;
 mod feeder;
 mod feeder_miss;
+pub(crate) mod frontier_scheduler;
 pub(crate) mod headers;
 mod headers_presync;
 pub(crate) use headers::ibd_header_locator_heights;
