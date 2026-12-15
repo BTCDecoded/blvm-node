@@ -387,7 +387,7 @@ impl<'a> CheckpointChunkWriter<'a> {
                         let kv = &kvs[rank];
                         let op = output_key_to_outpoint(&kv.key);
                         let rocks_key = outpoint_to_key(&op);
-                        let utxo = detail.utxo.as_ref();
+                        let utxo = &detail.utxo;
                         let preimage = serialize_coin_for_muhash(
                             &op.hash,
                             op.index,
@@ -427,7 +427,7 @@ impl<'a> CheckpointChunkWriter<'a> {
                             };
                             let op = output_key_to_outpoint(&kv.key);
                             let rocks_key = outpoint_to_key(&op);
-                            let utxo = detail.utxo.as_ref();
+                            let utxo = &detail.utxo;
                             let preimage = serialize_coin_for_muhash(
                                 &op.hash,
                                 op.index,
@@ -458,7 +458,7 @@ impl<'a> CheckpointChunkWriter<'a> {
                 };
                 let op = output_key_to_outpoint(&kv.key);
                 let rocks_key = outpoint_to_key(&op);
-                let utxo = detail.utxo.as_ref();
+                let utxo = &detail.utxo;
                 let preimage = serialize_coin_for_muhash(
                     &op.hash,
                     op.index,
@@ -1502,7 +1502,7 @@ fn write_live_kvs_streaming(
             };
             let op = output_key_to_outpoint(&kv.key);
             let rocks_key = outpoint_to_key(&op);
-            let utxo = detail.utxo.as_ref();
+            let utxo = &detail.utxo;
 
             let preimage = serialize_coin_for_muhash(
                 &op.hash,
@@ -1587,7 +1587,7 @@ fn write_live_kvs(
             };
             let op = output_key_to_outpoint(&kv.key);
             let rocks_key = outpoint_to_key(&op);
-            let utxo = detail.utxo.as_ref();
+            let utxo = &detail.utxo;
 
             let preimage = serialize_coin_for_muhash(
                 &op.hash,

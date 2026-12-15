@@ -437,7 +437,7 @@ impl UtxoLookup for SpendSessionLookup<'_> {
         self.0
             .key_to_idx
             .get(&key)
-            .map(|&idx| self.0.details[idx].utxo.as_ref())
+            .map(|&idx| &self.0.details[idx].utxo)
     }
 
     #[inline]
@@ -471,7 +471,7 @@ pub fn session_fill_utxo_set(session: &SpendSession, out: &mut blvm_protocol::Ut
 
     for (key, idx) in &session.key_to_idx {
         let op = output_key_to_outpoint(key);
-        out.insert(op, Arc::clone(&session.details[*idx].utxo));
+        out.insert(op, Arc::new(session.details[*idx].utxo.clone()));
     }
 }
 
@@ -533,7 +533,7 @@ fn session_fill_utxo_set_non_prod(session: &SpendSession, map: &mut blvm_protoco
     map.reserve(session.details.len());
     for (key, idx) in &session.key_to_idx {
         let op = output_key_to_outpoint(key);
-        map.insert(op, Arc::clone(&session.details[*idx].utxo));
+        map.insert(op, Arc::new(session.details[*idx].utxo.clone()));
     }
 }
 
@@ -546,7 +546,7 @@ pub fn session_fill_coinbase_utxos(session: &SpendSession, out: &mut blvm_protoc
     for (key, idx) in &session.key_to_idx {
         let utxo = &session.details[*idx].utxo;
         if utxo.is_coinbase {
-            out.insert(output_key_to_outpoint(key), Arc::clone(utxo));
+            out.insert(output_key_to_outpoint(key), Arc::new(utxo.clone()));
         }
     }
 }
