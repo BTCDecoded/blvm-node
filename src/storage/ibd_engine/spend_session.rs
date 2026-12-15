@@ -421,6 +421,11 @@ fn resolve_intra_block_ids(
 // ─── session_to_utxo_set ────────────────────────────────────────────────────
 
 /// Zero-copy [`UtxoLookup`] view over a completed [`SpendSession`] (W2-1).
+///
+/// Serves **external** (pre-block) coins only. Intra-block outputs (`local_spends`) are
+/// materialized sequentially in `UtxoOverlay::additions` during block validation; exposing
+/// them in the base view would allow forward spends, self-spends, intra-block double-spends,
+/// and false BIP30 collisions.
 #[cfg(feature = "production")]
 pub struct SpendSessionLookup<'a>(pub &'a SpendSession);
 
@@ -429,19 +434,20 @@ impl UtxoLookup for SpendSessionLookup<'_> {
     #[inline]
     fn get(&self, outpoint: &OutPoint) -> Option<&UTXO> {
         let key = outpoint_to_output_key(outpoint);
-        if let Some(&idx) = self.0.key_to_idx.get(&key) {
-            return Some(self.0.details[idx].utxo.as_ref());
-        }
-        self.0.local_spends.get(&key).map(|d| d.utxo.as_ref())
+        self.0
+            .key_to_idx
+            .get(&key)
+            .map(|&idx| self.0.details[idx].utxo.as_ref())
     }
 
     #[inline]
     fn len(&self) -> usize {
-        self.0.key_to_idx.len() + self.0.local_spends.len()
+        self.0.key_to_idx.len()
     }
 }
 
-/// Fill `out` with the UTXOs from a completed `SpendSession`. Called on the worker thread.
+/// Fill `out` with the external (pre-block) UTXOs from a completed `SpendSession`.
+/// Called on the worker thread.
 /// Clears `out` first, then fills in-place to reuse the existing HashMap allocation across
 /// blocks (avoids one heap alloc + dealloc per block in the engine validation hot path).
 ///
@@ -449,29 +455,23 @@ impl UtxoLookup for SpendSessionLookup<'_> {
 /// `SharedByteString::from` is inline (no heap alloc) for P2PKH/P2SH/P2WPKH (≤25B scripts).
 #[cfg(feature = "production")]
 pub fn session_to_utxo_set(session: &SpendSession) -> blvm_protocol::UtxoSet {
-    let total = session.details.len() + session.local_spends.len();
     let mut map: blvm_protocol::UtxoSet = Default::default();
-    map.reserve(total);
+    map.reserve(session.details.len());
     session_fill_utxo_set(session, &mut map);
     map
 }
 
-/// In-place variant: clears `out` and fills it from the session. Reuses the HashMap
-/// allocation across blocks when the caller keeps `out` alive between calls.
+/// In-place variant: clears `out` and fills it with external (pre-block) coins from the
+/// session. Intra-block spends are handled sequentially via `UtxoOverlay::additions` and
+/// intentionally omitted from the base view.
 #[cfg(feature = "production")]
 pub fn session_fill_utxo_set(session: &SpendSession, out: &mut blvm_protocol::UtxoSet) {
-    let total = session.details.len() + session.local_spends.len();
     out.clear();
-    out.reserve(total);
+    out.reserve(session.details.len());
 
     for (key, idx) in &session.key_to_idx {
         let op = output_key_to_outpoint(key);
         out.insert(op, Arc::clone(&session.details[*idx].utxo));
-    }
-
-    for (key, d) in &session.local_spends {
-        let op = output_key_to_outpoint(key);
-        out.insert(op, Arc::clone(&d.utxo));
     }
 }
 
@@ -517,8 +517,7 @@ pub fn spend_session_lookup_enabled() -> bool {
 
 #[cfg(not(feature = "production"))]
 pub fn session_to_utxo_set(session: &SpendSession) -> blvm_protocol::UtxoSet {
-    let total = session.details.len() + session.local_spends.len();
-    let mut map = std::collections::HashMap::with_capacity(total);
+    let mut map = std::collections::HashMap::with_capacity(session.details.len());
     session_fill_utxo_set_non_prod(session, &mut map);
     map
 }
@@ -530,21 +529,15 @@ pub fn session_fill_utxo_set(session: &SpendSession, out: &mut blvm_protocol::Ut
 
 #[cfg(not(feature = "production"))]
 fn session_fill_utxo_set_non_prod(session: &SpendSession, map: &mut blvm_protocol::UtxoSet) {
-    let total = session.details.len() + session.local_spends.len();
     map.clear();
-    map.reserve(total);
+    map.reserve(session.details.len());
     for (key, idx) in &session.key_to_idx {
         let op = output_key_to_outpoint(key);
         map.insert(op, Arc::clone(&session.details[*idx].utxo));
     }
-
-    for (key, d) in &session.local_spends {
-        let op = output_key_to_outpoint(key);
-        map.insert(op, Arc::clone(&d.utxo));
-    }
 }
 
-/// Copy only coinbase prevouts into `out` (F75). The lookup arm does not fill
+/// Copy only external coinbase prevouts into `out` (F75). The lookup arm does not fill
 /// the scratch set. BIP30 still decrements a spent coinbase when that prevout
 /// is present. Non-coinbase spends stay on the lookup path, and new coinbase
 /// outputs still come from the overlay additions.
@@ -554,11 +547,6 @@ pub fn session_fill_coinbase_utxos(session: &SpendSession, out: &mut blvm_protoc
         let utxo = &session.details[*idx].utxo;
         if utxo.is_coinbase {
             out.insert(output_key_to_outpoint(key), Arc::clone(utxo));
-        }
-    }
-    for (key, detail) in &session.local_spends {
-        if detail.utxo.is_coinbase {
-            out.insert(output_key_to_outpoint(key), Arc::clone(&detail.utxo));
         }
     }
 }

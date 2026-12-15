@@ -4102,3 +4102,445 @@ fn wave18_evict_reorder_memory_pressure_preserves_tip_runway() {
         );
     }
 }
+
+#[cfg(feature = "production")]
+mod intra_block_spend_c1_tests {
+    use super::*;
+    use crate::storage::ibd_engine::{
+        SpendSession, SpendSessionLookup, UtxoDatabase, session_fill_coinbase_utxos,
+        session_fill_utxo_set, session_lookup_matches_fill,
+    };
+    use blvm_consensus::block::{block_header_hash, calculate_tx_id};
+    use blvm_consensus::mining::calculate_merkle_root;
+    use blvm_consensus::pow::check_proof_of_work;
+    use blvm_protocol::constants::SEQUENCE_FINAL;
+    use blvm_protocol::{
+        BitcoinProtocolEngine, Block, BlockHeader, OutPoint, ProtocolVersion, Transaction,
+        TransactionInput, TransactionOutput, UtxoSet,
+    };
+    use std::sync::Arc;
+
+    fn make_coinbase(height: u8, value: i64, script_pubkey: Vec<u8>) -> Transaction {
+        Transaction {
+            version: 1,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: [0u8; 32],
+                    index: 0xffff_ffff,
+                },
+                // Valid BIP34 height push (>= 2 bytes)
+                script_sig: vec![0x01, height],
+                sequence: SEQUENCE_FINAL as u64,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value,
+                script_pubkey,
+            }]
+            .into(),
+            lock_time: 0,
+        }
+    }
+
+    fn make_spend(prev_hash: [u8; 32], prev_vout: u32, value: i64, lock_time: u64) -> Transaction {
+        Transaction {
+            version: 1,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: prev_hash,
+                    index: prev_vout,
+                },
+                // OP_TRUE output needs empty script_sig to leave true on stack
+                script_sig: vec![],
+                sequence: SEQUENCE_FINAL as u64,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value,
+                script_pubkey: vec![0x51], // OP_TRUE
+            }]
+            .into(),
+            lock_time,
+        }
+    }
+
+    fn mine_regtest_block(
+        prev_block_hash: [u8; 32],
+        timestamp: u64,
+        transactions: Vec<Transaction>,
+        merkle_root_override: Option<[u8; 32]>,
+    ) -> Block {
+        let merkle_root = merkle_root_override
+            .unwrap_or_else(|| calculate_merkle_root(&transactions).expect("merkle root"));
+        let mut header = BlockHeader {
+            version: 4,
+            prev_block_hash,
+            merkle_root,
+            timestamp,
+            bits: 0x207fffff,
+            nonce: 0,
+        };
+        while !check_proof_of_work(&header).unwrap_or(false) {
+            header.nonce += 1;
+        }
+        Block {
+            header,
+            transactions: transactions.into_boxed_slice(),
+        }
+    }
+
+    /// Build a regtest harness with a mature coinbase output at height 1 (`OP_TRUE`, 10_000 sat)
+    /// and a 101-header ancestor chain (heights 0..=100) ready for validating height 101.
+    struct C1Harness {
+        _dir: tempfile::TempDir,
+        storage: crate::storage::Storage,
+        db: Arc<UtxoDatabase>,
+        ibd: ParallelIBD,
+        protocol: BitcoinProtocolEngine,
+        parents: Vec<Arc<BlockHeader>>,
+        parent_hash: [u8; 32],
+        mature_coinbase_txid: [u8; 32],
+        network_time: u64,
+    }
+
+    impl C1Harness {
+        fn new() -> Self {
+            let dir = tempfile::TempDir::new().unwrap();
+            let storage = crate::storage::Storage::new(dir.path()).unwrap();
+            let db_path = dir.path().join("utxo_table.bin");
+            let db = Arc::new(UtxoDatabase::open(&db_path, 0).unwrap());
+            let network_time = 1_700_000_000u64;
+
+            // Height 1: mature coinbase funded with OP_TRUE (10_000 sat).
+            let cb1 = make_coinbase(1, 10_000, vec![0x51]);
+            let mature_coinbase_txid = calculate_tx_id(&cb1);
+            let block1 = mine_regtest_block([0u8; 32], network_time - 10_000, vec![cb1], None);
+            let _pin1 = db.append(&block1, &[mature_coinbase_txid], 1).unwrap();
+
+            // Build ancestor header chain for heights 0..=100 (satisfies difficulty + MTP + prev_block_hash).
+            let mut parents: Vec<Arc<BlockHeader>> = Vec::with_capacity(101);
+            let mut prev_hash = [0u8; 32];
+            for h in 0u64..=100 {
+                let hdr = BlockHeader {
+                    version: 4,
+                    prev_block_hash: prev_hash,
+                    merkle_root: [h as u8; 32],
+                    timestamp: network_time - (101 - h) * 600,
+                    bits: 0x207fffff,
+                    nonce: 0,
+                };
+                prev_hash = block_header_hash(&hdr);
+                storage.blocks().store_header(&prev_hash, &hdr).unwrap();
+                storage.blocks().store_height(h, &prev_hash).unwrap();
+                parents.push(Arc::new(hdr));
+            }
+            let parent_hash = prev_hash;
+
+            let protocol = BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap();
+            let ibd = ParallelIBD::new(ParallelIBDConfig {
+                network: blvm_protocol::types::Network::Regtest,
+                ..ParallelIBDConfig::default()
+            });
+            Self {
+                _dir: dir,
+                storage,
+                db,
+                ibd,
+                protocol,
+                parents,
+                parent_hash,
+                mature_coinbase_txid,
+                network_time,
+            }
+        }
+
+        fn validate_both_paths(
+            &self,
+            block: &Block,
+            tx_ids: &[[u8; 32]],
+        ) -> (anyhow::Result<()>, anyhow::Result<()>, SpendSession) {
+            let partial = SpendSession::append(Arc::clone(&self.db), block, tx_ids, 101).unwrap();
+            let session = partial.complete().unwrap();
+            assert!(
+                session_lookup_matches_fill(&session),
+                "SpendSessionLookup must match session_fill_utxo_set"
+            );
+
+            let block_arc = Arc::new(block.clone());
+            let witnesses: Vec<Vec<blvm_protocol::segwit::Witness>> = block
+                .transactions
+                .iter()
+                .map(|tx| vec![vec![]; tx.inputs.len()])
+                .collect();
+            let witnesses_arc = Arc::new(witnesses);
+
+            // Path A: default SpendSessionLookup path (BLVM_IBD_SPEND_LOOKUP=1).
+            let lookup = SpendSessionLookup(&session);
+            let mut utxo_lookup = UtxoSet::default();
+            session_fill_coinbase_utxos(&session, &mut utxo_lookup);
+            let res_lookup = self
+                .ibd
+                .validate_block_only(
+                    self.storage.blocks().as_ref(),
+                    &self.protocol,
+                    &mut utxo_lookup,
+                    None,
+                    block,
+                    Some(Arc::clone(&block_arc)),
+                    witnesses_arc.as_slice(),
+                    Some(&witnesses_arc),
+                    101,
+                    Some(self.parents.as_slice()),
+                    self.network_time,
+                    Some(tx_ids),
+                    None,
+                    Some(&lookup),
+                    None,
+                )
+                .map(|_| ());
+
+            // Path B: fill path (BLVM_IBD_SPEND_LOOKUP=0).
+            let mut utxo_fill = UtxoSet::default();
+            session_fill_utxo_set(&session, &mut utxo_fill);
+            let res_fill = self
+                .ibd
+                .validate_block_only(
+                    self.storage.blocks().as_ref(),
+                    &self.protocol,
+                    &mut utxo_fill,
+                    None,
+                    block,
+                    Some(block_arc),
+                    witnesses_arc.as_slice(),
+                    Some(&witnesses_arc),
+                    101,
+                    Some(self.parents.as_slice()),
+                    self.network_time,
+                    Some(tx_ids),
+                    None,
+                    None,
+                    None,
+                )
+                .map(|_| ());
+
+            (res_lookup, res_fill, session)
+        }
+    }
+
+    #[test]
+    fn ibd_rejects_forward_intra_block_spend() {
+        let h = C1Harness::new();
+        let cb = make_coinbase(101, 50_000, vec![0x51]);
+        // tx2 spends mature coinbase from height 1 and creates tx2:0.
+        let tx2 = make_spend(h.mature_coinbase_txid, 0, 9_500, 0);
+        let tx2_id = calculate_tx_id(&tx2);
+        // tx1 appears BEFORE tx2 in the block yet tries to spend tx2:0.
+        let tx1 = make_spend(tx2_id, 0, 9_000, 0);
+        let tx_ids = vec![calculate_tx_id(&cb), calculate_tx_id(&tx1), tx2_id];
+        let block = mine_regtest_block(
+            h.parent_hash,
+            h.network_time - 300,
+            vec![cb, tx1, tx2],
+            None,
+        );
+
+        let (res_lookup, res_fill, _) = h.validate_both_paths(&block, &tx_ids);
+        let err_lookup = res_lookup
+            .expect_err("lookup path MUST reject forward intra-block spend (tx1 spending tx2:0)");
+        let err_fill = res_fill
+            .expect_err("fill path MUST reject forward intra-block spend (tx1 spending tx2:0)");
+        assert!(
+            err_lookup
+                .to_string()
+                .contains("UTXO not found for input 0")
+                && err_lookup.to_string().contains("tx_idx=1"),
+            "unexpected lookup error: {err_lookup}"
+        );
+        assert!(
+            err_fill.to_string().contains("UTXO not found for input 0")
+                && err_fill.to_string().contains("tx_idx=1"),
+            "unexpected fill error: {err_fill}"
+        );
+    }
+
+    #[test]
+    fn ibd_rejects_self_spending_transaction() {
+        let h = C1Harness::new();
+        let cb = make_coinbase(101, 50_000, vec![0x51]);
+        let synthetic_tx1_id = [0xAA; 32];
+        // tx1 spends its own output (synthetic_tx1_id:0).
+        let tx1 = make_spend(synthetic_tx1_id, 0, 9_000, 0);
+        let cb_id = calculate_tx_id(&cb);
+        let tx_ids = vec![cb_id, synthetic_tx1_id];
+        // Compute merkle root over the synthetic tx_ids so pre-input checks pass.
+        let merkle = {
+            use sha2::{Digest, Sha256};
+            let mut combined = [0u8; 64];
+            combined[..32].copy_from_slice(&cb_id);
+            combined[32..].copy_from_slice(&synthetic_tx1_id);
+            let h1 = Sha256::digest(combined);
+            let h2 = Sha256::digest(h1);
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&h2);
+            out
+        };
+        let block = mine_regtest_block(
+            h.parent_hash,
+            h.network_time - 300,
+            vec![cb, tx1],
+            Some(merkle),
+        );
+
+        let (res_lookup, res_fill, _) = h.validate_both_paths(&block, &tx_ids);
+        let err_lookup =
+            res_lookup.expect_err("lookup path MUST reject transaction spending its own output");
+        let err_fill =
+            res_fill.expect_err("fill path MUST reject transaction spending its own output");
+        assert!(
+            err_lookup
+                .to_string()
+                .contains("UTXO not found for input 0")
+                && err_lookup.to_string().contains("tx_idx=1"),
+            "unexpected lookup error: {err_lookup}"
+        );
+        assert!(
+            err_fill.to_string().contains("UTXO not found for input 0")
+                && err_fill.to_string().contains("tx_idx=1"),
+            "unexpected fill error: {err_fill}"
+        );
+    }
+
+    #[test]
+    fn ibd_rejects_forward_plus_backward_double_spend_of_intra_block_output() {
+        let h = C1Harness::new();
+        let cb = make_coinbase(101, 50_000, vec![0x51]);
+        // tx2 creates tx2:0; BOTH tx1 (before tx2) and tx3 (after tx2) spend tx2:0.
+        let tx2 = make_spend(h.mature_coinbase_txid, 0, 9_500, 0);
+        let tx2_id = calculate_tx_id(&tx2);
+        let tx1 = make_spend(tx2_id, 0, 9_000, 1);
+        let tx3 = make_spend(tx2_id, 0, 8_500, 2);
+        let tx_ids = vec![
+            calculate_tx_id(&cb),
+            calculate_tx_id(&tx1),
+            tx2_id,
+            calculate_tx_id(&tx3),
+        ];
+        let block = mine_regtest_block(
+            h.parent_hash,
+            h.network_time - 300,
+            vec![cb, tx1, tx2, tx3],
+            None,
+        );
+
+        let (res_lookup, res_fill, _) = h.validate_both_paths(&block, &tx_ids);
+        let err_lookup =
+            res_lookup.expect_err("lookup path MUST reject forward+backward double spend of tx2:0");
+        let err_fill =
+            res_fill.expect_err("fill path MUST reject forward+backward double spend of tx2:0");
+        assert!(
+            err_lookup
+                .to_string()
+                .contains("UTXO not found for input 0")
+                && err_lookup.to_string().contains("tx_idx=1"),
+            "unexpected lookup error: {err_lookup}"
+        );
+        assert!(
+            err_fill.to_string().contains("UTXO not found for input 0")
+                && err_fill.to_string().contains("tx_idx=1"),
+            "unexpected fill error: {err_fill}"
+        );
+    }
+
+    #[test]
+    fn ibd_rejects_backward_intra_block_double_spend() {
+        let h = C1Harness::new();
+        let cb = make_coinbase(101, 50_000, vec![0x51]);
+        // tx1 creates tx1:0; BOTH tx2 and tx3 (both after tx1) try to spend tx1:0.
+        let tx1 = make_spend(h.mature_coinbase_txid, 0, 9_500, 0);
+        let tx1_id = calculate_tx_id(&tx1);
+        let tx2 = make_spend(tx1_id, 0, 9_000, 1);
+        let tx3 = make_spend(tx1_id, 0, 8_500, 2);
+        let tx_ids = vec![
+            calculate_tx_id(&cb),
+            tx1_id,
+            calculate_tx_id(&tx2),
+            calculate_tx_id(&tx3),
+        ];
+        let block = mine_regtest_block(
+            h.parent_hash,
+            h.network_time - 300,
+            vec![cb, tx1, tx2, tx3],
+            None,
+        );
+
+        let (res_lookup, res_fill, _) = h.validate_both_paths(&block, &tx_ids);
+        let err_lookup = res_lookup
+            .expect_err("lookup path MUST reject double spend of earlier intra-block output tx1:0");
+        let err_fill = res_fill
+            .expect_err("fill path MUST reject double spend of earlier intra-block output tx1:0");
+        assert!(
+            err_lookup
+                .to_string()
+                .contains("UTXO not found for input 0")
+                && err_lookup.to_string().contains("tx_idx=3"),
+            "unexpected lookup error: {err_lookup}"
+        );
+        assert!(
+            err_fill.to_string().contains("UTXO not found for input 0")
+                && err_fill.to_string().contains("tx_idx=3"),
+            "unexpected fill error: {err_fill}"
+        );
+    }
+
+    #[test]
+    fn ibd_accepts_valid_backward_intra_block_spend_and_drops_spent_add() {
+        let h = C1Harness::new();
+        let cb = make_coinbase(101, 50_000, vec![0x51]);
+        let tx1 = make_spend(h.mature_coinbase_txid, 0, 9_500, 0);
+        let tx1_id = calculate_tx_id(&tx1);
+        let tx2 = make_spend(tx1_id, 0, 9_000, 0);
+        let tx2_id = calculate_tx_id(&tx2);
+        let tx_ids = vec![calculate_tx_id(&cb), tx1_id, tx2_id];
+        let block = mine_regtest_block(
+            h.parent_hash,
+            h.network_time - 300,
+            vec![cb, tx1, tx2],
+            None,
+        );
+
+        let (res_lookup, res_fill, session) = h.validate_both_paths(&block, &tx_ids);
+        res_lookup.expect("lookup path must accept valid backward intra-block spend");
+        res_fill.expect("fill path must accept valid backward intra-block spend");
+
+        // tx1:0 was created and spent in block 101, so it must NOT leak into UtxoDatabase
+        // as an unspent UTXO at height 102, whereas tx2:0 MUST be present.
+        let tx1_key = crate::storage::ibd_engine::outpoint_to_output_key(&OutPoint {
+            hash: tx1_id,
+            index: 0,
+        });
+        let tx2_key = crate::storage::ibd_engine::outpoint_to_output_key(&OutPoint {
+            hash: tx2_id,
+            index: 0,
+        });
+        let mut keys = [tx1_key, tx2_key];
+        keys.sort_unstable();
+        let mut ids = [crate::storage::ibd_engine::OutputId::MAX; 2];
+        h.db.query(&keys, &mut ids, 102);
+        let tx1_pos = keys.iter().position(|k| k == &tx1_key).unwrap();
+        let tx2_pos = keys.iter().position(|k| k == &tx2_key).unwrap();
+        assert_eq!(
+            ids[tx1_pos],
+            crate::storage::ibd_engine::OutputId::MAX,
+            "intra-block-spent tx1:0 must not remain in UtxoDatabase"
+        );
+        assert_ne!(
+            ids[tx2_pos],
+            crate::storage::ibd_engine::OutputId::MAX,
+            "unspent tx2:0 must be present in UtxoDatabase"
+        );
+        assert!(
+            session.local_spends.contains_key(&tx1_key),
+            "local_spends must retain valid intra-block spend for MuHash cancellation"
+        );
+    }
+}
