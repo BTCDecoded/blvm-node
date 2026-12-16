@@ -1462,6 +1462,24 @@ impl UtxoIndex {
     /// `before = height` so that Deletes recorded for the current block are invisible.
     ///
     /// On return, `ids[i]` is either a real `OutputId` (found) or `OutputId::MAX` (not found).
+    /// Live Add via memory ages and disk segments, never the RAM index.
+    pub(super) fn has_live_add_lsm(&self, key: &OutputKey, before: i32) -> bool {
+        let keys = [*key];
+        let mut id = OutputId::MAX;
+        for age in self.ages.iter() {
+            age.batch_query(&keys, std::slice::from_mut(&mut id), 0, before);
+            if id == super::types::OUTPUT_ID_DELETED {
+                return false;
+            }
+            if id != OutputId::MAX {
+                return true;
+            }
+        }
+        let mut ids = [OutputId::MAX];
+        self.disk_index.batch_query(&keys, &mut ids, before);
+        ids[0] != OutputId::MAX && ids[0] != super::types::OUTPUT_ID_DELETED
+    }
+
     pub fn batch_query(&self, keys: &[[u8; 36]], ids: &mut [OutputId], before: i32) {
         debug_assert_eq!(keys.len(), ids.len());
         // Per-age query under `runs.read()` — never clone the outer `Arc<Vec<MemoryRun>>`

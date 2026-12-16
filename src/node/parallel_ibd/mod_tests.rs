@@ -4586,8 +4586,17 @@ mod intra_block_spend_c1_tests {
 
         let hash = block_header_hash(&block.header);
         let data_dir = h.storage.data_dir();
-        let decided =
-            apply_missing_input_policy(err, &hash, data_dir.as_deref(), Some(false), integrity_ok);
+        let decided = apply_missing_input_policy(
+            err,
+            &hash,
+            data_dir.as_deref(),
+            crate::storage::ibd_autorepair::MissingInputFacts {
+                live_add: Some(false),
+                bypass_found: false,
+                same_block_prior_spend: false,
+                integrity_ok,
+            },
+        );
         assert!(
             validation_error_suggests_utxo_repair(&decided),
             "torn engine must still request repair"
@@ -4621,14 +4630,29 @@ mod intra_block_spend_c1_tests {
                 reason: "UTXO not found for input 0 (prevout 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff:0 tx_idx=1)".into(),
             })
         };
-        let first = apply_missing_input_policy(miss(), &hash, Some(dir.path()), Some(false), false);
+        let facts = crate::storage::ibd_autorepair::MissingInputFacts {
+            live_add: Some(false),
+            bypass_found: false,
+            same_block_prior_spend: false,
+            integrity_ok: false,
+        };
+        let first = apply_missing_input_policy(miss(), &hash, Some(dir.path()), facts);
         assert!(validation_error_suggests_utxo_repair(&first));
         assert!(!should_mark_block_invalid(&first));
         set_ibd_utxo_repair_flag(dir.path()).unwrap();
         clear_ibd_utxo_repair_flag(dir.path()).unwrap();
 
-        let second =
-            apply_missing_input_policy(miss(), &hash, Some(dir.path()), Some(false), false);
+        let second = apply_missing_input_policy(
+            miss(),
+            &hash,
+            Some(dir.path()),
+            crate::storage::ibd_autorepair::MissingInputFacts {
+                live_add: Some(false),
+                bypass_found: false,
+                same_block_prior_spend: false,
+                integrity_ok: false,
+            },
+        );
         assert!(
             !validation_error_suggests_utxo_repair(&second),
             "a second miss after a clean repair must not repair again"
@@ -4787,6 +4811,7 @@ mod invalid_block_marking_c2_tests {
         start_height: u64,
         end_height: u64,
         blocks_to_feed: &[(u64, Block)],
+        fresh_commit: bool,
     ) -> anyhow::Result<()> {
         let blockstore = storage.blocks();
         let protocol = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::Regtest)?);
@@ -4826,7 +4851,11 @@ mod invalid_block_marking_c2_tests {
             start_height.saturating_sub(1),
             storage.utxo_value_codec(),
         ));
-        let utxo_engine = Some(Arc::new(UtxoDatabase::open(engine_path, 4096)?));
+        let utxo_engine = Some(Arc::new(if fresh_commit {
+            UtxoDatabase::open_with_commit_mode(engine_path, 4096, true)?
+        } else {
+            UtxoDatabase::open(engine_path, 4096)?
+        }));
         let validation_height = Arc::new(AtomicU64::new(start_height.saturating_sub(1)));
         let assigner = Arc::new(ChunkAssigner::new(
             vec![(start_height, end_height)],
@@ -4904,7 +4933,7 @@ mod invalid_block_marking_c2_tests {
         let engine_path = dir.path().join("ibd_engine").join("utxo.db");
         std::fs::create_dir_all(engine_path.parent().unwrap()).unwrap();
 
-        let err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 102, &feed)
+        let err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 102, &feed, false)
             .expect_err("script-invalid block at height 101 must fail IBD validation");
         assert!(
             err.to_string().contains("height 101"),
@@ -4985,7 +5014,7 @@ mod invalid_block_marking_c2_tests {
         let engine_path = dir.path().join("ibd_engine").join("utxo.db");
         std::fs::create_dir_all(engine_path.parent().unwrap()).unwrap();
 
-        let _err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 102, &feed)
+        let _err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 102, &feed, false)
             .expect_err("script-invalid block at height 101 must fail");
 
         assert_eq!(storage.chain().get_height().unwrap(), Some(100));
@@ -5011,6 +5040,7 @@ mod invalid_block_marking_c2_tests {
             101,
             101,
             &[(101, good_101.clone())],
+            false,
         )
         .expect("alternate valid chain at height 101 must validate cleanly");
         assert_eq!(storage.chain().get_height().unwrap(), Some(101));
@@ -5339,7 +5369,7 @@ mod invalid_block_marking_c2_tests {
 
         let engine_path = dir.path().join("ibd_engine").join("utxo.db");
         std::fs::create_dir_all(engine_path.parent().unwrap()).unwrap();
-        let err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 102, &feed)
+        let err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 102, &feed, true)
             .expect_err("spend of a txid that never existed must fail");
         assert!(
             format!("{err:#}").contains("consensus-invalid missing input"),
@@ -5392,7 +5422,7 @@ mod invalid_block_marking_c2_tests {
 
         let engine_path = dir.path().join("ibd_engine").join("utxo.db");
         std::fs::create_dir_all(engine_path.parent().unwrap()).unwrap();
-        let err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 101, &feed)
+        let err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 101, &feed, true)
             .expect_err("forward intra-block spend must fail");
         assert!(
             format!("{err:#}").contains("consensus-invalid missing input"),
@@ -5445,7 +5475,7 @@ mod invalid_block_marking_c2_tests {
 
         let engine_path = dir.path().join("ibd_engine").join("utxo.db");
         std::fs::create_dir_all(engine_path.parent().unwrap()).unwrap();
-        let err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 102, &feed)
+        let err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 102, &feed, false)
             .expect_err("second spend of a connected coin must fail");
         assert!(
             format!("{err:#}")
@@ -5455,5 +5485,224 @@ mod invalid_block_marking_c2_tests {
         assert!(storage.chain().is_invalid(&hash_102).unwrap());
         assert!(!crate::storage::ibd_autorepair::ibd_utxo_repair_flag_present(dir.path()));
         assert_eq!(storage.chain().get_height().unwrap(), Some(101));
+    }
+
+    #[test]
+    fn old_coin_intra_block_double_spend_marks_invalid_without_repair() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(dir.path()).unwrap());
+        let (genesis, genesis_hash, valid, height1_txid) = coinbase_chain(100, vec![0x51]);
+        let prev = valid[99].2;
+        let base_ts = genesis.header.timestamp + 60;
+        let (bad_101, bad_101_hash) = mine_regtest_block(
+            prev,
+            base_ts + 1010,
+            vec![
+                regtest_coinbase(101, 0x31, vec![0x51]),
+                spend_of(height1_txid, 0, 4_999_999_000),
+                spend_of(height1_txid, 0, 4_999_998_000),
+            ],
+        );
+        let mut feed = store_regtest_chain(&storage, &genesis, genesis_hash, &valid);
+        storage
+            .blocks()
+            .store_header(&bad_101_hash, &bad_101.header)
+            .unwrap();
+        storage.blocks().store_height(101, &bad_101_hash).unwrap();
+        feed.push((101, bad_101));
+
+        let engine_path = dir.path().join("ibd_engine").join("utxo.db");
+        std::fs::create_dir_all(engine_path.parent().unwrap()).unwrap();
+        let err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 101, &feed, false)
+            .expect_err("two spends of one old coin in one block must fail");
+        assert!(
+            storage.chain().is_invalid(&bad_101_hash).unwrap(),
+            "the block must be marked invalid, not retried: {err:#}"
+        );
+        assert!(
+            !crate::storage::ibd_autorepair::ibd_utxo_repair_flag_present(dir.path()),
+            "an intra-block double spend must not request repair: {err:#}"
+        );
+        assert!(
+            format!("{err:#}")
+                .contains(crate::storage::ibd_autorepair::INTRA_BLOCK_DOUBLE_SPEND_OLD_OUTPUT),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    fn one_coin_engine(dir: &std::path::Path) -> (UtxoDatabase, [u8; 32]) {
+        let path = dir.join("utxo_table.bin");
+        let db = UtxoDatabase::open_with_commit_mode(&path, 64, true).unwrap();
+        let genesis = blvm_protocol::genesis::regtest_genesis();
+        let genesis_hash = blvm_consensus::block::block_header_hash(&genesis.header);
+        let cb = regtest_coinbase(1, 1, vec![0x51]);
+        let txid = blvm_consensus::block::calculate_tx_id(&cb);
+        let (block, _) = mine_regtest_block(genesis_hash, genesis.header.timestamp + 60, vec![cb]);
+        db.append(&block, &[txid], 1).unwrap();
+        (db, txid)
+    }
+
+    #[test]
+    fn fast_path_miss_of_a_held_coin_requests_repair() {
+        use crate::node::parallel_ibd::{ConsensusBlockInvalid, should_mark_block_invalid};
+        use crate::storage::ibd_autorepair::{
+            MissingInputFacts, apply_missing_input_policy, set_ibd_utxo_repair_flag,
+            validation_error_suggests_utxo_repair,
+        };
+        use crate::storage::ibd_engine::outpoint_to_output_key;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (db, txid) = one_coin_engine(dir.path());
+        let key = outpoint_to_output_key(&OutPoint {
+            hash: txid,
+            index: 0,
+        });
+        assert!(db.has_live_add_before(&key, 2));
+        db.test_force_fast_path_miss();
+        assert!(!db.has_live_add_before(&key, 2));
+        assert!(db.has_live_add_bypass(&key, 2));
+        assert_eq!(db.missing_input_lookup_path(), "ram_index");
+        let err = anyhow::Error::new(ConsensusBlockInvalid {
+            height: 2,
+            reason: format!(
+                "UTXO not found for input 0 (prevout {}:0 tx_idx=1)",
+                hex::encode(txid)
+            ),
+        });
+        let decided = apply_missing_input_policy(
+            err,
+            &[9u8; 32],
+            Some(dir.path()),
+            MissingInputFacts {
+                live_add: Some(false),
+                bypass_found: true,
+                same_block_prior_spend: false,
+                integrity_ok: db.missing_input_engine_intact(None),
+            },
+        );
+        assert!(
+            validation_error_suggests_utxo_repair(&decided),
+            "a lookup miss must request repair: {decided:#}"
+        );
+        assert!(!should_mark_block_invalid(&decided));
+        set_ibd_utxo_repair_flag(dir.path()).unwrap();
+        assert!(crate::storage::ibd_autorepair::ibd_utxo_repair_flag_present(dir.path()));
+    }
+
+    #[test]
+    fn spill_after_seal_marks_unknown_spend_invalid() {
+        use crate::node::parallel_ibd::{ConsensusBlockInvalid, should_mark_block_invalid};
+        use crate::storage::ibd_autorepair::{
+            MissingInputFacts, apply_missing_input_policy, validation_error_suggests_utxo_repair,
+        };
+        use crate::storage::ibd_engine::commit::{self, CommitRecord};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("utxo_table.bin");
+        let db = UtxoDatabase::open_with_commit_mode(&path, 64, true).unwrap();
+        commit::publish(
+            &path,
+            CommitRecord {
+                generation: 0,
+                height: 0,
+                tip_hash: [0u8; 32],
+                table_len: db.table_file_bytes(),
+                wal_start: 0,
+                wal_len: 0,
+                undo_len: 0,
+                segments: vec![],
+                muhash: None,
+            },
+        )
+        .unwrap();
+        db.test_spill_new_segment().unwrap();
+        assert!(
+            db.sealed_commit_matches_files(),
+            "a segment written after the seal is not corruption"
+        );
+        let err = anyhow::Error::new(ConsensusBlockInvalid {
+            height: 2,
+            reason: "UTXO not found for input 0 (prevout 1111111111111111111111111111111111111111111111111111111111111111:0 tx_idx=1)".into(),
+        });
+        let integrity_ok = db.missing_input_engine_intact(None);
+        assert!(integrity_ok);
+        let decided = apply_missing_input_policy(
+            err,
+            &[3u8; 32],
+            Some(dir.path()),
+            MissingInputFacts {
+                live_add: Some(false),
+                bypass_found: false,
+                same_block_prior_spend: false,
+                integrity_ok,
+            },
+        );
+        assert!(should_mark_block_invalid(&decided), "{decided:#}");
+        assert!(!validation_error_suggests_utxo_repair(&decided));
+    }
+
+    #[test]
+    fn dropped_memory_add_is_not_marked_invalid() {
+        use crate::node::parallel_ibd::{ConsensusBlockInvalid, should_mark_block_invalid};
+        use crate::storage::ibd_autorepair::{
+            MissingInputFacts, apply_missing_input_policy, validation_error_suggests_utxo_repair,
+        };
+        use crate::storage::ibd_engine::commit::{self, CommitRecord};
+        use crate::storage::ibd_engine::outpoint_to_output_key;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (db, txid) = one_coin_engine(dir.path());
+        let path = dir.path().join("utxo_table.bin");
+        let key = outpoint_to_output_key(&OutPoint {
+            hash: txid,
+            index: 0,
+        });
+        let before = db.live_set_muhash_bytes().unwrap();
+        commit::publish(
+            &path,
+            CommitRecord {
+                generation: 0,
+                height: db.contiguous_length(),
+                tip_hash: [1u8; 32],
+                table_len: db.table_file_bytes(),
+                wal_start: 0,
+                wal_len: 0,
+                undo_len: 0,
+                segments: vec![],
+                muhash: Some(before),
+            },
+        )
+        .unwrap();
+        assert!(db.missing_input_engine_intact(None));
+        assert!(db.test_forget_live_add(&key));
+        assert!(!db.has_live_add_bypass(&key, db.contiguous_length() + 1));
+        assert!(
+            db.sealed_commit_matches_files(),
+            "forgetting an index entry must not change the sealed files"
+        );
+        assert!(
+            !db.missing_input_engine_intact(None),
+            "the sealed MuHash must see the lost Add"
+        );
+        let err = anyhow::Error::new(ConsensusBlockInvalid {
+            height: 2,
+            reason: format!(
+                "UTXO not found for input 0 (prevout {}:0 tx_idx=1)",
+                hex::encode(txid)
+            ),
+        });
+        let decided = apply_missing_input_policy(
+            err,
+            &[4u8; 32],
+            Some(dir.path()),
+            MissingInputFacts {
+                live_add: Some(false),
+                bypass_found: false,
+                same_block_prior_spend: false,
+                integrity_ok: false,
+            },
+        );
+        assert!(validation_error_suggests_utxo_repair(&decided));
+        assert!(!should_mark_block_invalid(&decided));
     }
 }

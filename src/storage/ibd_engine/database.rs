@@ -112,6 +112,13 @@ pub struct UtxoDatabase {
     avail_mb: u64,
     /// True when this directory's coin tip is a commit file.
     commit_mode: AtomicBool,
+    /// This process created the directory with commit slots and has not resumed a seed.
+    opened_fresh_commit: bool,
+    /// MuHash running state to store on the next seal. Taken by `seal_commit`.
+    seal_muhash: Mutex<Option<Vec<u8>>>,
+    /// Test hook: the fast lookup reports a miss while the LSM path still has the coin.
+    #[cfg(test)]
+    force_fast_miss: AtomicBool,
     pending: Mutex<Vec<CommitPending>>,
     /// Dedicated persistent buffered writer for `.commit_wal` (active when `commit_mode`).
     wal_writer: Mutex<Option<super::commit::CommitWalWriter>>,
@@ -556,6 +563,8 @@ impl UtxoDatabase {
                 None => fresh_commit_dir(&table_path, false),
             }
         };
+        let opened_fresh_commit =
+            record.is_none() && commit_mode && matches!(enable_commit_on_fresh, Some(true));
         let mutable_window = UtxoTable::mutable_window_for_avail_mb(avail_mb);
         let table = UtxoTable::open_with_mutable_window(&table_path, mutable_window)?;
         if let Some(rec) = record.as_ref() {
@@ -606,6 +615,10 @@ impl UtxoDatabase {
             table_path,
             avail_mb,
             commit_mode: AtomicBool::new(commit_mode),
+            opened_fresh_commit,
+            seal_muhash: Mutex::new(None),
+            #[cfg(test)]
+            force_fast_miss: AtomicBool::new(false),
             pending: Mutex::new(Vec::new()),
             wal_writer: Mutex::new(wal_writer),
             wal_logical_len: AtomicU64::new(wal_logical_len),
@@ -951,6 +964,10 @@ impl UtxoDatabase {
 
     /// True when a live Add for `key` exists at a height strictly below `before`.
     pub fn has_live_add_before(&self, key: &OutputKey, before: i32) -> bool {
+        #[cfg(test)]
+        if self.force_fast_miss.load(Ordering::Acquire) {
+            return false;
+        }
         let mut id = OutputId::MAX;
         self.query(
             std::slice::from_ref(key),
@@ -960,26 +977,77 @@ impl UtxoDatabase {
         id != OutputId::MAX && id != OUTPUT_ID_DELETED
     }
 
-    /// The on-disk segment set and table length still match the winning commit slot.
+    /// Same question as [`Self::has_live_add_before`], skipping the RAM index.
     ///
-    /// No commit file means nothing sealed disagrees with this process's engine.
-    /// A commit that cannot be read is not intact.
+    /// Walks memory ages and every disk segment. A hit here after a fast-path miss
+    /// is a lookup bug, not a consensus failure.
+    pub fn has_live_add_bypass(&self, key: &OutputKey, before: i32) -> bool {
+        self.index.has_live_add_lsm(key, before)
+    }
+
+    /// `ram_index` when the RAM fast path is the one that answered, otherwise `lsm`.
+    pub fn missing_input_lookup_path(&self) -> &'static str {
+        #[cfg(test)]
+        if self.force_fast_miss.load(Ordering::Acquire) {
+            return "ram_index";
+        }
+        match self.index.ram_index() {
+            Some(ram) if ram.is_full_resident() => "ram_index",
+            _ => "lsm",
+        }
+    }
+
+    fn seg_dir_path(&self) -> PathBuf {
+        let mut seg_os = self.table_path.as_os_str().to_owned();
+        seg_os.push(".segs");
+        PathBuf::from(seg_os)
+    }
+
+    /// Sealed segments must still exist. Segments created after the seal are allowed.
+    /// The table must be at least as long as the seal. An absent commit is intact only
+    /// when this process opened the engine fresh in commit mode.
     pub fn sealed_commit_matches_files(&self) -> bool {
         let rec = match super::commit::load(&self.table_path) {
-            Ok(super::commit::LoadCommit::Absent) => return true,
+            Ok(super::commit::LoadCommit::Absent) => return self.opened_fresh_commit,
             Ok(super::commit::LoadCommit::Record(rec)) => rec,
             Err(_) => return false,
         };
-        let mut seg_os = self.table_path.as_os_str().to_owned();
-        seg_os.push(".segs");
-        let mut live = super::commit::segment_names(Path::new(&seg_os));
-        let mut expected = rec.segments;
-        live.sort();
-        expected.sort();
-        if live != expected {
-            return false;
+        let seg_dir = self.seg_dir_path();
+        for name in &rec.segments {
+            let path = seg_dir.join(name);
+            let Ok(meta) = std::fs::metadata(&path) else {
+                return false;
+            };
+            if !meta.is_file() || meta.len() == 0 {
+                return false;
+            }
         }
         self.table_file_bytes() >= rec.table_len
+    }
+
+    /// File check plus the sealed MuHash when this engine is still at the seal height,
+    /// and the running fold when the caller has one.
+    pub fn missing_input_engine_intact(&self, running_muhash: Option<&[u8]>) -> bool {
+        if !self.sealed_commit_matches_files() {
+            return false;
+        }
+        let stored = match super::commit::load(&self.table_path) {
+            Ok(super::commit::LoadCommit::Record(rec)) => Some(rec),
+            _ => None,
+        };
+        if let Some(rec) = stored.as_ref()
+            && let Some(sealed) = rec.muhash.as_deref()
+            && self.contiguous_length() <= rec.height
+            && !self.live_muhash_matches(sealed)
+        {
+            return false;
+        }
+        if let Some(running) = running_muhash
+            && !self.live_muhash_matches(running)
+        {
+            return false;
+        }
+        true
     }
 
     /// MuHash3072 running state of the live engine set.
@@ -1026,6 +1094,19 @@ impl UtxoDatabase {
         self.index.test_forget_live_add(key)
     }
 
+    /// Make the fast lookup miss while the LSM bypass still sees the coin.
+    #[cfg(test)]
+    pub fn test_force_fast_path_miss(&self) {
+        self.force_fast_miss.store(true, Ordering::Release);
+    }
+
+    /// Write one new disk segment without sealing. Test-only.
+    #[cfg(test)]
+    pub fn test_spill_new_segment(&self) -> anyhow::Result<()> {
+        let run = super::memory_run::MemoryRun::build(vec![OutputKV::new_add([0xAB; 36], 1, 1)]);
+        Arc::clone(&self.index.disk_index).push_run(run)
+    }
+
     /// Fetch `OutputDetail` for resolved IDs. IDs are sorted by offset internally for read locality.
     pub fn fetch(
         &self,
@@ -1059,6 +1140,11 @@ impl UtxoDatabase {
     /// This directory uses a commit file as the coin tip.
     pub fn commit_mode(&self) -> bool {
         self.commit_mode.load(Ordering::Acquire)
+    }
+
+    /// Store a MuHash running state on the next `seal_commit` when the fold is on.
+    pub fn note_seal_muhash(&self, bytes: &[u8]) {
+        *self.seal_muhash.lock().expect("seal muhash") = Some(bytes.to_vec());
     }
 
     /// Durability for an accepted height. The caller has already made block bodies
@@ -1160,6 +1246,7 @@ impl UtxoDatabase {
             wal_len: pending.wal_after,
             undo_len: undo_end,
             segments,
+            muhash: self.seal_muhash.lock().expect("seal muhash").take(),
         };
         let published = super::commit::publish(&self.table_path, rec)?;
         // 5. Update two-slot segment protection (prev ∪ curr) so `demote_winner()` stays

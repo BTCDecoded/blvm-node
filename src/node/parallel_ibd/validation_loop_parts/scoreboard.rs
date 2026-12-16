@@ -6,6 +6,21 @@ struct CommitSealJob {
     tip_hash: [u8; 32],
     undo_log: blvm_consensus::reorganization::BlockUndoLog,
     persist_tip: bool,
+    /// Fold state at `height`, stored on the commit when the fold is caught up.
+    muhash: Option<Vec<u8>>,
+}
+
+fn seal_muhash_snapshot(
+    fold_active: bool,
+    folder: &super::muhash_fold::InOrderMuHashFolder,
+    acc: &Mutex<blvm_muhash::MuHash3072>,
+    height: u64,
+) -> Option<Vec<u8>> {
+    if fold_active && folder.folded_through() == height {
+        Some(acc.lock().serialize_running_state().to_vec())
+    } else {
+        None
+    }
 }
 
 /// Dedicated background commit-slot sealer (`ibd-commit-seal`).
@@ -112,6 +127,9 @@ impl CommitSealWorker {
                         continue;
                     }
                     let payload = bincode::serialize(&job.undo_log).unwrap_or_default();
+                    if let Some(bytes) = job.muhash.as_deref() {
+                        db.note_seal_muhash(bytes);
+                    }
                     if let Err(e) = db.seal_commit(job.height as i32, job.tip_hash, &payload) {
                         tracing::warn!(
                             "IBD engine: commit seal failed at h={} (previous slot kept): {e:#}",
@@ -4158,6 +4176,12 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             tip_hash,
                             undo_log: undo_for_seal,
                             persist_tip: commit_persist_tip_for_block,
+                            muhash: seal_muhash_snapshot(
+                                muhash_fold_active,
+                                &muhash_folder,
+                                &ibd_muhash_accumulator,
+                                next_height,
+                            ),
                         });
                     }
                     // The body was stored before this connect, so the flush that writes
@@ -4445,6 +4469,12 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                                         tip_hash: blockstore.get_block_hash(blk.as_ref()),
                                         undo_log: undo.clone(),
                                         persist_tip: true,
+                                        muhash: seal_muhash_snapshot(
+                                            muhash_fold_active,
+                                            &muhash_folder,
+                                            &ibd_muhash_accumulator,
+                                            *h,
+                                        ),
                                     },
                                 ))
                             });
@@ -4484,6 +4514,12 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                                     tip_hash: blockstore.get_block_hash(blk.as_ref()),
                                     undo_log: undo.clone(),
                                     persist_tip: true,
+                                    muhash: seal_muhash_snapshot(
+                                        muhash_fold_active,
+                                        &muhash_folder,
+                                        &ibd_muhash_accumulator,
+                                        *h,
+                                    ),
                                 },
                             ))
                         });
@@ -4689,8 +4725,9 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 let failed_hash = blockstore.get_block_hash(block_arc.as_ref());
                 let e = {
                     let data_dir = storage_clone.data_dir();
-                    let (live_add, integrity_ok) = if let Some(db) = utxo_engine.as_deref() {
-                        let live_add = crate::storage::ibd_autorepair::utxo_miss_prevout(&e).map(
+                    let facts = if let Some(db) = utxo_engine.as_deref() {
+                        let before = i32::try_from(next_height).unwrap_or(i32::MAX);
+                        let parsed = crate::storage::ibd_autorepair::utxo_miss_prevout(&e).map(
                             |(txid, vout)| {
                                 let key = crate::storage::ibd_engine::types::outpoint_to_output_key(
                                     &blvm_protocol::types::OutPoint {
@@ -4698,38 +4735,77 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                                         index: vout,
                                     },
                                 );
-                                let before = i32::try_from(next_height).unwrap_or(i32::MAX);
-                                db.has_live_add_before(&key, before)
+                                let live = db.has_live_add_before(&key, before);
+                                let bypass = if live {
+                                    false
+                                } else {
+                                    db.has_live_add_bypass(&key, before)
+                                };
+                                let prior =
+                                    crate::storage::ibd_autorepair::earlier_input_spends_prevout(
+                                        block_arc.as_ref(),
+                                        &txid,
+                                        vout,
+                                    );
+                                (live, bypass, prior, key)
                             },
                         );
-                        let files_ok = db.sealed_commit_matches_files();
-                        let muhash_ok = if muhash_fold_active {
+                        if muhash_fold_active {
                             muhash_fold_ready(
                                 &mut muhash_folder,
                                 &muhash_rx,
                                 &ibd_muhash_accumulator,
                             );
+                        }
+                        let running = if muhash_fold_active {
                             let parent = next_height.saturating_sub(1);
                             if next_height > 0 && muhash_folder.folded_through() >= parent {
-                                let expected =
-                                    ibd_muhash_accumulator.lock().serialize_running_state();
-                                db.live_muhash_matches(&expected)
+                                Some(ibd_muhash_accumulator.lock().serialize_running_state())
                             } else {
-                                true
+                                None
                             }
                         } else {
-                            true
+                            None
                         };
-                        (live_add, files_ok && muhash_ok)
+                        let integrity_ok =
+                            db.missing_input_engine_intact(running.as_ref().map(|b| b.as_slice()));
+                        match parsed {
+                            Some((live, bypass, prior, key)) => {
+                                if (live || bypass) && !prior {
+                                    error!(
+                                        "[IBD_LOOKUP_BUG] height={} key={} path={} — worker missed a coin the engine holds; requesting repair",
+                                        next_height,
+                                        hex::encode(key),
+                                        db.missing_input_lookup_path(),
+                                    );
+                                }
+                                crate::storage::ibd_autorepair::MissingInputFacts {
+                                    live_add: Some(live),
+                                    bypass_found: bypass,
+                                    same_block_prior_spend: prior,
+                                    integrity_ok,
+                                }
+                            }
+                            None => crate::storage::ibd_autorepair::MissingInputFacts {
+                                live_add: None,
+                                bypass_found: false,
+                                same_block_prior_spend: false,
+                                integrity_ok,
+                            },
+                        }
                     } else {
-                        (None, false)
+                        crate::storage::ibd_autorepair::MissingInputFacts {
+                            live_add: None,
+                            bypass_found: false,
+                            same_block_prior_spend: false,
+                            integrity_ok: false,
+                        }
                     };
                     crate::storage::ibd_autorepair::apply_missing_input_policy(
                         e,
                         &failed_hash,
                         data_dir.as_deref(),
-                        live_add,
-                        integrity_ok,
+                        facts,
                     )
                 };
                 if crate::node::parallel_ibd::should_mark_block_invalid(&e) {
@@ -5223,6 +5299,12 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 tip_hash: blockstore.get_block_hash(blk.as_ref()),
                 undo_log: undo.clone(),
                 persist_tip: true,
+                muhash: seal_muhash_snapshot(
+                    muhash_fold_active,
+                    &muhash_folder,
+                    &ibd_muhash_accumulator,
+                    *h,
+                ),
             })
     } else {
         None

@@ -15,7 +15,10 @@ use sha2::{Digest, Sha256};
 use super::types::OutputKV;
 
 pub const MAGIC: &[u8; 8] = b"BLVMC001";
+/// Commit slot with no MuHash running state.
 pub const VERSION: u32 = 2;
+/// Commit slot that appends a MuHash3072 running state after the segment list.
+pub const VERSION_MUHASH: u32 = 3;
 pub const RECORD_SIZE: usize = 56;
 
 const HEADER_LEN: usize = 92;
@@ -30,6 +33,8 @@ pub struct CommitRecord {
     pub wal_len: u64,
     pub undo_len: u64,
     pub segments: Vec<String>,
+    /// MuHash3072 running state at `height`, written when the fold is on.
+    pub muhash: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,9 +80,14 @@ pub fn engine_dir(table_path: &Path) -> Option<&Path> {
 }
 
 fn encode(rec: &CommitRecord) -> Vec<u8> {
+    let version = if rec.muhash.is_some() {
+        VERSION_MUHASH
+    } else {
+        VERSION
+    };
     let mut body = Vec::with_capacity(HEADER_LEN + 32);
     body.extend_from_slice(MAGIC);
-    body.extend_from_slice(&VERSION.to_le_bytes());
+    body.extend_from_slice(&version.to_le_bytes());
     body.extend_from_slice(&rec.generation.to_le_bytes());
     body.extend_from_slice(&rec.height.to_le_bytes());
     body.extend_from_slice(&rec.tip_hash);
@@ -93,6 +103,9 @@ fn encode(rec: &CommitRecord) -> Vec<u8> {
         let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
         body.extend_from_slice(&len.to_le_bytes());
         body.extend_from_slice(bytes);
+    }
+    if let Some(muhash) = &rec.muhash {
+        body.extend_from_slice(muhash);
     }
     let sum = Sha256::digest(&body);
     body.extend_from_slice(&sum);
@@ -112,7 +125,7 @@ fn decode(bytes: &[u8]) -> Option<CommitRecord> {
         return None;
     }
     let version = u32::from_le_bytes(body[8..12].try_into().ok()?);
-    if version != VERSION {
+    if version != VERSION && version != VERSION_MUHASH {
         return None;
     }
     let generation = u64::from_le_bytes(body[12..20].try_into().ok()?);
@@ -139,9 +152,17 @@ fn decode(bytes: &[u8]) -> Option<CommitRecord> {
         at += len;
         segments.push(name);
     }
-    if at != body.len() {
+    let muhash = if version == VERSION_MUHASH {
+        let len = blvm_muhash::MUHASH_RUNNING_STATE_BYTES;
+        if at + len != body.len() {
+            return None;
+        }
+        Some(body[at..at + len].to_vec())
+    } else if at != body.len() {
         return None;
-    }
+    } else {
+        None
+    };
     Some(CommitRecord {
         generation,
         height,
@@ -151,6 +172,7 @@ fn decode(bytes: &[u8]) -> Option<CommitRecord> {
         wal_len,
         undo_len,
         segments,
+        muhash,
     })
 }
 
@@ -575,6 +597,7 @@ mod tests {
             wal_len: 0,
             undo_len: 0,
             segments: vec![],
+            muhash: None,
         }
     }
 

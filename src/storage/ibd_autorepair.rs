@@ -116,12 +116,20 @@ pub const DOUBLE_SPEND_OF_CONNECTED_BLOCK: &str = "double-spend of a connected b
 pub const CONSENSUS_MISSING_INPUT: &str = "consensus-invalid missing input";
 
 /// The engine still has a live Add, so the worker's miss is not a consensus failure.
+///
+/// Kept so an older log line still suppresses a mark. New code does not emit it:
+/// a live Add is either an intra-block double spend or a lookup bug that repairs.
 pub const ENGINE_STILL_HAS_COIN: &str = "engine still has the spent coin";
+
+/// Two inputs in this block spend an outpoint created below the block.
+pub const INTRA_BLOCK_DOUBLE_SPEND_OLD_OUTPUT: &str =
+    "intra-block double-spend of an output created below this block";
 
 pub fn validation_error_suggests_utxo_repair(err: &anyhow::Error) -> bool {
     let chain = format!("{err:#}");
     if chain.contains(DOUBLE_SPEND_OF_CONNECTED_BLOCK)
         || chain.contains(CONSENSUS_MISSING_INPUT)
+        || chain.contains(INTRA_BLOCK_DOUBLE_SPEND_OLD_OUTPUT)
         || chain.contains(ENGINE_STILL_HAS_COIN)
     {
         return false;
@@ -203,12 +211,24 @@ pub fn note_missing_input_repairs_completed(data_dir: &Path) {
     }
 }
 
+/// What the engine and the block say about a missing input.
+pub struct MissingInputFacts {
+    /// `Some(true)` the normal lookup has an Add below this height, `Some(false)`
+    /// it does not, `None` there is no engine.
+    pub live_add: Option<bool>,
+    /// The RAM-index bypass (memory ages and disk segments) found a live Add.
+    pub bypass_found: bool,
+    /// An earlier input in this block spends the same outpoint.
+    pub same_block_prior_spend: bool,
+    /// Sealed files (and MuHash, when one was sealed at this height) still match.
+    pub integrity_ok: bool,
+}
+
 /// Decide what a missing-input validation error is.
 ///
-/// `live_add`: `Some(true)` the engine has an Add below this height, `Some(false)`
-/// it does not, `None` there is no engine to ask.
-/// `integrity_ok`: sealed commit (segment set, table length) matches, and the live
-/// MuHash matches when the caller has one.
+/// A live Add that an earlier input of this block already spends is consensus-invalid.
+/// A live Add that this block does not spend twice is a lookup bug: the error is left
+/// as a missing input so the caller sets the repair flag. There is no third state.
 ///
 /// A second miss of the same block hash after a repair that completed cleanly is
 /// consensus-invalid. That is the bound on the repair loop.
@@ -216,8 +236,7 @@ pub fn apply_missing_input_policy(
     err: anyhow::Error,
     block_hash: &[u8; 32],
     data_dir: Option<&Path>,
-    live_add: Option<bool>,
-    integrity_ok: bool,
+    facts: MissingInputFacts,
 ) -> anyhow::Error {
     if !validation_error_suggests_utxo_repair(&err) {
         return err;
@@ -227,18 +246,42 @@ pub fn apply_missing_input_policy(
     {
         return err.context(CONSENSUS_MISSING_INPUT);
     }
-    let consensus_invalid = matches!(live_add, Some(false)) && integrity_ok;
-    let engine_has_coin = matches!(live_add, Some(true)) && integrity_ok;
-    if consensus_invalid {
-        return err.context(CONSENSUS_MISSING_INPUT);
+    if facts.live_add == Some(true) && facts.same_block_prior_spend {
+        return err.context(INTRA_BLOCK_DOUBLE_SPEND_OLD_OUTPUT);
     }
-    if engine_has_coin {
-        return err.context(ENGINE_STILL_HAS_COIN);
+    if facts.live_add == Some(true) || facts.bypass_found {
+        if let Some(dir) = data_dir {
+            record_missing_input_failure(dir, block_hash);
+        }
+        return err;
+    }
+    if facts.live_add == Some(false) && facts.integrity_ok {
+        return err.context(CONSENSUS_MISSING_INPUT);
     }
     if let Some(dir) = data_dir {
         record_missing_input_failure(dir, block_hash);
     }
     err
+}
+
+/// True when a second input in `block` spends an outpoint an earlier input already spends.
+pub fn earlier_input_spends_prevout(
+    block: &blvm_protocol::Block,
+    txid: &[u8; 32],
+    vout: u32,
+) -> bool {
+    let mut seen = false;
+    for tx in block.transactions.iter() {
+        for inp in tx.inputs.iter() {
+            if inp.prevout.hash == *txid && inp.prevout.index == vout {
+                if seen {
+                    return true;
+                }
+                seen = true;
+            }
+        }
+    }
+    false
 }
 
 /// `UTXO not found for input N (prevout HEX:VOUT tx_idx=M)` — HEX is internal byte order.
