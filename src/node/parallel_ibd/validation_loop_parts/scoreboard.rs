@@ -1207,7 +1207,13 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             .map(|n| n.get())
             .unwrap_or(4);
         let total_gb = MemoryGuard::total_gb_rounded(system_total_ram_mb);
-        if total_gb >= 32 {
+        if total_gb >= 64 {
+            // P10: on 64+ GiB multi-core hosts (e.g. 32 cores / 91 GiB), scaling above
+            // 16 validation workers raised 300k-era mainnet IBD throughput by +19.8% without
+            // P9 (706 -> 846 BPS) and +28.8% with P9 (710 -> 915 BPS) while leaving 2 cores
+            // for coordinator/retire/OS threads.
+            cpus.saturating_sub(2).clamp(4, 30)
+        } else if total_gb >= 32 {
             cpus.saturating_sub(2).clamp(4, 16)
         } else if total_gb >= 24 {
             (cpus * 3 / 4).clamp(2, 16)
