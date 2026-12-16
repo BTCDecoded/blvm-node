@@ -16,7 +16,7 @@
 use super::disk_index::DiskIndex;
 use super::memory_age::{MemoryAge, Pin};
 use super::memory_run::MemoryRun;
-use super::types::{OutputId, OutputKV};
+use super::types::{OutputId, OutputKV, OutputKey};
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
@@ -756,6 +756,12 @@ pub struct UtxoIndex {
     emergency_pin_entered_ms: AtomicU64,
     /// Unix ms of the last incremental Critical hot-pin trim (0 = none / cleared on pressure < Critical).
     last_critical_pin_trim_ms: AtomicU64,
+    /// P9: Opt-in 64-shard RAM UTXO hash index tracking exact live state at `W_retired`.
+    pub(super) ram_index: Option<Arc<super::ram_index::RamUtxoHashIndex>>,
+    /// Per-height `(OutputKey, OutputId)` ops stashed at append time and drained in strict
+    /// ascending order by [`Self::retire_ram_index_through`] once consensus validation succeeds.
+    pending_ram_retire:
+        parking_lot::Mutex<std::collections::BTreeMap<i32, Vec<(OutputKey, OutputId)>>>,
 }
 
 impl UtxoIndex {
@@ -837,6 +843,24 @@ impl UtxoIndex {
             );
         }
 
+        let ram_cfg = super::ram_index::RamIndexConfig::from_env(avail_mb);
+        let ram_index = super::ram_index::RamUtxoHashIndex::from_config(ram_cfg).map(|ram| {
+            // If resuming from an existing on-disk state (`restored_cl >= 0`), the RAM index
+            // starts empty and must stay `full_resident = false` until `warm_ram_index_from_live`
+            // seeds it through `restored_cl`.
+            if restored_cl >= 0 {
+                ram.mark_not_full_resident();
+            }
+            tracing::info!(
+                "[IBD_RAM_INDEX] enabled: mode={:?} shadow_verify={} restored_cl={} full_resident={}",
+                ram.mode(),
+                ram.shadow_verify(),
+                restored_cl,
+                ram.is_full_resident(),
+            );
+            Arc::new(ram)
+        });
+
         Ok(Self {
             ages,
             compacter,
@@ -846,6 +870,8 @@ impl UtxoIndex {
             critical_entered_ms: AtomicU64::new(0),
             emergency_pin_entered_ms: AtomicU64::new(0),
             last_critical_pin_trim_ms: AtomicU64::new(0),
+            ram_index,
+            pending_ram_retire: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
         })
     }
 
@@ -863,7 +889,99 @@ impl UtxoIndex {
     pub fn mem_bytes(&self) -> usize {
         let age_bytes: usize = self.ages.iter().map(|a| a.mem_bytes()).sum();
         let disk_bytes = self.disk_index.bloom_bytes_total();
-        age_bytes + disk_bytes
+        let ram_bytes = self.ram_index.as_ref().map_or(0, |r| r.mem_bytes());
+        age_bytes + disk_bytes + ram_bytes
+    }
+
+    /// Attach or replace the opt-in [`RamUtxoHashIndex`] (used by tests and explicit callers).
+    pub fn set_ram_index(&mut self, ram: Option<Arc<super::ram_index::RamUtxoHashIndex>>) {
+        self.ram_index = ram;
+        self.pending_ram_retire.lock().clear();
+    }
+
+    /// Borrow the optional [`RamUtxoHashIndex`] handle.
+    pub fn ram_index(&self) -> Option<&Arc<super::ram_index::RamUtxoHashIndex>> {
+        self.ram_index.as_ref()
+    }
+
+    /// Snapshot runtime telemetry for the opt-in [`RamUtxoHashIndex`], if enabled.
+    pub fn ram_index_stats(&self) -> Option<super::ram_index::RamIndexStats> {
+        self.ram_index.as_ref().map(|r| r.stats())
+    }
+
+    /// Apply all stashed `(OutputKey, OutputId)` block ops with `h <= height` to
+    /// [`RamUtxoHashIndex`] in strict ascending height order.
+    ///
+    /// Called by the validation orchestrator only AFTER height `h` passes full consensus
+    /// validation so unvalidated/invalid speculative blocks never pollute the RAM index.
+    pub fn retire_ram_index_through(&self, height: i32) {
+        let Some(ref ram) = self.ram_index else {
+            return;
+        };
+        let ready: Vec<(i32, Vec<(OutputKey, OutputId)>)> = {
+            let mut pending = self.pending_ram_retire.lock();
+            let mut out = Vec::new();
+            while let Some((&h, _)) = pending.first_key_value() {
+                if h > height {
+                    break;
+                }
+                if let Some((h, ops)) = pending.pop_first() {
+                    out.push((h, ops));
+                }
+            }
+            out
+        };
+        for (h, ops) in ready {
+            ram.apply_block(h, &ops);
+        }
+    }
+
+    /// Seed the opt-in [`RamUtxoHashIndex`] from live entries at `contiguous_length()`.
+    ///
+    /// Restores `full_resident = true` on resumed sessions when the live UTXO set fits
+    /// within the configured budget. No-op when `RamUtxoHashIndex` is disabled or empty.
+    pub fn warm_ram_index_from_live(&self) {
+        let Some(ref ram) = self.ram_index else {
+            return;
+        };
+        let cl = self.contiguous_length();
+        if cl < 0 {
+            return;
+        }
+        let t0 = Instant::now();
+        let (mut stream, _, _) = match self.iter_live_at_height(cl) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("[IBD_RAM_INDEX] warm_ram_index_from_live failed at h={cl}: {e:#}");
+                return;
+            }
+        };
+        let mut stream_err: Option<anyhow::Error> = None;
+        ram.seed_live_iter(
+            cl,
+            std::iter::from_fn(|| match stream.next_live() {
+                Ok(Some(kv)) => Some((kv.key, kv.id)),
+                Ok(None) => None,
+                Err(e) => {
+                    stream_err = Some(e);
+                    None
+                }
+            }),
+        );
+        if let Some(e) = stream_err {
+            tracing::warn!(
+                "[IBD_RAM_INDEX] warm stream error at h={cl}: {e:#} — demoting full_resident=false"
+            );
+            ram.mark_not_full_resident();
+        }
+        let st = ram.stats();
+        tracing::info!(
+            "[IBD_RAM_INDEX] warmed from live index at h={cl}: entries={} mem_mb={} full_resident={} elapsed_ms={}",
+            st.live_entries,
+            st.mem_bytes / (1024 * 1024),
+            st.full_resident,
+            t0.elapsed().as_millis(),
+        );
     }
 
     /// Run count for a specific age tier. Lightweight (one read-lock + len()).
@@ -1073,10 +1191,18 @@ impl UtxoIndex {
                 if drop_all {
                     // Dens late-view confirm: keep seed HotPin under Emergency clear.
                     self.disk_index.clear_hot_pins_keep_seed();
+                    if let Some(ref ram) = self.ram_index {
+                        ram.on_pressure_emergency();
+                    }
                     crate::node::parallel_ibd::memory::purge_jemalloc_arenas();
                 }
             } else {
                 self.emergency_pin_entered_ms.store(0, Ordering::Relaxed);
+                if let Some(ref ram) = self.ram_index
+                    && ram.on_pressure_critical() > 0
+                {
+                    crate::node::parallel_ibd::memory::purge_jemalloc_arenas();
+                }
                 if !hot_pin_keep_on_critical_from_env() {
                     let now = unix_now_ms();
                     let last = self.last_critical_pin_trim_ms.load(Ordering::Relaxed);
@@ -1111,6 +1237,9 @@ impl UtxoIndex {
     /// regardless of tip-crawl holds so the process immediately gives RAM back to the OS.
     pub fn shed_all_optional_caches(&self) {
         self.disk_index.clear_all_hot_pins();
+        if let Some(ref ram) = self.ram_index {
+            ram.on_pressure_emergency();
+        }
         let prev = self
             .compacter
             .eviction_age_live
@@ -1160,7 +1289,29 @@ impl UtxoIndex {
     /// Returns a `Pin` keeping `height` resident in the mutable window until dropped.
     /// C4 tried Hornet `ages_[kMutableAges-1]` pin — **REVERT** tip 370→380 **230.3**
     /// vs F14c **268.9** (`baseline-runs/c4-pin-age2`). Keep age-0 pin.
+    fn stash_ram_retire_ops(&self, height: i32, entries: &[OutputKV], presorted: bool) {
+        if self.ram_index.is_none() {
+            return;
+        }
+        let mut ops: Vec<(OutputKey, OutputId)> = entries
+            .iter()
+            .map(|kv| {
+                let id = if kv.is_add() {
+                    kv.id
+                } else {
+                    super::types::OUTPUT_ID_DELETED
+                };
+                (kv.key, id)
+            })
+            .collect();
+        if !presorted {
+            ops.sort_unstable_by_key(|(k, _)| *k);
+        }
+        self.pending_ram_retire.lock().insert(height, ops);
+    }
+
     pub fn append(&self, entries: Vec<OutputKV>, height: i32) -> Pin {
+        self.stash_ram_retire_ops(height, &entries, false);
         let pin = self.ages[0].pin_height(height);
         self.ages[0].append(entries, height);
         self.finish_append(height);
@@ -1169,6 +1320,7 @@ impl UtxoIndex {
 
     /// Fast-path append for entries already sorted in parallel by `prepare_append`.
     pub fn append_presorted(&self, entries: Vec<OutputKV>, height: i32) -> Pin {
+        self.stash_ram_retire_ops(height, &entries, true);
         let pin = self.ages[0].pin_height(height);
         self.ages[0].append_presorted(entries, height);
         self.finish_append(height);
@@ -1182,6 +1334,7 @@ impl UtxoIndex {
         run: Arc<super::memory_run::MemoryRun>,
         height: i32,
     ) -> Pin {
+        self.stash_ram_retire_ops(height, &run.entries, true);
         let pin = self.ages[0].pin_height(height);
         self.ages[0].append_prebuilt_frozen(run);
         self.finish_append(height);
@@ -1318,29 +1471,99 @@ impl UtxoIndex {
         let (ages_ms, disk_ms) = TLS_UNRESOLVED.with(|cell| {
             let mut unresolved = cell.borrow_mut();
             unresolved.clear();
-            if super::memory_run::query_rayon_enabled() {
-                for i in 0..K_AGES {
-                    if !ids.contains(&OutputId::MAX) {
-                        break;
-                    }
-                    self.ages[i].batch_query(keys, ids, 0, before);
+            // P9: Two-tier height-versioned RAM UTXO hash index fast path.
+            //
+            // When `ram` is `full_resident`, `w >= 0`, `before > w`, and `disk_max <= w`:
+            // - Every op with `h <= w` is already materialized in `ram`.
+            // - Every op with `w < h < before` still lives in `ages[0..K_AGES]`.
+            // So Step 1 scans ONLY heights `[w + 1, before)` in `ages` (skipping all
+            // runs with `height_range.1 <= w` in O(1)), Step 2 resolves all remaining
+            // retired keys in O(1) via `ram`, and misses are authoritatively NOT FOUND
+            // (zero `MemoryAge[1..2]` scans and zero `DiskIndex` probes).
+            //
+            // If a concurrent pressure shed or compacter disk spill invalidates those
+            // preconditions mid-query, we seamlessly re-run the full LSM path (`since = 0`
+            // + `DiskIndex`) with zero correctness risk.
+            let ram_fast_w: Option<i32> = self.ram_index.as_ref().and_then(|ram| {
+                let w = ram.retired_height();
+                let disk_max = self.disk_index.max_pushed_height();
+                if ram.is_full_resident() && w >= 0 && before > w && disk_max <= w {
+                    Some(w)
+                } else {
+                    None
                 }
-                unresolved.extend(
-                    ids.iter()
-                        .enumerate()
-                        .filter_map(|(idx, &id)| (id == OutputId::MAX).then_some(idx)),
-                );
-            } else {
-                unresolved.extend(
-                    ids.iter()
-                        .enumerate()
-                        .filter_map(|(idx, &id)| (id == OutputId::MAX).then_some(idx)),
-                );
-                for i in 0..K_AGES {
-                    if unresolved.is_empty() {
-                        break;
+            });
+            let since = ram_fast_w.map_or(0, |w| w + 1);
+            let run_ages = |since_h: i32, ids_buf: &mut [OutputId], unres: &mut Vec<usize>| {
+                unres.clear();
+                if super::memory_run::query_rayon_enabled() {
+                    for i in 0..K_AGES {
+                        if !ids_buf.contains(&OutputId::MAX) {
+                            break;
+                        }
+                        self.ages[i].batch_query(keys, ids_buf, since_h, before);
                     }
-                    self.ages[i].batch_query_indexed(keys, ids, &mut unresolved, 0, before);
+                    unres.extend(
+                        ids_buf
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, &id)| (id == OutputId::MAX).then_some(idx)),
+                    );
+                } else {
+                    unres.extend(
+                        ids_buf
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, &id)| (id == OutputId::MAX).then_some(idx)),
+                    );
+                    for i in 0..K_AGES {
+                        if unres.is_empty() {
+                            break;
+                        }
+                        self.ages[i].batch_query_indexed(keys, ids_buf, unres, since_h, before);
+                    }
+                }
+            };
+
+            let shadow_verify = self
+                .ram_index
+                .as_ref()
+                .is_some_and(|ram| ram.shadow_verify());
+            let shadow_initial_ids = shadow_verify.then(|| ids.to_vec());
+
+            run_ages(since, ids, &mut unresolved);
+
+            let mut ram_authoritative = false;
+            if let Some(ref ram) = self.ram_index {
+                if let Some(w) = ram_fast_w {
+                    // Re-verify no height > w spilled to DiskIndex during Step 1.
+                    if self.disk_index.max_pushed_height() <= w {
+                        if !unresolved.is_empty() {
+                            ram.batch_query_indexed(keys, ids, &mut unresolved);
+                        }
+                        if ram.is_full_resident() && before > ram.retired_height() {
+                            ram_authoritative = true;
+                            unresolved.clear();
+                            ram.note_disk_skip();
+                        }
+                    }
+                    if !ram_authoritative {
+                        // Concurrent pressure shed or disk spill during the fast path:
+                        // fall back cleanly to the full `since = 0` ages + DiskIndex path.
+                        for id in ids.iter_mut() {
+                            *id = OutputId::MAX;
+                        }
+                        run_ages(0, ids, &mut unresolved);
+                    }
+                } else if !unresolved.is_empty() {
+                    // BoundedCache / half-shed mode: probe RAM for O(1) hits when
+                    // `disk_max <= w_before < before` (guarantees no stale Add shadowed
+                    // by a newer DiskIndex Delete), then fall through to DiskIndex for misses.
+                    let w_before = ram.retired_height();
+                    let disk_max = self.disk_index.max_pushed_height();
+                    if w_before >= 0 && before > w_before && disk_max <= w_before {
+                        ram.batch_query_indexed(keys, ids, &mut unresolved);
+                    }
                 }
             }
             let ages_ms = t_ages.elapsed().as_millis() as u64;
@@ -1358,6 +1581,29 @@ impl UtxoIndex {
                         *id = OutputId::MAX;
                     }
                 }
+            }
+            if let Some(mut ref_ids) = shadow_initial_ids {
+                let mut ref_unresolved = Vec::with_capacity(keys.len());
+                run_ages(0, &mut ref_ids, &mut ref_unresolved);
+                if !ref_unresolved.is_empty() {
+                    self.disk_index.batch_query_indexed(
+                        keys,
+                        &mut ref_ids,
+                        &mut ref_unresolved,
+                        before,
+                    );
+                } else {
+                    for id in ref_ids.iter_mut() {
+                        if *id == super::types::OUTPUT_ID_DELETED {
+                            *id = OutputId::MAX;
+                        }
+                    }
+                }
+                assert_eq!(
+                    ids,
+                    ref_ids.as_slice(),
+                    "P9 RamUtxoHashIndex shadow mismatch at before={before} (ram_fast_w={ram_fast_w:?}, ram_authoritative={ram_authoritative})"
+                );
             }
             let disk_ms = t_disk.elapsed().as_millis() as u64;
             (ages_ms, disk_ms)
@@ -1416,6 +1662,9 @@ impl UtxoIndex {
         }
         self.contiguous_length
             .store(checkpoint_height, Ordering::Release);
+        if let Some(ref ram) = self.ram_index {
+            ram.mark_not_full_resident();
+        }
         // Initialise the GC fence to the checkpoint height. This prevents compaction from
         // cancelling Add+Delete pairs for UTXOs that were live at the checkpoint but spent
         // after it — those Add entries must survive until the next checkpoint's scan.
@@ -1436,6 +1685,9 @@ impl UtxoIndex {
         self.disk_index.register_seg(seg);
         self.contiguous_length
             .store(checkpoint_height, Ordering::Release);
+        if let Some(ref ram) = self.ram_index {
+            ram.mark_not_full_resident();
+        }
         super::set_gc_fence(checkpoint_height);
     }
 
@@ -1443,6 +1695,15 @@ impl UtxoIndex {
     pub fn erase_since(&self, since: i32) {
         for i in 0..K_MUTABLE_AGES {
             self.ages[i].erase_since(since);
+        }
+        {
+            let mut pending = self.pending_ram_retire.lock();
+            pending.split_off(&since);
+        }
+        if let Some(ref ram) = self.ram_index
+            && since <= ram.retired_height()
+        {
+            ram.invalidate_for_reorg(since);
         }
         // Roll back contiguous_length.
         self.contiguous_length

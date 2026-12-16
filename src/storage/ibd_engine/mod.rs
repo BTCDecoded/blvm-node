@@ -46,6 +46,7 @@ pub mod index;
 pub mod memory_age;
 pub mod memory_run;
 pub mod meta;
+pub mod ram_index;
 pub mod spend_session;
 pub mod table;
 pub mod types;
@@ -69,6 +70,7 @@ pub use meta::{
     read_contiguous_length_sidecar, remove_contiguous_length_sidecar, sweep_dead_export_scratch,
     write_contiguous_length_sidecar,
 };
+pub use ram_index::{RamIndexConfig, RamIndexMode, RamIndexStats, RamUtxoHashIndex};
 pub use spend_session::{
     PartialSpendSession, SortedSpendSession, SpendSession, hotpath_timer_sample,
     session_fill_coinbase_utxos, session_fill_utxo_set, session_to_utxo_set,
