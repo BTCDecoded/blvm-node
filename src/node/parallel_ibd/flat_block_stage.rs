@@ -45,7 +45,22 @@ pub(crate) fn parse_and_verify_flat_block(
         .map(Arc::new);
 
     let tx_ids = match flat_opt.as_ref() {
-        Some(flat) => flat.compute_tx_ids(),
+        Some(flat) => {
+            let ids = flat.compute_tx_ids();
+            // blvm-primitives 0.1.45 hashes the full extended wire span when a
+            // SegWit transaction has zero inputs. Canonical serialization uses
+            // that framing only when inputs are empty and outputs are not, so a
+            // zero-input, zero-output transaction in extended framing gets a
+            // different txid. Use the canonical block txids for that case.
+            if flat
+                .txs()
+                .any(|tx| tx.is_segwit() && tx.input_count() == 0 && tx.output_count() == 0)
+            {
+                blvm_protocol::block::compute_block_tx_ids(block)
+            } else {
+                ids
+            }
+        }
         None => blvm_protocol::block::compute_block_tx_ids(block),
     };
 
@@ -314,5 +329,46 @@ mod tests {
         assert_eq!(got_ids, ids);
         assert_eq!(got_flat.raw_bytes(), wire.as_slice());
         assert!(take_flat_block(888_001, b.header.merkle_root, 1).is_none());
+    }
+
+    #[test]
+    fn zero_input_zero_output_extended_framing_uses_canonical_txid() {
+        let cb = coinbase_tx(1, 5_000_000_000);
+        let empty = Transaction {
+            version: 2,
+            inputs: Vec::new().into(),
+            outputs: Vec::new().into(),
+            lock_time: 0,
+        };
+        let mut b = Block {
+            header: dummy_header([0u8; 32]),
+            transactions: vec![cb, empty].into_boxed_slice(),
+        };
+        let ids = blvm_protocol::block::compute_block_tx_ids(&b);
+        b.header.merkle_root =
+            blvm_protocol::mining::calculate_merkle_root_from_tx_ids(&ids).unwrap();
+
+        // Legacy serialization of the empty transaction is version, vin=0, vout=0, locktime.
+        let legacy = serialize_block_with_witnesses(&b, &[vec![Vec::new()], Vec::new()], false);
+        let empty_legacy_len = 4 + 1 + 1 + 4;
+        assert!(legacy.len() > empty_legacy_len);
+        let prefix = &legacy[..legacy.len() - empty_legacy_len];
+        // Extended framing: version, marker 0x00, flag 0x01, vin=0, vout=0, locktime.
+        let mut wire = prefix.to_vec();
+        wire.extend_from_slice(&2u32.to_le_bytes());
+        wire.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        wire.extend_from_slice(&0u32.to_le_bytes());
+
+        let flat = FlatBlock::parse(Arc::from(wire.as_slice())).expect("extended framing parses");
+        let flat_ids = flat.compute_tx_ids();
+        assert_ne!(
+            flat_ids[1], ids[1],
+            "precondition: primitives 0.1.45 hashes the extended span for this transaction"
+        );
+
+        let (flat_opt, verified) = parse_and_verify_flat_block(&b, Some(&wire))
+            .expect("canonical merkle root must verify");
+        assert!(flat_opt.is_some(), "flat block should still be stashed");
+        assert_eq!(verified, ids);
     }
 }
