@@ -4767,8 +4767,10 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         } else {
                             None
                         };
-                        let integrity_ok =
-                            db.missing_input_engine_intact(running.as_ref().map(|b| b.as_slice()));
+                        let running_bytes = running.as_ref().map(|b| b.as_slice());
+                        let integrity_ok = db.missing_input_engine_intact(running_bytes);
+                        let muhash_corroborated =
+                            db.missing_input_muhash_corroborated(running_bytes);
                         match parsed {
                             Some((live, bypass, prior, key)) => {
                                 if (live || bypass) && !prior {
@@ -4784,6 +4786,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                                     bypass_found: bypass,
                                     same_block_prior_spend: prior,
                                     integrity_ok,
+                                    muhash_corroborated,
                                 }
                             }
                             None => crate::storage::ibd_autorepair::MissingInputFacts {
@@ -4791,6 +4794,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                                 bypass_found: false,
                                 same_block_prior_spend: false,
                                 integrity_ok,
+                                muhash_corroborated,
                             },
                         }
                     } else {
@@ -4799,6 +4803,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             bypass_found: false,
                             same_block_prior_spend: false,
                             integrity_ok: false,
+                            muhash_corroborated: false,
                         }
                     };
                     crate::storage::ibd_autorepair::apply_missing_input_policy(

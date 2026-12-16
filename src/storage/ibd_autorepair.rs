@@ -220,8 +220,13 @@ pub struct MissingInputFacts {
     pub bypass_found: bool,
     /// An earlier input in this block spends the same outpoint.
     pub same_block_prior_spend: bool,
-    /// Sealed files (and MuHash, when one was sealed at this height) still match.
+    /// Sealed files still match, and a MuHash check that ran did not fail.
     pub integrity_ok: bool,
+    /// A MuHash check ran against the live set and matched.
+    ///
+    /// File integrity alone is not this. The fold is off by default, and a seal
+    /// is usually behind the engine, so a missing input repairs until the backstop.
+    pub muhash_corroborated: bool,
 }
 
 /// Decide what a missing-input validation error is.
@@ -255,7 +260,7 @@ pub fn apply_missing_input_policy(
         }
         return err;
     }
-    if facts.live_add == Some(false) && facts.integrity_ok {
+    if facts.live_add == Some(false) && !facts.bypass_found && facts.muhash_corroborated {
         return err.context(CONSENSUS_MISSING_INPUT);
     }
     if let Some(dir) = data_dir {

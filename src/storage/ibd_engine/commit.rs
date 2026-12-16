@@ -15,10 +15,12 @@ use sha2::{Digest, Sha256};
 use super::types::OutputKV;
 
 pub const MAGIC: &[u8; 8] = b"BLVMC001";
-/// Commit slot with no MuHash running state.
+/// Commit slot with no MuHash running state and no per-segment lengths.
 pub const VERSION: u32 = 2;
 /// Commit slot that appends a MuHash3072 running state after the segment list.
 pub const VERSION_MUHASH: u32 = 3;
+/// Commit slot that stores each segment's byte length. A MuHash may follow.
+pub const VERSION_SEG_LEN: u32 = 4;
 pub const RECORD_SIZE: usize = 56;
 
 const HEADER_LEN: usize = 92;
@@ -33,6 +35,9 @@ pub struct CommitRecord {
     pub wal_len: u64,
     pub undo_len: u64,
     pub segments: Vec<String>,
+    /// Byte length of each `segments` entry when this record was sealed.
+    /// Empty for v2 and v3 records, which only require a non-empty file.
+    pub segment_lens: Vec<u64>,
     /// MuHash3072 running state at `height`, written when the fold is on.
     pub muhash: Option<Vec<u8>>,
 }
@@ -80,7 +85,10 @@ pub fn engine_dir(table_path: &Path) -> Option<&Path> {
 }
 
 fn encode(rec: &CommitRecord) -> Vec<u8> {
-    let version = if rec.muhash.is_some() {
+    let with_lens = rec.segment_lens.len() == rec.segments.len();
+    let version = if with_lens {
+        VERSION_SEG_LEN
+    } else if rec.muhash.is_some() {
         VERSION_MUHASH
     } else {
         VERSION
@@ -98,11 +106,14 @@ fn encode(rec: &CommitRecord) -> Vec<u8> {
     let n = u32::try_from(rec.segments.len()).unwrap_or(u32::MAX);
     body.extend_from_slice(&n.to_le_bytes());
     debug_assert_eq!(body.len(), HEADER_LEN);
-    for name in &rec.segments {
+    for (i, name) in rec.segments.iter().enumerate() {
         let bytes = name.as_bytes();
         let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
         body.extend_from_slice(&len.to_le_bytes());
         body.extend_from_slice(bytes);
+        if with_lens {
+            body.extend_from_slice(&rec.segment_lens[i].to_le_bytes());
+        }
     }
     if let Some(muhash) = &rec.muhash {
         body.extend_from_slice(muhash);
@@ -125,7 +136,7 @@ fn decode(bytes: &[u8]) -> Option<CommitRecord> {
         return None;
     }
     let version = u32::from_le_bytes(body[8..12].try_into().ok()?);
-    if version != VERSION && version != VERSION_MUHASH {
+    if version != VERSION && version != VERSION_MUHASH && version != VERSION_SEG_LEN {
         return None;
     }
     let generation = u64::from_le_bytes(body[12..20].try_into().ok()?);
@@ -137,7 +148,9 @@ fn decode(bytes: &[u8]) -> Option<CommitRecord> {
     let wal_len = u64::from_le_bytes(body[72..80].try_into().ok()?);
     let undo_len = u64::from_le_bytes(body[80..88].try_into().ok()?);
     let n = u32::from_le_bytes(body[88..92].try_into().ok()?) as usize;
+    let with_lens = version == VERSION_SEG_LEN;
     let mut segments = Vec::with_capacity(n);
+    let mut segment_lens = Vec::with_capacity(if with_lens { n } else { 0 });
     let mut at = HEADER_LEN;
     for _ in 0..n {
         if at + 2 > body.len() {
@@ -150,14 +163,21 @@ fn decode(bytes: &[u8]) -> Option<CommitRecord> {
         }
         let name = std::str::from_utf8(&body[at..at + len]).ok()?.to_string();
         at += len;
+        if with_lens {
+            if at + 8 > body.len() {
+                return None;
+            }
+            segment_lens.push(u64::from_le_bytes(body[at..at + 8].try_into().ok()?));
+            at += 8;
+        }
         segments.push(name);
     }
-    let muhash = if version == VERSION_MUHASH {
-        let len = blvm_muhash::MUHASH_RUNNING_STATE_BYTES;
-        if at + len != body.len() {
+    let muhash_len = blvm_muhash::MUHASH_RUNNING_STATE_BYTES;
+    let muhash = if version == VERSION_MUHASH || (with_lens && body.len() - at == muhash_len) {
+        if at + muhash_len != body.len() {
             return None;
         }
-        Some(body[at..at + len].to_vec())
+        Some(body[at..at + muhash_len].to_vec())
     } else if at != body.len() {
         return None;
     } else {
@@ -172,6 +192,7 @@ fn decode(bytes: &[u8]) -> Option<CommitRecord> {
         wal_len,
         undo_len,
         segments,
+        segment_lens,
         muhash,
     })
 }
@@ -597,6 +618,7 @@ mod tests {
             wal_len: 0,
             undo_len: 0,
             segments: vec![],
+            segment_lens: vec![],
             muhash: None,
         }
     }

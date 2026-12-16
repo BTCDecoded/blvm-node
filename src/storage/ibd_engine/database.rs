@@ -1013,12 +1013,16 @@ impl UtxoDatabase {
             Err(_) => return false,
         };
         let seg_dir = self.seg_dir_path();
-        for name in &rec.segments {
+        let lens_known = rec.segment_lens.len() == rec.segments.len();
+        for (i, name) in rec.segments.iter().enumerate() {
             let path = seg_dir.join(name);
             let Ok(meta) = std::fs::metadata(&path) else {
                 return false;
             };
             if !meta.is_file() || meta.len() == 0 {
+                return false;
+            }
+            if lens_known && meta.len() < rec.segment_lens[i] {
                 return false;
             }
         }
@@ -1048,6 +1052,31 @@ impl UtxoDatabase {
             return false;
         }
         true
+    }
+
+    /// True only when a MuHash check ran against the live set and matched.
+    ///
+    /// That is the running fold, when the caller has one, or the sealed MuHash
+    /// while this engine is still at the seal height. File checks alone are not
+    /// enough to mark a block invalid.
+    pub fn missing_input_muhash_corroborated(&self, running_muhash: Option<&[u8]>) -> bool {
+        if !self.sealed_commit_matches_files() {
+            return false;
+        }
+        if let Some(running) = running_muhash {
+            return self.live_muhash_matches(running);
+        }
+        let Ok(super::commit::LoadCommit::Record(rec)) = super::commit::load(&self.table_path)
+        else {
+            return false;
+        };
+        let Some(sealed) = rec.muhash.as_deref() else {
+            return false;
+        };
+        if self.contiguous_length() > rec.height {
+            return false;
+        }
+        self.live_muhash_matches(sealed)
     }
 
     /// MuHash3072 running state of the live engine set.
@@ -1105,6 +1134,12 @@ impl UtxoDatabase {
     pub fn test_spill_new_segment(&self) -> anyhow::Result<()> {
         let run = super::memory_run::MemoryRun::build(vec![OutputKV::new_add([0xAB; 36], 1, 1)]);
         Arc::clone(&self.index.disk_index).push_run(run)
+    }
+
+    /// Spill memory ages to disk segments. The live coin set does not change. Test-only.
+    #[cfg(test)]
+    pub fn test_flush_memory_to_disk(&self) -> anyhow::Result<usize> {
+        self.index.flush_ages_to_disk_for_test()
     }
 
     /// Fetch `OutputDetail` for resolved IDs. IDs are sorted by offset internally for read locality.
@@ -1209,6 +1244,15 @@ impl UtxoDatabase {
             .index
             .disk_index
             .snapshot_and_protect_live_segments(height);
+        let seg_dir = self.seg_dir_path();
+        let segment_lens: Vec<u64> = segments
+            .iter()
+            .map(|name| {
+                std::fs::metadata(seg_dir.join(name))
+                    .map(|meta| meta.len())
+                    .unwrap_or(0)
+            })
+            .collect();
         let min_unprotected_h = match (min_mem_h, excluded_seg_min_h) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -1246,6 +1290,7 @@ impl UtxoDatabase {
             wal_len: pending.wal_after,
             undo_len: undo_end,
             segments,
+            segment_lens,
             muhash: self.seal_muhash.lock().expect("seal muhash").take(),
         };
         let published = super::commit::publish(&self.table_path, rec)?;
