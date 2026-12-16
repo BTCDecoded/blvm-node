@@ -5656,12 +5656,12 @@ mod invalid_block_marking_c2_tests {
         db.note_seal_muhash(&before);
         db.seal_commit(db.contiguous_length(), [1u8; 32], b"undo")
             .unwrap();
-        match crate::storage::ibd_engine::commit::load(&path).unwrap() {
-            crate::storage::ibd_engine::commit::LoadCommit::Record(rec) => {
+        match crate::storage::ibd_engine::commit::load_slot(&path).unwrap() {
+            crate::storage::ibd_engine::commit::SlotLoad::Record(rec) => {
                 assert_eq!(rec.height, db.contiguous_length());
                 assert!(rec.muhash.is_some(), "the seal worker stores the fold");
             }
-            crate::storage::ibd_engine::commit::LoadCommit::Absent => {
+            crate::storage::ibd_engine::commit::SlotLoad::Absent => {
                 panic!("seal_commit did not publish")
             }
         }
@@ -5783,16 +5783,16 @@ mod invalid_block_marking_c2_tests {
 
     #[test]
     fn truncated_sealed_segment_fails_the_file_check() {
-        use crate::storage::ibd_engine::commit::{self, LoadCommit};
+        use crate::storage::ibd_engine::commit::{self, SlotLoad};
 
         let dir = tempfile::TempDir::new().unwrap();
         let (db, _) = one_coin_engine(dir.path());
         db.test_spill_new_segment().unwrap();
         db.seal_commit(1, [2u8; 32], b"undo").unwrap();
         let path = dir.path().join("utxo_table.bin");
-        let rec = match commit::load(&path).unwrap() {
-            LoadCommit::Record(rec) => rec,
-            LoadCommit::Absent => panic!("seal did not publish"),
+        let rec = match commit::load_slot(&path).unwrap() {
+            SlotLoad::Record(rec) => rec,
+            SlotLoad::Absent => panic!("seal did not publish"),
         };
         assert_eq!(rec.segments.len(), rec.segment_lens.len());
         assert!(!rec.segments.is_empty());
@@ -5813,5 +5813,63 @@ mod invalid_block_marking_c2_tests {
             !db.sealed_commit_matches_files(),
             "a truncated sealed segment is not intact"
         );
+    }
+
+    #[test]
+    fn unreadable_segment_metadata_fails_the_seal_and_keeps_the_previous_slot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::storage::ibd_engine::commit::{self, SlotLoad};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (db, _) = one_coin_engine(dir.path());
+        db.test_spill_new_segment().unwrap();
+        db.seal_commit(1, [1u8; 32], b"undo").unwrap();
+        let path = dir.path().join("utxo_table.bin");
+        let first = match commit::load_slot(&path).unwrap() {
+            SlotLoad::Record(rec) => rec,
+            SlotLoad::Absent => panic!("first seal did not publish"),
+        };
+        assert_eq!(first.height, 1);
+        assert!(!first.segments.is_empty());
+
+        let genesis = blvm_protocol::genesis::regtest_genesis();
+        let genesis_hash = blvm_consensus::block::block_header_hash(&genesis.header);
+        let cb = regtest_coinbase(2, 1, vec![0x51]);
+        let txid = blvm_consensus::block::calculate_tx_id(&cb);
+        let (block, _) = mine_regtest_block(genesis_hash, genesis.header.timestamp + 120, vec![cb]);
+        db.append(&block, &[txid], 2).unwrap();
+
+        let seg_dir = {
+            let mut seg = path.clone().into_os_string();
+            seg.push(".segs");
+            std::path::PathBuf::from(seg)
+        };
+        let previous_mode = std::fs::metadata(&seg_dir).unwrap().permissions();
+        struct RestoreMode<'a>(&'a std::path::Path, std::fs::Permissions);
+        impl Drop for RestoreMode<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, self.1.clone());
+            }
+        }
+        std::fs::set_permissions(&seg_dir, std::fs::Permissions::from_mode(0)).unwrap();
+        let _restore = RestoreMode(&seg_dir, previous_mode);
+
+        let err = db
+            .seal_commit(2, [3u8; 32], b"undo-2")
+            .expect_err("a failed segment stat must fail the seal");
+        assert!(
+            format!("{err:#}").contains("seal segment"),
+            "unexpected seal error: {err:#}"
+        );
+        drop(_restore);
+        match commit::load_slot(&path).unwrap() {
+            SlotLoad::Record(rec) => {
+                assert_eq!(rec.generation, first.generation);
+                assert_eq!(rec.height, first.height);
+                assert_eq!(rec.segments, first.segments);
+            }
+            SlotLoad::Absent => panic!("failed seal dropped the earlier commit record"),
+        }
     }
 }

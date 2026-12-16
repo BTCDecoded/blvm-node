@@ -35,11 +35,60 @@ pub struct CommitRecord {
     pub wal_len: u64,
     pub undo_len: u64,
     pub segments: Vec<String>,
-    /// Byte length of each `segments` entry when this record was sealed.
-    /// Empty for v2 and v3 records, which only require a non-empty file.
+}
+
+/// Commit slot including the fields that are not part of the public struct.
+///
+/// `segment_lens` and `muhash` stay crate-private so adding them is not a
+/// breaking change to [`CommitRecord`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommitSlot {
+    pub generation: u64,
+    pub height: i32,
+    pub tip_hash: [u8; 32],
+    pub table_len: u64,
+    pub wal_start: u64,
+    pub wal_len: u64,
+    pub undo_len: u64,
+    pub segments: Vec<String>,
+    /// Empty when the slot is v2 or v3 and lengths were not stored.
     pub segment_lens: Vec<u64>,
-    /// MuHash3072 running state at `height`, written when the fold is on.
     pub muhash: Option<Vec<u8>>,
+}
+
+impl CommitSlot {
+    pub(crate) fn into_record(self) -> CommitRecord {
+        CommitRecord {
+            generation: self.generation,
+            height: self.height,
+            tip_hash: self.tip_hash,
+            table_len: self.table_len,
+            wal_start: self.wal_start,
+            wal_len: self.wal_len,
+            undo_len: self.undo_len,
+            segments: self.segments,
+        }
+    }
+
+    fn from_record(rec: CommitRecord) -> Self {
+        Self {
+            generation: rec.generation,
+            height: rec.height,
+            tip_hash: rec.tip_hash,
+            table_len: rec.table_len,
+            wal_start: rec.wal_start,
+            wal_len: rec.wal_len,
+            undo_len: rec.undo_len,
+            segments: rec.segments,
+            segment_lens: Vec::new(),
+            muhash: None,
+        }
+    }
+}
+
+pub(crate) enum SlotLoad {
+    Absent,
+    Record(CommitSlot),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,8 +133,8 @@ pub fn engine_dir(table_path: &Path) -> Option<&Path> {
     table_path.parent().filter(|p| !p.as_os_str().is_empty())
 }
 
-fn encode(rec: &CommitRecord) -> Vec<u8> {
-    let with_lens = rec.segment_lens.len() == rec.segments.len();
+fn encode(rec: &CommitSlot) -> Vec<u8> {
+    let with_lens = !rec.segment_lens.is_empty() && rec.segment_lens.len() == rec.segments.len();
     let version = if with_lens {
         VERSION_SEG_LEN
     } else if rec.muhash.is_some() {
@@ -123,7 +172,7 @@ fn encode(rec: &CommitRecord) -> Vec<u8> {
     body
 }
 
-fn decode(bytes: &[u8]) -> Option<CommitRecord> {
+fn decode(bytes: &[u8]) -> Option<CommitSlot> {
     if bytes.len() < HEADER_LEN + 32 {
         return None;
     }
@@ -183,7 +232,7 @@ fn decode(bytes: &[u8]) -> Option<CommitRecord> {
     } else {
         None
     };
-    Some(CommitRecord {
+    Some(CommitSlot {
         generation,
         height,
         tip_hash,
@@ -197,29 +246,34 @@ fn decode(bytes: &[u8]) -> Option<CommitRecord> {
     })
 }
 
-fn read_slot(path: &Path) -> Option<CommitRecord> {
+fn read_slot(path: &Path) -> Option<CommitSlot> {
     let bytes = std::fs::read(path).ok()?;
     decode(&bytes)
 }
 
 /// Highest valid generation. `Absent` when neither slot exists. Error when a
-/// slot file exists and neither one checksums as version 1.
+/// slot file exists and neither one checksums as a known version.
 pub fn load(dir: &Path) -> anyhow::Result<LoadCommit> {
+    match load_slot(dir)? {
+        SlotLoad::Absent => Ok(LoadCommit::Absent),
+        SlotLoad::Record(slot) => Ok(LoadCommit::Record(slot.into_record())),
+    }
+}
+
+pub(crate) fn load_slot(dir: &Path) -> anyhow::Result<SlotLoad> {
     let (a, b) = commit_paths(dir);
     let ra = read_slot(&a);
     let rb = read_slot(&b);
     match (ra, rb) {
-        (None, None) if !a.exists() && !b.exists() => Ok(LoadCommit::Absent),
+        (None, None) if !a.exists() && !b.exists() => Ok(SlotLoad::Absent),
         (None, None) => anyhow::bail!("commit slots torn or unknown version in {}", dir.display()),
-        (Some(r), None) => Ok(LoadCommit::Record(r)),
-        (None, Some(r)) => Ok(LoadCommit::Record(r)),
-        (Some(left), Some(right)) => {
-            Ok(LoadCommit::Record(if right.generation >= left.generation {
-                right
-            } else {
-                left
-            }))
-        }
+        (Some(r), None) => Ok(SlotLoad::Record(r)),
+        (None, Some(r)) => Ok(SlotLoad::Record(r)),
+        (Some(left), Some(right)) => Ok(SlotLoad::Record(if right.generation >= left.generation {
+            right
+        } else {
+            left
+        })),
     }
 }
 
@@ -236,7 +290,10 @@ pub fn winning_height(dir: &Path) -> Option<i32> {
 /// slot or the fallback slot so `demote_winner()` always has a complete view.
 pub fn load_both_slot_records(dir: &Path) -> (Option<CommitRecord>, Option<CommitRecord>) {
     let (a, b) = commit_paths(dir);
-    (read_slot(&a), read_slot(&b))
+    (
+        read_slot(&a).map(CommitSlot::into_record),
+        read_slot(&b).map(CommitSlot::into_record),
+    )
 }
 
 /// Unlink the winning slot so the other generation becomes the tip.
@@ -261,12 +318,16 @@ fn fsync_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Write the inactive slot, fsync it, then fsync the directory.
-pub fn publish(dir: &Path, mut rec: CommitRecord) -> anyhow::Result<CommitRecord> {
+pub fn publish(dir: &Path, rec: CommitRecord) -> anyhow::Result<CommitRecord> {
+    publish_slot(dir, CommitSlot::from_record(rec)).map(CommitSlot::into_record)
+}
+
+pub(crate) fn publish_slot(dir: &Path, mut rec: CommitSlot) -> anyhow::Result<CommitSlot> {
     std::fs::create_dir_all(parent_dir(dir))?;
     let (a, b) = commit_paths(dir);
-    let prev = match load(dir)? {
-        LoadCommit::Record(r) => Some(r),
-        LoadCommit::Absent => None,
+    let prev = match load_slot(dir)? {
+        SlotLoad::Record(r) => Some(r),
+        SlotLoad::Absent => None,
     };
     rec.generation = prev
         .as_ref()
@@ -618,8 +679,6 @@ mod tests {
             wal_len: 0,
             undo_len: 0,
             segments: vec![],
-            segment_lens: vec![],
-            muhash: None,
         }
     }
 
@@ -655,7 +714,7 @@ mod tests {
     #[test]
     fn unknown_version_refuses() {
         let dir = tempfile::tempdir().unwrap();
-        let mut bytes = encode(&rec(3));
+        let mut bytes = encode(&CommitSlot::from_record(rec(3)));
         bytes[8..12].copy_from_slice(&99u32.to_le_bytes());
         let sum = Sha256::digest(&bytes[..bytes.len() - 32]);
         let n = bytes.len();

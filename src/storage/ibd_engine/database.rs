@@ -1007,9 +1007,9 @@ impl UtxoDatabase {
     /// The table must be at least as long as the seal. An absent commit is intact only
     /// when this process opened the engine fresh in commit mode.
     pub fn sealed_commit_matches_files(&self) -> bool {
-        let rec = match super::commit::load(&self.table_path) {
-            Ok(super::commit::LoadCommit::Absent) => return self.opened_fresh_commit,
-            Ok(super::commit::LoadCommit::Record(rec)) => rec,
+        let rec = match super::commit::load_slot(&self.table_path) {
+            Ok(super::commit::SlotLoad::Absent) => return self.opened_fresh_commit,
+            Ok(super::commit::SlotLoad::Record(rec)) => rec,
             Err(_) => return false,
         };
         let seg_dir = self.seg_dir_path();
@@ -1035,8 +1035,8 @@ impl UtxoDatabase {
         if !self.sealed_commit_matches_files() {
             return false;
         }
-        let stored = match super::commit::load(&self.table_path) {
-            Ok(super::commit::LoadCommit::Record(rec)) => Some(rec),
+        let stored = match super::commit::load_slot(&self.table_path) {
+            Ok(super::commit::SlotLoad::Record(rec)) => Some(rec),
             _ => None,
         };
         if let Some(rec) = stored.as_ref()
@@ -1066,7 +1066,7 @@ impl UtxoDatabase {
         if let Some(running) = running_muhash {
             return self.live_muhash_matches(running);
         }
-        let Ok(super::commit::LoadCommit::Record(rec)) = super::commit::load(&self.table_path)
+        let Ok(super::commit::SlotLoad::Record(rec)) = super::commit::load_slot(&self.table_path)
         else {
             return false;
         };
@@ -1279,7 +1279,7 @@ impl UtxoDatabase {
             }
         };
         let wal_start = prev_start.max(candidate_wal_start).min(pending.wal_after);
-        let rec = super::commit::CommitRecord {
+        let rec = super::commit::CommitSlot {
             generation: 0,
             height,
             tip_hash,
@@ -1291,7 +1291,7 @@ impl UtxoDatabase {
             segment_lens,
             muhash: self.seal_muhash.lock().expect("seal muhash").take(),
         };
-        let published = super::commit::publish(&self.table_path, rec)?;
+        let published = super::commit::publish_slot(&self.table_path, rec)?;
         // 5. Update two-slot segment protection (prev ∪ curr) so `demote_winner()` stays
         //    valid, and unlink any compacted-away segments no longer referenced by either slot.
         let (slot_a, slot_b) = super::commit::load_both_slot_records(&self.table_path);
