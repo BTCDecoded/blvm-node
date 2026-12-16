@@ -32,7 +32,7 @@
 //! - `BLVM_IBD_RAM_INDEX_SHADOW=1`: run shadow equivalence check against full LSM
 
 use super::types::{OUTPUT_ID_DELETED, OutputId, OutputKey};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 /// Number of independent shards (top 6 bits of `OutputKey[0]`, uniform SHA256d txid).
@@ -614,6 +614,13 @@ pub struct RamUtxoHashIndex {
     pressure_sheds: AtomicU64,
     /// Tracks whether critical-pressure half-shed has already released odd shards.
     critical_shed_done: AtomicBool,
+    /// Monotonic epoch incremented on every pressure shed or reorg invalidation.
+    /// Prevents `seed_live_iter` from promoting `full_resident = true` if a shed
+    /// cleared shards concurrently during warm-up.
+    shed_epoch: AtomicU64,
+    /// Serializes `shed_epoch` / `full_resident` transitions between `seed_live_iter`
+    /// and concurrent pressure sheds or reorg invalidations (never nested with shard locks).
+    residency_lock: Mutex<()>,
 }
 
 impl RamUtxoHashIndex {
@@ -678,6 +685,8 @@ impl RamUtxoHashIndex {
             evictions: AtomicU64::new(0),
             pressure_sheds: AtomicU64::new(0),
             critical_shed_done: AtomicBool::new(false),
+            shed_epoch: AtomicU64::new(0),
+            residency_lock: Mutex::new(()),
         }
     }
 
@@ -837,18 +846,21 @@ impl RamUtxoHashIndex {
     /// Seed the index from a stream of live `(OutputKey, OutputId)` pairs at `through_height`
     /// (used after resuming from an existing commit slot or checkpoint).
     ///
-    /// Restores `full_resident = true` iff `self.mode` is `FullResident` and zero evictions
-    /// occurred during seeding.
+    /// Restores `full_resident = true` iff `self.mode` is `FullResident`, zero evictions
+    /// occurred during seeding, and no concurrent pressure shed or reorg invalidation
+    /// fired while warming.
     pub fn seed_live_iter<I>(&self, through_height: i32, iter: I)
     where
         I: IntoIterator<Item = (OutputKey, OutputId)>,
     {
-        // Clear any stale state first.
+        // Clear any stale state first, then snapshot the shed epoch before scanning.
         self.clear_all_shards();
         self.critical_shed_done.store(false, Ordering::Release);
+        let epoch0 = self.shed_epoch.load(Ordering::Acquire);
 
         let mut any_evicted = false;
         let mut evicted_total = 0u64;
+        let mut aborted_by_shed = false;
 
         // Batch per shard in small chunks so lock acquisition stays amortized O(1).
         let mut shard_bufs: [Vec<(OutputKey, OutputId)>; NUM_SHARDS] =
@@ -862,6 +874,10 @@ impl RamUtxoHashIndex {
             let s = shard_for_key(&key);
             shard_bufs[s].push((key, id));
             if shard_bufs[s].len() >= FLUSH_BATCH {
+                if self.shed_epoch.load(Ordering::Acquire) != epoch0 {
+                    aborted_by_shed = true;
+                    break;
+                }
                 let ev = self.insert_batch_into_shard(s, &shard_bufs[s]);
                 if ev > 0 {
                     any_evicted = true;
@@ -870,23 +886,40 @@ impl RamUtxoHashIndex {
                 shard_bufs[s].clear();
             }
         }
-        for (s, buf) in shard_bufs.iter().enumerate() {
-            if !buf.is_empty() {
-                let ev = self.insert_batch_into_shard(s, buf);
-                if ev > 0 {
-                    any_evicted = true;
-                    evicted_total += ev as u64;
+        if !aborted_by_shed {
+            for (s, buf) in shard_bufs.iter().enumerate() {
+                if !buf.is_empty() {
+                    if self.shed_epoch.load(Ordering::Acquire) != epoch0 {
+                        aborted_by_shed = true;
+                        break;
+                    }
+                    let ev = self.insert_batch_into_shard(s, buf);
+                    if ev > 0 {
+                        any_evicted = true;
+                        evicted_total += ev as u64;
+                    }
                 }
             }
         }
+        drop(shard_bufs);
 
         if any_evicted {
             self.evictions.fetch_add(evicted_total, Ordering::Relaxed);
         }
 
-        let want_full = matches!(self.mode, RamIndexMode::FullResident { .. }) && !any_evicted;
-        self.retired_height.store(through_height, Ordering::Release);
-        self.full_resident.store(want_full, Ordering::Release);
+        let shed_during_warm = {
+            let _guard = self.residency_lock.lock();
+            let shed = aborted_by_shed || self.shed_epoch.load(Ordering::Acquire) != epoch0;
+            let want_full =
+                matches!(self.mode, RamIndexMode::FullResident { .. }) && !any_evicted && !shed;
+            self.retired_height.store(through_height, Ordering::Release);
+            self.full_resident.store(want_full, Ordering::Release);
+            shed
+        };
+        if shed_during_warm {
+            // Release any partial shard allocations inserted before the concurrent shed was noticed.
+            self.clear_all_shards();
+        }
     }
 
     fn insert_batch_into_shard(&self, shard_idx: usize, batch: &[(OutputKey, OutputId)]) -> usize {
@@ -911,7 +944,11 @@ impl RamUtxoHashIndex {
     ///
     /// Returns bytes released.
     pub fn on_pressure_critical(&self) -> usize {
-        self.full_resident.store(false, Ordering::Release);
+        {
+            let _guard = self.residency_lock.lock();
+            self.shed_epoch.fetch_add(1, Ordering::AcqRel);
+            self.full_resident.store(false, Ordering::Release);
+        }
         if self.critical_shed_done.swap(true, Ordering::AcqRel) {
             return 0;
         }
@@ -941,7 +978,11 @@ impl RamUtxoHashIndex {
     ///
     /// Returns bytes released.
     pub fn on_pressure_emergency(&self) -> usize {
-        self.full_resident.store(false, Ordering::Release);
+        {
+            let _guard = self.residency_lock.lock();
+            self.shed_epoch.fetch_add(1, Ordering::AcqRel);
+            self.full_resident.store(false, Ordering::Release);
+        }
         self.critical_shed_done.store(true, Ordering::Release);
         let freed_total = self.clear_all_shards();
         if freed_total > 0 {
@@ -956,7 +997,11 @@ impl RamUtxoHashIndex {
 
     /// Deep reorg invalidation when `erase_since(since)` rolls back at or below `W_retired`.
     pub fn invalidate_for_reorg(&self, since: i32) {
-        self.full_resident.store(false, Ordering::Release);
+        {
+            let _guard = self.residency_lock.lock();
+            self.shed_epoch.fetch_add(1, Ordering::AcqRel);
+            self.full_resident.store(false, Ordering::Release);
+        }
         self.retired_height.store(since - 1, Ordering::Release);
         self.clear_all_shards();
     }
@@ -1247,5 +1292,50 @@ mod tests {
         for &(k, id) in &seed {
             assert_eq!(idx.get(&k), Some(id));
         }
+    }
+
+    #[test]
+    fn seed_live_iter_stays_not_full_resident_when_emergency_shed_fires_mid_warm() {
+        let idx = RamUtxoHashIndex::new_full_resident(16 * 1024 * 1024, false);
+        idx.mark_not_full_resident();
+        assert!(!idx.is_full_resident());
+
+        // Simulate `ibd-engine-memguard` calling `on_pressure_emergency` mid-warm:
+        // `seed_live_iter` must abort early, release partial shards, and NEVER promote
+        // `full_resident = true` (which would skip DiskIndex for shed keys).
+        let seed_iter = (0..100_000u64).map(|i| {
+            if i == 50_000 {
+                let _ = idx.on_pressure_emergency();
+            }
+            (make_key(i + 1_000, 2), (i + 1) << 20)
+        });
+        idx.seed_live_iter(300_287, seed_iter);
+
+        assert!(
+            !idx.is_full_resident(),
+            "concurrent Emergency shed during warm must prevent full_resident=true promotion"
+        );
+        assert_eq!(idx.retired_height(), 300_287);
+        assert_eq!(idx.live_entries(), 0);
+        assert_eq!(idx.mem_bytes(), 0);
+    }
+
+    #[test]
+    fn seed_live_iter_stays_not_full_resident_when_critical_shed_fires_mid_warm() {
+        let idx = RamUtxoHashIndex::new_full_resident(16 * 1024 * 1024, false);
+        idx.mark_not_full_resident();
+
+        let seed_iter = (0..100_000u64).map(|i| {
+            if i == 50_000 {
+                let _ = idx.on_pressure_critical();
+            }
+            (make_key(i + 2_000, 3), (i + 1) << 20)
+        });
+        idx.seed_live_iter(300_287, seed_iter);
+
+        assert!(
+            !idx.is_full_resident(),
+            "concurrent Critical shed during warm must prevent full_resident=true promotion"
+        );
     }
 }
