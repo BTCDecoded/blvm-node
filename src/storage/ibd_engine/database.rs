@@ -1245,14 +1245,12 @@ impl UtxoDatabase {
             .disk_index
             .snapshot_and_protect_live_segments(height);
         let seg_dir = self.seg_dir_path();
-        let segment_lens: Vec<u64> = segments
-            .iter()
-            .map(|name| {
-                std::fs::metadata(seg_dir.join(name))
-                    .map(|meta| meta.len())
-                    .unwrap_or(0)
-            })
-            .collect();
+        let mut segment_lens = Vec::with_capacity(segments.len());
+        for name in &segments {
+            let meta = std::fs::metadata(seg_dir.join(name))
+                .map_err(|e| anyhow::anyhow!("seal segment {name}: {e}"))?;
+            segment_lens.push(meta.len());
+        }
         let min_unprotected_h = match (min_mem_h, excluded_seg_min_h) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
