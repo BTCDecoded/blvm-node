@@ -195,6 +195,7 @@ impl UtxoDatabase {
         let stop_bg = Arc::clone(&stop);
         let table = Arc::clone(&self.table);
         let disk_index = Arc::clone(&self.index.disk_index);
+        let ram_index = self.index.ram_index.clone();
         let eviction_age_live = self.index.eviction_age_live_arc();
         let base_limit = crate::node::parallel_ibd::memory::footprint_limit_mb(rss_budget_mb);
         let builder = std::thread::Builder::new().name("ibd-engine-memguard".to_string());
@@ -246,6 +247,9 @@ impl UtxoDatabase {
                             last_shed = std::time::Instant::now();
                             table.clear_ram_prefix();
                             disk_index.clear_all_hot_pins();
+                            if let Some(ref ram) = ram_index {
+                                ram.on_pressure_emergency();
+                            }
                             eviction_age_live.store(super::index::K_MUTABLE_AGES, Ordering::Release);
                             purge_jemalloc_arenas();
                             tracing::warn!(
@@ -265,7 +269,10 @@ impl UtxoDatabase {
                         if last_trim.elapsed() >= std::time::Duration::from_secs(2) {
                             last_trim = std::time::Instant::now();
                             let (cleared, _) = disk_index.trim_hot_pins_for_critical();
-                            if cleared > 0 {
+                            let ram_freed = ram_index
+                                .as_ref()
+                                .map_or(0, |ram| ram.on_pressure_critical());
+                            if cleared > 0 || ram_freed > 0 {
                                 purge_jemalloc_arenas();
                             }
                         }
@@ -301,6 +308,28 @@ impl UtxoDatabase {
         self.index.shed_all_optional_caches();
     }
 
+    /// P9: Advance the opt-in `RamUtxoHashIndex` through consensus-validated height `height`.
+    ///
+    /// No-op when `BLVM_IBD_RAM_INDEX` is disabled.
+    pub fn retire_ram_index_through(&self, height: i32) {
+        self.index.retire_ram_index_through(height);
+    }
+
+    /// P9: Seed the opt-in `RamUtxoHashIndex` from live entries at `contiguous_length()`.
+    pub fn warm_ram_index_from_live(&self) {
+        self.index.warm_ram_index_from_live();
+    }
+
+    /// P9: Snapshot runtime telemetry for the opt-in `RamUtxoHashIndex`, if enabled.
+    pub fn ram_index_stats(&self) -> Option<super::ram_index::RamIndexStats> {
+        self.index.ram_index_stats()
+    }
+
+    /// P9: Attach or replace the opt-in `RamUtxoHashIndex` (for tests and explicit callers).
+    pub fn set_ram_index(&mut self, ram: Option<Arc<super::ram_index::RamUtxoHashIndex>>) {
+        self.index.set_ram_index(ram);
+    }
+
     /// Read the on-disk view files once before validation starts.
     ///
     /// When the committed `utxo_table.bin` and on-disk `seg_*.bin` files fit inside
@@ -314,6 +343,10 @@ impl UtxoDatabase {
 
     pub fn warm_view_files_with_rss_budget(&self, rss_budget_mb: u64) {
         self.start_bg_memguard(rss_budget_mb);
+        // P9: If opt-in RAM UTXO index is active on a resumed session, warm it from live
+        // entries before deciding whether to spend view-RAM budget pinning DiskSegments.
+        self.index.warm_ram_index_from_live();
+        let ram_full_resident = self.index.ram_index().is_some_and(|r| r.is_full_resident());
         let started = std::time::Instant::now();
         let ram_budget = view_ram_budget_bytes(self.avail_mb, rss_budget_mb);
         let mut ram_files = 0u32;
@@ -333,10 +366,12 @@ impl UtxoDatabase {
                 .unwrap_or(256)
                 .saturating_mul(1024 * 1024);
             let table_total_budget = (ram_budget / 4).min(max_table_view_ram_bytes);
-            seg_budget = ram_budget.saturating_sub(table_total_budget);
-            let (seg_files, seg_bytes) = self.index.cache_disk_segments_in_ram(seg_budget);
-            ram_files += seg_files;
-            ram_bytes += seg_bytes;
+            if !ram_full_resident {
+                seg_budget = ram_budget.saturating_sub(table_total_budget);
+                let (seg_files, seg_bytes) = self.index.cache_disk_segments_in_ram(seg_budget);
+                ram_files += seg_files;
+                ram_bytes += seg_bytes;
+            }
 
             let mut table_prefix_bytes = 0usize;
             if table_total_budget > 0 {
@@ -2876,6 +2911,204 @@ mod tests {
             resumed_mh, clean_mh,
             "MuHash3072 mismatch after 10 SIGKILLs"
         );
+    }
+
+    fn make_out_key(txid: &[u8; 32], index: u32) -> OutputKey {
+        outpoint_to_output_key(&blvm_protocol::types::OutPoint { hash: *txid, index })
+    }
+
+    #[test]
+    fn test_p9_ram_index_shadow_equivalence_speculative_pipeline() {
+        use super::super::ram_index::RamUtxoHashIndex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let table_path = dir.path().join("utxo_table.bin");
+        let mut db = UtxoDatabase::open(&table_path, 4096).unwrap();
+        let ram = Arc::new(RamUtxoHashIndex::new_full_resident(16 * 1024 * 1024, true));
+        db.set_ram_index(Some(Arc::clone(&ram)));
+
+        let query_vec = |db: &UtxoDatabase, qkeys: &[OutputKey], before: i32| -> Vec<OutputId> {
+            let mut ids = vec![OutputId::MAX; qkeys.len()];
+            db.query(qkeys, &mut ids, before);
+            ids
+        };
+
+        // Pipeline depth 12: append up to 12 blocks ahead of retirement, querying
+        // across retired keys (<= W_retired), in-flight speculative keys (> W_retired),
+        // spent keys, and missing keys with `shadow_verify = true` asserting bit-for-bit
+        // equivalence against the full LSM path on every query.
+        let mut all_keys: Vec<OutputKey> = Vec::new();
+        let mut pins = Vec::new();
+        let mut live_prev: Option<[u8; 32]> = None;
+
+        for h in 1..=60i32 {
+            let mut txs = vec![dummy_coinbase_tx(5_000_000_000 + h as i64)];
+            let mut txids = vec![make_txid(h as u8)];
+            // Every 3rd block spends an earlier coinbase output.
+            if let Some(prev_txid) = live_prev.take() {
+                txs.push(dummy_spend_tx(prev_txid, 0, 1_000_000));
+                txids.push(make_txid((h + 100) as u8));
+            }
+            if h % 3 == 1 {
+                live_prev = Some(txids[0]);
+            }
+            for &txid in &txids {
+                all_keys.push(make_out_key(&txid, 0));
+            }
+            let block = make_block(txs);
+            let pin = db.append(&block, &txids, h).unwrap();
+            pins.push(pin);
+
+            // Retire strictly behind the speculative tip (pipeline lag = 12).
+            if h > 12 {
+                db.retire_ram_index_through(h - 12);
+            }
+
+            // Query at `before = h + 1` (speculative tip above W_retired) + missing key.
+            let mut qkeys = all_keys.clone();
+            let miss_key = make_out_key(&make_txid(250), 99);
+            qkeys.push(miss_key);
+            qkeys.sort_unstable();
+            qkeys.dedup();
+            let ids = query_vec(&db, &qkeys, h + 1);
+            // Missing key must resolve to OutputId::MAX.
+            let miss_pos = qkeys.binary_search(&miss_key).unwrap();
+            assert_eq!(ids[miss_pos], OutputId::MAX);
+        }
+
+        // Retire remaining heights and verify stats.
+        db.retire_ram_index_through(60);
+        let st = db.ram_index_stats().unwrap();
+        assert!(st.full_resident);
+        assert_eq!(st.retired_height, 60);
+        assert!(st.hits > 0);
+        assert!(st.disk_skips > 0);
+    }
+
+    #[test]
+    fn test_p9_ram_index_reorg_and_invalid_block_rollback() {
+        use super::super::ram_index::RamUtxoHashIndex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let table_path = dir.path().join("utxo_table.bin");
+        let mut db = UtxoDatabase::open(&table_path, 4096).unwrap();
+        let ram = Arc::new(RamUtxoHashIndex::new_full_resident(16 * 1024 * 1024, true));
+        db.set_ram_index(Some(Arc::clone(&ram)));
+
+        // Append and retire heights 1..=10.
+        for h in 1..=10i32 {
+            let txid = make_txid(h as u8);
+            let block = make_block(vec![dummy_coinbase_tx(5_000_000_000)]);
+            let _pin = db.append(&block, &[txid], h).unwrap();
+            db.retire_ram_index_through(h);
+        }
+        assert_eq!(ram.retired_height(), 10);
+        assert!(ram.is_full_resident());
+
+        // Append speculative invalid blocks 11 & 12 (NOT retired yet).
+        let bad_txid_11 = make_txid(211);
+        let bad_txid_12 = make_txid(212);
+        let _p11 = db
+            .append(
+                &make_block(vec![dummy_coinbase_tx(1_000)]),
+                &[bad_txid_11],
+                11,
+            )
+            .unwrap();
+        let _p12 = db
+            .append(
+                &make_block(vec![dummy_coinbase_tx(2_000)]),
+                &[bad_txid_12],
+                12,
+            )
+            .unwrap();
+
+        // C2 invalid-block rollback at height 11 (> W_retired): RAM index must stay
+        // full_resident at h=10 and drop pending ops for 11..=12.
+        db.erase_since(11);
+        assert!(ram.is_full_resident());
+        assert_eq!(ram.retired_height(), 10);
+        assert_eq!(ram.get(&make_out_key(&bad_txid_11, 0)), None);
+
+        // Append valid replacement block 11' and retire it.
+        let good_txid_11 = make_txid(111);
+        let _p11_good = db
+            .append(
+                &make_block(vec![dummy_coinbase_tx(5_000_000_000)]),
+                &[good_txid_11],
+                11,
+            )
+            .unwrap();
+        db.retire_ram_index_through(11);
+        assert!(ram.is_full_resident());
+        assert_eq!(ram.retired_height(), 11);
+        assert!(ram.get(&make_out_key(&good_txid_11, 0)).is_some());
+        assert_eq!(ram.get(&make_out_key(&bad_txid_11, 0)), None);
+
+        // Deep reorg below W_retired (`since = 8 <= 11`): demotes full_resident=false
+        // safely and falls back to LSM.
+        db.erase_since(8);
+        assert!(!ram.is_full_resident());
+        assert_eq!(ram.retired_height(), 7);
+        let k7 = make_out_key(&make_txid(7), 0);
+        let k9 = make_out_key(&make_txid(9), 0);
+        let mut q = vec![k7, k9];
+        q.sort_unstable();
+        let mut ids = vec![OutputId::MAX; q.len()];
+        db.query(&q, &mut ids, 12);
+        let pos7 = q.binary_search(&k7).unwrap();
+        let pos9 = q.binary_search(&k9).unwrap();
+        assert_ne!(ids[pos7], OutputId::MAX);
+        assert_eq!(ids[pos9], OutputId::MAX);
+    }
+
+    #[test]
+    fn test_p9_ram_index_pressure_shed_and_warm_fallback() {
+        use super::super::ram_index::RamUtxoHashIndex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let table_path = dir.path().join("utxo_table.bin");
+        let mut db = UtxoDatabase::open(&table_path, 4096).unwrap();
+        let ram = Arc::new(RamUtxoHashIndex::new_full_resident(16 * 1024 * 1024, true));
+        db.set_ram_index(Some(Arc::clone(&ram)));
+
+        let query_vec = |db: &UtxoDatabase, qkeys: &[OutputKey], before: i32| -> Vec<OutputId> {
+            let mut ids = vec![OutputId::MAX; qkeys.len()];
+            db.query(qkeys, &mut ids, before);
+            ids
+        };
+
+        let mut keys = Vec::new();
+        for h in 1..=30i32 {
+            let txid = make_txid(h as u8);
+            keys.push(make_out_key(&txid, 0));
+            let block = make_block(vec![dummy_coinbase_tx(5_000_000_000)]);
+            let _pin = db.append(&block, &[txid], h).unwrap();
+            db.retire_ram_index_through(h);
+        }
+        keys.sort_unstable();
+
+        let ids_full = query_vec(&db, &keys, 31);
+        assert!(ids_full.iter().all(|&id| id != OutputId::MAX));
+        assert!(ram.is_full_resident());
+        assert!(ram.mem_bytes() > 0);
+
+        // Critical pressure: sheds half of shards and demotes full_resident=false;
+        // queries remain bit-for-bit identical via LSM fallback.
+        db.memory_pressure_tick(2);
+        assert!(!ram.is_full_resident());
+        assert_eq!(query_vec(&db, &keys, 31), ids_full);
+
+        // Emergency hard shed: releases 100% of RAM index bytes; queries stay exact.
+        db.shed_all_optional_caches();
+        assert_eq!(ram.mem_bytes(), 0);
+        assert_eq!(query_vec(&db, &keys, 31), ids_full);
+
+        // Warm from live restores full_resident=true and exact entries.
+        db.warm_ram_index_from_live();
+        assert!(ram.is_full_resident());
+        assert_eq!(ram.live_entries(), 30);
+        assert_eq!(query_vec(&db, &keys, 31), ids_full);
     }
 }
 

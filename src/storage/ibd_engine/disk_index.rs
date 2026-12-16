@@ -524,6 +524,9 @@ pub struct DiskIndex {
     protected_segments: parking_lot::Mutex<std::collections::HashSet<String>>,
     /// Compacted-away segment paths waiting for their commit slot(s) to be superseded.
     deferred_unlink: parking_lot::Mutex<Vec<PathBuf>>,
+    /// Highest block height ever pushed into `segments` or `pending_spills` (`-1` = empty).
+    /// Used by `RamUtxoHashIndex` to prove no op `> W_retired` has left in-memory ages.
+    max_pushed_height: AtomicI32,
 }
 
 /// RAII: holds an active count in `spill_write_active` for the duration of a segment file write.
@@ -651,9 +654,21 @@ impl DiskIndex {
                 shutdown_requested: AtomicBool::new(false),
                 protected_segments: parking_lot::Mutex::new(initial_protected),
                 deferred_unlink: parking_lot::Mutex::new(Vec::new()),
+                max_pushed_height: AtomicI32::new(max_height),
             },
             max_height,
         ))
+    }
+
+    /// Highest block height ever pushed into on-disk segments or `pending_spills` (`-1` if empty).
+    #[inline]
+    pub fn max_pushed_height(&self) -> i32 {
+        self.max_pushed_height.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn note_pushed_height(&self, max_h: i32) {
+        self.max_pushed_height.fetch_max(max_h, Ordering::Release);
     }
 
     /// Seed the protected segment set (e.g., union of both commit slots on open)
@@ -847,6 +862,7 @@ impl DiskIndex {
         if pin {
             self.trim_hot_pins_for_new(super::disk_segment::hot_pin_max_segs());
         }
+        self.note_pushed_height(seg.height_range().1);
         {
             let mut w = self.segments.write();
             Arc::make_mut(&mut *w).push(Arc::new(seg));
@@ -912,6 +928,7 @@ impl DiskIndex {
     /// so post-reseed queries hit HotPin instead of cold DiskIndex `pread` (AV=0 @400k cliff).
     pub fn register_seg(&self, seg: DiskSegment) {
         self.maybe_hot_pin_segment_before_publish(&seg);
+        self.note_pushed_height(seg.height_range().1);
         {
             let mut w = self.segments.write();
             Arc::make_mut(&mut *w).push(Arc::new(seg));
@@ -970,6 +987,7 @@ impl DiskIndex {
             height_range.1,
             write_ms,
         );
+        self.note_pushed_height(height_range.1);
         {
             let mut w = self.segments.write();
             Arc::make_mut(&mut *w).push(Arc::new(seg));
@@ -1027,6 +1045,7 @@ impl DiskIndex {
         if hot_pin {
             self.trim_hot_pins_for_new(super::disk_segment::hot_pin_max_segs());
         }
+        self.note_pushed_height(height_range.1);
         {
             let mut w = self.segments.write();
             Arc::make_mut(&mut *w).push(Arc::new(seg));
@@ -1084,6 +1103,7 @@ impl DiskIndex {
             if hot_pin {
                 self.trim_hot_pins_for_new(super::disk_segment::hot_pin_max_segs());
             }
+            self.note_pushed_height(seg.height_range().1);
             {
                 let mut w = self.segments.write();
                 Arc::make_mut(&mut *w).push(Arc::new(seg));
@@ -1129,6 +1149,7 @@ impl DiskIndex {
             let mut order = self.spill_order.lock();
             let seq = order.next_seq;
             order.next_seq = order.next_seq.saturating_add(1);
+            self.note_pushed_height(height_range.1);
             self.pending_spills.write().push(Arc::clone(&run_arc));
             self.async_spill_in_flight.fetch_add(1, Ordering::AcqRel);
             seq
