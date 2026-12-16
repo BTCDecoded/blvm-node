@@ -21,8 +21,8 @@ use super::memory_age::Pin;
 use super::meta;
 use super::table::UtxoTable;
 use super::types::{
-    IdCodec, OutputDetail, OutputHeader, OutputId, OutputKV, OutputKey, outpoint_to_output_key,
-    to_output_key,
+    IdCodec, OUTPUT_ID_DELETED, OutputDetail, OutputHeader, OutputId, OutputKV, OutputKey,
+    outpoint_to_output_key, output_key_to_outpoint, to_output_key,
 };
 use blvm_protocol::{Block, transaction::is_coinbase};
 use std::cell::RefCell;
@@ -947,6 +947,83 @@ impl UtxoDatabase {
     pub fn query(&self, sorted_keys: &[OutputKey], ids: &mut [OutputId], before: i32) {
         debug_assert_eq!(sorted_keys.len(), ids.len());
         self.index.batch_query(sorted_keys, ids, before);
+    }
+
+    /// True when a live Add for `key` exists at a height strictly below `before`.
+    pub fn has_live_add_before(&self, key: &OutputKey, before: i32) -> bool {
+        let mut id = OutputId::MAX;
+        self.query(
+            std::slice::from_ref(key),
+            std::slice::from_mut(&mut id),
+            before,
+        );
+        id != OutputId::MAX && id != OUTPUT_ID_DELETED
+    }
+
+    /// The on-disk segment set and table length still match the winning commit slot.
+    ///
+    /// No commit file means nothing sealed disagrees with this process's engine.
+    /// A commit that cannot be read is not intact.
+    pub fn sealed_commit_matches_files(&self) -> bool {
+        let rec = match super::commit::load(&self.table_path) {
+            Ok(super::commit::LoadCommit::Absent) => return true,
+            Ok(super::commit::LoadCommit::Record(rec)) => rec,
+            Err(_) => return false,
+        };
+        let mut seg_os = self.table_path.as_os_str().to_owned();
+        seg_os.push(".segs");
+        let mut live = super::commit::segment_names(Path::new(&seg_os));
+        let mut expected = rec.segments;
+        live.sort();
+        expected.sort();
+        if live != expected {
+            return false;
+        }
+        self.table_file_bytes() >= rec.table_len
+    }
+
+    /// MuHash3072 running state of the live engine set.
+    pub fn live_set_muhash_bytes(&self) -> anyhow::Result<Vec<u8>> {
+        use blvm_muhash::{MuHash3072, serialize_coin_for_muhash};
+        let live = self.scan_live();
+        let ids: Vec<OutputId> = live.iter().map(|e| e.id).collect();
+        let mut details = Vec::new();
+        self.fetch(&ids, &mut details)?;
+        if details.len() != live.len() {
+            anyhow::bail!(
+                "engine MuHash fetch returned {} details for {} live entries",
+                details.len(),
+                live.len()
+            );
+        }
+        let mut mh = MuHash3072::new();
+        for (kv, det) in live.iter().zip(details.iter()) {
+            let op = output_key_to_outpoint(&kv.key);
+            let pre = serialize_coin_for_muhash(
+                &op.hash,
+                op.index,
+                det.utxo.height as u32,
+                det.utxo.is_coinbase,
+                det.utxo.value,
+                det.utxo.script_pubkey.as_ref(),
+            );
+            mh.insert_mut(&pre);
+        }
+        Ok(mh.serialize_running_state().to_vec())
+    }
+
+    /// True when the live set hashes to `expected` (a MuHash3072 running state).
+    pub fn live_muhash_matches(&self, expected: &[u8]) -> bool {
+        match self.live_set_muhash_bytes() {
+            Ok(bytes) => bytes.as_slice() == expected,
+            Err(_) => false,
+        }
+    }
+
+    /// Drop one live Add. Simulates a torn index entry. Test-only.
+    #[cfg(test)]
+    pub fn test_forget_live_add(&self, key: &OutputKey) -> bool {
+        self.index.test_forget_live_add(key)
     }
 
     /// Fetch `OutputDetail` for resolved IDs. IDs are sorted by offset internally for read locality.

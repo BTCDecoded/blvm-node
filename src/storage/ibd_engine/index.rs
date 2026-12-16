@@ -765,6 +765,12 @@ pub struct UtxoIndex {
 }
 
 impl UtxoIndex {
+    /// Drop one live Add from every memory age. Test-only.
+    #[cfg(test)]
+    pub(super) fn test_forget_live_add(&self, key: &OutputKey) -> bool {
+        self.ages.iter().any(|age| age.forget_add(key))
+    }
+
     /// Open (or create) the index with a `seg_dir` for disk-evicted segment files.
     ///
     /// `avail_mb`: available system RAM in MiB (from `MemoryGuard` or

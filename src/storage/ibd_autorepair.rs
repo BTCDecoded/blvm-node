@@ -46,6 +46,7 @@ pub fn clear_ibd_utxo_repair_flag(data_dir: &Path) -> Result<()> {
     if path.exists() {
         std::fs::remove_file(&path).context("remove ibd_utxo_repair_required")?;
         info!("Removed IBD UTXO repair marker ({})", path.display());
+        note_missing_input_repairs_completed(data_dir);
     }
     Ok(())
 }
@@ -111,9 +112,18 @@ pub fn soft_repair_rollback_watermark(watermark: u64, interval: u64) -> u64 {
 /// marker would roll the watermark to 0.
 pub const DOUBLE_SPEND_OF_CONNECTED_BLOCK: &str = "double-spend of a connected block";
 
+/// Missing input that the engine shows is a consensus failure, not a torn snapshot.
+pub const CONSENSUS_MISSING_INPUT: &str = "consensus-invalid missing input";
+
+/// The engine still has a live Add, so the worker's miss is not a consensus failure.
+pub const ENGINE_STILL_HAS_COIN: &str = "engine still has the spent coin";
+
 pub fn validation_error_suggests_utxo_repair(err: &anyhow::Error) -> bool {
     let chain = format!("{err:#}");
-    if chain.contains(DOUBLE_SPEND_OF_CONNECTED_BLOCK) {
+    if chain.contains(DOUBLE_SPEND_OF_CONNECTED_BLOCK)
+        || chain.contains(CONSENSUS_MISSING_INPUT)
+        || chain.contains(ENGINE_STILL_HAS_COIN)
+    {
         return false;
     }
     let s = err.to_string();
@@ -121,6 +131,114 @@ pub fn validation_error_suggests_utxo_repair(err: &anyhow::Error) -> bool {
         || s.contains("IBD UTXO mutex poisoned")
         || s.contains("UTXO flush panicked")
         || s.contains("Failed to open IBD UTXO tree")
+}
+
+const MISSING_INPUT_DIR: &str = "ibd_missing_input";
+
+fn missing_input_path(data_dir: &Path, block_hash: &[u8; 32]) -> PathBuf {
+    data_dir
+        .join(MISSING_INPUT_DIR)
+        .join(hex::encode(block_hash))
+}
+
+struct MissingInputRecord {
+    count: u32,
+    repair_completed: bool,
+}
+
+fn read_missing_input_record(path: &Path) -> MissingInputRecord {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return MissingInputRecord {
+            count: 0,
+            repair_completed: false,
+        };
+    };
+    let mut lines = text.lines();
+    let count = lines.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let repair_completed = lines.next().is_some_and(|s| s.trim() == "1");
+    MissingInputRecord {
+        count,
+        repair_completed,
+    }
+}
+
+fn write_missing_input_record(path: &Path, rec: &MissingInputRecord) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = format!("{}\n{}\n", rec.count, u8::from(rec.repair_completed));
+    let _ = std::fs::write(path, body);
+}
+
+fn missing_input_backstop(data_dir: &Path, block_hash: &[u8; 32]) -> bool {
+    let rec = read_missing_input_record(&missing_input_path(data_dir, block_hash));
+    rec.repair_completed && rec.count >= 1
+}
+
+fn record_missing_input_failure(data_dir: &Path, block_hash: &[u8; 32]) {
+    let path = missing_input_path(data_dir, block_hash);
+    let mut rec = read_missing_input_record(&path);
+    rec.count = rec.count.saturating_add(1);
+    rec.repair_completed = false;
+    write_missing_input_record(&path, &rec);
+}
+
+/// A repair that cleared the marker completed. The next missing-input on a
+/// recorded hash is consensus-invalid instead of a second repair.
+pub fn note_missing_input_repairs_completed(data_dir: &Path) {
+    let dir = data_dir.join(MISSING_INPUT_DIR);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let mut rec = read_missing_input_record(&path);
+        if rec.count >= 1 && !rec.repair_completed {
+            rec.repair_completed = true;
+            write_missing_input_record(&path, &rec);
+        }
+    }
+}
+
+/// Decide what a missing-input validation error is.
+///
+/// `live_add`: `Some(true)` the engine has an Add below this height, `Some(false)`
+/// it does not, `None` there is no engine to ask.
+/// `integrity_ok`: sealed commit (segment set, table length) matches, and the live
+/// MuHash matches when the caller has one.
+///
+/// A second miss of the same block hash after a repair that completed cleanly is
+/// consensus-invalid. That is the bound on the repair loop.
+pub fn apply_missing_input_policy(
+    err: anyhow::Error,
+    block_hash: &[u8; 32],
+    data_dir: Option<&Path>,
+    live_add: Option<bool>,
+    integrity_ok: bool,
+) -> anyhow::Error {
+    if !validation_error_suggests_utxo_repair(&err) {
+        return err;
+    }
+    if let Some(dir) = data_dir
+        && missing_input_backstop(dir, block_hash)
+    {
+        return err.context(CONSENSUS_MISSING_INPUT);
+    }
+    let consensus_invalid = matches!(live_add, Some(false)) && integrity_ok;
+    let engine_has_coin = matches!(live_add, Some(true)) && integrity_ok;
+    if consensus_invalid {
+        return err.context(CONSENSUS_MISSING_INPUT);
+    }
+    if engine_has_coin {
+        return err.context(ENGINE_STILL_HAS_COIN);
+    }
+    if let Some(dir) = data_dir {
+        record_missing_input_failure(dir, block_hash);
+    }
+    err
 }
 
 /// `UTXO not found for input N (prevout HEX:VOUT tx_idx=M)` — HEX is internal byte order.

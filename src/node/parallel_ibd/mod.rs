@@ -9466,6 +9466,10 @@ impl std::error::Error for ConsensusBlockInvalid {}
 /// Returns `true` only when `err` represents a consensus-invalid block that should
 /// be permanently marked invalid (not a local storage/I/O/engine/snapshot failure).
 pub(crate) fn should_mark_block_invalid(err: &anyhow::Error) -> bool {
+    let chain = format!("{err:#}");
+    if chain.contains(crate::storage::ibd_autorepair::ENGINE_STILL_HAS_COIN) {
+        return false;
+    }
     if crate::storage::ibd_autorepair::validation_error_suggests_utxo_repair(err) {
         return false;
     }

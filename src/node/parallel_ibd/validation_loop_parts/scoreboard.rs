@@ -1011,9 +1011,9 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     // P1: dedicated background commit-slot sealer (`ibd-commit-seal`) sealing every
     // N blocks / T seconds after block bodies are durable, instead of blocking the
     // serial validation orchestrator on every block.
-    let mut commit_seal_worker = utxo_engine
-        .as_ref()
-        .and_then(|db| CommitSealWorker::spawn(Arc::clone(db), Arc::clone(&storage_clone), start_height));
+    let mut commit_seal_worker = utxo_engine.as_ref().and_then(|db| {
+        CommitSealWorker::spawn(Arc::clone(db), Arc::clone(&storage_clone), start_height)
+    });
 
     // Background retire dispatcher: 1..N retire threads, sharded by `height % N`.
     // Each shard runs the same retire loop body as before; only the cursor wiring
@@ -2624,12 +2624,8 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     next_validation_height,
                     memory::live_rss_limit_mb_snapshot(),
                 );
-                let plan = compacter_throttle_plan(
-                    a2_runs,
-                    spill_runs,
-                    pressure_now,
-                    base_depth_now,
-                );
+                let plan =
+                    compacter_throttle_plan(a2_runs, spill_runs, pressure_now, base_depth_now);
                 if plan.hard_pause {
                     compacter_throttle_active = true;
                     compacter_depth_cap = plan.effective_pipeline_depth;
@@ -4690,8 +4686,53 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 } else {
                     e
                 };
+                let failed_hash = blockstore.get_block_hash(block_arc.as_ref());
+                let e = {
+                    let data_dir = storage_clone.data_dir();
+                    let (live_add, integrity_ok) = if let Some(db) = utxo_engine.as_deref() {
+                        let live_add = crate::storage::ibd_autorepair::utxo_miss_prevout(&e).map(
+                            |(txid, vout)| {
+                                let key = crate::storage::ibd_engine::types::outpoint_to_output_key(
+                                    &blvm_protocol::types::OutPoint {
+                                        hash: txid,
+                                        index: vout,
+                                    },
+                                );
+                                let before = i32::try_from(next_height).unwrap_or(i32::MAX);
+                                db.has_live_add_before(&key, before)
+                            },
+                        );
+                        let files_ok = db.sealed_commit_matches_files();
+                        let muhash_ok = if muhash_fold_active {
+                            muhash_fold_ready(
+                                &mut muhash_folder,
+                                &muhash_rx,
+                                &ibd_muhash_accumulator,
+                            );
+                            let parent = next_height.saturating_sub(1);
+                            if next_height > 0 && muhash_folder.folded_through() >= parent {
+                                let expected =
+                                    ibd_muhash_accumulator.lock().serialize_running_state();
+                                db.live_muhash_matches(&expected)
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        };
+                        (live_add, files_ok && muhash_ok)
+                    } else {
+                        (None, false)
+                    };
+                    crate::storage::ibd_autorepair::apply_missing_input_policy(
+                        e,
+                        &failed_hash,
+                        data_dir.as_deref(),
+                        live_add,
+                        integrity_ok,
+                    )
+                };
                 if crate::node::parallel_ibd::should_mark_block_invalid(&e) {
-                    let failed_hash = blockstore.get_block_hash(block_arc.as_ref());
                     match crate::node::parallel_ibd::headers::handle_consensus_invalid_block(
                         &storage_clone,
                         blockstore.as_ref(),
@@ -4728,7 +4769,19 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 block_input_keys_into_filtered(block_arc.as_ref(), &mut keys_v2_buf);
                 // Diagnostic: workers now build views, so we can't peek the worker's snapshot.
                 // Re-resolve from the cache to flag keys absent at this moment in time.
-                {
+                if let Some(db) = utxo_engine.as_deref() {
+                    let before = i32::try_from(next_height).unwrap_or(i32::MAX);
+                    for k in keys_v2_buf.iter() {
+                        let key = crate::storage::ibd_engine::types::to_output_key(k);
+                        if !db.has_live_add_before(&key, before) {
+                            error!(
+                                "[IBD_MISSING_UTXO] height={} key={} in_engine=false",
+                                next_height,
+                                hex::encode(k),
+                            );
+                        }
+                    }
+                } else {
                     let store = &ibd_store_v2_for_validation;
                     for k in keys_v2_buf.iter() {
                         let in_cache = store.cache_get(k).is_some();
