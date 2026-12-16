@@ -3926,6 +3926,10 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     // Engine mode: UTXO state lives in `UtxoDatabase`; legacy staged deltas and
                     // incremental commitments are skipped (commitments rebuilt post-IBD).
                     let _ = utxo_delta_opt;
+                    // P9: Advance opt-in RAM UTXO hash index in strict consensus-validated height order.
+                    if let Some(ref db) = utxo_engine {
+                        db.retire_ram_index_through(next_height as i32);
+                    }
                     // The retire thread only publishes. Sending Arc<Block> would pin every
                     // in-flight body on the retire channel during local replay.
                     let retire_blocks_buf = Vec::new();
