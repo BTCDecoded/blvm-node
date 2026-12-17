@@ -1319,8 +1319,9 @@ impl Storage {
         Ok(())
     }
 
-    /// Flush all pending writes to disk
+    /// Flush all pending writes to disk (flat block/undo segments before DB metadata).
     pub fn flush(&self) -> Result<()> {
+        self.blockstore.flush_flat_files()?;
         self.db.flush()
     }
 

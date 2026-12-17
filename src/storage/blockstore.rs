@@ -562,6 +562,16 @@ pub struct BlockStore {
     bitcoin_core_reader: Option<Arc<crate::storage::bitcoin_core_blocks::BitcoinCoreBlockReader>>,
     /// Optional append-only flat files (`blkNNNNN.dat` / `revNNNNN.dat`) for block bodies and undo logs.
     flat_files: Option<Arc<crate::storage::flat_block_files::FlatBlockFiles>>,
+    /// Summary of any corrupt/truncated flat-file locators repaired on open.
+    flat_repair_report: Arc<Mutex<FlatRepairReport>>,
+}
+
+/// Summary of flat-file tail verification and repair executed on `BlockStore` open.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct FlatRepairReport {
+    pub repaired_body_heights: Vec<u64>,
+    pub repaired_undo_heights: Vec<u64>,
+    pub lowest_bad_undo_height: Option<u64>,
 }
 
 impl Clone for BlockStore {
@@ -591,6 +601,7 @@ impl Clone for BlockStore {
             #[cfg(feature = "rocksdb")]
             bitcoin_core_reader: self.bitcoin_core_reader.clone(),
             flat_files: self.flat_files.clone(),
+            flat_repair_report: Arc::clone(&self.flat_repair_report),
         }
     }
 }
@@ -739,22 +750,133 @@ impl BlockStore {
             #[cfg(feature = "rocksdb")]
             bitcoin_core_reader,
             flat_files: None,
+            flat_repair_report: Arc::new(Mutex::new(FlatRepairReport::default())),
         })
     }
+
+    /// Number of newest block body and undo locators verified against `blk`/`rev` files on open.
+    pub(crate) const FLAT_OPEN_TAIL_VERIFY_COUNT: usize = 2_000;
 
     /// Attach append-only flat-file storage (`blkNNNNN.dat` / `revNNNNN.dat`) under `dir`.
     ///
     /// Newly written block bodies and undo logs stream into `dir` while LMDB stores only
     /// 24-byte locators. Pre-existing inline LMDB rows remain transparently readable.
-    pub fn with_flat_block_dir(mut self, dir: impl AsRef<std::path::Path>) -> Result<Self> {
+    /// On open, verifies the newest 2,000 body and undo locators (removing corrupt/truncated
+    /// rows so gap refetch or commit-slot demotion recovers them) and reclaims any older
+    /// unreferenced segment files.
+    pub fn with_flat_block_dir(self, dir: impl AsRef<std::path::Path>) -> Result<Self> {
         let flat = crate::storage::flat_block_files::FlatBlockFiles::open(dir)?;
+        self.attach_opened_flat_files(flat)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_flat_block_dir_max_bytes(
+        self,
+        dir: impl AsRef<std::path::Path>,
+        max_file_bytes: u64,
+    ) -> Result<Self> {
+        let flat = crate::storage::flat_block_files::FlatBlockFiles::open_with_max_file_bytes(
+            dir,
+            max_file_bytes,
+        )?;
+        self.attach_opened_flat_files(flat)
+    }
+
+    fn attach_opened_flat_files(
+        mut self,
+        flat: crate::storage::flat_block_files::FlatBlockFiles,
+    ) -> Result<Self> {
+        let has_inactive = flat.has_inactive_segments();
         self.flat_files = Some(Arc::new(flat));
+        let report =
+            self.verify_and_repair_recent_flat_locators(Self::FLAT_OPEN_TAIL_VERIFY_COUNT)?;
+        if let Ok(mut guard) = self.flat_repair_report.lock() {
+            *guard = report;
+        }
+        if has_inactive {
+            let _ = self.reclaim_unreferenced_flat_segments()?;
+        }
         Ok(self)
     }
 
-    pub(crate) fn maybe_offload_block_blob(&self, blob: Vec<u8>) -> Result<Vec<u8>> {
+    /// Report of flat-file locator repairs performed when this `BlockStore` opened.
+    pub(crate) fn last_flat_repair(&self) -> FlatRepairReport {
+        self.flat_repair_report
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// `fdatasync` active `blkNNNNN.dat` and `revNNNNN.dat` segments.
+    pub(crate) fn flush_flat_files(&self) -> Result<()> {
         if let Some(ref flat) = self.flat_files {
+            flat.flush_all()?;
+        }
+        Ok(())
+    }
+
+    /// `fdatasync` the active `blkNNNNN.dat` segment (used before batch LMDB commits).
+    pub(crate) fn sync_flat_blocks(&self) -> Result<()> {
+        if let Some(ref flat) = self.flat_files {
+            flat.sync_blocks()?;
+        }
+        Ok(())
+    }
+
+    /// Return an already-stored 24-byte `BLVF` flat locator for this height/hash if present,
+    /// avoiding duplicate appends on re-download or crash replay.
+    fn existing_flat_block_locator(
+        &self,
+        row_key: Option<&[u8]>,
+        hash: &Hash,
+    ) -> Result<Option<Vec<u8>>> {
+        if let Some(k) = row_key
+            && let Some(raw) = self.blocks.get(k)?
+            && crate::storage::flat_block_files::is_flat_block_locator(&raw)
+        {
+            return Ok(Some(raw));
+        }
+        if let Some(raw) = self.blocks.get(hash.as_slice())?
+            && crate::storage::flat_block_files::is_flat_block_locator(&raw)
+        {
+            return Ok(Some(raw));
+        }
+        Ok(None)
+    }
+
+    /// Offload a block blob into `blkNNNNN.dat` without syncing yet (caller MUST call
+    /// [`Self::sync_flat_blocks`] once for the batch before committing locators to LMDB).
+    /// Reuses an existing `BLVF` locator if this height/hash is already stored in a flat file.
+    pub(crate) fn maybe_offload_block_blob_unsynced_if_absent(
+        &self,
+        row_key: Option<&[u8]>,
+        hash: &Hash,
+        blob: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        if let Some(ref flat) = self.flat_files {
+            if let Some(existing) = self.existing_flat_block_locator(row_key, hash)? {
+                return Ok(existing);
+            }
             return flat.append_block_blob(&blob);
+        }
+        Ok(blob)
+    }
+
+    /// Offload a single block blob into `blkNNNNN.dat` and `fdatasync` it before LMDB commit.
+    /// Skips appending if a `BLVF` locator already exists for `(row_key, hash)`.
+    fn maybe_offload_block_blob_and_sync(
+        &self,
+        row_key: Option<&[u8]>,
+        hash: &Hash,
+        blob: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        if let Some(ref flat) = self.flat_files {
+            if let Some(existing) = self.existing_flat_block_locator(row_key, hash)? {
+                return Ok(existing);
+            }
+            let loc = flat.append_block_blob(&blob)?;
+            flat.sync_blocks()?;
+            return Ok(loc);
         }
         Ok(blob)
     }
@@ -774,9 +896,11 @@ impl BlockStore {
     }
 
     #[cfg(feature = "production")]
-    fn maybe_offload_undo_blob(&self, blob: Vec<u8>) -> Result<Vec<u8>> {
+    fn maybe_offload_undo_blob_and_sync(&self, blob: Vec<u8>) -> Result<Vec<u8>> {
         if let Some(ref flat) = self.flat_files {
-            return flat.append_undo_blob(&blob);
+            let loc = flat.append_undo_blob(&blob)?;
+            flat.sync_undos()?;
+            return Ok(loc);
         }
         Ok(blob)
     }
@@ -796,6 +920,165 @@ impl BlockStore {
         Ok(raw)
     }
 
+    /// Verify the newest `max_entries` block body locators and newest `max_entries` undo locators
+    /// (by flat-file append position `(file_no, offset)`) against `blkNNNNN.dat` / `revNNNNN.dat`.
+    /// Removes any locator whose bytes are missing or fail CRC32 and logs each repair once with
+    /// its height.
+    pub(crate) fn verify_and_repair_recent_flat_locators(
+        &self,
+        max_entries: usize,
+    ) -> Result<FlatRepairReport> {
+        use crate::storage::flat_block_files::{FLAT_BLK_MAGIC, FLAT_REV_MAGIC, FlatLocator};
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
+        let mut report = FlatRepairReport::default();
+        let Some(ref flat) = self.flat_files else {
+            return Ok(report);
+        };
+        if max_entries == 0 {
+            return Ok(report);
+        }
+
+        // Select the newest `max_entries` flat body locators by append position `(file_no, offset)`.
+        // Using `(file_no, offset)` works even when `height_index` has headers far ahead of stored
+        // bodies or when an earlier height was re-downloaded and appended after newer blocks.
+        let mut newest_bodies: BinaryHeap<Reverse<((u32, u64), Vec<u8>, Vec<u8>)>> =
+            BinaryHeap::with_capacity(max_entries + 1);
+        for item in self.blocks.iter() {
+            let (k, v) = item?;
+            let Some(loc) = FlatLocator::decode(&v, FLAT_BLK_MAGIC) else {
+                continue;
+            };
+            let pos = (loc.file_no, loc.offset);
+            if newest_bodies.len() < max_entries {
+                newest_bodies.push(Reverse((pos, k, v)));
+            } else if let Some(Reverse((min_pos, _, _))) = newest_bodies.peek()
+                && pos > *min_pos
+            {
+                newest_bodies.pop();
+                newest_bodies.push(Reverse((pos, k, v)));
+            }
+        }
+        let mut bad_body_keys: Vec<(Vec<u8>, u64)> = Vec::new();
+        for Reverse((_, k, v)) in newest_bodies {
+            if let Err(err) = flat.read_block_blob(&v) {
+                let h = if k.len() == 40 {
+                    u64::from_be_bytes(k[0..8].try_into().unwrap_or([0; 8]))
+                } else if k.len() == 32 {
+                    let mut hash = [0u8; 32];
+                    hash.copy_from_slice(&k);
+                    self.get_height_by_hash(&hash)?.unwrap_or(0)
+                } else {
+                    0
+                };
+                tracing::warn!(
+                    "[FLAT_REPAIR] removing bad flat block body locator at height={h}: {err:#}"
+                );
+                bad_body_keys.push((k, h));
+            }
+        }
+        for (k, h) in bad_body_keys {
+            self.blocks.remove(&k)?;
+            report.repaired_body_heights.push(h);
+        }
+        report.repaired_body_heights.sort_unstable();
+
+        #[cfg(feature = "production")]
+        {
+            let mut newest_undos: BinaryHeap<Reverse<((u32, u64), Vec<u8>, Vec<u8>)>> =
+                BinaryHeap::with_capacity(max_entries + 1);
+            for item in self.block_undo.iter() {
+                let (k, v) = item?;
+                let Some(loc) = FlatLocator::decode(&v, FLAT_REV_MAGIC) else {
+                    continue;
+                };
+                let pos = (loc.file_no, loc.offset);
+                if newest_undos.len() < max_entries {
+                    newest_undos.push(Reverse((pos, k, v)));
+                } else if let Some(Reverse((min_pos, _, _))) = newest_undos.peek()
+                    && pos > *min_pos
+                {
+                    newest_undos.pop();
+                    newest_undos.push(Reverse((pos, k, v)));
+                }
+            }
+            let mut bad_undo_keys: Vec<(Vec<u8>, u64)> = Vec::new();
+            for Reverse((_, k, v)) in newest_undos {
+                if let Err(err) = flat.read_undo_blob(&v) {
+                    let h = if k.len() == 32 {
+                        let mut hash = [0u8; 32];
+                        hash.copy_from_slice(&k);
+                        self.get_height_by_hash(&hash)?.unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    tracing::warn!(
+                        "[FLAT_REPAIR] removing bad flat undo locator at height={h}: {err:#}"
+                    );
+                    bad_undo_keys.push((k, h));
+                }
+            }
+            for (k, h) in bad_undo_keys {
+                self.block_undo.remove(&k)?;
+                report.repaired_undo_heights.push(h);
+                report.lowest_bad_undo_height =
+                    Some(report.lowest_bad_undo_height.map_or(h, |prev| prev.min(h)));
+            }
+            report.repaired_undo_heights.sort_unstable();
+        }
+
+        Ok(report)
+    }
+
+    /// Scan `blocks` and `block_undo` LMDB trees for 24-byte flat locators and unlink any older
+    /// (`file_no < active_file_no`) `blkNNNNN.dat` / `revNNNNN.dat` segments with zero references.
+    /// Never unlinks the active segment.
+    pub(crate) fn reclaim_unreferenced_flat_segments(
+        &self,
+    ) -> Result<crate::storage::flat_block_files::FlatReclaimStats> {
+        let Some(ref flat) = self.flat_files else {
+            return Ok(crate::storage::flat_block_files::FlatReclaimStats::default());
+        };
+        let mut referenced_blk = std::collections::HashSet::new();
+        for item in self.blocks.iter() {
+            let (_, val) = item?;
+            if let Some(loc) = crate::storage::flat_block_files::FlatLocator::decode(
+                &val,
+                crate::storage::flat_block_files::FLAT_BLK_MAGIC,
+            ) {
+                referenced_blk.insert(loc.file_no);
+            }
+        }
+        let mut referenced_rev = std::collections::HashSet::new();
+        for item in self.block_undo.iter() {
+            let (_, val) = item?;
+            if let Some(loc) = crate::storage::flat_block_files::FlatLocator::decode(
+                &val,
+                crate::storage::flat_block_files::FLAT_REV_MAGIC,
+            ) {
+                referenced_rev.insert(loc.file_no);
+            }
+        }
+        let stats = flat.reclaim_unreferenced(&referenced_blk, &referenced_rev)?;
+        if stats.blk_files_removed > 0 || stats.rev_files_removed > 0 {
+            tracing::info!(
+                "[FLAT_RECLAIM] unlinked blk_files={} rev_files={} freed_bytes={}",
+                stats.blk_files_removed,
+                stats.rev_files_removed,
+                stats.bytes_freed
+            );
+        }
+        Ok(stats)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flat_files_for_test(
+        &self,
+    ) -> Option<&Arc<crate::storage::flat_block_files::FlatBlockFiles>> {
+        self.flat_files.as_ref()
+    }
+
     /// Store a block
     pub fn store_block(&self, block: &Block) -> Result<()> {
         let block_hash = self.block_hash(block);
@@ -812,7 +1095,8 @@ impl BlockStore {
 
         #[cfg(not(feature = "block-compression"))]
         let data_to_store = block_data;
-        let data_to_store = self.maybe_offload_block_blob(data_to_store)?;
+        let data_to_store =
+            self.maybe_offload_block_blob_and_sync(None, &block_hash, data_to_store)?;
 
         let header_data = bincode::serialize(&block.header)?;
         let metadata = BlockMetadata {
@@ -856,7 +1140,11 @@ impl BlockStore {
     ) -> Result<()> {
         let block_hash = self.block_hash(block);
         let row_key = block_height_row_key(height, &block_hash);
-        let data_to_store = self.maybe_offload_block_blob(encode_wire_body_blob(wire_payload))?;
+        let data_to_store = self.maybe_offload_block_blob_and_sync(
+            Some(row_key.as_slice()),
+            &block_hash,
+            encode_wire_body_blob(wire_payload),
+        )?;
         let header_data = bincode::serialize(&block.header)?;
         let metadata = BlockMetadata {
             n_tx: block.transactions.len() as u32,
@@ -968,7 +1256,11 @@ impl BlockStore {
             }
         }
 
-        let stored_block_data = self.maybe_offload_block_blob(data_to_store)?;
+        let stored_block_data = self.maybe_offload_block_blob_and_sync(
+            Some(row_key.as_slice()),
+            &block_hash,
+            data_to_store,
+        )?;
         self.blocks.insert(row_key.as_slice(), &stored_block_data)?;
         self.headers.insert(row_key.as_slice(), &header_data)?;
         self.block_metadata
@@ -1412,6 +1704,43 @@ impl BlockStore {
         Ok(())
     }
 
+    #[cfg(any(feature = "rocksdb", feature = "redb", feature = "heed3"))]
+    fn offload_ibd_block_batch_and_sync(
+        &self,
+        flush_order: &[usize],
+        heights: &[u64],
+        block_hashes: &[Hash],
+        block_data: &[Vec<u8>],
+    ) -> Result<Option<Vec<Vec<u8>>>> {
+        let Some(ref flat) = self.flat_files else {
+            return Ok(None);
+        };
+        let mut by_idx = vec![Vec::new(); block_data.len()];
+        let mut to_append_idx: Vec<usize> = Vec::with_capacity(flush_order.len());
+        let mut to_append_refs: Vec<&[u8]> = Vec::with_capacity(flush_order.len());
+        for &i in flush_order {
+            let row_key = block_height_row_key(heights[i], &block_hashes[i]);
+            if let Some(existing) =
+                self.existing_flat_block_locator(Some(row_key.as_slice()), &block_hashes[i])?
+            {
+                by_idx[i] = existing;
+            } else {
+                to_append_idx.push(i);
+                to_append_refs.push(block_data[i].as_slice());
+            }
+        }
+        if !to_append_refs.is_empty() {
+            let locs = flat.append_block_blobs_batch(&to_append_refs)?;
+            // Durability ordering: fdatasync flat-file bytes once for the whole batch
+            // before the DB transaction makes their locators visible.
+            flat.sync_blocks()?;
+            for (i, loc) in to_append_idx.into_iter().zip(locs.into_iter()) {
+                by_idx[i] = loc;
+            }
+        }
+        Ok(Some(by_idx))
+    }
+
     /// RocksDB-only: one cross-CF `WriteBatch` for IBD flush. Returns `Ok(true)` if this DB is RocksDB
     /// and the write succeeded; `Ok(false)` to fall back to per-tree batches (other backends).
     #[cfg(feature = "rocksdb")]
@@ -1431,11 +1760,14 @@ impl BlockStore {
         let Some(rocks) = self.db.as_ref().as_any().downcast_ref::<RocksDBDatabase>() else {
             return Ok(false);
         };
+        let offloaded_bodies =
+            self.offload_ibd_block_batch_and_sync(flush_order, heights, block_hashes, block_data)?;
+        let bodies_to_store = offloaded_bodies.as_deref().unwrap_or(block_data);
         rocks.write_ibd_blockstore_flush_no_wal(
             flush_order,
             heights,
             block_hashes,
-            block_data,
+            bodies_to_store,
             header_data,
             witness_blobs,
             metadata_blobs,
@@ -1464,11 +1796,14 @@ impl BlockStore {
         let Some(redb) = self.db.as_ref().as_any().downcast_ref::<RedbDatabase>() else {
             return Ok(false);
         };
+        let offloaded_bodies =
+            self.offload_ibd_block_batch_and_sync(flush_order, heights, block_hashes, block_data)?;
+        let bodies_to_store = offloaded_bodies.as_deref().unwrap_or(block_data);
         redb.write_ibd_blockstore_flush_no_wal(
             flush_order,
             heights,
             block_hashes,
-            block_data,
+            bodies_to_store,
             header_data,
             witness_blobs,
             metadata_blobs,
@@ -1495,20 +1830,8 @@ impl BlockStore {
         let Some(heed) = self.db.as_ref().as_any().downcast_ref::<Heed3Database>() else {
             return Ok(false);
         };
-        let offloaded_bodies = if let Some(ref flat) = self.flat_files {
-            let ordered_refs: Vec<&[u8]> = flush_order
-                .iter()
-                .map(|&i| block_data[i].as_slice())
-                .collect();
-            let locs = flat.append_block_blobs_batch(&ordered_refs)?;
-            let mut by_idx = vec![Vec::new(); block_data.len()];
-            for (&i, loc) in flush_order.iter().zip(locs.into_iter()) {
-                by_idx[i] = loc;
-            }
-            Some(by_idx)
-        } else {
-            None
-        };
+        let offloaded_bodies =
+            self.offload_ibd_block_batch_and_sync(flush_order, heights, block_hashes, block_data)?;
         let bodies_to_store = offloaded_bodies.as_deref().unwrap_or(block_data);
         heed.write_ibd_blockstore_flush_no_wal(
             flush_order,
@@ -2401,6 +2724,8 @@ impl BlockStore {
             }
             let refs: Vec<&[u8]> = missing_serialized.iter().map(Vec::as_slice).collect();
             let locators = flat.append_undo_blobs_batch(&refs)?;
+            // Durability ordering: fdatasync revNNNNN.dat once for the batch before LMDB commit.
+            flat.sync_undos()?;
             #[cfg(feature = "heed3")]
             if let Some(tree) = self.block_undo.as_heed3_tree() {
                 return tree.put_if_absent(
@@ -2450,7 +2775,7 @@ impl BlockStore {
         hash: &Hash,
         undo: &blvm_consensus::reorganization::BlockUndoLog,
     ) -> Result<()> {
-        let data = self.maybe_offload_undo_blob(bincode::serialize(undo)?)?;
+        let data = self.maybe_offload_undo_blob_and_sync(bincode::serialize(undo)?)?;
         self.block_undo.insert(hash.as_slice(), &data)?;
         Ok(())
     }
@@ -2479,6 +2804,8 @@ impl BlockStore {
             }
             let refs: Vec<&[u8]> = serialized.iter().map(Vec::as_slice).collect();
             let locators = flat.append_undo_blobs_batch(&refs)?;
+            // Durability ordering: fdatasync revNNNNN.dat once for the batch before LMDB commit.
+            flat.sync_undos()?;
             let mut batch = self.block_undo.batch()?;
             for ((hash, _), loc) in entries.iter().zip(locators.iter()) {
                 batch.put(hash.as_slice(), loc.as_slice());
@@ -3188,5 +3515,389 @@ mod header_height_tests {
         assert!(is_wire_body_blob(&gap.bodies[&3]));
         assert!(flat_dir.join("blk00000.dat").exists());
         assert!(flat_dir.join("rev00000.dat").exists());
+    }
+
+    #[cfg(all(feature = "heed3", feature = "production"))]
+    fn make_test_block_and_wire(height: u64, nonce_byte: u8) -> (Block, Vec<u8>) {
+        use blvm_protocol::{
+            BlockHeader, OutPoint, Transaction, TransactionInput, TransactionOutput,
+        };
+        let mut prev = [0u8; 32];
+        prev[0] = nonce_byte;
+        let blk = Block {
+            header: BlockHeader {
+                version: 1,
+                prev_block_hash: prev,
+                merkle_root: [nonce_byte; 32],
+                timestamp: 1_231_006_505 + height,
+                bits: 0x1d00_ffff,
+                nonce: height,
+            },
+            transactions: vec![Transaction {
+                version: 1,
+                inputs: blvm_protocol::tx_inputs![TransactionInput {
+                    prevout: OutPoint {
+                        hash: [0u8; 32],
+                        index: 0xffff_ffff,
+                    },
+                    script_sig: vec![0x01, nonce_byte, (height & 0xff) as u8],
+                    sequence: 0xffff_ffff,
+                }],
+                outputs: blvm_protocol::tx_outputs![TransactionOutput {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51, nonce_byte],
+                }],
+                lock_time: 0,
+            }]
+            .into_boxed_slice(),
+        };
+        let wire = blvm_protocol::serialization::block::serialize_block_with_witnesses(
+            &blk,
+            &[vec![]],
+            false,
+        );
+        (blk, wire)
+    }
+
+    #[cfg(all(feature = "heed3", feature = "production"))]
+    fn make_test_undo(byte: u8) -> blvm_consensus::reorganization::BlockUndoLog {
+        use blvm_consensus::reorganization::{BlockUndoLog, UndoEntry};
+        use blvm_protocol::{OutPoint, UTXO};
+        BlockUndoLog {
+            entries: vec![UndoEntry {
+                outpoint: OutPoint {
+                    hash: [byte; 32],
+                    index: 0,
+                },
+                previous_utxo: Some(Arc::new(UTXO {
+                    value: 1_000,
+                    script_pubkey: vec![0x51, byte].into(),
+                    height: 1,
+                    is_coinbase: false,
+                })),
+                new_utxo: None,
+            }],
+        }
+    }
+
+    #[cfg(all(feature = "heed3", feature = "production"))]
+    #[test]
+    fn flat_os_crash_between_append_and_db_commit() {
+        let dir = TempDir::new().unwrap();
+        let db_dir = dir.path().join("db");
+        let flat_dir = dir.path().join("flat");
+        let db: Arc<dyn crate::storage::database::Database> = Arc::from(
+            create_database(&db_dir, crate::storage::DatabaseBackend::Heed3, None).unwrap(),
+        );
+        let store = BlockStore::new(Arc::clone(&db))
+            .unwrap()
+            .with_flat_block_dir(&flat_dir)
+            .unwrap();
+
+        let (blk1, w1) = make_test_block_and_wire(1, 0x11);
+        store
+            .store_blocks_wire_bytes_batch(&[(&blk1, 1, &w1)])
+            .unwrap();
+        let synced_len = store
+            .flat_files_for_test()
+            .unwrap()
+            .active_block_segment_len();
+        assert!(synced_len > 0);
+
+        // Append a second block directly to flat files without syncing or committing to LMDB,
+        // then simulate an OS crash losing page-cache bytes.
+        let flat = store.flat_files_for_test().unwrap();
+        let _unsynced_loc = flat.append_block_blob(&encode_wire_body_blob(&w1)).unwrap();
+        assert!(flat.active_block_segment_len() > synced_len);
+        flat.simulate_os_crash_truncate_unsynced().unwrap();
+        assert_eq!(flat.active_block_segment_len(), synced_len);
+
+        // Reopen: block 1 survives intact, and a new block 2 appends cleanly after recovery.
+        drop(store);
+        let reopened = BlockStore::new(Arc::clone(&db))
+            .unwrap()
+            .with_flat_block_dir(&flat_dir)
+            .unwrap();
+        assert!(reopened.last_flat_repair().repaired_body_heights.is_empty());
+        assert_eq!(
+            reopened
+                .get_block(&reopened.get_block_hash(&blk1))
+                .unwrap()
+                .unwrap(),
+            blk1
+        );
+        let (blk2, w2) = make_test_block_and_wire(2, 0x22);
+        reopened
+            .store_blocks_wire_bytes_batch(&[(&blk2, 2, &w2)])
+            .unwrap();
+        assert_eq!(
+            reopened
+                .get_block(&reopened.get_block_hash(&blk2))
+                .unwrap()
+                .unwrap(),
+            blk2
+        );
+    }
+
+    #[cfg(all(feature = "heed3", feature = "production"))]
+    #[test]
+    fn flat_os_crash_with_sync_omitted_fails_read_and_open_repairs() {
+        let dir = TempDir::new().unwrap();
+        let db_dir = dir.path().join("db");
+        let flat_dir = dir.path().join("flat");
+        let db: Arc<dyn crate::storage::database::Database> = Arc::from(
+            create_database(&db_dir, crate::storage::DatabaseBackend::Heed3, None).unwrap(),
+        );
+        let store = BlockStore::new(Arc::clone(&db))
+            .unwrap()
+            .with_flat_block_dir(&flat_dir)
+            .unwrap();
+
+        // Block 1 + undo 1 written WITH sync (durable baseline).
+        let (blk1, w1) = make_test_block_and_wire(1, 0x11);
+        let h1 = store.get_block_hash(&blk1);
+        let u1 = make_test_undo(0x11);
+        store
+            .store_blocks_wire_bytes_batch(&[(&blk1, 1, &w1)])
+            .unwrap();
+        store
+            .store_undo_logs_batch_if_absent(&[(&h1, &u1)])
+            .unwrap();
+
+        // Simulate 0.3.30 behavior: omit flat-file fdatasync before LMDB commit.
+        let flat = store.flat_files_for_test().unwrap();
+        flat.set_skip_sync_for_test(true);
+
+        let (blk2, w2) = make_test_block_and_wire(2, 0x22);
+        let h2 = store.get_block_hash(&blk2);
+        let u2 = make_test_undo(0x22);
+        store
+            .store_blocks_wire_bytes_batch(&[(&blk2, 2, &w2)])
+            .unwrap();
+        store
+            .store_undo_logs_batch_if_absent(&[(&h2, &u2)])
+            .unwrap();
+
+        // Simulate OS power loss: page-cache bytes after last fdatasync vanish,
+        // while LMDB locators for height 2 remain committed.
+        flat.simulate_os_crash_truncate_unsynced().unwrap();
+
+        // Direct reads for block 2 and undo 2 now fail (reproducing the 0.3.30 bug).
+        assert!(store.get_block(&h2).is_err());
+        assert!(store.get_undo_log(&h2).is_err());
+
+        // Reopen: open-time tail repair strips the damaged body & undo rows and reports height 2.
+        drop(store);
+        let reopened = BlockStore::new(Arc::clone(&db))
+            .unwrap()
+            .with_flat_block_dir(&flat_dir)
+            .unwrap();
+        let repair = reopened.last_flat_repair();
+        assert_eq!(repair.repaired_body_heights, vec![2]);
+        assert_eq!(repair.repaired_undo_heights, vec![2]);
+        assert_eq!(repair.lowest_bad_undo_height, Some(2));
+
+        // Block 1 + undo 1 survived; block 2 + undo 2 rows were removed so gap logic refetches them.
+        assert_eq!(reopened.get_block(&h1).unwrap().unwrap(), blk1);
+        assert_eq!(
+            reopened.get_undo_log(&h1).unwrap().unwrap().entries.len(),
+            1
+        );
+        assert!(reopened.get_block(&h2).unwrap().is_none());
+        assert!(reopened.get_undo_log(&h2).unwrap().is_none());
+    }
+
+    #[cfg(all(feature = "heed3", feature = "production"))]
+    #[test]
+    fn flat_os_crash_at_segment_rollover_survives_when_synced() {
+        let dir = TempDir::new().unwrap();
+        let db_dir = dir.path().join("db");
+        let flat_dir = dir.path().join("flat");
+        let db: Arc<dyn crate::storage::database::Database> = Arc::from(
+            create_database(&db_dir, crate::storage::DatabaseBackend::Heed3, None).unwrap(),
+        );
+        // Tiny segment cap (~1 record per segment) forces rollovers on every block/undo.
+        let store = BlockStore::new(Arc::clone(&db))
+            .unwrap()
+            .with_flat_block_dir_max_bytes(&flat_dir, 140)
+            .unwrap();
+
+        let mut blocks = Vec::new();
+        for h in 1u64..=4 {
+            let (blk, wire) = make_test_block_and_wire(h, (h * 0x11) as u8);
+            let hash = store.get_block_hash(&blk);
+            let undo = make_test_undo((h * 0x11) as u8);
+            store
+                .store_blocks_wire_bytes_batch(&[(&blk, h, &wire)])
+                .unwrap();
+            store
+                .store_undo_logs_batch_if_absent(&[(&hash, &undo)])
+                .unwrap();
+            blocks.push((h, hash, blk));
+        }
+
+        // Confirm rollover actually happened (multiple segments created).
+        assert!(flat_dir.join("blk00000.dat").exists());
+        assert!(flat_dir.join("blk00001.dat").exists());
+        assert!(flat_dir.join("blk00002.dat").exists());
+
+        // Simulate OS crash right after rollover: every committed record must have been synced.
+        store
+            .flat_files_for_test()
+            .unwrap()
+            .simulate_os_crash_truncate_unsynced()
+            .unwrap();
+        drop(store);
+
+        let reopened = BlockStore::new(Arc::clone(&db))
+            .unwrap()
+            .with_flat_block_dir_max_bytes(&flat_dir, 140)
+            .unwrap();
+        assert!(reopened.last_flat_repair().repaired_body_heights.is_empty());
+        assert!(reopened.last_flat_repair().repaired_undo_heights.is_empty());
+        for (_, hash, blk) in &blocks {
+            assert_eq!(reopened.get_block(hash).unwrap().unwrap(), *blk);
+            assert_eq!(
+                reopened.get_undo_log(hash).unwrap().unwrap().entries.len(),
+                1
+            );
+        }
+    }
+
+    #[cfg(all(feature = "heed3", feature = "production"))]
+    #[test]
+    fn flat_prune_reclaims_unreferenced_old_segments_and_keeps_active_and_inline() {
+        let dir = TempDir::new().unwrap();
+        let db_dir = dir.path().join("db");
+        let flat_dir = dir.path().join("flat");
+        let db: Arc<dyn crate::storage::database::Database> = Arc::from(
+            create_database(&db_dir, crate::storage::DatabaseBackend::Heed3, None).unwrap(),
+        );
+
+        // 1. Write a legacy inline block before attaching flat files.
+        let (legacy_blk, legacy_wire) = make_test_block_and_wire(1, 0x01);
+        let legacy_store = BlockStore::new(Arc::clone(&db)).unwrap();
+        let legacy_hash = legacy_store.get_block_hash(&legacy_blk);
+        legacy_store
+            .store_blocks_wire_bytes_batch(&[(&legacy_blk, 1, &legacy_wire)])
+            .unwrap();
+        drop(legacy_store);
+
+        // 2. Attach flat files with a tiny cap (260 B: one ~190 B block fits cleanly, the
+        //    next rolls over) so 3 blocks span 3 segments (0, 1, 2) and blk00002 stays active
+        //    even across reopen.
+        let store = BlockStore::new(Arc::clone(&db))
+            .unwrap()
+            .with_flat_block_dir_max_bytes(&flat_dir, 260)
+            .unwrap();
+
+        let (blk2, w2) = make_test_block_and_wire(2, 0x02);
+        let (blk3, w3) = make_test_block_and_wire(3, 0x03);
+        let (blk4, w4) = make_test_block_and_wire(4, 0x04);
+        let h2 = store.get_block_hash(&blk2);
+        let h3 = store.get_block_hash(&blk3);
+        let h4 = store.get_block_hash(&blk4);
+        let mut u2 = make_test_undo(0x02);
+        let mut u3 = make_test_undo(0x03);
+        let mut u4 = make_test_undo(0x04);
+        for (u, tag) in [(&mut u2, 0x02u8), (&mut u3, 0x03), (&mut u4, 0x04)] {
+            u.entries[0].previous_utxo = Some(Arc::new(blvm_protocol::UTXO {
+                value: 1_000,
+                script_pubkey: vec![tag; 128].into(),
+                height: 1,
+                is_coinbase: false,
+            }));
+        }
+        store
+            .store_blocks_wire_bytes_batch(&[(&blk2, 2, &w2), (&blk3, 3, &w3), (&blk4, 4, &w4)])
+            .unwrap();
+        store
+            .store_undo_logs_batch_if_absent(&[(&h2, &u2), (&h3, &u3), (&h4, &u4)])
+            .unwrap();
+
+        assert!(flat_dir.join("blk00000.dat").exists());
+        assert!(flat_dir.join("blk00001.dat").exists());
+        assert!(flat_dir.join("blk00002.dat").exists());
+        assert!(flat_dir.join("rev00000.dat").exists());
+        assert!(flat_dir.join("rev00001.dat").exists());
+        assert!(flat_dir.join("rev00002.dat").exists());
+
+        // 3. Prune the block & undo in segment 0 (height 2).
+        store.remove_block_body(&h2).unwrap();
+        store.block_undo.remove(h2.as_slice()).unwrap();
+        let stats = store.reclaim_unreferenced_flat_segments().unwrap();
+        assert_eq!(stats.blk_files_removed, 1);
+        assert_eq!(stats.rev_files_removed, 1);
+        assert!(stats.bytes_freed > 0);
+        assert!(!flat_dir.join("blk00000.dat").exists());
+        assert!(!flat_dir.join("rev00000.dat").exists());
+        assert!(flat_dir.join("blk00001.dat").exists());
+        assert!(flat_dir.join("blk00002.dat").exists());
+        assert!(flat_dir.join("rev00001.dat").exists());
+        assert!(flat_dir.join("rev00002.dat").exists());
+
+        // 4. Surviving segments and legacy inline row still read cleanly.
+        assert_eq!(store.get_block(&legacy_hash).unwrap().unwrap(), legacy_blk);
+        assert!(store.get_block(&h2).unwrap().is_none());
+        assert_eq!(store.get_block(&h3).unwrap().unwrap(), blk3);
+        assert_eq!(store.get_block(&h4).unwrap().unwrap(), blk4);
+        assert_eq!(store.get_undo_log(&h3).unwrap().unwrap().entries.len(), 1);
+        assert_eq!(store.get_undo_log(&h4).unwrap().unwrap().entries.len(), 1);
+
+        // 5. Removing the block in the active segment (blk00002) never unlinks the active segment,
+        //    while removing segment 1's block lets open-time reclaim unlink blk00001.
+        store.remove_block_body(&h3).unwrap();
+        store.remove_block_body(&h4).unwrap();
+        drop(store);
+        let reopened = BlockStore::new(Arc::clone(&db))
+            .unwrap()
+            .with_flat_block_dir_max_bytes(&flat_dir, 260)
+            .unwrap();
+        assert!(!flat_dir.join("blk00001.dat").exists());
+        assert!(
+            flat_dir.join("blk00002.dat").exists(),
+            "active segment must never be unlinked"
+        );
+        assert_eq!(
+            reopened.get_block(&legacy_hash).unwrap().unwrap(),
+            legacy_blk
+        );
+    }
+
+    #[cfg(all(feature = "heed3", feature = "production"))]
+    #[test]
+    fn flat_duplicate_block_append_is_skipped() {
+        let dir = TempDir::new().unwrap();
+        let db_dir = dir.path().join("db");
+        let flat_dir = dir.path().join("flat");
+        let db: Arc<dyn crate::storage::database::Database> = Arc::from(
+            create_database(&db_dir, crate::storage::DatabaseBackend::Heed3, None).unwrap(),
+        );
+        let store = BlockStore::new(Arc::clone(&db))
+            .unwrap()
+            .with_flat_block_dir(&flat_dir)
+            .unwrap();
+
+        let (blk1, w1) = make_test_block_and_wire(1, 0x77);
+        let h1 = store.get_block_hash(&blk1);
+        store
+            .store_blocks_wire_bytes_batch(&[(&blk1, 1, &w1)])
+            .unwrap();
+        let len_after_first = store
+            .flat_files_for_test()
+            .unwrap()
+            .active_block_segment_len();
+
+        // Re-storing the same block via batch and single-record paths must not append duplicate bytes.
+        store
+            .store_blocks_wire_bytes_batch(&[(&blk1, 1, &w1)])
+            .unwrap();
+        store.store_block_wire_bytes(&blk1, 1, &w1).unwrap();
+        let len_after_dups = store
+            .flat_files_for_test()
+            .unwrap()
+            .active_block_segment_len();
+        assert_eq!(len_after_first, len_after_dups);
+        assert_eq!(store.get_block(&h1).unwrap().unwrap(), blk1);
     }
 }

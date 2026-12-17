@@ -303,7 +303,7 @@ impl PruningManager {
             prune_to_height, current_height, self.config.mode
         );
 
-        let stats = match &self.config.mode {
+        let mut stats = match &self.config.mode {
             PruningMode::Disabled => {
                 return Err(anyhow!("Pruning is disabled"));
             }
@@ -323,6 +323,11 @@ impl PruningManager {
                 }
             }
         };
+
+        if stats.blocks_pruned > 0 {
+            let reclaimed = self.blockstore.reclaim_unreferenced_flat_segments()?;
+            stats.storage_freed = stats.storage_freed.saturating_add(reclaimed.bytes_freed);
+        }
 
         // Update statistics
         {

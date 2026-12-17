@@ -23,6 +23,37 @@ fn seal_muhash_snapshot(
     }
 }
 
+/// Tracks ordered durability tickets for async block/undo flush batches so
+/// `CommitSealWorker` never seals height `H` while an earlier batch (`<= H`)
+/// has not finished appending and fdatasyncing its flat-file bytes and
+/// committing its DB locators.
+#[derive(Default)]
+struct CommitSealDurabilityBarrier {
+    next_seq: u64,
+    contiguous_done: u64,
+    completed: std::collections::BTreeMap<u64, CommitSealJob>,
+}
+
+impl CommitSealDurabilityBarrier {
+    fn reserve(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+
+    /// Record completion of ticket `seq`. Returns the highest contiguous
+    /// `CommitSealJob` whose predecessors `1..=seq` are all durable, if the
+    /// contiguous frontier advanced.
+    fn complete(&mut self, seq: u64, job: CommitSealJob) -> Option<CommitSealJob> {
+        self.completed.insert(seq, job);
+        let mut ready = None;
+        while let Some(next_job) = self.completed.remove(&(self.contiguous_done + 1)) {
+            self.contiguous_done += 1;
+            ready = Some(next_job);
+        }
+        ready
+    }
+}
+
 /// Dedicated background commit-slot sealer (`ibd-commit-seal`).
 ///
 /// Replaces per-block synchronous `storage.flush()` + `db.seal_commit()` on the
@@ -38,10 +69,11 @@ struct CommitSealWorker {
     last_sealed_height: std::sync::Arc<std::sync::atomic::AtomicU64>,
     last_sealed_at: std::sync::Arc<parking_lot::Mutex<std::time::Instant>>,
     last_flushed_candidate: std::sync::Arc<parking_lot::Mutex<Option<CommitSealJob>>>,
+    barrier: std::sync::Arc<parking_lot::Mutex<CommitSealDurabilityBarrier>>,
 }
 
 /// Shared handle passed into async block-flush threads to notify `CommitSealWorker`
-/// as soon as a block batch is durable in storage.
+/// as soon as a block batch (and every earlier batch) is durable in storage.
 #[derive(Clone)]
 struct CommitSealFlushHook {
     tx: std::sync::mpsc::SyncSender<CommitSealJob>,
@@ -50,6 +82,8 @@ struct CommitSealFlushHook {
     last_sealed_height: std::sync::Arc<std::sync::atomic::AtomicU64>,
     last_sealed_at: std::sync::Arc<parking_lot::Mutex<std::time::Instant>>,
     last_flushed_candidate: std::sync::Arc<parking_lot::Mutex<Option<CommitSealJob>>>,
+    barrier: std::sync::Arc<parking_lot::Mutex<CommitSealDurabilityBarrier>>,
+    seq: u64,
 }
 
 impl CommitSealFlushHook {
@@ -62,11 +96,15 @@ impl CommitSealFlushHook {
                 >= std::time::Duration::from_secs(self.interval_secs)
     }
 
-    fn on_body_durable(&self, job: CommitSealJob) {
-        let due = self.is_due(job.height);
+    fn on_body_durable(self, job: CommitSealJob) {
+        let Some(ready_job) = self.barrier.lock().complete(self.seq, job) else {
+            return;
+        };
+        let due = self.is_due(ready_job.height);
         if due {
-            let h = job.height;
-            if let Err(std::sync::mpsc::TrySendError::Full(returned)) = self.tx.try_send(job) {
+            let h = ready_job.height;
+            if let Err(std::sync::mpsc::TrySendError::Full(returned)) = self.tx.try_send(ready_job)
+            {
                 *self.last_flushed_candidate.lock() = Some(returned);
             } else {
                 let mut guard = self.last_flushed_candidate.lock();
@@ -76,8 +114,8 @@ impl CommitSealFlushHook {
             }
         } else {
             let mut guard = self.last_flushed_candidate.lock();
-            if guard.as_ref().is_none_or(|c| job.height > c.height) {
-                *guard = Some(job);
+            if guard.as_ref().is_none_or(|c| ready_job.height > c.height) {
+                *guard = Some(ready_job);
             }
         }
     }
@@ -102,12 +140,28 @@ impl CommitSealWorker {
             .and_then(|s| s.trim().parse().ok())
             .filter(|&n| n >= 1)
             .unwrap_or(30);
+        Self::spawn_with_intervals(db, storage, start_height, interval_blocks, interval_secs)
+    }
+
+    fn spawn_with_intervals(
+        db: std::sync::Arc<crate::storage::ibd_engine::UtxoDatabase>,
+        storage: std::sync::Arc<crate::storage::Storage>,
+        start_height: u64,
+        interval_blocks: u64,
+        interval_secs: u64,
+    ) -> Option<Self> {
+        if !db.commit_mode() {
+            return None;
+        }
         let last_sealed_height = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
             start_height.saturating_sub(1),
         ));
         let last_sealed_at =
             std::sync::Arc::new(parking_lot::Mutex::new(std::time::Instant::now()));
         let last_flushed_candidate = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        let barrier = std::sync::Arc::new(parking_lot::Mutex::new(
+            CommitSealDurabilityBarrier::default(),
+        ));
         let (tx, rx) = std::sync::mpsc::sync_channel::<CommitSealJob>(2);
         let sealed_h_bg = std::sync::Arc::clone(&last_sealed_height);
         let sealed_at_bg = std::sync::Arc::clone(&last_sealed_at);
@@ -170,17 +224,23 @@ impl CommitSealWorker {
             last_sealed_height,
             last_sealed_at,
             last_flushed_candidate,
+            barrier,
         })
     }
 
     fn flush_hook(&self) -> Option<CommitSealFlushHook> {
-        self.tx.as_ref().map(|tx| CommitSealFlushHook {
-            tx: tx.clone(),
-            interval_blocks: self.interval_blocks,
-            interval_secs: self.interval_secs,
-            last_sealed_height: std::sync::Arc::clone(&self.last_sealed_height),
-            last_sealed_at: std::sync::Arc::clone(&self.last_sealed_at),
-            last_flushed_candidate: std::sync::Arc::clone(&self.last_flushed_candidate),
+        self.tx.as_ref().map(|tx| {
+            let seq = self.barrier.lock().reserve();
+            CommitSealFlushHook {
+                tx: tx.clone(),
+                interval_blocks: self.interval_blocks,
+                interval_secs: self.interval_secs,
+                last_sealed_height: std::sync::Arc::clone(&self.last_sealed_height),
+                last_sealed_at: std::sync::Arc::clone(&self.last_sealed_at),
+                last_flushed_candidate: std::sync::Arc::clone(&self.last_flushed_candidate),
+                barrier: std::sync::Arc::clone(&self.barrier),
+                seq,
+            }
         })
     }
 
@@ -4163,27 +4223,18 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     pending_blocks_bytes_atomic
                         .store(pending_storage_bytes as usize, Ordering::Relaxed);
                 } else {
-                    if let Some(worker) = commit_seal_worker.as_ref()
-                        && (worker.is_due(next_height) || next_height >= effective_end_height())
-                    {
-                        let tip_hash = blockstore.get_block_hash(block_arc.as_ref());
-                        let undo_for_seal = undo_log_opt
-                            .as_ref()
-                            .cloned()
-                            .unwrap_or_else(blvm_consensus::reorganization::BlockUndoLog::new);
-                        worker.record_already_durable(CommitSealJob {
-                            height: next_height,
-                            tip_hash,
-                            undo_log: undo_for_seal,
-                            persist_tip: commit_persist_tip_for_block,
-                            muhash: seal_muhash_snapshot(
-                                muhash_fold_active,
-                                &muhash_folder,
-                                &ibd_muhash_accumulator,
-                                next_height,
-                            ),
-                        });
-                    }
+                    let undo_for_seal_opt = if commit_seal_worker.as_ref().is_some_and(|w| {
+                        w.is_due(next_height) || next_height >= effective_end_height()
+                    }) {
+                        Some(
+                            undo_log_opt
+                                .as_ref()
+                                .cloned()
+                                .unwrap_or_else(blvm_consensus::reorganization::BlockUndoLog::new),
+                        )
+                    } else {
+                        None
+                    };
                     // The body was stored before this connect, so the flush that writes
                     // undo never runs. Keep the undo this connect just built within the
                     // reorg/undo horizon so a tip reorg can disconnect the block.
@@ -4206,6 +4257,27 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         if pending_skip_undos.len() >= SKIP_UNDO_BATCH {
                             skip_undo_flusher.submit(&mut pending_skip_undos)?;
                         }
+                    }
+                    if let (Some(worker), Some(undo_for_seal)) =
+                        (commit_seal_worker.as_ref(), undo_for_seal_opt)
+                    {
+                        // Durability ordering: drain and sync pending skip-path undo
+                        // logs (including `rev*.dat` fdatasync) before sealing `next_height`.
+                        #[cfg(feature = "production")]
+                        skip_undo_flusher.sync(&mut pending_skip_undos)?;
+                        let tip_hash = blockstore.get_block_hash(block_arc.as_ref());
+                        worker.record_already_durable(CommitSealJob {
+                            height: next_height,
+                            tip_hash,
+                            undo_log: undo_for_seal,
+                            persist_tip: commit_persist_tip_for_block,
+                            muhash: seal_muhash_snapshot(
+                                muhash_fold_active,
+                                &muhash_folder,
+                                &ibd_muhash_accumulator,
+                                next_height,
+                            ),
+                        });
                     }
                     // Skip path: body already on disk, so `do_flush_to_storage` (and its
                     // `update_tip`) never runs. Without advancing `chain_info` here, durable tip
@@ -5881,5 +5953,86 @@ mod bip30_in_order_tests {
             .is_err()
         );
         assert_eq!(idx_wrapper, idx_table);
+    }
+
+    #[cfg(all(feature = "heed3", feature = "production"))]
+    #[test]
+    fn commit_seal_worker_waits_for_earlier_batch_and_syncs_flat_files() {
+        use crate::storage::Storage;
+        use crate::storage::database::DatabaseBackend;
+        use crate::storage::ibd_engine::UtxoDatabase;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage_dir = dir.path().join("storage");
+        let engine_dir = dir.path().join("engine");
+        let storage =
+            Arc::new(Storage::with_backend(&storage_dir, DatabaseBackend::Heed3).unwrap());
+        let db = Arc::new(UtxoDatabase::open_with_commit_mode(&engine_dir, 64, true).unwrap());
+
+        // Append heights 10 and 20 into the commit-mode UTXO engine so `seal_commit` has
+        // valid pending WAL entries to seal.
+        for (h, tag) in [(10i32, 0x10u8), (20i32, 0x20u8)] {
+            let blk = make_coinbase_block(h as u64, 50_0000_0000, tag);
+            let txid = calculate_tx_id(&blk.transactions[0]);
+            db.append(&blk, &[txid], h).unwrap();
+        }
+
+        // Seal interval = 1 block so every contiguous completion triggers a seal immediately.
+        let mut worker = super::CommitSealWorker::spawn_with_intervals(
+            Arc::clone(&db),
+            Arc::clone(&storage),
+            1,
+            1,
+            3600,
+        )
+        .expect("commit_mode enabled");
+
+        // Reserve two flush batches in height order: seq 1 (h=10), seq 2 (h=20).
+        let hook1 = worker.flush_hook().unwrap();
+        let hook2 = worker.flush_hook().unwrap();
+
+        let make_job = |h: u64| super::CommitSealJob {
+            height: h,
+            tip_hash: [h as u8; 32],
+            undo_log: blvm_consensus::reorganization::BlockUndoLog::new(),
+            persist_tip: false,
+            muhash: None,
+        };
+
+        // Batch 2 completes BEFORE batch 1: CommitSealWorker MUST NOT seal h=20 yet.
+        hook2.on_body_durable(make_job(20));
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(
+            worker
+                .last_sealed_height
+                .load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "seal must wait while earlier batch (seq 1 / h=10) is still in flight"
+        );
+
+        // Write an unsynced flat-file payload to prove CommitSealWorker's `storage.flush()`
+        // fdatasyncs flat files before sealing the commit slot.
+        let blocks = storage.blocks();
+        let flat = blocks
+            .flat_files_for_test()
+            .expect("flat files attached");
+        let payload = b"unsynced-body-before-seal";
+        let loc = flat.append_block_blob(payload).unwrap();
+
+        // Now batch 1 completes: contiguous frontier advances through seq 2 (h=20),
+        // triggering `storage.flush()` (which syncs `blk`/`rev`) followed by `db.seal_commit(20)`.
+        hook1.on_body_durable(make_job(10));
+        worker.finish_and_seal(None);
+
+        assert_eq!(
+            worker
+                .last_sealed_height
+                .load(std::sync::atomic::Ordering::Acquire),
+            20
+        );
+        // Simulate OS crash immediately after seal: the flat-file payload MUST survive
+        // because CommitSealWorker flushed flat files before sealing.
+        flat.simulate_os_crash_truncate_unsynced().unwrap();
+        assert_eq!(flat.read_block_blob(&loc).unwrap().unwrap(), payload);
     }
 }
