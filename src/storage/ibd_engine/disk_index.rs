@@ -1833,6 +1833,19 @@ impl DiskIndex {
             if run.len() < fan_in {
                 continue;
             }
+            // Prefer compacting a full `fan_in` slice of young segments behind leading
+            // at-cap base segments BEFORE dragging those 20M-entry base segments through
+            // a multi-second rewrite just to fold a few young spills (prevents the
+            // 95M-entry / 17s-per-pass write-amplification spiral when spilling fast).
+            if cap > 0 {
+                let leading_at_cap = run.iter().take_while(|s| s.entry_count >= cap).count();
+                if leading_at_cap > 0 && run.len().saturating_sub(leading_at_cap) >= fan_in {
+                    let young = &run[leading_at_cap..leading_at_cap + fan_in];
+                    if Self::slice_photocopy_skip(young, cap, fence, last).is_none() {
+                        return Ok((young.to_vec(), true));
+                    }
+                }
+            }
             let oldest = &run[..fan_in];
             if let Some(skip) = Self::slice_photocopy_skip(oldest, cap, fence, last) {
                 if first_skip.is_none() {

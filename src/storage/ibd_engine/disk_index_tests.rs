@@ -1443,6 +1443,77 @@ fn r366_young_fanin_when_oldest_is_photocopy_skip() {
     std::mem::forget(tmp2);
 }
 
+/// Regression for the 400+ segment write-amplification spiral: when leading at-cap base
+/// segments (< fan_in, e.g. 4 x 20M) are followed by >= fan_in young spills, compact the
+/// young fan-in window FIRST without rewriting the at-cap base prefix.
+#[serial_test::serial(ibd)]
+#[test]
+fn young_fanin_runs_before_rewriting_partial_at_cap_base_prefix() {
+    let _guard = hot_pin_env_lock();
+    unsafe {
+        std::env::remove_var("BLVM_IBD_HOT_PIN");
+        std::env::remove_var("BLVM_IBD_ASYNC_DISK_SPILL");
+        std::env::remove_var("BLVM_IBD_DISK_FAN_IN");
+        std::env::set_var("BLVM_IBD_COMPACT_MAX_ENTRIES", "4");
+    }
+    super::super::set_gc_fence(5);
+    TEST_COMPACT_WRITE_CALLS.store(0, Ordering::Relaxed);
+    LAST_COMPACT_FINISH.store(0, Ordering::Relaxed);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (disk, _) = DiskIndex::new_empty(tmp.path()).expect("DiskIndex");
+    let disk = Arc::new(disk);
+    // 4 full at-cap base segments + 8 young 1-entry spills (= 12 cold segments).
+    for s in 0u8..4 {
+        spill_n_adds_at(&disk, s * 4 + 1, 4, 10, 12000 + u64::from(s) * 4);
+    }
+    for s in 0u8..8 {
+        spill_n_adds_at(&disk, 80 + s, 1, 30, 13000 + u64::from(s));
+    }
+    assert_eq!(disk.segment_count(), 12);
+    let base_ptrs: Vec<usize> = {
+        let r = disk.segments.read();
+        r.iter().take(4).map(|s| Arc::as_ptr(s) as usize).collect()
+    };
+
+    // select_cold_fanin_slice must select the 8 young segments (is_young == true) rather than
+    // dragging the 4 at-cap base segments into a mixed 4-base + 4-young rewrite.
+    let Ok((slice, is_young)) = disk.select_cold_fanin_slice(8, 4) else {
+        panic!("expected young fan-in slice behind 4 base segs");
+    };
+    assert!(
+        is_young,
+        "must select young window behind leading at-cap base"
+    );
+    assert_eq!(slice.len(), 8);
+    assert!(
+        slice.iter().all(|s| s.entry_count == 1),
+        "selected slice must be the 8 young spills, not the 4 at-cap base segments"
+    );
+
+    disk.compact_oldest_if_needed()
+        .expect("compact young behind base");
+    {
+        let r = disk.segments.read();
+        let after_base_ptrs: Vec<usize> =
+            r.iter().take(4).map(|s| Arc::as_ptr(s) as usize).collect();
+        assert_eq!(
+            after_base_ptrs, base_ptrs,
+            "4 leading at-cap base segments must not be rewritten while >= fan_in young spills exist"
+        );
+    }
+    assert!(
+        disk.segment_count() <= 6,
+        "8 young spills must collapse into 2 segments behind the 4 base segments, got {}",
+        disk.segment_count()
+    );
+
+    super::super::set_gc_fence(i32::MAX);
+    unsafe {
+        std::env::remove_var("BLVM_IBD_COMPACT_MAX_ENTRIES");
+    }
+    std::mem::forget(tmp);
+}
+
 /// Compact 1/2 shape: 8×3 @ cap=4 → 6 files, count falls, must still run.
 #[serial_test::serial(ibd)]
 #[test]
