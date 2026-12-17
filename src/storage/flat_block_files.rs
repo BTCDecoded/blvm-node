@@ -190,6 +190,11 @@ impl AppendLog {
             file = open_append_file(&path)?;
             pos = file.metadata()?.len();
         }
+        let active_reader = Arc::new(file.try_clone().with_context(|| {
+            format!("clone active flat-file segment handle {}", path.display())
+        })?);
+        let mut initial_readers = HashMap::new();
+        initial_readers.insert(file_no, active_reader);
 
         Ok(Self {
             dir,
@@ -205,7 +210,7 @@ impl AppendLog {
                 #[cfg(target_os = "linux")]
                 dontneed_issued_through: pos,
             }),
-            readers: RwLock::new(HashMap::new()),
+            readers: RwLock::new(initial_readers),
         })
     }
 
@@ -301,6 +306,12 @@ impl AppendLog {
         let next_no = st.file_no.saturating_add(1);
         let next_path = segment_path(&self.dir, self.prefix, next_no);
         let next_file = open_append_file(&next_path)?;
+        let next_reader = Arc::new(next_file.try_clone().with_context(|| {
+            format!(
+                "clone active flat-file segment handle {}",
+                next_path.display()
+            )
+        })?);
         let next_pos = next_file.metadata()?.len();
         st.file_no = next_no;
         st.file = next_file;
@@ -309,6 +320,12 @@ impl AppendLog {
         {
             st.writeback_issued_through = next_pos;
             st.dontneed_issued_through = next_pos;
+        }
+        if let Ok(mut guard) = self.readers.write() {
+            if guard.len() >= MAX_OPEN_READ_FDS {
+                guard.clear();
+            }
+            guard.insert(next_no, next_reader);
         }
         Ok(())
     }
@@ -359,7 +376,8 @@ impl AppendLog {
         );
         if let Ok(mut guard) = self.readers.write() {
             if guard.len() >= MAX_OPEN_READ_FDS {
-                guard.clear();
+                let keep_no = self.writer.try_lock().ok().map(|st| st.file_no);
+                guard.retain(|&k, _| Some(k) == keep_no);
             }
             guard.insert(file_no, Arc::clone(&file));
         }
