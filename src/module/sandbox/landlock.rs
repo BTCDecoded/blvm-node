@@ -641,6 +641,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::serial(landlock)]
     fn child_reads_its_data_dir_and_cannot_read_outside_or_connect_tcp() {
         // AF_UNIX paths must be shorter than SUN_LEN (108). CI points TMPDIR at the
         // work directory, and that path plus sock/node.sock does not fit.
@@ -761,6 +762,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(landlock)]
     fn compat_generation_allows_tcp_stream_and_denies_udp() {
         let name = format!("blvm-ll-compat-{}", std::process::id());
         let root = PathBuf::from("/tmp").join(name);
@@ -829,6 +831,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(landlock)]
     fn spawn_sees_ebadfd_when_the_ruleset_is_dropped_before_exec() {
         // Regression for the ModuleProcessSpawner lifetime bug: arm_* captures
         // only the raw fd. Closing the OwnedFd before spawn leaves pre_exec with
