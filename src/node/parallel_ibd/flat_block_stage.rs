@@ -191,8 +191,8 @@ mod tests {
         let p1_owned = SpendSession::append(Arc::clone(&db_owned), &b1, &ids1, 1).unwrap();
         let p1_flat =
             SpendSession::append_flat(Arc::clone(&db_flat), &flat1, &wire_ids1, 1).unwrap();
-        let _s1_owned = p1_owned.complete().unwrap();
-        let _s1_flat = p1_flat.complete().unwrap();
+        let _s1_owned = p1_owned.complete_sorted().unwrap();
+        let _s1_flat = p1_flat.complete_sorted().unwrap();
 
         // Block 2: coinbase + tx1 spending b1 coinbase + tx2 spending tx1 (intra-block SegWit!).
         let cb2 = coinbase_tx(2, 5_000_000_000);
@@ -232,7 +232,7 @@ mod tests {
 
         let s2_owned = SpendSession::append_prepared(Arc::clone(&db_owned), prep_owned)
             .unwrap()
-            .complete()
+            .complete_sorted()
             .unwrap();
         let s2_flat = SpendSession::append_prepared(Arc::clone(&db_flat), prep_flat)
             .unwrap()
@@ -241,7 +241,7 @@ mod tests {
 
         let mut mh_owned = blvm_muhash::MuHash3072::new();
         let mut mh_flat = blvm_muhash::MuHash3072::new();
-        crate::storage::ibd_utxo_muhash::fold_block_engine_muhash(
+        crate::storage::ibd_utxo_muhash::fold_block_engine_muhash_sorted(
             &b2,
             &ids2,
             2,

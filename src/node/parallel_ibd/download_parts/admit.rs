@@ -2,14 +2,9 @@ fn tip_need_from(validation_height: Option<&Arc<AtomicU64>>) -> Option<u64> {
     validation_height.map(|vh| vh.load(Ordering::Relaxed).saturating_add(1))
 }
 
+#[inline]
 fn block_tx_tip_reserve() -> usize {
-    latch_env!(usize, {
-        std::env::var("BLVM_IBD_BLOCK_TX_TIP_RESERVE")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(64)
-            .clamp(8, 512)
-    })
+    64
 }
 
 /// Wait until the channel has headroom for a non-tip send (keeps slots for tip).
@@ -99,25 +94,14 @@ pub(crate) fn download_received_caps_for_ram(
     } else {
         (128, 256)
     };
-    let soft_env = std::env::var("BLVM_IBD_DOWNLOAD_RECEIVED_CAP")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .map(|v| v.clamp(16, 512))
-        .unwrap_or(base_soft);
-    let hard_env = std::env::var("BLVM_IBD_DOWNLOAD_RECEIVED_HARD_CAP")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .map(|v| v.clamp(32, 1024))
-        .unwrap_or(base_hard)
-        .max(soft_env);
     match pressure {
         super::memory::PressureLevel::Critical | super::memory::PressureLevel::Emergency => {
-            let s = (soft_env / 2).max(16);
-            let h = (hard_env / 2).max(32).max(s);
+            let s = (base_soft / 2).max(16);
+            let h = (base_hard / 2).max(32).max(s);
             (s, h)
         }
         super::memory::PressureLevel::None | super::memory::PressureLevel::Elevated => {
-            (soft_env, hard_env)
+            (base_soft, base_hard)
         }
     }
 }

@@ -75,28 +75,16 @@ fn max_ahead() -> u64 {
     super::wan_bulk_tip_gap_ahead_cap()
 }
 
-/// Default on. `0|false|off|no` disables.
+/// Late-body admission is always on.
 pub(crate) fn enabled() -> bool {
-    let on = latch_env!(bool, {
-        match std::env::var("BLVM_IBD_LATE_BODY_ADMIT") {
-            Ok(v) => {
-                let t = v.trim();
-                !(t == "0"
-                    || t.eq_ignore_ascii_case("false")
-                    || t.eq_ignore_ascii_case("off")
-                    || t.eq_ignore_ascii_case("no"))
-            }
-            Err(_) => true,
-        }
-    });
     #[cfg(not(test))]
     {
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
-            info!("[IBD_LATE_BODY_ADMIT] enabled={on}");
+            info!("[IBD_LATE_BODY_ADMIT] enabled=true");
         });
     }
-    on
+    true
 }
 
 fn log_admit(h: u64, peer: SocketAddr, next_needed: u64) {
@@ -254,7 +242,6 @@ mod tests {
 
     fn arm(hash: Hash, height: u64, synced_tip: u64, ahead: u64) {
         clear_queue_for_test();
-        unsafe { std::env::remove_var("BLVM_IBD_LATE_BODY_ADMIT") };
         wire_hash_gate::note_want(hash, height);
         wire_hash_gate::test_set_synced_tip(synced_tip);
         set_max_ahead_for_test(ahead);
@@ -286,23 +273,11 @@ mod tests {
     fn r326_unknown_hash_is_false() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_queue_for_test();
-        unsafe { std::env::remove_var("BLVM_IBD_LATE_BODY_ADMIT") };
         wire_hash_gate::test_set_synced_tip(99);
         set_max_ahead_for_test(64);
         let hash = [0xA3u8; 32];
         wire_hash_gate::forget_want(hash);
         assert!(!try_admit(peer(), hash, dummy_block(), vec![], None));
-    }
-
-    #[test]
-    fn r326_env_zero_is_false() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let hash = [0xA4u8; 32];
-        arm(hash, 110, 99, 64);
-        unsafe { std::env::set_var("BLVM_IBD_LATE_BODY_ADMIT", "0") };
-        assert!(!try_admit(peer(), hash, dummy_block(), vec![], None));
-        unsafe { std::env::remove_var("BLVM_IBD_LATE_BODY_ADMIT") };
-        wire_hash_gate::forget_want(hash);
     }
 
     #[test]

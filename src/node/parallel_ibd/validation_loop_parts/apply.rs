@@ -19,7 +19,6 @@ fn run_ibd_retire_loop_with_commitment(
     local_last_retired: Arc<AtomicU64>,
     publisher: Arc<super::retire_dispatcher::GlobalProgressPublisher>,
     retire_shard_index: usize,
-    store: Arc<IbdUtxoStore>,
     storage_wm: Arc<Storage>,
     mem_mtx: Arc<Mutex<MemoryGuard>>,
     max_ahead_live: Arc<AtomicU64>,
@@ -75,7 +74,7 @@ fn run_ibd_retire_loop_with_commitment(
             &max_pending_ops,
             max_pending_ops_nominal,
             memory::ibd_pressure_level_snapshot(),
-            store.pending_len(),
+            0,
             &max_pending_ops_last_adapt_ms,
         );
     }
@@ -97,7 +96,6 @@ fn run_ibd_retire_loop_no_commitment(
     local_last_retired: Arc<AtomicU64>,
     publisher: Arc<super::retire_dispatcher::GlobalProgressPublisher>,
     retire_shard_index: usize,
-    store: Arc<IbdUtxoStore>,
     storage_wm: Arc<Storage>,
     mem_mtx: Arc<Mutex<MemoryGuard>>,
     max_ahead_live: Arc<AtomicU64>,
@@ -154,7 +152,7 @@ fn run_ibd_retire_loop_no_commitment(
             &max_pending_ops,
             max_pending_ops_nominal,
             memory::ibd_pressure_level_snapshot(),
-            store.pending_len(),
+            0,
             &max_pending_ops_last_adapt_ms,
         );
     }

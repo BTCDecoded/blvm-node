@@ -549,7 +549,6 @@ const SKIP_UNDO_BATCH: usize = 128;
 
 pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     let feeder_state = params.feeder_state;
-    let ibd_store_v2_for_validation = params.ibd_store;
     let blockstore = params.blockstore;
     let storage_clone = params.storage;
     let parallel_ibd = params.parallel_ibd;
@@ -585,9 +584,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     let mem_guard = params.mem_guard;
     let system_total_ram_mb = mem_guard.system_total_ram_mb();
     let max_pending_ops_nominal = mem_guard.nominal_max_pending_ops_for_guard();
-    // Extract the spec_adds_bytes Arc before the guard goes behind a Mutex so the coordinator
-    // can update it lock-free. MemoryGuard::memory_snapshot() reads it via Relaxed load.
-    let spec_adds_bytes = Arc::clone(&mem_guard.spec_adds_bytes);
     let mem_mtx = Arc::new(Mutex::new(mem_guard));
     let max_ahead_live = params.max_ahead_live;
     let nominal_max_ahead = params.nominal_max_ahead;
@@ -975,10 +971,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     // all N workers at the head of the in-order queue.
     let mut in_flight: VecDeque<InFlightEntry> = VecDeque::with_capacity(64);
     let mut pending_results: BTreeMap<u64, ValidateResult> = BTreeMap::new();
-    // BTreeMap keyed by height so we can drop entries early (as soon as worker_cache_put_protected
-    // has run for that height) without a linear scan. VecDeque forced us to wait until retire.
-    let mut spec_adds: std::collections::BTreeMap<u64, Arc<UtxoSet>> =
-        std::collections::BTreeMap::new();
 
     // File value, with the environment variable applied in ParallelIBDConfig::from_config.
     let snapshot_dir_base = parallel_ibd.config.snapshot_dir.clone();
@@ -1036,10 +1028,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     let mut last_collect_block: u64 = 0;
     // EMA of utxo-base build time for prefetch lookahead (single validation thread — no mutex).
     let mut prefetch_base_ema: Option<f64> = None;
-    // Reusable Vec capacity for per-block dispatch snapshot. Capacity sized to handle the
-    // configured pipeline depth (up to 64 in_flight at typical 8-16 worker / 16-core hosts);
-    // it is a small Arc-clone vector so oversizing is cheap.
-    let mut spec_adds_snapshot_buf: Vec<(u64, Arc<UtxoSet>)> = Vec::with_capacity(64);
 
     // Incremental UTXO commitment during IBD (Core-style; no full scan). Retire thread mutates
     // the tree under a mutex; store_commitment is called there after UTXO apply.
@@ -1102,7 +1090,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     let mut _retire_dispatcher = {
         let staged_outer = Arc::clone(&staged);
         let staged_count_outer = Arc::clone(&staged_count);
-        let store_outer = Arc::clone(&ibd_store_v2_for_validation);
         let mem_mtx_outer = Arc::clone(&mem_mtx);
         let utxo_flush_handles_outer = Arc::clone(&utxo_flush_handles);
         let retire_flush_counter_outer = Arc::clone(&retire_flush_counter);
@@ -1125,7 +1112,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             |i, work_rx, local_last_retired, publisher| {
                 let staged = Arc::clone(&staged_outer);
                 let staged_count = Arc::clone(&staged_count_outer);
-                let store = Arc::clone(&store_outer);
                 let mem_mtx = Arc::clone(&mem_mtx_outer);
                 let utxo_flush_handles = Arc::clone(&utxo_flush_handles_outer);
                 let retire_flush_counter = Arc::clone(&retire_flush_counter_outer);
@@ -1151,7 +1137,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             local_last_retired,
                             publisher,
                             i,
-                            store,
                             storage_wm,
                             mem_mtx,
                             max_ahead_live,
@@ -1184,7 +1169,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     let mut _retire_dispatcher = {
         let staged_outer = Arc::clone(&staged);
         let staged_count_outer = Arc::clone(&staged_count);
-        let store_outer = Arc::clone(&ibd_store_v2_for_validation);
         let mem_mtx_outer = Arc::clone(&mem_mtx);
         let utxo_flush_handles_outer = Arc::clone(&utxo_flush_handles);
         let retire_flush_counter_outer = Arc::clone(&retire_flush_counter);
@@ -1203,7 +1187,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             |i, work_rx, local_last_retired, publisher| {
                 let staged = Arc::clone(&staged_outer);
                 let staged_count = Arc::clone(&staged_count_outer);
-                let store = Arc::clone(&store_outer);
                 let mem_mtx = Arc::clone(&mem_mtx_outer);
                 let utxo_flush_handles = Arc::clone(&utxo_flush_handles_outer);
                 let retire_flush_counter = Arc::clone(&retire_flush_counter_outer);
@@ -1226,7 +1209,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             local_last_retired,
                             publisher,
                             i,
-                            store,
                             storage_wm,
                             mem_mtx,
                             max_ahead_live,
@@ -1341,9 +1323,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
         16
     };
     let n_pipeline_depth: usize = crate::node::parallel_ibd::clamped_pipeline_depth(
-        std::env::var("BLVM_IBD_PIPELINE_DEPTH")
-            .ok()
-            .and_then(|s| s.parse().ok()),
+        None,
         n_validate_workers,
         engine_default_depth,
     );
@@ -1470,7 +1450,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             Ok(partial) => {
                                 let engine_append_ms = t_append.elapsed().as_millis() as u64;
                                 if vjob_tx
-                                    .send(ValidateJob::Engine(EngineValidateJob {
+                                    .send(EngineValidateJob {
                                         height: job.height,
                                         block_arc: job.block_arc,
                                         witnesses_storage: job.witnesses_storage,
@@ -1483,7 +1463,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                                         engine_append_ms,
                                         ibd_block_outputs: job.ibd_block_outputs,
                                         flat_block: job.flat_block,
-                                    }))
+                                    })
                                     .is_err()
                                 {
                                     break 'recv;
@@ -1699,13 +1679,11 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
         let pi = Arc::clone(&parallel_ibd);
         let bs = Arc::clone(&blockstore);
         let pr = Arc::clone(&protocol);
-        let st = Arc::clone(&ibd_store_v2_for_validation);
         let lr = Arc::clone(&last_retired);
-        let mpo = Arc::clone(&max_pending_ops);
         _validate_workers.push(
             std::thread::Builder::new()
                 .name(format!("ibd-validate-{i}"))
-                .spawn(move || run_validation_worker_shared(rx, tx, mh, pi, bs, pr, st, lr, mpo))
+                .spawn(move || run_validation_worker_shared(rx, tx, mh, pi, bs, pr, lr))
                 .expect("spawn IBD validate worker"),
         );
     }
@@ -1740,7 +1718,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     let watchdog_shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watchdog_handle = {
         let validation_height = Arc::clone(&validation_height);
-        let store = Arc::clone(&ibd_store_v2_for_validation);
         let max_pending_ops_w = Arc::clone(&max_pending_ops);
         let staged_count_w = Arc::clone(&staged_count);
         let utxo_flush_handles_w = Arc::clone(&utxo_flush_handles);
@@ -1828,33 +1805,17 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         );
                         // --- Memory attribution report ---
                         // Read live structure sizes first (non-blocking best-effort).
-                        let cache_n = store.len();
-                        let cache_cap = store.cache_capacity();
-                        let inflight_cap = store.inflight_capacity();
-                        let pending_n = store.pending_len();
-                        let inflight_n = store.in_flight_len();
-                        let recently_acc_n = store.recently_accessed_len();
+                        let (cache_n, cache_cap, inflight_cap, pending_n, inflight_n, recently_acc_n) =
+                            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
                         let feeder_n = feeder_state_w.0.try_lock().map(|g| g.0.len()).unwrap_or(usize::MAX);
                         let staged_n = staged_w.try_lock().map(|g| g.len()).unwrap_or(usize::MAX);
 
-                        // Exact struct sizes for per-entry accounting.
-                        // DashMap bucket = K + V = OutPointKey(40) + UtxoCacheSlot(24) = 64 bytes + 1 ctrl.
-                        // Arc<UTXO> heap alloc = 16 (Arc header) + sizeof(UTXO) bytes.
                         use blvm_protocol::types::UTXO;
-                        use crate::storage::ibd_utxo_store::UtxoCacheSlot;
-                        type OutPointKey = [u8; 40];
-                        let sz_kv = std::mem::size_of::<OutPointKey>() + std::mem::size_of::<UtxoCacheSlot>();
+                        let sz_kv: usize = 0;
                         let sz_utxo = std::mem::size_of::<UTXO>();
                         let sz_arc_utxo = 16 + sz_utxo; // Arc header + UTXO
-                        // PendingLogEntry = (OutPointKey, Option<Arc<UTXO>>, u64)
-                        let sz_pending_entry = std::mem::size_of::<OutPointKey>() + 8 + 8; // key + ptr + height
-
-                        // DashMap table memory = capacity × (K+V bytes + 1 ctrl byte).
-                        let cache_table_mb = (cache_cap as u64 * (sz_kv as u64 + 1)) / (1024 * 1024);
-                        let inflight_table_mb = (inflight_cap as u64 * (std::mem::size_of::<OutPointKey>() as u64 + 9)) / (1024 * 1024);
-                        // Live Arc<UTXO> allocations on heap (cache entries × Arc<UTXO> size).
-                        let arc_heap_mb = (cache_n as u64 * sz_arc_utxo as u64) / (1024 * 1024);
-                        let pending_est_mb = (pending_n as u64 * sz_pending_entry as u64) / (1024 * 1024);
+                        let (cache_table_mb, inflight_table_mb, arc_heap_mb, pending_est_mb) =
+                            (0u64, 0u64, 0u64, 0u64);
                         // Pending blockstore flush queue (Arc<Block> + BlockUndoLog per entry).
                         // This is the DISPATCH THREAD's Vec<...> — tracked via atomic mirrors.
                         let pb_count = pending_blocks_count_w.load(Ordering::Relaxed);
@@ -2083,12 +2044,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                                     );
                                 }
 
-                                // Write the full stats to a temp file only when explicitly requested.
-                                if std::env::var_os("BLVM_IBD_JEMALLOC_DUMP").is_some() {
-                                    let stats_path = "/tmp/jemalloc_ibd.txt";
-                                    let _ = std::fs::write(stats_path, &*buf);
-                                }
-
                                 let text = String::from_utf8_lossy(&buf);
                                 let alloc_line = text.lines()
                                     .find(|l| l.trim_start().starts_with("Allocated:"))
@@ -2193,44 +2148,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                                      | BIN_DELTAS(+objs/blk): {}",
                                     if delta_lines.is_empty() { "none".to_string() } else { delta_lines.join(" ") }
                                 );
-
-                                // Dump jemalloc heap profile only when BLVM_IBD_JEMALLOC_DUMP is set
-                                // (requires MALLOC_CONF=prof:true). One file, overwritten (F63).
-                                static PROF_DUMP_COUNT: std::sync::atomic::AtomicU64
-                                    = std::sync::atomic::AtomicU64::new(0);
-                                let dump_idx = PROF_DUMP_COUNT.fetch_add(1, Ordering::Relaxed);
-                                if std::env::var_os("BLVM_IBD_JEMALLOC_DUMP").is_none() {
-                                    let _ = dump_idx;
-                                } else {
-                                let prof_path = format!("{}\0", jemalloc_heap_profile_path());
-                                unsafe {
-                                    unsafe extern "C" {
-                                        fn _rjem_mallctl(
-                                            name: *const std::os::raw::c_char,
-                                            oldp: *mut std::os::raw::c_void,
-                                            oldlenp: *mut usize,
-                                            newp: *mut std::os::raw::c_void,
-                                            newlen: usize,
-                                        ) -> std::os::raw::c_int;
-                                    }
-                                    let name_cstr = b"prof.dump\0";
-                                    let path_ptr: *const std::os::raw::c_char = prof_path.as_ptr() as _;
-                                    let ret = _rjem_mallctl(
-                                        name_cstr.as_ptr() as _,
-                                        std::ptr::null_mut(),
-                                        std::ptr::null_mut(),
-                                        &path_ptr as *const _ as *mut std::os::raw::c_void,
-                                        std::mem::size_of::<*const std::os::raw::c_char>(),
-                                    );
-                                    if ret == 0 {
-                                        info!("[JEMALLOC_PROF] h={h} dump #{dump_idx} written to {}", &prof_path[..prof_path.len()-1]);
-                                    } else if ret == 2 {
-                                        // ENOENT: profiling not enabled (MALLOC_CONF=prof:true not set) — silent skip
-                                    } else {
-                                        info!("[JEMALLOC_PROF] h={h} prof.dump failed errno={ret}");
-                                    }
-                                }
-                                }
                             }
                         }
 
@@ -2400,7 +2317,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     }
                     last_log = std::time::Instant::now();
                     let frozen_secs = last_change.elapsed().as_secs();
-                    let pending = store.pending_len();
+                    let pending = 0usize;
                     let cap = max_pending_ops_w.load(Ordering::Relaxed);
                     let staged_n = staged_count_w.load(Ordering::Relaxed);
                     let block_flushes = block_flush_in_flight_w.load(Ordering::Relaxed);
@@ -2421,11 +2338,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         .try_lock()
                         .map(|g| g.len())
                         .unwrap_or(usize::MAX);
-                    // store.len() / in_flight_len() call DashMap::len() which acquires a
-                    // read lock on every shard — can block if a shard is write-locked by a
-                    // stuck worker. Report usize::MAX (sentinel) in that case.
-                    let cache = store.len();
-                    let inflight = store.in_flight_len();
+                    let (cache, inflight) = (0usize, 0usize);
                     let staged_lo_hi = staged_w
                         .try_lock()
                         .map(|g| {
@@ -2516,18 +2429,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
         .unwrap_or_else(std::time::Instant::now);
     let mut compacter_gate_total_pause_ms: u64 = 0;
     let mut compacter_depth_cap: usize = usize::MAX;
-    // HP-M5: park validation dispatch while DiskIndex is writing a spill segment so tip
-    // query preads do not contend with mega writes. Opt-in via BLVM_IBD_SPILL_IO_GATE=1.
-    let spill_io_gate = matches!(
-        std::env::var("BLVM_IBD_SPILL_IO_GATE")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("yes") | Some("on")
-    );
-    if spill_io_gate {
-        info!("[SPILL_IO_GATE] enabled — pause validation dispatch during DiskIndex spill writes");
-    }
+    let spill_io_gate = false;
 
     loop {
         // E1: ladder export isolation — idle validation while checkpoint export owns disk.
@@ -2951,7 +2853,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 );
                 loop {
                     let mut guard = feeder_state.0.lock();
-                    if let Some((arc_b, w, input_keys, u, tx_ids, spec_adds, est_bytes)) =
+                    if let Some((arc_b, w, input_keys, tx_ids, est_bytes)) =
                         guard.0.remove(next_validation_height)
                     {
                         // W59: latch take under feeder lock before unlock (rewind race).
@@ -2972,9 +2874,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             arc_b,
                             w,
                             input_keys,
-                            u,
                             tx_ids,
-                            spec_adds,
                             est_bytes,
                         ));
                     }
@@ -3019,14 +2919,12 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             arc_b,
                             w,
                             Vec::new(),
-                            super::prefetch::engine_empty_prefetch_arc(),
                             Vec::new(),
-                            super::prefetch::engine_empty_spec_adds(),
                             est,
                         ));
                     }
                     let mut guard = feeder_state.0.lock();
-                    if let Some((arc_b, w, input_keys, u, tx_ids, spec_adds, est_bytes)) =
+                    if let Some((arc_b, w, input_keys, tx_ids, est_bytes)) =
                         guard.0.remove(next_validation_height)
                     {
                         super::tip_stage::mark_taken_from_feeder(next_validation_height);
@@ -3041,9 +2939,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             arc_b,
                             w,
                             input_keys,
-                            u,
                             tx_ids,
-                            spec_adds,
                             est_bytes,
                         ));
                     }
@@ -3209,13 +3105,13 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     guard
                         .0
                         .remove(next_h)
-                        .map(|(arc_b, w, ik, u, tx_ids, spec_adds, est_bytes)| {
+                        .map(|(arc_b, w, ik, tx_ids, est_bytes)| {
                             super::tip_stage::mark_taken_from_feeder(next_h);
                             guard.2 = guard.2.saturating_sub(est_bytes);
                             feeder_state.1.notify_one();
                             super::IBD_FEEDER_BUFFER_BLOCKS
                                 .store(guard.0.len(), std::sync::atomic::Ordering::Relaxed);
-                            (next_h, arc_b, w, ik, u, tx_ids, spec_adds, est_bytes)
+                            (next_h, arc_b, w, ik, tx_ids, est_bytes)
                         })
                 };
                 from_feeder.or_else(|| {
@@ -3232,16 +3128,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                                 super::types::estimate_block_bytes(arc_b.as_ref(), w.as_ref());
                             super::local_block::note_store_apply(next_h);
                             super::tip_stage::mark_taken_from_feeder(next_h);
-                            (
-                                next_h,
-                                arc_b,
-                                w,
-                                Vec::new(),
-                                super::prefetch::engine_empty_prefetch_arc(),
-                                Vec::new(),
-                                super::prefetch::engine_empty_spec_adds(),
-                                est,
-                            )
+                            (next_h, arc_b, w, Vec::new(), Vec::new(), est)
                         })
                     } else {
                         None
@@ -3253,10 +3140,8 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 h,
                 block_arc_d,
                 witnesses_d,
-                mut input_keys_from_feeder,
-                prefetched_utxos_d,
+                input_keys_from_feeder,
                 mut tx_ids_precomputed_d,
-                spec_adds_d,
                 feeder_est_bytes_d,
             ) = match block_tuple_opt {
                 None => {
@@ -3304,22 +3189,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             feeder_stall_count = 0;
             feeder_stall_started = None;
 
-            // 4d: Lookahead blocks buffer for dynamic eviction protect_keys.
-            let need_blocks_buf = ibd_store_v2_for_validation.is_dynamic_eviction();
-            if need_blocks_buf {
-                blocks_buf.clear();
-                let guard = feeder_state.0.lock();
-                let prefetch_look = utxo_prefetch_lookahead_live
-                    .load(Ordering::Relaxed)
-                    .clamp(1, 128);
-                for off in 1..=prefetch_look {
-                    let bh = h + off as u64;
-                    if let Some((b, _, _, _, _, _, _)) = guard.0.get(bh) {
-                        blocks_buf.push(Arc::clone(b));
-                    }
-                }
-            }
-
             // `witnesses_d` is `SharedWitnesses = Arc<Vec<Vec<Witness>>>` from the feeder;
             // no Arc::new() needed — reuse the same Arc that was allocated at download time.
             let witnesses_storage_d: Arc<Vec<Vec<Witness>>> = if witnesses_d.is_empty() {
@@ -3350,24 +3219,10 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 witnesses_d
             };
 
-            // Dispatch: snapshot only, view-build runs on the worker.
-            // In engine mode the worker uses `partial_session` (query+fetch via the age-tiered
-            // index) rather than the legacy prefetch/cache key path, so `keys_v2_buf` is dead
-            // work — skip the input-key extraction entirely.
             let _ = input_keys_from_feeder;
             if h <= 200 {
-                debug!(
-                    "[IBD_V2] height={} keys_needed={} store_len={}",
-                    h,
-                    keys_v2_buf.len(),
-                    ibd_store_v2_for_validation.len()
-                );
+                debug!("[IBD_V2] height={} keys_needed={}", h, keys_v2_buf.len());
             }
-
-            // Spec snapshot: shallow Arc clones of in-flight blocks' speculative additions.
-            // Dead in engine mode — workers use `partial_session` (age-tiered query+fetch)
-            // and never consult `spec_adds_snapshot`.  Skip the Arc-clone loop entirely.
-            let spec_adds_snapshot: Vec<(u64, Arc<UtxoSet>)> = Vec::new();
 
             // Optional debug/profile snapshot (rare, off by default).
             if let Some(ref base) = snapshot_dir_base {
@@ -3375,7 +3230,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     50_000, 90_000, 125_000, 133_000, 145_000, 175_000, 181_000, 190_000, 200_000,
                 ];
                 if SNAPSHOT_HEIGHTS.contains(&h) {
-                    let utxo_set = ibd_store_v2_for_validation.to_utxo_set_snapshot();
+                    let utxo_set = UtxoSet::default();
                     ParallelIBD::dump_ibd_snapshot(
                         h,
                         block_arc_d.as_ref(),
@@ -3409,11 +3264,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             let block_work = get_block_proof(block_arc_d.header.bits).unwrap_or(U256::zero());
             running_header_chainwork = running_header_chainwork.saturating_add(block_work);
             let header_chainwork_for_job = running_header_chainwork;
-
-            // Speculative additions: legacy prefetch path only. Engine workers use
-            // `partial_session` and never read `spec_adds_snapshot`.
-            drop(spec_adds_d);
-            let keys_for_job: Vec<OutPointKey> = Vec::new();
 
             // After the known height-in-coinbase block, a new coinbase cannot repeat an
             // earlier one until `BIP34_IMPLIES_BIP30_LIMIT`. An empty index is the skip.
@@ -3505,7 +3355,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     super::ms_breakdown::wall_enter(super::ms_breakdown::WallState::Dispatch);
                     let engine_append_ms = t_append.elapsed().as_millis() as u64;
                     valjob_tx
-                        .send(ValidateJob::Engine(EngineValidateJob {
+                        .send(EngineValidateJob {
                             height: h,
                             block_arc: Arc::clone(&block_arc_d),
                             witnesses_storage: Arc::clone(&witnesses_storage_d),
@@ -3518,26 +3368,16 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             engine_append_ms,
                             ibd_block_outputs: ibd_block_outputs.clone(),
                             flat_block: flat_block_sync,
-                        }))
+                        })
                         .map_err(|_| ())
                 }
             } else {
-                valjob_tx
-                    .send(ValidateJob::Legacy(LegacyValidateJob {
-                        height: h,
-                        block_arc: Arc::clone(&block_arc_d),
-                        witnesses_storage: Arc::clone(&witnesses_storage_d),
-                        bip30_index: bip30_for_job,
-                        recent_headers: recent_snap,
-                        tx_ids: tx_ids_precomputed_d,
-                        best_header_chainwork: header_chainwork_for_job,
-                        cached_network_time,
-                        keys: keys_for_job,
-                        spec_adds_snapshot,
-                        prefetched: prefetched_utxos_d,
-                        ibd_block_outputs,
-                    }))
-                    .map_err(|_| ())
+                return match retire_thread_shutdown(&mut _retire_dispatcher, &retire_err) {
+                    Ok(()) => Err(anyhow::anyhow!(
+                        "IBD validation requires UtxoDatabase engine (legacy IbdUtxoStore path removed)"
+                    )),
+                    Err(e) => Err(e),
+                };
             };
             if job_send.is_err() {
                 return match retire_thread_shutdown(&mut _retire_dispatcher, &retire_err) {
@@ -3627,17 +3467,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
             .height;
         // Drain any results that arrived out of order.
         while let Ok(vres) = valres_rx.try_recv() {
-            // Early spec_adds drop: once worker_cache_put_protected has run (on the worker,
-            // before sending the result), this block's outputs are in the DashMap cache.
-            // Future workers dispatched at higher heights will find them via cache_get —
-            // the spec_adds entry is no longer needed and can be freed now.
-            if let Some(set) = spec_adds.remove(&vres.height) {
-                let freed = (set.len() as u64).saturating_mul(64);
-                spec_adds_bytes.fetch_sub(
-                    freed.min(spec_adds_bytes.load(Ordering::Relaxed)),
-                    Ordering::Relaxed,
-                );
-            }
             pending_results.insert(vres.height, vres);
         }
         let collect_head_ready = pending_results.contains_key(&next_process_h);
@@ -3672,13 +3501,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                 Ok(vres) => {
                     valres_wait_start = std::time::Instant::now(); // reset on progress
                     last_stall_warn = valres_wait_start;
-                    if let Some(set) = spec_adds.remove(&vres.height) {
-                        let freed = (set.len() as u64).saturating_mul(64);
-                        spec_adds_bytes.fetch_sub(
-                            freed.min(spec_adds_bytes.load(Ordering::Relaxed)),
-                            Ordering::Relaxed,
-                        );
-                    }
                     pending_results.insert(vres.height, vres);
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
@@ -3752,21 +3574,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
         let vres = pending_results.remove(&next_process_h).ok_or_else(|| {
             anyhow::anyhow!("IBD coordinator: result missing for height {next_process_h}")
         })?;
-        // Safety-net: if the early-drop (on result reception) missed an entry, clean it up now.
-        // With the early drop path, this should rarely fire (entry is normally already gone).
-        while spec_adds
-            .first_key_value()
-            .map(|(sh, _)| *sh <= next_process_h)
-            .unwrap_or(false)
-        {
-            if let Some((_, set)) = spec_adds.pop_first() {
-                let freed = (set.len() as u64).saturating_mul(64);
-                spec_adds_bytes.fetch_sub(
-                    freed.min(spec_adds_bytes.load(Ordering::Relaxed)),
-                    Ordering::Relaxed,
-                );
-            }
-        }
 
         let next_height = entry.height;
         let block_arc = entry.block_arc.clone();
@@ -4000,7 +3807,7 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
         }
 
         // === STAGE + RETIRE ===
-        let (sync_ms, evict_ms, utxo_flush_batch, rss_pressure, apply_utxo_ms, validation_result) =
+        let (sync_ms, evict_ms, rss_pressure, apply_utxo_ms, validation_result) =
             match validation_result {
                 Ok(utxo_delta_opt) => {
                     // Engine mode: UTXO state lives in `UtxoDatabase`; legacy staged deltas and
@@ -4029,16 +3836,9 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             Err(e) => Err(e),
                         };
                     }
-                    (
-                        0u64,
-                        0u64,
-                        None::<PendingFlushPackage>,
-                        false,
-                        0u64,
-                        Ok(None::<UtxoDelta>),
-                    )
+                    (0u64, 0u64, false, 0u64, Ok(None::<UtxoDelta>))
                 }
-                Err(e) => (0u64, 0u64, None, false, 0u64, Err(e)),
+                Err(e) => (0u64, 0u64, false, 0u64, Err(e)),
             };
 
         let utxo_base_tune_ms = utxo_base_tune_ms_holder;
@@ -4711,18 +4511,12 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             n_txs,
                             n_inputs
                         );
-                        let (dl, ch, ev, _ph) = ibd_store_v2_for_validation.stats();
-                        let utxo_stats = (ibd_store_v2_for_validation.len(), dl, ch, ev);
                         blvm_protocol::profile_log!(
-                            "[IBD_PIPELINE] height={} utxo_flush={} block_flush={} pending={} utxo_cache={} disk_loads={} cache_hits={} evictions={}",
+                            "[IBD_PIPELINE] height={} utxo_flush={} block_flush={} pending={} utxo_cache=0 disk_loads=0 cache_hits=0 evictions=0",
                             next_height,
                             utxo_flush_handles.lock().len(),
                             flush_handles.len(),
                             pending_blocks.len(),
-                            utxo_stats.0,
-                            utxo_stats.1,
-                            utxo_stats.2,
-                            utxo_stats.3
                         );
                     }
                 }
@@ -4934,20 +4728,8 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                             );
                         }
                     }
-                } else {
-                    let store = &ibd_store_v2_for_validation;
-                    for k in keys_v2_buf.iter() {
-                        let in_cache = store.cache_get(k).is_some();
-                        if !in_cache {
-                            error!(
-                                "[IBD_MISSING_UTXO] height={} key={} in_cache=false (not in IbdUtxoStore cache at error time)",
-                                next_height,
-                                hex::encode(k),
-                            );
-                        }
-                    }
                 }
-                let utxo_for_dump = ibd_store_v2_for_validation.build_utxo_map(&keys_v2_buf);
+                let utxo_for_dump = UtxoSet::default();
                 ParallelIBD::dump_failed_block(
                     parallel_ibd.config.dump_dir.as_deref(),
                     next_height,
@@ -5180,14 +4962,8 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                         (0u64, 0u64)
                     }
                 };
-                let store_info = format!(
-                    "utxo_cache={} pending={} inflight={} recent_prot={} spec_adds={}",
-                    ibd_store_v2_for_validation.len(),
-                    ibd_store_v2_for_validation.pending_len(),
-                    ibd_store_v2_for_validation.in_flight_len(),
-                    ibd_store_v2_for_validation.recently_accessed_len(),
-                    spec_adds.len(),
-                );
+                let store_info =
+                    "utxo_cache=0 pending=0 inflight=0 recent_prot=0 spec_adds=0";
                 info!(
                     "[MEM] h={} rss={}MB swap={}MB {} feeder={} threads={}",
                     next_height,
@@ -5229,16 +5005,9 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
                     flush_handles.len()
                 );
                 if blocks_synced > 0 && blocks_synced % 5000 == 0 {
-                    // IBD_UTXO_PATH: cumulative UTXO path stats for overlap/eviction analysis
-                    let (dl, ch, ev, ph) = ibd_store_v2_for_validation.stats();
                     blvm_protocol::profile_log!(
-                        "[IBD_UTXO_PATH] height={} disk_loads={} cache_hits={} evictions={} pending_hits={} cache_len={} (cumulative since start)",
+                        "[IBD_UTXO_PATH] height={} disk_loads=0 cache_hits=0 evictions=0 pending_hits=0 cache_len=0 (engine-only)",
                         next_height,
-                        dl,
-                        ch,
-                        ev,
-                        ph,
-                        ibd_store_v2_for_validation.len()
                     );
                 }
                 if let Some((rss_mb, avail_mb)) = mem_mtx.lock().memory_diag() {
@@ -5307,47 +5076,10 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     let mut combined_shutdown_sub_mh =
         join_all_utxo_flush_handles(&utxo_flush_handles, "post-retire")?;
 
-    // Final UTXO flush: drain remaining pending ops, then join all in-flight handles.
-    // Collect sub-MuHash accumulators from all async threads (they ran without the global
-    // mh_acc mutex) and fold them into the global accumulator before persisting the final
-    // checkpoint.
-    let mut shutdown_pkg_height: Option<u64> = None;
-    // Keep a clone for the DELs phase of the two-phase commit (Arc internals, cheap clone).
-    let mut shutdown_prepared_for_dels: Option<
-        crate::storage::ibd_utxo_store::PreparedFlushPackage,
-    > = None;
-    if let Some(pkg) = ibd_store_v2_for_validation.take_remaining_flush_package() {
-        shutdown_pkg_height = Some(pkg.max_block_height);
-        info!(
-            "IBD shutdown: final UTXO package height={} ops={}",
-            pkg.max_block_height,
-            pkg.ops.len()
-        );
-        let heights = Arc::clone(&pkg.heights);
-        // Pre-compute muhash in the main thread (full rayon pool) before spawning commit thread.
-        let prepared = pkg.prepare_for_disk(ibd_store_v2_for_validation.value_codec())?;
-        drop(pkg);
-        let mut local_mh = blvm_muhash::MuHash3072::new();
-        ibd_store_v2_for_validation.compute_package_muhash(&prepared, &mut local_mh)?;
-        // Keep a clone for the DELs phase (Phase 3 of two-phase commit).
-        shutdown_prepared_for_dels = Some(prepared.clone());
-        let store_clone = Arc::clone(&ibd_store_v2_for_validation);
-        utxo_flush_handles
-            .lock()
-            .push_back(std::thread::spawn(move || {
-                // Phase 1: ADDs only. Spends are written and synced before the watermark.
-                store_clone.flush_prepared_package_adds_only(&prepared)?;
-                store_clone.release_protected_heights(&heights);
-                store_clone.note_utxo_flush_completed(prepared.max_block_height);
-                Ok(local_mh)
-            }));
-    }
     combined_shutdown_sub_mh = combined_shutdown_sub_mh.multiply(&join_all_utxo_flush_handles(
         &utxo_flush_handles,
         "final-package",
     )?);
-    // Fold all async threads' sub-accumulators into the global (multiply by identity is a no-op
-    // so this is safe whether or not any handles had real muhash work to contribute).
     {
         let mut mh_guard = ibd_muhash_accumulator.lock();
         *mh_guard = std::mem::take(&mut *mh_guard).multiply(&combined_shutdown_sub_mh);
@@ -5404,22 +5136,6 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
         worker.finish_and_seal(final_commit_job);
     }
 
-    // Same order as a periodic checkpoint: spends are durable before the watermark.
-    // A crash after the spend flush and before the watermark replays those blocks.
-    // Height is clamped to durable block tip inside persist_ibd_utxo_flush_checkpoint.
-    if let Some(max_height) = shutdown_pkg_height {
-        let muhash_running = ibd_muhash_accumulator.lock().serialize_running_state();
-        info!("IBD shutdown: flush_disk of ADDs before spends (height {max_height})");
-        ibd_store_v2_for_validation.flush_disk()?;
-        if let Some(ref dels_pkg) = shutdown_prepared_for_dels {
-            ibd_store_v2_for_validation.flush_prepared_package_dels_only(dels_pkg)?;
-            ibd_store_v2_for_validation.flush_disk()?;
-        }
-        info!("IBD shutdown: persisting UTXO checkpoint at height {max_height}");
-        storage_clone
-            .chain()
-            .persist_ibd_utxo_flush_checkpoint(max_height, &muhash_running)?;
-    }
     let last_validated = next_validation_height.saturating_sub(1);
     let shutdown_requested = crate::node::parallel_ibd::IBD_SHUTDOWN_REQUESTED
         .load(std::sync::atomic::Ordering::Acquire);
@@ -5470,12 +5186,9 @@ pub fn run_validation_loop(params: ValidationParams) -> Result<()> {
     // durable UTXO height. Bumping from tip caused resume at height H with an empty or
     // partial snapshot → immediate `UTXO not found for input`.
     crate::node::reliability_decisions::clear_dirty_after_shutdown(
-        crate::node::reliability_decisions::shutdown_step(ibd_store_v2_for_validation.flush_disk())
-            .with_context(|| {
-                format!(
-                    "Failed to flush ibd_utxos memtable at final shutdown (height {last_validated})"
-                )
-            }),
+        crate::node::reliability_decisions::shutdown_step(storage_clone.flush()).with_context(
+            || format!("Failed to flush storage at final shutdown (height {last_validated})"),
+        ),
         || {
             if let Some(ref db) = utxo_engine {
                 db.flush_contiguous_length_sidecar();
@@ -5526,14 +5239,9 @@ fn parse_proc_status_report(text: &str) -> ProcStatusReport {
     out
 }
 
+#[inline]
 fn mem_report_smaps_enabled() -> bool {
-    matches!(
-        std::env::var("BLVM_IBD_MEM_REPORT_SMAPS")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("on")
-    )
+    false
 }
 
 struct SmapsReport {

@@ -321,52 +321,14 @@ impl ChunkAssigner {
     /// buckets). **W123–W125:** sticky feeder-empty latch
     /// (`tip_ahead_hole_freeze`) — set `BLVM_IBD_TIP_AHEAD_MAX_HOLES=0` to disable.
     fn tip_ahead_max_holes_opt() -> Option<u64> {
-        #[cfg(not(test))]
-        {
-            Some(24)
-        }
-        #[cfg(test)]
-        {
-            latch_env!(Option<u64>, {
-                match std::env::var("BLVM_IBD_TIP_AHEAD_MAX_HOLES") {
-                    Ok(s) if s == "0" || s.eq_ignore_ascii_case("off") => None,
-                    Ok(s) => s.parse().ok().map(|v: u64| v.clamp(1, 512)),
-                    // W125: restore arm **24**. W124 arm=16 froze 58% of early TIP_CRAWL
-                    // samples → crawl≈25 h/s, fail @312k tip60=10.5.
-                    Err(_) => Some(24),
-                }
-            })
-        }
+        Some(24)
     }
 
-    /// Clear sticky freeze only below this hole count (hysteresis).
-    /// Env: `BLVM_IBD_TIP_AHEAD_HOLE_CLEAR` (default **8**).
+    #[inline]
     fn tip_ahead_hole_clear_opt(arm: u64) -> u64 {
-        let raw = {
-            #[cfg(not(test))]
-            {
-                8
-            }
-            #[cfg(test)]
-            {
-                latch_env!(u64, {
-                    std::env::var("BLVM_IBD_TIP_AHEAD_HOLE_CLEAR")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        // W125: keep clear@8 (W123 clear@12 released at holes=10–11 → W35 flood).
-                        // Do not default to arm/2 (that reverts to clear@12 when arm=24).
-                        .unwrap_or(8)
-                })
-            }
-        };
-        raw.clamp(4, arm.saturating_sub(1).max(4))
+        8u64.clamp(4, arm.saturating_sub(1).max(4))
     }
 
-    /// Sticky ahead-freeze while tip-band holes stay fat and feeder is empty.
-    /// Survives tip+1 late-body clock resets.
-    /// **W125:** arm **24** / clear **8**. **W181:** distress arm (default 16) when
-    /// tip awaiting ≥ `BLVM_IBD_TIP_AHEAD_DISTRESS_AWAIT_SECS`. **W183:** feeder-empty
-    /// clear is debounced (`BLVM_IBD_TIP_AHEAD_HOLE_CLEAR_MS`, default 5s).
     fn tip_ahead_hole_band_update(&self, feeder_len: usize) {
         let holes = self.tip_bridge_holes.load(Ordering::Relaxed);
         let Some(arm_default) = Self::tip_ahead_max_holes_opt() else {
@@ -375,38 +337,8 @@ impl ChunkAssigner {
                 .store(0, Ordering::Relaxed);
             return;
         };
-        let distress_arm = {
-            #[cfg(not(test))]
-            {
-                16u64.clamp(8, arm_default)
-            }
-            #[cfg(test)]
-            {
-                let raw = latch_env!(u64, {
-                    std::env::var("BLVM_IBD_TIP_AHEAD_DISTRESS_HOLES")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(16u64)
-                });
-                raw.clamp(8, arm_default)
-            }
-        };
-        let distress_await_secs = {
-            #[cfg(not(test))]
-            {
-                3
-            }
-            #[cfg(test)]
-            {
-                latch_env!(u64, {
-                    std::env::var("BLVM_IBD_TIP_AHEAD_DISTRESS_AWAIT_SECS")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(3u64)
-                        .clamp(0, 30)
-                })
-            }
-        };
+        let distress_arm = 16u64.clamp(8, arm_default);
+        let distress_await_secs = 3u64;
         let awaiting = super::tip_stage::tip_awaiting_secs_for_cap();
         let arm = if awaiting >= distress_await_secs {
             arm_default.min(distress_arm)
@@ -414,25 +346,7 @@ impl ChunkAssigner {
             arm_default
         };
         let clear = Self::tip_ahead_hole_clear_opt(arm_default);
-        // W183: require holes < clear for debounce before releasing sticky (default **5s**).
-        // Live W182 330–345k: holes oscillated 0↔24 → freeze clear every tip+1 → W35 flood.
-        // Env: `BLVM_IBD_TIP_AHEAD_HOLE_CLEAR_MS` (0 = immediate).
-        let clear_debounce_ms = {
-            #[cfg(not(test))]
-            {
-                5_000
-            }
-            #[cfg(test)]
-            {
-                latch_env!(u64, {
-                    std::env::var("BLVM_IBD_TIP_AHEAD_HOLE_CLEAR_MS")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(5_000)
-                        .clamp(0, 30_000)
-                })
-            }
-        };
+        let clear_debounce_ms = 5_000u64;
         let now_ms = Self::unix_now_ms();
         if holes >= arm && feeder_len == 0 {
             self.tip_ahead_hole_freeze.store(true, Ordering::Relaxed);
@@ -550,40 +464,12 @@ impl ChunkAssigner {
     /// tip pipe 128→32 on mid-chain WAN (holes==0 only ~7% of samples).
     /// Env: `BLVM_IBD_TIP_PIPE_SHRINK_HOLES`.
     fn tip_pipe_shrink_holes_opt() -> Option<u64> {
-        #[cfg(not(test))]
-        {
-            None
-        }
-        #[cfg(test)]
-        {
-            latch_env!(Option<u64>, {
-                std::env::var("BLVM_IBD_TIP_PIPE_SHRINK_HOLES")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .map(|v: u64| v.clamp(1, 512))
-            })
-        }
+        None
     }
 
-    /// C1g/C1h: after this many seconds of tip await while tip missing, arm `(H,H)`
-    /// failover (W88 episode latch still caps storms). Default **0** (immediate) —
-    /// C1g iter with await=2 left fetchers_cap=1 under deep stripe → ~3 BPS EMPTY_TIP.
-    /// Env `BLVM_IBD_C1G_TIP_RACE_AWAIT_SECS` (clamp 0–30).
+    #[inline]
     fn c1g_tip_race_await_secs() -> u64 {
-        #[cfg(not(test))]
-        {
-            0
-        }
-        #[cfg(test)]
-        {
-            latch_env!(u64, {
-                std::env::var("BLVM_IBD_C1G_TIP_RACE_AWAIT_SECS")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0)
-                    .clamp(0, 30)
-            })
-        }
+        0
     }
 
     /// C1t: tip-height `(H,H)` race after tip missing this many ms (default **120**).
@@ -775,14 +661,7 @@ impl ChunkAssigner {
         if self.c1t_cheese_hidden_tip_hole() {
             return true;
         }
-        let trigger = latch_env!(u64, {
-            std::env::var("BLVM_IBD_EMPTY_TIP_TRIPLE_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(12)
-                .clamp(5, 30)
-        });
-        super::tip_stage::tip_awaiting_secs_for_cap() >= trigger
+        super::tip_stage::tip_awaiting_secs_for_cap() >= 12
     }
 
     /// W122/W149: W88 episode latched + single mute tip cover → reopen one `(H,H)`.
@@ -879,39 +758,14 @@ impl ChunkAssigner {
     }
 
     /// W88: tip heights that must advance before another distress failover (default 32).
+    #[inline]
     fn tip_failover_episode_advance() -> u64 {
-        #[cfg(not(test))]
-        {
-            32
-        }
-        #[cfg(test)]
-        {
-            latch_env!(u64, {
-                std::env::var("BLVM_IBD_TIP_FAILOVER_EPISODE")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(32)
-                    .clamp(1, 256)
-            })
-        }
+        32
     }
 
-    /// W88: max age of a failover episode before re-arm (default 30s).
+    #[inline]
     fn tip_failover_episode_ms() -> u64 {
-        #[cfg(not(test))]
-        {
-            30_000
-        }
-        #[cfg(test)]
-        {
-            latch_env!(u64, {
-                std::env::var("BLVM_IBD_TIP_FAILOVER_EPISODE_MS")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(30_000)
-                    .clamp(5_000, 120_000)
-            })
-        }
+        30_000
     }
 
     #[inline]
@@ -951,21 +805,9 @@ impl ChunkAssigner {
 
     /// Max non-owner peers with in-flight ranges past tip on WAN (default **8**).
     /// Env: `BLVM_IBD_TIP_AHEAD_PEERS`. Prior hard-cap 3 left ready≈52 idle at ~5 blk/s.
+    #[inline]
     fn tip_ahead_peer_cap() -> usize {
-        #[cfg(not(test))]
-        {
-            8
-        }
-        #[cfg(test)]
-        {
-            latch_env!(usize, {
-                std::env::var("BLVM_IBD_TIP_AHEAD_PEERS")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(8)
-                    .clamp(1, 24)
-            })
-        }
+        8
     }
 
     /// WAN tip-band multi-peer ahead: require deep tip cover; freeze on tip distress / starve.
@@ -1018,29 +860,6 @@ impl ChunkAssigner {
     /// WAN ahead only while sticky is KEEP and grown≥32. No samples yet = ignition.
     fn wan_hero_hot_for_ahead(&self) -> bool {
         if !self.wan_tip_gap_crawl(self.next_needed_height()) {
-            return true;
-        }
-        // R-336 opt-in: `BLVM_IBD_WAN_AHEAD_FORCE_HOT=1` treats the hero as hot so
-        // the multi-peer ahead stripe branch can open in the crawl. With KEEP=0
-        // (`preferred_meets_keep_bps` always false) this fn is false whenever the
-        // sticky owner has streamed, so `[IBD_PIPE_F] reason=stripe` is 0 in every
-        // crawl R-273–R-335 and `TIP_AHEAD_PEERS` is never evaluated. Default off.
-        let force_hot = {
-            #[cfg(not(test))]
-            {
-                false
-            }
-            #[cfg(test)]
-            {
-                latch_env!(bool, {
-                    matches!(
-                        std::env::var("BLVM_IBD_WAN_AHEAD_FORCE_HOT").ok().as_deref(),
-                        Some("1") | Some("true") | Some("on") | Some("yes")
-                    )
-                })
-            }
-        };
-        if force_hot {
             return true;
         }
         let Some(pref) = self.preferred_tip_owner() else {
@@ -3377,18 +3196,7 @@ impl ChunkAssigner {
     /// Default **15s** — escapes CAP same-peer thrash (W91) without burning the mid-score
     /// peer pool into score=0.001 open-slot lottery (live W93 @314596).
     fn tip_owner_fail_cooldown_secs() -> u64 {
-        #[cfg(not(test))]
-        {
-            15
-        }
-        #[cfg(test)]
-        {
-            std::env::var("BLVM_IBD_TIP_OWNER_FAIL_COOLDOWN_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(15)
-                .clamp(5, 300)
-        }
+        15
     }
 
     fn mark_tip_owner_fail_cooldown(&self, peer_id: &str, secs: u64) {
@@ -3652,19 +3460,9 @@ impl ChunkAssigner {
             && self.wan_tip_stream_bps(peer) >= 1.0
     }
 
+    #[inline]
     fn cheese_hero_abort_ahead_ms() -> u64 {
-        #[cfg(not(test))]
-        {
-            2000
-        }
-        #[cfg(test)]
-        {
-            std::env::var("BLVM_IBD_CHEESE_HERO_ABORT_MS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(2000)
-                .clamp(0, 30_000)
-        }
+        2000
     }
 
     /// Preferred ≥80 is fetching start>H while cheese is armed (FEEDER_STARVE
@@ -4050,19 +3848,9 @@ impl ChunkAssigner {
 
     /// W113: how long a tip GAP_STREAM keeps a peer eligible for empty-tip deep owner.
     /// Default **90s**. Env `BLVM_IBD_TIP_STREAM_OWNER_SECS`.
+    #[inline]
     fn tip_stream_owner_hot_secs() -> u64 {
-        #[cfg(not(test))]
-        {
-            90
-        }
-        #[cfg(test)]
-        {
-            std::env::var("BLVM_IBD_TIP_STREAM_OWNER_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(90)
-                .clamp(15, 300)
-        }
+        90
     }
 
     /// W113: empty tip + at least one ready tip-STREAM peer → prefer streamers for
@@ -5947,18 +5735,7 @@ impl ChunkAssigner {
     /// (live tip=218: claim 218-224 after promote of ahead 193-224) must not block a new
     /// 128-deep owner through a full soft-retry budget.
     fn tip_deep_cover_min_depth() -> u64 {
-        #[cfg(not(test))]
-        {
-            16
-        }
-        #[cfg(test)]
-        {
-            std::env::var("BLVM_IBD_TIP_DEEP_COVER_MIN")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(16)
-                .clamp(4, 128)
-        }
+        16
     }
 
     #[inline]

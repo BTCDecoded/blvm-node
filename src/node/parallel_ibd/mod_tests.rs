@@ -4069,6 +4069,7 @@ fn wave18_evict_reorder_memory_pressure_preserves_tip_runway() {
 }
 
 #[cfg(feature = "production")]
+#[allow(deprecated)]
 mod intra_block_spend_c1_tests {
     use super::*;
     use crate::storage::ibd_engine::{
@@ -4641,7 +4642,6 @@ mod invalid_block_marking_c2_tests {
     use crate::node::parallel_ibd::validation_loop::{ValidationParams, run_validation_loop};
     use crate::storage::Storage;
     use crate::storage::ibd_engine::UtxoDatabase;
-    use crate::storage::ibd_utxo_store::{EvictionStrategy, IbdUtxoStore};
     use blvm_protocol::constants::SEQUENCE_FINAL;
     use blvm_protocol::types::{
         Block, BlockHeader, Hash, OutPoint, Transaction, TransactionInput, TransactionOutput,
@@ -4800,25 +4800,13 @@ mod invalid_block_marking_c2_tests {
                     Arc::new(blk.clone()),
                     Arc::new(witnesses),
                     Vec::new(),
-                    types::PrefetchedUtxoMap::default(),
                     Vec::new(),
-                    Arc::new(UtxoSet::default()),
                     1024usize,
                 );
                 g.0.insert(*h, item);
             }
             g.1 = true; // Channel closed after pre-loading all test blocks.
         }
-        let tree = storage.open_tree("utxos")?;
-        let ibd_store = Arc::new(IbdUtxoStore::new_with_options(
-            tree,
-            10_000,
-            false,
-            100_000,
-            EvictionStrategy::Fifo,
-            start_height.saturating_sub(1),
-            storage.utxo_value_codec(),
-        ));
         let utxo_engine = Some(Arc::new(if fresh_commit {
             UtxoDatabase::open_with_commit_mode(engine_path, 4096, true)?
         } else {
@@ -4835,7 +4823,6 @@ mod invalid_block_marking_c2_tests {
         let (stall_tx, _stall_rx) = tokio::sync::broadcast::channel(16);
         let params = ValidationParams {
             feeder_state,
-            ibd_store,
             blockstore,
             storage,
             parallel_ibd,

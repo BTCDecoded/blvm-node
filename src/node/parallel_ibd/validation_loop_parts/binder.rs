@@ -20,47 +20,25 @@ fn shared_empty_witness_stacks(block: &Block) -> Arc<Vec<Vec<Witness>>> {
     Arc::new(super::local_block::empty_witness_stacks_for_block(block))
 }
 
-/// Opt out: `BLVM_IBD_ASYNC_ENGINE_APPEND=0`. Default **on** — Phase 1 `SpendSession::append`
-/// runs on a dedicated serial thread so the orchestrator can keep taking from the feeder /
-/// waiting on validate results while append of prior heights proceeds. Height order is preserved
-/// (single consumer); workers still see appends completed for all heights ≤ their job.
+/// Phase 1 `SpendSession::append` runs on a dedicated serial thread so the orchestrator
+/// can keep taking from the feeder / waiting on validate results while append proceeds.
+#[inline]
 fn async_engine_append_enabled() -> bool {
-    match std::env::var("BLVM_IBD_ASYNC_ENGINE_APPEND") {
-        Ok(v) => {
-            let t = v.trim();
-            !(t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off"))
-        }
-        Err(_) => true,
-    }
+    true
 }
 
-/// R-360: number of `ibd-engine-prep` threads between the orchestrator and the serial append
-/// thread (txid SHA256d + output cache, formerly on the orchestrator's dispatch). `0` keeps
-/// prep on the orchestrator. Scales with CPUs (`(cpus / 4).clamp(1, 8)`, avoiding 4 threads
-/// on 2-core CPUs while keeping 4–8 on >=16-core hosts). Override: `BLVM_IBD_PREP_THREADS`.
+/// Number of `ibd-engine-prep` threads between the orchestrator and the serial append thread.
 fn engine_prep_threads() -> usize {
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let default = (cpus / 4).clamp(1, 8);
-    match std::env::var("BLVM_IBD_PREP_THREADS") {
-        Ok(v) => v.trim().parse::<usize>().unwrap_or(default).min(16),
-        Err(_) => default,
-    }
+    (cpus / 4).clamp(1, 8)
 }
 
-/// Opt in: `BLVM_IBD_BINDER_LOG=1` (or `true`/`on`). Default **off**.
-/// Soak harness (`wan-bench-common.sh`) forces `=1` — emit `[IBD_BINDER]` / `[IBD_SLOW_STRETCH]`.
+/// Slow-stretch binder attribution logging (retired experiment knob; off).
+#[inline]
 fn binder_log_enabled() -> bool {
-    latch_env!(bool, {
-        matches!(
-            std::env::var("BLVM_IBD_BINDER_LOG")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("1") | Some("true") | Some("on") | Some("yes")
-        )
-    })
+    false
 }
 
 /// Classify what is binding the validation tip right now (supply vs engine).
@@ -224,22 +202,7 @@ fn pipeline_depth_for_engine_append(nominal: usize) -> usize {
 /// so fewer workers thrash the page cache (opposite of F5c parallel-pread).
 /// Opt-in only (`=1`). C2 default-on under tip-crawl hurt tip30 (`tc220a48h3c21`).
 fn tip_concurrency_adapt_from_env() -> bool {
-    #[cfg(not(test))]
-    {
-        false
-    }
-    #[cfg(test)]
-    {
-        latch_env!(bool, {
-            matches!(
-                std::env::var("BLVM_IBD_TIP_CONCURRENCY_ADAPT")
-                    .ok()
-                    .as_deref()
-                    .map(str::trim),
-                Some("1") | Some("true") | Some("yes") | Some("on")
-            )
-        })
-    }
+    false
 }
 
 /// Land E: under tip-crawl with healthy supply, treat Critical like Elevated for
@@ -512,14 +475,9 @@ struct DeferredDrop {
     undo_log: Option<blvm_consensus::reorganization::BlockUndoLog>,
 }
 
+#[inline]
 fn deferred_drop_enabled() -> bool {
-    match std::env::var("BLVM_IBD_DEFERRED_DROP") {
-        Ok(v) => {
-            let t = v.trim();
-            !(t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off"))
-        }
-        Err(_) => true,
-    }
+    true
 }
 
 /// Owns the `ibd-drop` thread; `Drop` closes the queue and joins (all exit paths).
@@ -606,21 +564,9 @@ impl Drop for DeferredDropper {
 /// unchanged: same syncs, same heights, off the serial thread. Production always
 /// uses the background thread. Tests may set `BLVM_IBD_TIP_SYNC=inline` so
 /// `request` returns `false` and the caller flushes inline.
+#[inline]
 fn tip_sync_inline() -> bool {
-    #[cfg(not(test))]
-    {
-        false
-    }
-    #[cfg(test)]
-    {
-        match std::env::var("BLVM_IBD_TIP_SYNC") {
-            Ok(v) => {
-                let t = v.trim();
-                t.eq_ignore_ascii_case("inline") || t == "0" || t.eq_ignore_ascii_case("off")
-            }
-            Err(_) => false,
-        }
-    }
+    false
 }
 
 /// Owns the `ibd-tip-sync` thread; `Drop` closes the queue and joins (all exit paths).
@@ -905,26 +851,7 @@ fn engine_prep_deferred(
     None
 }
 
-struct LegacyValidateJob {
-    height: u64,
-    block_arc: Arc<Block>,
-    witnesses_storage: Arc<Vec<Vec<Witness>>>,
-    bip30_index: Bip30Index,
-    recent_headers: Arc<Vec<Arc<BlockHeader>>>,
-    tx_ids: Vec<Hash>,
-    best_header_chainwork: blvm_consensus::pow::U256,
-    cached_network_time: u64,
-    keys: Vec<OutPointKey>,
-    spec_adds_snapshot: Vec<(u64, Arc<UtxoSet>)>,
-    prefetched: PrefetchedUtxoMap,
-    ibd_block_outputs:
-        Option<Arc<rustc_hash::FxHashMap<blvm_consensus::OutPoint, Arc<blvm_consensus::UTXO>>>>,
-}
-
-enum ValidateJob {
-    Engine(EngineValidateJob),
-    Legacy(LegacyValidateJob),
-}
+type ValidateJob = EngineValidateJob;
 
 /// Results returned from the validation worker for one block.
 struct ValidateResult {
@@ -1056,21 +983,10 @@ fn run_validation_worker_shared(
     parallel_ibd: Arc<super::ParallelIBD>,
     blockstore: Arc<crate::storage::blockstore::BlockStore>,
     protocol: Arc<blvm_protocol::BitcoinProtocolEngine>,
-    store: Arc<IbdUtxoStore>,
     last_retired: Arc<AtomicU64>,
-    max_pending_ops: Arc<AtomicUsize>,
 ) {
-    // Per-worker scratch buffers. UtxoSet capacity carries over (~peak inputs of recent block).
+    // Per-worker scratch buffer for external coinbase prevouts (BIP30).
     let mut utxo_base: UtxoSet = UtxoSet::default();
-    let mut supplement_cache_buf: Vec<OutPointKey> = Vec::new();
-    let mut keys_missing_buf: Vec<OutPointKey> = Vec::new();
-    // Per-worker apply scratch (one-per-thread; capacity grows to peak block size and amortises).
-    // Each worker mutates the UTXO cache + pending log for its own block, so the
-    // 8k DashMap ops + 16k pending pushes that used to bottleneck a single retire thread now run
-    // N-way parallel. Pending-state mutex still serialises the bulk pushes, but the cache work
-    // (deletions, worker_preinserted retire) is fully concurrent across workers.
-    let mut del_scratch: Vec<OutPointKey> = Vec::new();
-    let mut add_scratch: Vec<(OutPointKey, Arc<UTXO>)> = Vec::new();
 
     // A3 two-phase ECDSA wave: hold ValidateResult until wave hub finishes secp.
     // Worker can take another Engine job while prior wave verify runs.
@@ -1145,7 +1061,7 @@ fn run_validation_worker_shared(
             flush_wave_ready(&mut wave_pending, &tx);
         }
 
-        let job = match rx.recv() {
+        let mut ej = match rx.recv() {
             Ok(j) => j,
             Err(_) => {
                 while !wave_pending.is_empty() {
@@ -1155,148 +1071,8 @@ fn run_validation_worker_shared(
             }
         };
 
-        match job {
-            ValidateJob::Legacy(mut lj) => {
-                let height = lj.height;
-                let t_view = std::time::Instant::now();
-                utxo_base.clear();
-
-                let n_keys = lj.keys.len();
-                let n_prefetched = lj.prefetched.len();
-                utxo_base.reserve(n_prefetched);
-                let still_missing = &mut keys_missing_buf;
-                still_missing.clear();
-
-                if n_prefetched > 0 {
-                    match Arc::try_unwrap(lj.prefetched) {
-                        Ok(mut map) => {
-                            for (k, arc) in map.drain() {
-                                utxo_base.insert(key_to_outpoint(&k), arc);
-                            }
-                        }
-                        Err(shared) => {
-                            for (k, arc) in shared.iter() {
-                                utxo_base.insert(key_to_outpoint(k), Arc::clone(arc));
-                            }
-                        }
-                    }
-                }
-
-                if n_prefetched < n_keys {
-                    for k in lj.keys.iter() {
-                        if !utxo_base.contains_key(&key_to_outpoint(k)) {
-                            still_missing.push(*k);
-                        }
-                    }
-
-                    if !still_missing.is_empty() {
-                        still_missing.retain(|k| {
-                            if let Some(ref r) = store.cache_get(k) {
-                                let op = key_to_outpoint(k);
-                                utxo_base.insert(op, Arc::clone(&r.utxo));
-                                return false;
-                            }
-                            true
-                        });
-                    }
-
-                    if !still_missing.is_empty() && !lj.spec_adds_snapshot.is_empty() {
-                        still_missing.retain(|k| {
-                            let op = key_to_outpoint(k);
-                            for (_sh, set) in lj.spec_adds_snapshot.iter().rev() {
-                                if let Some(u) = set.get(&op) {
-                                    utxo_base.insert(op, Arc::clone(u));
-                                    return false;
-                                }
-                            }
-                            true
-                        });
-                    }
-
-                    if !still_missing.is_empty() {
-                        store.supplement_utxo_map_with_buf(
-                            &mut utxo_base,
-                            still_missing,
-                            &mut supplement_cache_buf,
-                        );
-                    }
-                }
-                let view_build_ms = t_view.elapsed().as_millis() as u64;
-
-                let recent_opt = mtp_parent_headers(lj.height, lj.recent_headers.as_slice());
-                let t_val = std::time::Instant::now();
-                let raw = match recent_opt {
-                    Err(e) => Err(e),
-                    Ok(headers) => parallel_ibd.validate_block_only(
-                        &blockstore,
-                        protocol.as_ref(),
-                        &mut utxo_base,
-                        Some(&mut lj.bip30_index),
-                        lj.block_arc.as_ref(),
-                        Some(Arc::clone(&lj.block_arc)),
-                        lj.witnesses_storage.as_slice(),
-                        Some(&lj.witnesses_storage),
-                        lj.height,
-                        Some(headers),
-                        lj.cached_network_time,
-                        Some(&lj.tx_ids),
-                        Some(lj.best_header_chainwork),
-                        None,
-                        lj.ibd_block_outputs.clone(),
-                    ),
-                };
-                let elapsed = t_val.elapsed();
-                let (result, undo_log) = match raw {
-                    Ok((_ids, delta, undo)) => (Ok(delta), undo),
-                    Err(e) => (Err(e), blvm_consensus::reorganization::BlockUndoLog::new()),
-                };
-                if let Ok(Some(delta)) = &result {
-                    store.worker_cache_put_protected(&delta.additions, height);
-                    store.apply_utxo_delta(delta, height, &mut del_scratch, &mut add_scratch, true);
-                }
-                let _ = tx.send(ValidateResult {
-                    height,
-                    result,
-                    undo_log,
-                    bip30_post: lj.bip30_index,
-                    elapsed,
-                    view_build_ms,
-                    engine_append_ms: 0,
-                    engine_complete_ms: 0,
-                });
-
-                let cap = max_pending_ops.load(Ordering::Relaxed);
-                if cap > 0 {
-                    let mut spins = 0u32;
-                    let spin_start = std::time::Instant::now();
-                    const WORKER_SPIN_MAX: std::time::Duration = std::time::Duration::from_secs(60);
-                    const WORKER_SPIN_LOG_EVERY: std::time::Duration =
-                        std::time::Duration::from_secs(5);
-                    let mut last_log = spin_start;
-                    loop {
-                        let pending_now = store.pending_len();
-                        let cap_now = max_pending_ops.load(Ordering::Relaxed);
-                        if pending_now <= cap_now {
-                            break;
-                        }
-                        if spin_start.elapsed() >= WORKER_SPIN_MAX {
-                            warn!(
-                                "IBD worker: pending cap spin timeout at h={height} pending={pending_now} cap={cap_now}"
-                            );
-                            break;
-                        }
-                        if last_log.elapsed() >= WORKER_SPIN_LOG_EVERY {
-                            warn!(
-                                "IBD worker: waiting for pending drain at h={height} pending={pending_now} cap={cap_now} spins={spins}"
-                            );
-                            last_log = std::time::Instant::now();
-                        }
-                        spins = spins.saturating_add(1);
-                        std::thread::yield_now();
-                    }
-                }
-            }
-            ValidateJob::Engine(mut ej) => {
+        {
+            {
                 let height = ej.height;
                 let t_view = std::time::Instant::now();
                 utxo_base.clear();
@@ -1317,15 +1093,7 @@ fn run_validation_worker_shared(
                         continue;
                     }
                 };
-                // SpendSessionLookup is on by default (opt-out via BLVM_IBD_SPEND_LOOKUP=0).
-                let use_lookup = crate::storage::ibd_engine::spend_session_lookup_enabled();
-                let t_fill = std::time::Instant::now();
-                let fill_ms = if use_lookup {
-                    0u64
-                } else {
-                    session.fill_utxo_set(&mut utxo_base);
-                    t_fill.elapsed().as_millis() as u64
-                };
+                let fill_ms = 0u64;
                 let engine_complete_ms = t_complete.elapsed().as_millis() as u64;
                 let view_build_ms = t_view.elapsed().as_millis() as u64;
                 crate::storage::ibd_engine::note_tip_disk_hints(session.disk_segs, session.disk_ms);
@@ -1355,7 +1123,7 @@ fn run_validation_worker_shared(
                 let lookup = crate::storage::ibd_engine::SortedSpendSessionLookup(&session);
                 let raw = match recent_opt {
                     Err(e) => Err(e),
-                    Ok(headers) if use_lookup => {
+                    Ok(headers) => {
                         session.fill_coinbase_utxos(&mut utxo_base);
                         parallel_ibd.validate_block_only(
                             &blockstore,
@@ -1375,23 +1143,6 @@ fn run_validation_worker_shared(
                             ej.ibd_block_outputs.clone(),
                         )
                     }
-                    Ok(headers) => parallel_ibd.validate_block_only(
-                        &blockstore,
-                        protocol.as_ref(),
-                        &mut utxo_base,
-                        Some(&mut ej.bip30_index),
-                        ej.block_arc.as_ref(),
-                        Some(Arc::clone(&ej.block_arc)),
-                        ej.witnesses_storage.as_slice(),
-                        Some(&ej.witnesses_storage),
-                        ej.height,
-                        Some(headers),
-                        ej.cached_network_time,
-                        Some(&ej.tx_ids),
-                        Some(ej.best_header_chainwork),
-                        None,
-                        ej.ibd_block_outputs.clone(),
-                    ),
                 };
                 let elapsed = t_val.elapsed();
                 let (result, undo_log) = match raw {
@@ -1660,7 +1411,6 @@ pub(crate) fn push_dispatched_header(
 /// Parameters for the validation loop. Holds all captured state from the spawn closure.
 pub struct ValidationParams {
     pub feeder_state: FeederState,
-    pub ibd_store: Arc<IbdUtxoStore>,
     pub blockstore: Arc<BlockStore>,
     pub storage: Arc<Storage>,
     pub parallel_ibd: Arc<ParallelIBD>,

@@ -86,13 +86,9 @@ impl ChunkAssigner {
     /// R-353 and R-354 ran the window path from the end of the bootstrap chunk (`=1`) and did
     /// 1→120k in 80.0 / 78.9 s with zero park lines. The dump path is unaffected:
     /// `window_mode_active` also requires `wan_tip_gap_crawl`, false until bootstrap completes.
+    #[inline]
     fn window_from() -> u64 {
-        latch_env!(u64, {
-            std::env::var("BLVM_IBD_WINDOW_FROM")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1)
-        })
+        1
     }
 
     /// True when the window path governs `next_needed` by height alone (coordinator admit
@@ -101,21 +97,9 @@ impl ChunkAssigner {
         Self::window_assign_enabled() && next_needed >= Self::window_from()
     }
 
-    /// R-344: seconds a struck-out front holder is kept off the front reserve when it cannot
-    /// be benched (`BLVM_IBD_WINDOW_FRONT_COOL_SECS`, default **0** = off).
-    ///
-    /// R-345: default off. R-344 ran 30 s as the *replacement* for bench and STALL_DUP age
-    /// medians stayed 9–24 s: the 256-height reserve is < 1 s deep at 300 BPS, so a cooled
-    /// peer's far tile is the front again almost at once (172.233.49.69 cooled 7× in one
-    /// band, 353 dups). Off-window (bench) is the only placement that holds.
+    #[inline]
     fn window_front_cool_secs() -> u64 {
-        latch_env!(u64, {
-            std::env::var("BLVM_IBD_WINDOW_FRONT_COOL_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0)
-                .min(3600)
-        })
+        0
     }
 
     /// R-345: bench length by offense count within the last 10 min: `BENCH_SECS/4`,
@@ -145,61 +129,27 @@ impl ChunkAssigner {
         Self::window_bench_secs_for(e.0)
     }
 
-    /// Blocks per tile (`BLVM_IBD_WINDOW_TILE`, default 64, clamp 1–128).
-    ///
-    /// 64 is one getdata batch. The old default of 16 capped the 1MB byte tile
-    /// once the size estimate fell to 50KB, which is where R-396 sat for the
-    /// whole 1–120k (66s). A 135KB block still sizes to about 7.
+    /// Blocks per tile (default 64 = one getdata batch).
+    #[inline]
     fn window_tile() -> u64 {
-        latch_env!(u64, {
-            std::env::var("BLVM_IBD_WINDOW_TILE")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(64)
-                .clamp(1, 128)
-        })
+        64
     }
 
-    /// Tiles a peer may hold at once (`BLVM_IBD_WINDOW_PER_PEER`, default 1, clamp 1–16).
-    ///
-    /// R-336 ran 2: 46 peers × 32 = 1472 slots > 1024 window, so the whole window
-    /// was assigned at once and the front tiles sat on whichever slow peers held
-    /// them (reorder 752 blocks, contig 0, one peer stalled the front 1139×). With
-    /// 1 tile (16 = the per-peer GetData pipe) the window is never fully assigned
-    /// and the front is always what the next free peer requests.
+    /// Tiles a peer may hold at once (test fallback: 1).
+    #[inline]
     fn window_per_peer() -> usize {
-        latch_env!(usize, {
-            std::env::var("BLVM_IBD_WINDOW_PER_PEER")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1)
-                .clamp(1, 16)
-        })
+        1
     }
 
-    /// R-342: bytes a peer may have in flight (`BLVM_IBD_WINDOW_PEER_BYTES`, default 8 MB,
-    /// clamp 1–64 MB). Only used when `BLVM_IBD_WINDOW_PER_PEER` is unset.
-    ///
-    /// R-341 cut tiles to 1 MB and kept per-peer 2 → 2 MB in flight per peer; per-peer
-    /// throughput fell to ~1.1 MB/s (`bulk_gd_body_avg` 892 ms per 1 MB tile) from
-    /// ~2.7 MB/s with 2 × 4 MB tiles in R-340, and NIC stayed at 60 MB/s with 22 busy peers.
-    /// Small tiles keep the front tail short; the byte budget restores the pipe depth.
+    /// Bytes a peer may have in flight (8 MB).
+    #[inline]
     fn window_peer_bytes() -> u64 {
-        latch_env!(u64, {
-            std::env::var("BLVM_IBD_WINDOW_PEER_BYTES")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(8_000_000)
-                .clamp(1_000_000, 64_000_000)
-        })
+        8_000_000
     }
 
-    /// Tiles this peer may hold: explicit `WINDOW_PER_PEER` when set, else
-    /// `PEER_BYTES / (tile × EMA block bytes)` clamped to `[1, 8]`. Slow peers hold ≤ 2.
+    /// Tiles this peer may hold: `PEER_BYTES / (tile × EMA block bytes)` clamped to `[1, 8]`.
     fn window_peer_cap(&self, tile: u64, slow: bool) -> usize {
-        let cap = if std::env::var_os("BLVM_IBD_WINDOW_PER_PEER").is_some() {
-            Self::window_per_peer()
-        } else {
+        let cap = {
             #[cfg(test)]
             {
                 Self::window_per_peer()
@@ -220,106 +170,44 @@ impl ChunkAssigner {
         (peer_bytes / tile_bytes.max(1)).clamp(1, 8) as usize
     }
 
-    /// Front-of-window stall before a duplicate is issued (`BLVM_IBD_WINDOW_STALL_SECS`, default 3, clamp 1–120).
-    /// R-336: tip GetData→body p50 was 1.1 s; a 10 s threshold wasted ~9 s per stalled front tile.
+    #[inline]
     fn window_stall_secs() -> u64 {
-        latch_env!(u64, {
-            std::env::var("BLVM_IBD_WINDOW_STALL_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(3)
-                .clamp(1, 120)
-        })
+        3
     }
 
-    /// R-356: front-of-window age before a *duplicate* is issued (`BLVM_IBD_WINDOW_DUP_SECS`,
-    /// default 1, clamp 1–120). Decoupled from the strike/bench threshold above: R-355 first
-    /// dups per stuck tip resolved in p50 0.00–0.03 s / p90 ≤ 0.9 s (half all-local, half a
-    /// ≤ 30 ms wire top-up) while the front had already waited the 3 s floor (age med 4–7 s,
-    /// 96–313 tips per band, 120–200k `wall_wait_feeder` 76 % of wall with NIC at 23 MB/s).
-    /// The dup is cheap; the wait for it was the cost. Strikes and the bench keep 3 s.
+    #[inline]
     fn window_dup_secs() -> u64 {
-        latch_env!(u64, {
-            std::env::var("BLVM_IBD_WINDOW_DUP_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1)
-                .clamp(1, 120)
-        })
+        1
     }
 
-    /// Front stalls by one holder before it is released + evicted (`BLVM_IBD_WINDOW_STALL_STRIKES`, default 2).
+    #[inline]
     fn window_stall_strikes() -> u32 {
-        latch_env!(u32, {
-            std::env::var("BLVM_IBD_WINDOW_STALL_STRIKES")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(2)
-                .clamp(1, 20)
-        })
+        2
     }
 
-    /// Minimum seconds between window evictions (`BLVM_IBD_WINDOW_EVICT_INTERVAL_SECS`, default 15).
+    #[inline]
     fn window_evict_interval_secs() -> u64 {
-        latch_env!(u64, {
-            std::env::var("BLVM_IBD_WINDOW_EVICT_INTERVAL_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(15)
-                .clamp(0, 600)
-        })
+        15
     }
 
-    /// Never evict below this many IBD-ready peers (`BLVM_IBD_WINDOW_EVICT_MIN_READY`, default 12).
+    #[inline]
     fn window_evict_min_ready() -> usize {
-        latch_env!(usize, {
-            std::env::var("BLVM_IBD_WINDOW_EVICT_MIN_READY")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(12)
-                .clamp(1, 200)
-        })
+        12
     }
 
-    /// R-337: disconnect front-stallers instead of benching them (`BLVM_IBD_WINDOW_EVICT=1`).
-    /// Default off — eviction drained the roster (no reliable outbound refill).
+    #[inline]
     fn window_evict_enabled() -> bool {
-        latch_env!(bool, {
-            matches!(
-                std::env::var("BLVM_IBD_WINDOW_EVICT").ok().as_deref(),
-                Some("1") | Some("true") | Some("on") | Some("yes")
-            )
-        })
+        false
     }
 
-    /// Bench length for a peer that struck out at the front (`BLVM_IBD_WINDOW_BENCH_SECS`, default 60).
     #[inline(never)]
     fn window_bench_secs() -> u64 {
-        latch_env!(u64, {
-            std::env::var("BLVM_IBD_WINDOW_BENCH_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(60)
-                .clamp(5, 3600)
-        })
+        60
     }
 
-    /// R-338: target bytes per tile (`BLVM_IBD_WINDOW_TILE_BYTES`, default 4 MB; 0 = fixed
-    /// `WINDOW_TILE`). A 16-block tile is 2.4 MB at 200k and 8 MB at 340k; sizing tiles in
-    /// bytes keeps per-tile latency — and therefore the front tail — flat across heights.
+    #[inline]
     fn window_tile_bytes() -> u64 {
-        latch_env!(u64, {
-            match std::env::var("BLVM_IBD_WINDOW_TILE_BYTES")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                Some(0) => 0,
-                Some(v) => v.clamp(256_000, 64_000_000),
-                // R-346 lock-in: every PASS/HOLD since R-341 ran 1 MB; with the wire-size
-                // estimator (R-346) that is a true 1 MB tile (tile 16 / 7 / 5 / 4 / 4).
-                None => 1_000_000,
-            }
-        })
+        1_000_000
     }
 
     /// Tile for the current block-size regime: `TILE_BYTES / EMA(block bytes)`, clamped to
@@ -358,17 +246,9 @@ impl ChunkAssigner {
     /// from 250k. Sizing deep-runway tiles to 1500 ms of a fast peer's rate keeps its pipe
     /// saturated across RTT boundaries (4–10 MB/s peers also scale above 4-block tiles);
     /// slow peers keep the byte tile and immediate tip tiles (`<= next+64`) stay capped.
+    #[inline]
     fn window_tile_ms() -> u64 {
-        latch_env!(u64, {
-            match std::env::var("BLVM_IBD_WINDOW_TILE_MS")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                Some(0) => 0,
-                Some(v) => v.clamp(100, 5000),
-                None => 1500,
-            }
-        })
+        1500
     }
 
     /// Pure: tile for a peer with `n` timed completions at `peer_blk_ms` per wire block.
@@ -589,28 +469,14 @@ impl ChunkAssigner {
         end_height > 0 && validated >= end_height
     }
 
-    /// R-341: heights at the front of the window reserved for peers that are not slow
-    /// (`BLVM_IBD_WINDOW_FRONT_RESERVE`, default 256; 0 disables placement).
+    #[inline]
     fn window_front_reserve() -> u64 {
-        latch_env!(u64, {
-            std::env::var("BLVM_IBD_WINDOW_FRONT_RESERVE")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(256)
-                .min(8192)
-        })
+        256
     }
 
-    /// R-341: a peer is slow when its per-block tile time exceeds this many percent of the
-    /// roster EMA (`BLVM_IBD_WINDOW_SLOW_PCT`, default 200 = 2×). Needs ≥ 3 completions.
+    #[inline]
     fn window_slow_pct() -> u64 {
-        latch_env!(u64, {
-            std::env::var("BLVM_IBD_WINDOW_SLOW_PCT")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(200)
-                .clamp(110, 2000)
-        })
+        200
     }
 
     /// Wave 15: true when `peer_id` has an unrecovered chronic chunk-failure streak
@@ -666,15 +532,9 @@ impl ChunkAssigner {
         std::mem::take(&mut *self.window_evict.lock().unwrap())
     }
 
-    /// How long a failing peer is kept off the heights it failed (`BLVM_IBD_WINDOW_FAIL_SKIP_SECS`, default 30).
+    #[inline]
     fn window_fail_skip_secs() -> u64 {
-        latch_env!(u64, {
-            std::env::var("BLVM_IBD_WINDOW_FAIL_SKIP_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(30)
-                .clamp(0, 600)
-        })
+        30
     }
 
     /// True when the window path owns `get_work` for this `next_needed`.
@@ -1351,56 +1211,8 @@ impl ChunkAssigner {
         const OOO_HEDGE_SPAN: u64 = 1024;
         const THIRD_COVER_NEAR_SPAN: u64 = 0;
         const THIRD_COVER_MIN_AGE_MS: u128 = 3_000;
-        let (base_near_tip_ms, near_tip_env_override): (u128, bool) = {
-            #[cfg(not(test))]
-            {
-                static CACHED: std::sync::OnceLock<(u128, bool)> = std::sync::OnceLock::new();
-                *CACHED.get_or_init(|| {
-                    match std::env::var("BLVM_IBD_NEAR_TIP_HEDGE_MS")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<u128>().ok())
-                    {
-                        Some(ms) => (ms.clamp(50, 10_000), true),
-                        None => (500, false),
-                    }
-                })
-            }
-            #[cfg(test)]
-            {
-                match std::env::var("BLVM_IBD_NEAR_TIP_HEDGE_MS")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u128>().ok())
-                {
-                    Some(ms) => (ms.clamp(50, 10_000), true),
-                    None => (500, false),
-                }
-            }
-        };
-        let (base_ooo_ms, ooo_env_override): (u128, bool) = {
-            #[cfg(not(test))]
-            {
-                static CACHED: std::sync::OnceLock<(u128, bool)> = std::sync::OnceLock::new();
-                *CACHED.get_or_init(|| {
-                    match std::env::var("BLVM_IBD_OOO_HEDGE_MS")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<u128>().ok())
-                    {
-                        Some(ms) => (ms.clamp(500, 30_000), true),
-                        None => (2_500, false),
-                    }
-                })
-            }
-            #[cfg(test)]
-            {
-                match std::env::var("BLVM_IBD_OOO_HEDGE_MS")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u128>().ok())
-                {
-                    Some(ms) => (ms.clamp(500, 30_000), true),
-                    None => (2_500, false),
-                }
-            }
-        };
+        let (base_near_tip_ms, near_tip_env_override): (u128, bool) = (500, false);
+        let (base_ooo_ms, ooo_env_override): (u128, bool) = (2_500, false);
         // Scale non-blocking hedge thresholds above measured WAN `getdata -> body` latency.
         // Keep `tip_urgent_age_ms` aggressive ONLY when `next_needed` is actively blocking
         // retirement (`tip_blocking_ready`).
@@ -1690,14 +1502,9 @@ impl ChunkAssigner {
         }
     }
 
+    #[inline]
     fn window_unmark_secs() -> u64 {
-        latch_env!(u64, {
-            std::env::var("BLVM_IBD_WINDOW_UNMARK_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(5)
-                .clamp(1, 120)
-        })
+        5
     }
 
     /// Coordinator says `height` is missing at the tip. If we marked it delivered more

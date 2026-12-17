@@ -29,33 +29,14 @@ pub(super) const RAYON_SORT_THRESHOLD: usize = 128;
 /// Default off: IBD already runs `N` concurrent validation workers across blocks, so nested
 /// Rayon `par_iter`/`par_sort` per `MemoryRun` (~2,000 dispatches/sec) oversubscribes the
 /// global pool and inflates `ages_ms` ~5x vs serial `DiskSegment::batch_lookup_hot`.
-/// Opt in via `BLVM_IBD_QUERY_RAYON=1` for single-worker microbenches.
+#[inline]
 pub(super) fn query_rayon_enabled() -> bool {
-    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        matches!(
-            std::env::var("BLVM_IBD_QUERY_RAYON")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("1") | Some("true") | Some("yes") | Some("on")
-        )
-    })
+    false
 }
 
-/// Sort output keys for batch_query; parallel only when `BLVM_IBD_QUERY_RAYON=1` and large.
+/// Sort output keys for batch_query (sequential; IBD already parallelizes across blocks).
 #[inline]
 pub(super) fn sort_external_keys(keys: &mut [OutputKey]) {
-    #[cfg(feature = "rayon")]
-    {
-        if keys.len() >= RAYON_SORT_THRESHOLD && query_rayon_enabled() {
-            use rayon::prelude::*;
-            keys.par_sort_unstable();
-        } else {
-            keys.sort_unstable();
-        }
-    }
-    #[cfg(not(feature = "rayon"))]
     keys.sort_unstable();
 }
 
@@ -234,31 +215,10 @@ pub struct Directory {
 /// including segment load, and is never persisted.
 pub(crate) const DIRECTORY_PREFIX_BITS_MAX: u32 = 20;
 
-/// Sweep override for [`DIRECTORY_PREFIX_BITS_MAX`] (`BLVM_IBD_DIR_PREFIX_BITS_MAX`).
-///
-/// Safe to retune: `prefix_bits` is **derived** from `entry_count` every time a
-/// directory is built, including [`Directory::build_streaming`] on segment load, and is
-/// never persisted - there is no on-disk format to migrate.
+/// Maximum prefix bits for derived [`Directory`] buckets (never persisted).
+#[inline]
 pub(crate) fn directory_prefix_bits_max() -> u32 {
-    #[cfg(not(test))]
-    {
-        static CACHED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            std::env::var("BLVM_IBD_DIR_PREFIX_BITS_MAX")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(DIRECTORY_PREFIX_BITS_MAX)
-                .clamp(4, 28)
-        })
-    }
-    #[cfg(test)]
-    {
-        std::env::var("BLVM_IBD_DIR_PREFIX_BITS_MAX")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(DIRECTORY_PREFIX_BITS_MAX)
-            .clamp(4, 28)
-    }
+    DIRECTORY_PREFIX_BITS_MAX
 }
 
 /// Target ~85 entries per bucket (85 × 56 B ≈ 4.7 KB).

@@ -86,12 +86,9 @@ pub fn wipe_standalone_ibd_utxo_store(
 /// Uses stable substrings from `blvm-consensus` connect paths and parallel IBD — not generic
 /// "invalid block" text (consensus bugs and bad peers would otherwise trigger destructive repair).
 /// Formal checkpoint interval used for soft-repair watermark rollback (matches MemoryGuard default).
+#[inline]
 pub fn ibd_defer_checkpoint_interval_for_repair() -> u64 {
-    std::env::var("BLVM_IBD_DEFER_CHECKPOINT_INTERVAL")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&n| (20..=500_000).contains(&n))
-        .unwrap_or(200)
+    200
 }
 
 /// Roll watermark back one full formal checkpoint interval.

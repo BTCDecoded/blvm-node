@@ -1102,10 +1102,7 @@ pub(crate) fn jemalloc_retained_excess_gb() -> u64 {
 /// Returns true if purge ran. Rate-limited to ≤1/60s.
 #[cfg(all(feature = "jemalloc", not(test), not(target_os = "windows")))]
 pub(crate) fn maybe_purge_jemalloc_retained(reason: &str) -> bool {
-    let threshold_gb: u64 = std::env::var("BLVM_IBD_JEMALLOC_RETAINED_PURGE_GB")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(16);
+    let threshold_gb: u64 = 16;
     let before = match jemalloc_stats_snapshot() {
         Some(s) if !s.opt_retain && s.retained_gb >= threshold_gb => s,
         // Under `opt.retain=true`, `stats.retained` is MADV_DONTNEED'd virtual space (0 RSS)
@@ -1330,10 +1327,7 @@ pub(crate) fn parse_smaps_data_mdb_rss_and_ranges<R: std::io::BufRead>(
 
 #[cfg(all(target_os = "linux", feature = "libc"))]
 pub(crate) fn maybe_madvise_data_mdb_keep_tail(file_backed_mb: u64, reason: &str) -> bool {
-    let threshold_mb: u64 = std::env::var("BLVM_IBD_MDB_FILE_RSS_MADVISE_MB")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(4 * 1024);
+    let threshold_mb: u64 = 4 * 1024;
     // Fast path: `data.mdb` resident RSS can never exceed total process `file_backed_mb`.
     if file_backed_mb < threshold_mb {
         return false;
@@ -1353,17 +1347,10 @@ pub(crate) fn maybe_madvise_data_mdb_keep_tail(file_backed_mb: u64, reason: &str
     if ranges.is_empty() || data_mdb_rss_mb < threshold_mb {
         return false;
     }
-    let keep_gb: u64 = std::env::var("BLVM_IBD_MDB_KEEP_TAIL_GB")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(4);
+    let keep_gb: u64 = 4;
     let keep_bytes = (keep_gb.max(1) as usize).saturating_mul(1024 * 1024 * 1024);
     let keep_mb = keep_gb.saturating_mul(1024);
-    let cycle_cap_gb: usize = std::env::var("BLVM_IBD_MDB_MADVISE_MAX_GB")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(8)
-        .clamp(1, 64);
+    let cycle_cap_gb: usize = 8;
     let max_advise_bytes = (data_mdb_rss_mb.saturating_sub(keep_mb) as usize)
         .saturating_mul(1024 * 1024)
         .min(cycle_cap_gb.saturating_mul(1024 * 1024 * 1024));
@@ -2090,12 +2077,6 @@ impl MemoryGuard {
         utxo_flush_threshold: usize,
         storage_backend: crate::storage::database::DatabaseBackend,
     ) -> usize {
-        if let Some(v) = std::env::var("BLVM_IBD_MAX_PENDING_OPS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-        {
-            return v.max(100_000);
-        }
         const BYTES_PER_OP: usize = 160;
         const PIPELINE_FRAC_PCT: usize = 6;
         let total_gb = Self::total_gb_rounded(total_mb);
@@ -2448,58 +2429,14 @@ impl MemoryGuard {
             target.clamp(40_000, max_ops)
         };
 
-        let crit_rss_threshold_mb = std::env::var("BLVM_IBD_PRESSURE_CRIT_RSS_MB")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&n| (800..=8000).contains(&n))
-            .unwrap_or_else(|| {
-                // 22% of RAM, capped at 6000 MiB. A 1200 MiB lower clamp sat above 22%
-                // on hosts under ~5 GiB, so the percent is the floor there.
-                // 8 GiB → ~1800 MB, 12 GiB → ~2700 MB, 16 GiB → ~3600 MB.
-                (total_mb * 22 / 100).min(6000)
-            });
+        let crit_rss_threshold_mb = (total_mb * 22 / 100).min(6000);
 
-        // Defer flush on 32+ GiB only. The earlier 16 GiB tier ran with defer=true (every 500
-        // blocks) on the theory that fewer L0 SSTs meant less compaction churn — but the cost
-        // was 500 blocks × ~5k UTXOs = ~2.5M entries pinned in `worker_preinserted` between
-        // flushes, which (combined with the 3 GB DashMap cache cap) drove RSS to 8–9 GB and
-        // triggered EMERGENCY admission pauses in a tight loop. Below 32 GiB threshold-based
-        // flushing wins: pending caps at `flush_threshold` (500k ops ≈ 100 blocks of pins),
-        // so the protected set is 5× smaller and the cache stays well below its cap.
-        //
-        // Shared workstations (MemAvailable ≪ MemTotal, or BLVM_DEDICATED_NODE unset) use
-        // pending-ops backpressure — deferring flushes to 10k checkpoints wedges pending at
-        // the cap until RSS hits Critical (observed h≈600k resume, 2026-06-27).
-        let defer_flush = if std::env::var("BLVM_IBD_DEFER_FLUSH")
-            .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
-            .unwrap_or(false)
-        {
-            false
-        } else if std::env::var("BLVM_IBD_DEFER_FLUSH")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-        {
-            true
-        } else if matches!(workload, WorkloadClass::Shared) {
+        let defer_flush = if matches!(workload, WorkloadClass::Shared) {
             false
         } else {
             total_gb >= 32
         };
-        // UTXO flush cadence: how many blocks between durable DEL-inclusive flushes.
-        //
-        // RocksDB: large intervals reduce L0 SST churn (write buffer amortises the cost).
-        //   50k was too large — a single 130M-entry flush triggers RocksDB's write stall.
-        //   10k keeps each batch to ~26M ops (~2.6 GB) within the write buffer limit.
-        //
-        // LMDB/Heed3: large intervals cause freeDB B-tree explosion. When millions of DELs
-        //   are deferred across thousands of txn IDs, LMDB's freeDB grows so large that
-        //   updating it requires more pages than LMDB can allocate (circular dependency)
-        //   → MDB_MAP_FULL even with headroom in the map. A 200-block interval applies
-        //   ~1M DELs per checkpoint (≈300 k freed pages) — small enough for LMDB to handle
-        //   freeDB updates atomically without hitting the page-reclamation cliff.
-        //
-        // Overrideable via BLVM_IBD_DEFER_CHECKPOINT_INTERVAL for benchmarking.
-        let defer_checkpoint_interval_base = if matches!(
+        let defer_checkpoint_interval = if matches!(
             ctx.storage_backend,
             crate::storage::database::DatabaseBackend::Heed3
         ) {
@@ -2511,17 +2448,6 @@ impl MemoryGuard {
         } else {
             25_000
         };
-        // Floor lowered from 100 to 20: per-block UTXO churn grows substantially with chain
-        // height (SegWit-era blocks carry far more ops than early blocks), so a fixed
-        // 200-block interval that was safe at low heights can produce multi-million-op
-        // single packages at h>400k. Smaller intervals only reduce freeDB churn risk
-        // (the constraint above is about intervals being too LARGE), so lowering the floor
-        // is safe and lets us bound worst-case package/commit size at high heights.
-        let defer_checkpoint_interval = std::env::var("BLVM_IBD_DEFER_CHECKPOINT_INTERVAL")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&n| (20..=500_000).contains(&n))
-            .unwrap_or(defer_checkpoint_interval_base);
 
         // Block buffer: 10% of budget. 16GB caps lower (500KB estimate from early blocks
         // doesn't hold at h>300k where blocks average ~1MB).
@@ -2532,15 +2458,8 @@ impl MemoryGuard {
         };
 
         // Storage flush interval (blocks buffered before async blockstore flush).
-        // Backend-aware: heed3 uses smaller batches to avoid orchestrator stalls on LMDB writes.
-        let mut storage_flush_interval =
+        let storage_flush_interval =
             Self::storage_flush_interval_base(total_gb, ctx.storage_backend);
-        if let Ok(s) = std::env::var("BLVM_IBD_STORAGE_FLUSH_INTERVAL")
-            && let Ok(n) = s.parse::<usize>()
-        {
-            // Same bounds as chunk_size-style knobs: avoid tiny flushes or OOM-sized buffers.
-            storage_flush_interval = n.clamp(16, 4000);
-        }
 
         // Prefetch queue: scales with **spare** RAM at boot (pipeline depth without env).
         // Each slot holds a block body (~2 MB at h>700k) plus UTXO prefetch results
@@ -2637,12 +2556,7 @@ impl MemoryGuard {
                 }
             }
         };
-        let max_utxo_flushes: usize = std::env::var("BLVM_IBD_MAX_UTXO_FLUSHES")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(max_utxo_flushes_auto);
+        let max_utxo_flushes: usize = max_utxo_flushes_auto;
         // Blockstore async flushes are a separate pool from UTXO commits.
         //
         // LMDB (Heed3) is a SINGLE-WRITER database: only one write transaction can be active at a
@@ -2685,12 +2599,7 @@ impl MemoryGuard {
                 }
             }
         };
-        let max_block_flushes: usize = std::env::var("BLVM_IBD_MAX_BLOCK_FLUSHES")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(max_block_flushes_auto);
+        let max_block_flushes: usize = max_block_flushes_auto;
 
         tracing::info!(
             "MemoryGuard: total={}MB available={}MB workload={:?} backend={:?} spare≈{}MB budget={}MB \
@@ -2731,13 +2640,6 @@ impl MemoryGuard {
             tracing::warn!(
                 "MemoryGuard: BLVM_IBD_MAX_PARALLEL set — validation worker count is pinned; \
                  auto scales to logical CPUs on 32+ GiB hosts"
-            );
-        }
-        if std::env::var("BLVM_IBD_MAX_BLOCK_FLUSHES").is_ok() {
-            tracing::warn!(
-                "MemoryGuard: BLVM_IBD_MAX_BLOCK_FLUSHES set — blockstore flush pool capped; \
-                 auto allows up to {} on this host",
-                max_block_flushes_auto
             );
         }
 
@@ -3885,12 +3787,7 @@ pub(crate) fn reorder_buffer_bytes_cap(total_mb: u64) -> u64 {
     } else {
         1_536
     };
-    let mb = std::env::var("BLVM_IBD_REORDER_MAX_MB")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(|v| v.clamp(32, 8_192))
-        .unwrap_or(default_mb);
-    mb * 1024 * 1024
+    default_mb * 1024 * 1024
 }
 
 /// Wave 18: height- and pressure-aware dynamic block cap for `reorder_buffer`.

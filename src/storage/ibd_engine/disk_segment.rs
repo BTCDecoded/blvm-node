@@ -112,135 +112,34 @@ pub(super) const HEADER_SIZE_USIZE: usize = HEADER_SIZE as usize;
 
 /// Opt-in: `BLVM_IBD_DISK_BUCKET_WILLNEED=1` → `posix_fadvise(WILLNEED)` on each
 /// merged bucket range **before** `pread` in `batch_lookup` (F5b). Distinct from
-/// whole-segment WILLNEED after write (F3), which did not help tip BPS.
-/// Default-on-with-SEGMENT_WILLNEED REVERT S10 187.9 vs champ 197.9 (2026-07-31).
+/// Per-bucket WILLNEED experiment retired (default off).
+#[inline]
 fn bucket_willneed_from_env() -> bool {
-    #[cfg(not(test))]
-    {
-        static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            matches!(
-                std::env::var("BLVM_IBD_DISK_BUCKET_WILLNEED")
-                    .ok()
-                    .as_deref()
-                    .map(str::trim),
-                Some("1") | Some("true") | Some("yes") | Some("on")
-            )
-        })
-    }
-    #[cfg(test)]
-    {
-        matches!(
-            std::env::var("BLVM_IBD_DISK_BUCKET_WILLNEED")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("1") | Some("true") | Some("yes") | Some("on")
-        )
-    }
+    false
 }
 
-/// Opt-in: `BLVM_IBD_DISK_PARALLEL_PREAD=1` → rayon-parallel `pread` of merged
-/// bucket ranges when there are ≥8 ranges (F5c volume-mode tip outliers).
+/// Parallel pread experiment retired (default off).
+#[inline]
 fn disk_parallel_pread_from_env() -> bool {
-    #[cfg(not(test))]
-    {
-        static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            matches!(
-                std::env::var("BLVM_IBD_DISK_PARALLEL_PREAD")
-                    .ok()
-                    .as_deref()
-                    .map(str::trim),
-                Some("1") | Some("true") | Some("yes") | Some("on")
-            )
-        })
-    }
-    #[cfg(test)]
-    {
-        matches!(
-            std::env::var("BLVM_IBD_DISK_PARALLEL_PREAD")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("1") | Some("true") | Some("yes") | Some("on")
-        )
-    }
+    false
 }
 
 const PARALLEL_PREAD_MIN_RANGES: usize = 8;
 
-/// F19: cap merged DiskIndex pread span (KiB). Empty/unset/`0` = unlimited (legacy glue).
-///
-/// dest-bc 660k HOTPATH is **not** F19 glue: `preads≈cands` (6374 vs 6698) at 251 KiB
-/// average — each candidate's directory bucket is already that wide. F19 never shrinks a
-/// single `[lo,hi)`. July F19 HOLD used 4096 KiB and did not move the tip wall. The later-
-/// height lever is `directory_prefix_bits` max 20 (mega-seg buckets), not a default cap.
-/// `BLVM_IBD_DISK_PREAD_MAX_KB=64` remains opt-in for true adjacent-bucket glue.
+/// Unlimited merged DiskIndex pread span (`0` = unlimited).
 pub(crate) const DISK_PREAD_MAX_KB_DEFAULT: u64 = 0;
 
-/// Adjacent directory buckets are still coalesced until the merged entry span would
-/// exceed this many KiB; a single candidate's `[lo,hi)` is never shrunk.
-pub(crate) fn disk_pread_max_kb_from_env() -> u64 {
-    #[cfg(not(test))]
-    {
-        static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            std::env::var("BLVM_IBD_DISK_PREAD_MAX_KB")
-                .ok()
-                .and_then(|s| {
-                    let t = s.trim();
-                    if t.is_empty() { None } else { t.parse().ok() }
-                })
-                .unwrap_or(DISK_PREAD_MAX_KB_DEFAULT)
-        })
-    }
-    #[cfg(test)]
-    {
-        std::env::var("BLVM_IBD_DISK_PREAD_MAX_KB")
-            .ok()
-            .and_then(|s| {
-                let t = s.trim();
-                if t.is_empty() { None } else { t.parse().ok() }
-            })
-            .unwrap_or(DISK_PREAD_MAX_KB_DEFAULT)
-    }
-}
-
+#[inline]
 pub(crate) fn disk_pread_max_entries() -> usize {
-    let kb = disk_pread_max_kb_from_env();
-    if kb == 0 {
-        return usize::MAX;
-    }
-    let bytes = kb.saturating_mul(1024);
-    (bytes as usize / OutputKV::SIZE).max(1)
+    usize::MAX
 }
 
-/// R-342: single-candidate directory buckets wider than this many KiB are resolved with
-/// a page-wise binary search ([`probe_narrow`]) instead of one whole-bucket `pread`.
-/// Default **64**; `0` disables (legacy whole-bucket read). Env `BLVM_IBD_DISK_PROBE_KB`.
-///
-/// The directory prefix is the first 4 bytes of the txid, so every output of one
-/// transaction lands in one bucket regardless of `prefix_bits`. 2015 fan-out transactions
-/// (thousands of outputs) make 200–440 KiB buckets: R-341 `[IBD_HOTPATH]` at 340–370k read
-/// 14–32 MB per block in 400–670 preads averaging 35–47 KiB, `max_pread_kb` 166–437, and
-/// the cold ones were the engine tail (h=358000 `disk_ms=308`). A probe reads
-/// `log2(bucket/page)` 4 KiB pages plus a ≤ 5-page window, so a 400 KiB bucket costs
-/// ~7 × 4 KiB + 20 KiB instead of 400 KiB.
+/// Single-candidate directory buckets wider than 64 KiB use page-wise binary search (`probe_narrow`).
 pub(crate) const DISK_PROBE_KB_DEFAULT: u64 = 64;
 
+#[inline]
 pub(crate) fn disk_probe_min_entries() -> usize {
-    static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        let kb = std::env::var("BLVM_IBD_DISK_PROBE_KB")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(DISK_PROBE_KB_DEFAULT);
-        if kb == 0 {
-            return usize::MAX;
-        }
-        ((kb.saturating_mul(1024)) as usize / OutputKV::SIZE).max(1)
-    })
+    ((DISK_PROBE_KB_DEFAULT * 1024) as usize / OutputKV::SIZE).max(1)
 }
 
 /// Entries per probe page (4 KiB of `OutputKV`).
@@ -366,44 +265,24 @@ fn advise_willneed_range(file: &File, byte_offset: u64, byte_count: usize) {
     }
 }
 
-/// Compact input stream only. Default off (R-368 view regression).
-/// `BLVM_IBD_COMPACT_DONTNEED=1/on/true` enables it.
+/// Compact input stream DONTNEED experiment retired (default off).
+#[inline]
 fn compact_dontneed_enabled() -> bool {
-    matches!(
-        std::env::var("BLVM_IBD_COMPACT_DONTNEED")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("on") | Some("true") | Some("yes")
-    )
+    false
 }
 
 /// One line when the UTXO engine opens, so a dest log shows the default without a compact.
 pub(super) fn log_compact_dontneed_once() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        tracing::info!(
-            "[IBD_COMPACT_DONTNEED] compact input DONTNEED {}",
-            if compact_dontneed_enabled() {
-                "on"
-            } else {
-                "off"
-            }
-        );
+        tracing::info!("[IBD_COMPACT_DONTNEED] compact input DONTNEED off");
     });
 }
-
-#[cfg(test)]
-static TEST_DONTNEED_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Drop a sequential compact-input range from the page cache. Failure is non-fatal.
 fn advise_dontneed_range(file: &File, byte_offset: u64, byte_count: usize) {
     if byte_count == 0 {
         return;
-    }
-    #[cfg(test)]
-    {
-        TEST_DONTNEED_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     #[cfg(all(unix, feature = "libc"))]
     {
@@ -424,78 +303,14 @@ fn advise_dontneed_range(file: &File, byte_offset: u64, byte_count: usize) {
     }
 }
 
-/// After a mega spill, validation often faults cold `pread`s on the new segment
-/// (F1: disk_ms spikes; F2 denser bloom did not help). Opt-in page-cache warm:
-/// `BLVM_IBD_SEGMENT_WILLNEED=1` and entry_count ≥ min → background `posix_fadvise(WILLNEED)`.
-/// Default min 20M (5M REVERT S10 187.8 vs champ 197.9). Override:
-/// `BLVM_IBD_SEGMENT_WILLNEED_MIN_ENTRIES`.
-fn maybe_warm_segment_pages(file: &File, entry_count: usize) {
-    let min_entries = std::env::var("BLVM_IBD_SEGMENT_WILLNEED_MIN_ENTRIES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(20_000_000usize);
-    if entry_count < min_entries {
-        return;
-    }
-    match std::env::var("BLVM_IBD_SEGMENT_WILLNEED").ok().as_deref() {
-        Some("1") | Some("true") | Some("yes") => {}
-        _ => return,
-    }
-    let byte_len = HEADER_SIZE + (entry_count as u64) * (OutputKV::SIZE as u64);
-    #[cfg(all(unix, feature = "libc"))]
-    {
-        use std::os::unix::io::AsRawFd;
-        let raw = file.as_raw_fd();
-        let dup = unsafe { libc::dup(raw) };
-        if dup < 0 {
-            return;
-        }
-        let _ = std::thread::Builder::new()
-            .name("utxo-seg-willneed".into())
-            .spawn(move || {
-                // Chunked hint — kernel may ignore under MemoryHigh pressure.
-                const CHUNK: u64 = 256 * 1024 * 1024;
-                let mut off = 0u64;
-                while off < byte_len {
-                    let n = CHUNK.min(byte_len - off);
-                    unsafe {
-                        libc::posix_fadvise(
-                            dup,
-                            off as libc::off_t,
-                            n as libc::off_t,
-                            libc::POSIX_FADV_WILLNEED,
-                        );
-                    }
-                    off += n;
-                }
-                unsafe {
-                    libc::close(dup);
-                }
-                tracing::info!(
-                    "DiskSegment: posix_fadvise(WILLNEED) advised bytes={} entries={}",
-                    byte_len,
-                    (byte_len.saturating_sub(HEADER_SIZE)) / OutputKV::SIZE as u64
-                );
-            });
-    }
-    #[cfg(not(all(unix, feature = "libc")))]
-    {
-        let _ = (file, byte_len);
-    }
-}
+/// Whole-segment WILLNEED experiment retired (default off).
+#[inline]
+fn maybe_warm_segment_pages(_file: &File, _entry_count: usize) {}
 
-/// Opt-in file-backed mmap for segment entry bytes (`BLVM_IBD_DISK_MMAP=1`).
-///
-/// F5d: F2 denser bloom failed (tip cost is true disk hits after spill, not FPR).
-/// File-backed maps are reclaimable and excluded from `RssAnon` MemoryGuard pressure.
+/// File-backed segment mmap experiment retired (default off).
+#[inline]
 fn disk_mmap_from_env() -> bool {
-    matches!(
-        std::env::var("BLVM_IBD_DISK_MMAP")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("yes") | Some("on")
-    )
+    false
 }
 
 /// Opt-in: keep newest mega segment's `OutputKV` body in RAM after spill (`BLVM_IBD_HOT_PIN=1`).
@@ -542,32 +357,11 @@ pub(super) fn hot_pin_eligible(entry_count: usize) -> bool {
         && entry_count <= hot_pin_max_entries()
 }
 
-/// Whether `DiskSegment` hot bodies use zero-copy read-only file `mmap` (`HotBody::Mmap`)
-/// instead of anonymous `Vec<OutputKV>` heap copies (`HotBody::Heap`).
-///
-/// Default **off** (`HotBody::Heap`): live mainnet genesis testing at `h=450k–519k` showed
-/// Linux `kswapd` aggressively evicts clean file-backed `HotBody::Mmap` pages down to
-/// `1%–16%` residency under `data.mdb` + `utxo_table.bin` streaming write pressure, turning
-/// `batch_lookup_hot` into serial QD=1 major page faults (`158k majflt/s`, `eng_view_sum`
-/// `113–204 ms/blk` vs `11.7–15.2 ms/blk` with `HotBody::Heap` + batched `io_uring`).
-/// Anonymous `HotBody::Heap` stays 100% resident inside `view_ram_budget_bytes` (immune to
-/// file-cache reclaim), while overflow cold segments use cross-segment batched `io_uring`.
-/// Set `BLVM_IBD_HOT_BODY_MMAP=1` to opt into file-backed `HotBody::Mmap`.
+/// Anonymous `HotBody::Heap` stays resident inside `view_ram_budget_bytes` (immune to
+/// `kswapd` file-cache reclaim); file-backed `HotBody::Mmap` experiment retired (default off).
+#[inline]
 pub(super) fn hot_body_mmap_from_env() -> bool {
-    #[cfg(all(unix, feature = "libc"))]
-    {
-        matches!(
-            std::env::var("BLVM_IBD_HOT_BODY_MMAP")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("1") | Some("true") | Some("yes") | Some("on")
-        )
-    }
-    #[cfg(not(all(unix, feature = "libc")))]
-    {
-        false
-    }
+    false
 }
 
 /// Read-only `mmap` of a segment file (header + entries).
@@ -698,11 +492,9 @@ impl Drop for SegMmap {
     }
 }
 
+#[inline]
 fn hot_body_willneed_from_env() -> bool {
-    !matches!(
-        std::env::var("BLVM_IBD_HOT_BODY_WILLNEED").as_deref(),
-        Ok("0") | Ok("false") | Ok("FALSE") | Ok("off") | Ok("no")
-    )
+    true
 }
 
 /// Backing store for a hot `DiskSegment` body.

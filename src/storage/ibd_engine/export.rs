@@ -85,78 +85,37 @@ fn e3c_sort_ram_entries_for_limit_mb(limit_mb: u64) -> usize {
 }
 
 fn e3c_sort_ram_entries() -> usize {
-    if let Some(v) = std::env::var("BLVM_IBD_EXPORT_SORT_RAM_ENTRIES")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|&n| n >= EXPORT_CHUNK_SIZE)
-    {
-        return v;
-    }
     let limit_mb = crate::node::parallel_ibd::memory::live_rss_limit_mb_snapshot();
     e3c_sort_ram_entries_for_limit_mb(limit_mb)
 }
 
-/// E3c: spill live Adds during compact, globally sort by flat-table offset, then fetch.
-///
-/// Without this, each key-order chunk of 500k is offset-sorted locally but still spans the
-/// whole `utxo_table.bin` — ~N_chunks full-file random sweeps. Global sort → one monotonic pass.
-///
-/// Default **on** since R-349 (KEEP @500287 2026-07-26 was opt-in only by oversight). R-348 at
-/// 310k: the key-order fetch went to disk once the flat table fell out of the page cache —
-/// `fetch_ms` 305 s vs 28 s at 300k in R-347 — and the S0 compaction stretched to 355 s with
-/// 22 live segments (`eng_view` 4×). `BLVM_IBD_EXPORT_GLOBAL_OFFSET_SORT=0` restores the
-/// per-chunk fetch.
+/// Spill live Adds during compact, globally sort by flat-table offset, then fetch (always on).
+#[inline]
 fn export_global_offset_sort() -> bool {
-    !export_env_off("BLVM_IBD_EXPORT_GLOBAL_OFFSET_SORT")
+    true
 }
 
-/// `0` / `false` / `no` / `off` → false; unset or anything else → true.
-fn export_env_off(name: &str) -> bool {
-    matches!(
-        std::env::var(name).ok().as_deref().map(str::trim),
-        Some("0") | Some("false") | Some("no") | Some("off")
-    )
-}
-
-/// E4: spill key-sorted encode runs, k-way merge, `MDB_APPEND` into empty ping-pong slot.
-///
-/// Default **on** since R-349 (KEEP + G2 PASS @501287). Keeps the 500k-row `bulk_load` txns
-/// out of the compaction window: the block-body persist lane and the coordinator flush share
-/// the env-wide writer lock with this export. `BLVM_IBD_EXPORT_APPEND_LOAD=0` restores
-/// per-chunk `bulk_load_sorted_kv`.
+/// Spill key-sorted encode runs, k-way merge, `MDB_APPEND` into empty ping-pong slot (always on).
+#[inline]
 fn export_append_load() -> bool {
-    !export_env_off("BLVM_IBD_EXPORT_APPEND_LOAD")
+    true
 }
 
-/// E5: APPEND commit cadence. Unset → `500_000` (E4 KEEP). `0` = single txn (E5 REVERT @502287).
+/// APPEND commit cadence (entries per commit transaction).
+#[inline]
 fn export_append_commit_every() -> usize {
-    std::env::var("BLVM_IBD_EXPORT_APPEND_COMMIT")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(500_000)
+    500_000
 }
 
-/// Spill directory for E3c/E4 runs. `BLVM_IBD_EXPORT_TMPDIR`, else the engine's own
-/// directory (next to `utxo_table.bin`, on the dest disk), else `std::env::temp_dir()`.
-/// `/tmp` is tmpfs on this host: a multi-GB spill there is anon memory competing with the
-/// page cache the export is trying to stay out of.
+/// Spill directory for E3c/E4 runs: next to `utxo_table.bin`, else `std::env::temp_dir()`.
 fn export_tmpdir(db: &UtxoDatabase) -> PathBuf {
-    if let Some(p) = std::env::var_os("BLVM_IBD_EXPORT_TMPDIR") {
-        let p = PathBuf::from(p);
-        if !p.as_os_str().is_empty() {
-            return p;
-        }
-    }
     db.table_dir().unwrap_or_else(std::env::temp_dir)
 }
 
-/// Piggyback disk compact + memory overlay export (default). Set `BLVM_IBD_EXPORT_PIGGYBACK=0`
-/// to use the legacy post-compact `CheckpointStream` path.
+/// Piggyback disk compact + memory overlay export (always on).
+#[inline]
 fn export_piggyback_enabled() -> bool {
-    match std::env::var("BLVM_IBD_EXPORT_PIGGYBACK") {
-        Ok(v) => !(v.trim() == "0" || v.eq_ignore_ascii_case("false")),
-        Err(_) => true,
-    }
+    true
 }
 
 /// Removes the spill file unless `finish` has taken the path (F57).
@@ -360,54 +319,14 @@ impl<'a> CheckpointChunkWriter<'a> {
 
         self.kv_pairs.clear();
         let t_encode = std::time::Instant::now();
-        // E2.2/E2.3: encode + MuHash in parallel (production/rayon).
-        // E2.2 only parallelized row/preimage then serially `insert_mut` × chunk —
-        // S0@401287 still saw encode_ms≈154s. E2.3 folds per-shard MuHash via
-        // `multiply_mut` (commutative). Opt out: `BLVM_IBD_EXPORT_SERIAL_MUHASH=1`.
+        // Encode + MuHash in parallel across shards, folding per-shard MuHash via `multiply_mut`.
         #[cfg(feature = "rayon")]
         {
             use rayon::prelude::*;
             let codec = self.codec;
             let kvs = &self.chunk_kvs;
             let details = &self.details;
-            let serial_muhash = matches!(
-                std::env::var("BLVM_IBD_EXPORT_SERIAL_MUHASH")
-                    .ok()
-                    .as_deref()
-                    .map(str::trim),
-                Some("1") | Some("true") | Some("yes") | Some("on")
-            );
-            if serial_muhash {
-                let encoded: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = (0..kvs.len())
-                    .into_par_iter()
-                    .map(|rank| -> Result<Option<(Vec<u8>, Vec<u8>, Vec<u8>)>> {
-                        let Some(detail) = details.get(rank) else {
-                            return Ok(None);
-                        };
-                        let kv = &kvs[rank];
-                        let op = output_key_to_outpoint(&kv.key);
-                        let rocks_key = outpoint_to_key(&op);
-                        let utxo = &detail.utxo;
-                        let preimage = serialize_coin_for_muhash(
-                            &op.hash,
-                            op.index,
-                            utxo.height as u32,
-                            utxo.is_coinbase,
-                            utxo.value,
-                            utxo.script_pubkey.as_ref(),
-                        );
-                        let row = encode_utxo_with_codec(codec, utxo)?;
-                        Ok(Some((rocks_key.to_vec(), row, preimage)))
-                    })
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                for (key, row, preimage) in encoded {
-                    self.muhash.insert_mut(&preimage);
-                    self.kv_pairs.push((key, row));
-                }
-            } else {
+            {
                 // Shard by thread count so each worker owns a contiguous range
                 // (better cache + one MuHash state per shard).
                 let n = kvs.len();

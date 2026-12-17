@@ -452,50 +452,6 @@ fn hot_pin_max_segs_keeps_prior_mega() {
 
 #[serial_test::serial(ibd)]
 #[test]
-fn spill_max_entries_size_splits_into_multiple_segments() {
-    let _guard = hot_pin_env_lock();
-    unsafe {
-        std::env::set_var("BLVM_IBD_SPILL_MAX_ENTRIES", "2");
-        std::env::remove_var("BLVM_IBD_ASYNC_DISK_SPILL");
-        std::env::set_var("BLVM_IBD_HOT_PIN", "1");
-        std::env::set_var("BLVM_IBD_HOT_PIN_MIN_ENTRIES", "1");
-        std::env::set_var("BLVM_IBD_HOT_PIN_MAX_ENTRIES", "1000");
-    }
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let (disk, _) = DiskIndex::new_empty(tmp.path()).expect("DiskIndex");
-    let disk = Arc::new(disk);
-    let mut kvs = Vec::new();
-    for i in 0u8..5 {
-        let mut k = [0u8; 36];
-        k[0] = i + 1;
-        kvs.push(OutputKV::new_add(k, 10 + i32::from(i), 100 + u64::from(i)));
-    }
-    disk.push_run_no_compact(MemoryRun::build(kvs))
-        .expect("size-split push");
-    assert_eq!(disk.segment_count(), 3, "5 entries @ max=2 → 3 segments");
-    let keys: Vec<_> = (0u8..5)
-        .map(|i| {
-            let mut k = [0u8; 36];
-            k[0] = i + 1;
-            k
-        })
-        .collect();
-    let mut ids = vec![OutputId::MAX; 5];
-    disk.batch_query(&keys, &mut ids, 100);
-    for (i, id) in ids.iter().enumerate() {
-        assert_eq!(*id, 100 + i as u64);
-    }
-    unsafe {
-        std::env::remove_var("BLVM_IBD_SPILL_MAX_ENTRIES");
-        std::env::remove_var("BLVM_IBD_HOT_PIN");
-        std::env::remove_var("BLVM_IBD_HOT_PIN_MIN_ENTRIES");
-        std::env::remove_var("BLVM_IBD_HOT_PIN_MAX_ENTRIES");
-    }
-    std::mem::forget(tmp);
-}
-
-#[serial_test::serial(ibd)]
-#[test]
 fn compact_max_entries_default_20m_zero_unlimited() {
     unsafe {
         std::env::remove_var("BLVM_IBD_COMPACT_MAX_ENTRIES");
@@ -1885,17 +1841,10 @@ fn dest_ba_shape_synthetic_pread_budget() {
     unsafe {
         std::env::remove_var("BLVM_IBD_HOT_PIN");
         std::env::remove_var("BLVM_IBD_ASYNC_DISK_SPILL");
-        std::env::remove_var("BLVM_IBD_SPILL_MAX_ENTRIES");
         std::env::remove_var("BLVM_IBD_DISK_FAN_IN");
     }
-    let per_seg: usize = std::env::var("BLVM_IBD_SYNTH_SEG_ENTRIES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(20_000_000);
-    let n_segs: usize = std::env::var("BLVM_IBD_SYNTH_N_SEGS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(8);
+    let per_seg: usize = 20_000_000;
+    let n_segs: usize = 8;
     let tmp = tempfile::Builder::new()
         .prefix("diskindex-synth-")
         .tempdir()
@@ -2013,14 +1962,10 @@ fn prefix20_large_seg_pread_budget() {
     let _guard = hot_pin_env_lock();
     unsafe {
         std::env::remove_var("BLVM_IBD_HOT_PIN");
-        std::env::remove_var("BLVM_IBD_DISK_MMAP");
         std::env::remove_var("BLVM_IBD_ASYNC_DISK_SPILL");
         std::env::remove_var("BLVM_IBD_DISK_FAN_IN");
     }
-    let n: usize = std::env::var("BLVM_IBD_SYNTH_SEG_ENTRIES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(80_000_000);
+    let n: usize = 80_000_000;
     let buckets = 1usize << super::super::memory_run::DIRECTORY_PREFIX_BITS_MAX;
     let per_bucket = n.div_ceil(buckets).max(1);
     let mk = |i: u64| {
@@ -3305,7 +3250,6 @@ fn p2_dedicated_spill_writer_pool_concurrent_writes_preserve_height_order() {
     crate::node::parallel_ibd::memory::reset_ibd_pressure_on_session_end();
     unsafe {
         std::env::set_var("BLVM_IBD_ASYNC_DISK_SPILL", "1");
-        std::env::set_var("BLVM_IBD_SPILL_WRITER_THREADS", "2");
     }
     let tmp = tempfile::tempdir().expect("tempdir");
     let (disk, _) = DiskIndex::new_empty(tmp.path()).expect("DiskIndex");
@@ -3386,7 +3330,6 @@ fn p2_dedicated_spill_writer_pool_concurrent_writes_preserve_height_order() {
 
     unsafe {
         std::env::remove_var("BLVM_IBD_ASYNC_DISK_SPILL");
-        std::env::remove_var("BLVM_IBD_SPILL_WRITER_THREADS");
     }
     crate::node::parallel_ibd::memory::reset_ibd_pressure_on_session_end();
     std::mem::forget(tmp);

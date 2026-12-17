@@ -89,96 +89,19 @@ fn dest_ba_660k_15kib_avg_stays_one_pread_under_64kib() {
     );
 }
 
-/// R-367: compact input stream advises DONTNEED per consumed range. Lookup pread does not.
 #[serial_test::serial(ibd)]
 #[test]
-fn r367_compact_input_dontneed_counts_when_enabled() {
-    unsafe {
-        std::env::remove_var("BLVM_IBD_DISK_MMAP");
-        std::env::remove_var("BLVM_IBD_HOT_PIN");
-        std::env::set_var("BLVM_IBD_COMPACT_DONTNEED", "0");
-    }
-    TEST_DONTNEED_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let entries: Vec<OutputKV> = (0..10)
-        .map(|i| OutputKV::new_add(key_at(i), 100, 1000 + i as u64))
-        .collect();
-    let seg = DiskSegment::write_from_slice(tmp.path(), 0, (100, 100), &entries)
-        .expect("write_from_slice");
-    let mut reader = seg.stream();
-    let mut n = 0usize;
-    while reader.advance().expect("advance").is_some() {
-        n += 1;
-    }
-    assert_eq!(n, 10);
-    assert_eq!(
-        TEST_DONTNEED_CALLS.load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "BLVM_IBD_COMPACT_DONTNEED=0 must not advise"
-    );
-    TEST_DONTNEED_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
-    let keys: Vec<_> = (0..10).map(key_at).collect();
-    let mut ids = vec![OutputId::MAX; keys.len()];
-    seg.batch_lookup(&keys, &mut ids, 0, 200).expect("lookup");
-    assert_eq!(
-        TEST_DONTNEED_CALLS.load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "lookup pread must not DONTNEED"
-    );
-    unsafe {
-        std::env::remove_var("BLVM_IBD_COMPACT_DONTNEED");
-    }
-    TEST_DONTNEED_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
-    let mut reader = seg.stream();
-    while reader.advance().expect("advance").is_some() {}
-    assert_eq!(
-        TEST_DONTNEED_CALLS.load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "unset must not advise"
-    );
-    unsafe {
-        std::env::set_var("BLVM_IBD_COMPACT_DONTNEED", "1");
-    }
-    TEST_DONTNEED_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
-    let mut reader = seg.stream();
-    while reader.advance().expect("advance").is_some() {}
-    assert_eq!(
-        TEST_DONTNEED_CALLS.load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "BLVM_IBD_COMPACT_DONTNEED=1 must advise the one consumed range"
-    );
-    unsafe {
-        std::env::remove_var("BLVM_IBD_COMPACT_DONTNEED");
-    }
-    std::mem::forget(tmp);
+fn disk_pread_max_entries_is_unlimited_by_default() {
+    assert_eq!(DISK_PREAD_MAX_KB_DEFAULT, 0);
+    assert_eq!(disk_pread_max_entries(), usize::MAX);
 }
 
+/// Real segment: many evenly-spaced keys resolve every id across merged preads.
 #[serial_test::serial(ibd)]
 #[test]
-fn disk_pread_max_kb_default_unlimited_zero_unlimited() {
+fn dest_bc_pread_resolves_glued_keys() {
     unsafe {
-        std::env::remove_var("BLVM_IBD_DISK_PREAD_MAX_KB");
-        assert_eq!(disk_pread_max_kb_from_env(), 0);
-        assert_eq!(disk_pread_max_entries(), usize::MAX);
-        std::env::set_var("BLVM_IBD_DISK_PREAD_MAX_KB", "");
-        assert_eq!(disk_pread_max_kb_from_env(), 0);
-        std::env::set_var("BLVM_IBD_DISK_PREAD_MAX_KB", "0");
-        assert_eq!(disk_pread_max_kb_from_env(), 0);
-        std::env::set_var("BLVM_IBD_DISK_PREAD_MAX_KB", "64");
-        assert_eq!(disk_pread_max_kb_from_env(), 64);
-        std::env::remove_var("BLVM_IBD_DISK_PREAD_MAX_KB");
-    }
-}
-
-/// Real segment: many evenly-spaced keys glue into one huge pread when unlimited;
-/// 64 KiB cap splits bytes but still resolves every id.
-#[serial_test::serial(ibd)]
-#[test]
-fn dest_bc_pread_cap_still_resolves_glued_keys() {
-    unsafe {
-        std::env::remove_var("BLVM_IBD_DISK_MMAP");
         std::env::remove_var("BLVM_IBD_HOT_PIN");
-        std::env::set_var("BLVM_IBD_DISK_PREAD_MAX_KB", "0");
     }
     let tmp = tempfile::tempdir().expect("tempdir");
     const N: usize = 8192;
@@ -187,7 +110,6 @@ fn dest_bc_pread_cap_still_resolves_glued_keys() {
         .collect();
     let seg = DiskSegment::write_from_slice(tmp.path(), 0, (100, 100), &entries)
         .expect("write_from_slice");
-    // ~100 keys across the first ~4.5k entries (~250 KiB of OutputKV).
     let query_idx: Vec<usize> = (0..100).map(|i| i * 45).filter(|&i| i < N).collect();
     let keys: Vec<_> = query_idx.iter().map(|&i| key_at(i)).collect();
 
@@ -195,7 +117,7 @@ fn dest_bc_pread_cap_still_resolves_glued_keys() {
     let mut ids = vec![OutputId::MAX; keys.len()];
     seg.batch_lookup(&keys, &mut ids, 0, 200)
         .expect("unlimited");
-    let (preads_unlim, kb_unlim, max_unlim, _, _) = take_disk_io_stats();
+    let (_preads_unlim, kb_unlim, _max_unlim, _, _) = take_disk_io_stats();
     for (j, &i) in query_idx.iter().enumerate() {
         assert_eq!(ids[j], 1000 + i as u64, "unlimited miss at {i}");
     }
@@ -203,30 +125,6 @@ fn dest_bc_pread_cap_still_resolves_glued_keys() {
         kb_unlim >= 200,
         "dest-bc-shaped unlimited glue should read hundreds of KiB, got {kb_unlim}"
     );
-
-    unsafe {
-        std::env::set_var("BLVM_IBD_DISK_PREAD_MAX_KB", "64");
-    }
-    reset_disk_io_stats();
-    let mut ids_cap = vec![OutputId::MAX; keys.len()];
-    seg.batch_lookup(&keys, &mut ids_cap, 0, 200)
-        .expect("capped");
-    let (preads_cap, _kb_cap, max_cap, _, _) = take_disk_io_stats();
-    for (j, &i) in query_idx.iter().enumerate() {
-        assert_eq!(ids_cap[j], 1000 + i as u64, "capped miss at {i}");
-    }
-    assert!(
-        preads_cap >= preads_unlim,
-        "64 KiB cap must not issue fewer preads ({preads_cap} vs unlimited {preads_unlim})"
-    );
-    assert!(
-        max_cap <= 64,
-        "capped max_pread_kb must be ≤64, got {max_cap} (unlimited max {max_unlim})"
-    );
-
-    unsafe {
-        std::env::remove_var("BLVM_IBD_DISK_PREAD_MAX_KB");
-    }
     std::mem::forget(tmp);
 }
 
@@ -305,9 +203,7 @@ fn r342_probe_narrow_contains_every_equal_key_run() {
 #[test]
 fn r342_fat_bucket_probe_resolves_with_small_preads() {
     unsafe {
-        std::env::remove_var("BLVM_IBD_DISK_MMAP");
         std::env::remove_var("BLVM_IBD_HOT_PIN");
-        std::env::remove_var("BLVM_IBD_DISK_PREAD_MAX_KB");
     }
     let tmp = tempfile::tempdir().expect("tempdir");
     const N: usize = 8000;
@@ -381,9 +277,7 @@ fn r342_fat_bucket_probe_resolves_with_small_preads() {
 #[serial_test::serial(ibd)]
 fn r345_glued_fat_bucket_probes_each_candidate() {
     unsafe {
-        std::env::remove_var("BLVM_IBD_DISK_MMAP");
         std::env::remove_var("BLVM_IBD_HOT_PIN");
-        std::env::remove_var("BLVM_IBD_DISK_PREAD_MAX_KB");
     }
     let tmp = tempfile::tempdir().expect("tempdir");
     const N: usize = 8000;
@@ -442,12 +336,7 @@ fn r345_glued_fat_bucket_probes_each_candidate() {
 #[cfg(all(unix, feature = "libc"))]
 #[serial_test::serial(ibd)]
 #[test]
-fn hot_body_heap_default_and_opt_in_mmap_roundtrip() {
-    // Default (`BLVM_IBD_HOT_BODY_MMAP` unset) must use anonymous `HotBody::Heap`
-    // so `kswapd` file-cache reclaim cannot evict hot segments into serial QD=1 page faults.
-    unsafe {
-        std::env::remove_var("BLVM_IBD_HOT_BODY_MMAP");
-    }
+fn hot_body_heap_default_roundtrip() {
     let tmp_heap = tempfile::tempdir().expect("tempdir");
     let n = 4096usize;
     let make_entries = || -> Vec<OutputKV> {
@@ -468,21 +357,6 @@ fn hot_body_heap_default_and_opt_in_mmap_roundtrip() {
         seg_heap.ram_bytes(),
         seg_heap.body_bytes()
     );
-
-    // Explicit `BLVM_IBD_HOT_BODY_MMAP=1` opts into zero-anon mmap hot body.
-    unsafe {
-        std::env::set_var("BLVM_IBD_HOT_BODY_MMAP", "1");
-    }
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let seg = DiskSegment::write_owned(tmp.path(), 0, (100, 149), make_entries(), true)
-        .expect("write_owned mmap pin");
-    assert!(seg.has_hot_body(), "pinned segment must have hot body");
-    assert!(
-        seg.ram_bytes() < seg.body_bytes(),
-        "opt-in mmap hot body must not count body_bytes as RssAnon: ram={} body={}",
-        seg.ram_bytes(),
-        seg.body_bytes()
-    );
     let mut keys = Vec::new();
     for i in [0u32, 1, 1337, 4095] {
         let mut k = [0u8; 36];
@@ -491,27 +365,26 @@ fn hot_body_heap_default_and_opt_in_mmap_roundtrip() {
     }
     reset_disk_io_stats();
     let mut ids = vec![OutputId::MAX; keys.len()];
-    seg.batch_lookup(&keys, &mut ids, 0, 200)
-        .expect("mmap hot lookup");
+    seg_heap
+        .batch_lookup(&keys, &mut ids, 0, 200)
+        .expect("heap hot lookup");
     let (preads, _, _, cands, _) = take_disk_io_stats();
-    assert_eq!(preads, 0, "hot mmap lookup must perform 0 preads");
+    assert_eq!(preads, 0, "hot heap lookup must perform 0 preads");
     assert_eq!(cands, 4);
     assert_eq!(ids, vec![10_000, 10_001, 11_337, 14_095]);
 
-    seg.clear_hot_body();
-    assert!(!seg.has_hot_body());
-    seg.attach_hot_body_from_disk()
+    seg_heap.clear_hot_body();
+    assert!(!seg_heap.has_hot_body());
+    seg_heap
+        .attach_hot_body_from_disk()
         .expect("attach_hot_body_from_disk");
-    assert!(seg.has_hot_body());
+    assert!(seg_heap.has_hot_body());
     let mut ids2 = vec![OutputId::MAX; keys.len()];
-    seg.batch_lookup(&keys, &mut ids2, 0, 200)
-        .expect("re-attached mmap lookup");
+    seg_heap
+        .batch_lookup(&keys, &mut ids2, 0, 200)
+        .expect("re-attached heap lookup");
     assert_eq!(ids2, vec![10_000, 10_001, 11_337, 14_095]);
-    unsafe {
-        std::env::remove_var("BLVM_IBD_HOT_BODY_MMAP");
-    }
     std::mem::forget(tmp_heap);
-    std::mem::forget(tmp);
 }
 
 #[test]

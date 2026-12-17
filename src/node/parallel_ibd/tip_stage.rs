@@ -818,28 +818,13 @@ pub(crate) fn tip_awaiting_ms_for_cap() -> u64 {
 /// (W96 freeze steal; W97 tip60~15 vs W95 ~80–112). Keep W81 GetData-aware clock.
 #[inline]
 pub(crate) fn tip_ahead_frozen_for_late_body() -> bool {
-    let freeze_secs = {
-        #[cfg(not(test))]
-        {
-            2
-        }
-        #[cfg(test)]
-        {
-            super::latch_env!(u64, {
-                std::env::var("BLVM_IBD_TIP_AHEAD_FREEZE_BODY_SECS")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(2)
-                    .clamp(1, 30)
-            })
-        }
-    };
+    const FREEZE_SECS: u64 = 2;
     let awaiting = if crate::node::parallel_ibd::IBD_TIP_GAP_MISSING.load(Ordering::Relaxed) {
         tip_awaiting_secs_ignore_body()
     } else {
         tip_awaiting_body_secs()
     };
-    awaiting >= freeze_secs
+    awaiting >= FREEZE_SECS
 }
 
 /// Seconds since post-roll GetData (else needed) for the tracked tip — ignores [`BODY_MS`].
@@ -888,90 +873,24 @@ pub(crate) fn clear_tip_failover() {
 /// Live A6f: SLA=35s aborted owners while `getdata→body` p90≈27s / max≈57s and soft-retries
 /// were still in flight → tip stuck ≥20s for ~30% of wall, ~2.9 blk/s. Breakthrough peers
 /// finish in ~6s so a longer SLA does not slow the fast path.
+#[inline]
 pub(crate) fn tip_sla_secs() -> u64 {
-    #[cfg(not(test))]
-    {
-        90
-    }
-    #[cfg(test)]
-    {
-        static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            std::env::var("BLVM_IBD_TIP_SLA_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(90)
-                .clamp(45, 180)
-        })
-    }
+    90
 }
 
-/// Tip-SLA for floor-score sticky owners (≈0.1). Default **15** (W82) — was 25; live
-/// mid-chain WAN tip=347948 spent full floor SLA on score=0.001 owners while bridge_min
-/// sat 20 ahead (tip60≈1). Still above tip CAP (12s) so soft-retry can fire once.
-/// Env `BLVM_IBD_TIP_SLA_FLOOR_SECS` (clamp 12–base).
+#[inline]
 pub(crate) fn tip_sla_floor_secs() -> u64 {
-    #[cfg(not(test))]
-    {
-        15
-    }
-    #[cfg(test)]
-    {
-        static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            let base = tip_sla_secs();
-            std::env::var("BLVM_IBD_TIP_SLA_FLOOR_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(15)
-                .clamp(12, base)
-        })
-    }
+    15
 }
 
-/// W165: tip-SLA for demoted/unproven sticky (tip_owner_score ≤0.05). Default **5**.
-/// Live W164 @334087: demoted sticky score=0.001 held full floor SLA **15s** while tip60
-/// collapsed (331→334k rate-fail). Rotate before CAP soft-retry window burns tip60.
-/// Env `BLVM_IBD_TIP_SLA_UNPROVEN_SECS` (clamp 3–floor).
+#[inline]
 pub(crate) fn tip_sla_unproven_secs() -> u64 {
-    #[cfg(not(test))]
-    {
-        5
-    }
-    #[cfg(test)]
-    {
-        static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            let floor = tip_sla_floor_secs();
-            std::env::var("BLVM_IBD_TIP_SLA_UNPROVEN_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(5)
-                .clamp(3, floor)
-        })
-    }
+    5
 }
 
-/// W170: owner scores at/below this use [`tip_sla_floor_secs`] (default **0.20**).
-/// Live W169 @317772: sticky score=**0.148** held mid-tier SLA **90s** (old ≤0.12 floor)
-/// while holes=1 pending=61 covering=3 soft_retries=0 → tip60→0 → rate-fail @321k.
-/// Env `BLVM_IBD_TIP_SLA_FLOOR_SCORE` (clamp 0.12–0.35).
+#[inline]
 pub(crate) fn tip_sla_floor_score_threshold() -> f64 {
-    #[cfg(not(test))]
-    {
-        0.20
-    }
-    #[cfg(test)]
-    {
-        static CACHED: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            std::env::var("BLVM_IBD_TIP_SLA_FLOOR_SCORE")
-                .ok()
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.20_f64)
-                .clamp(0.12_f64, 0.35_f64)
-        })
-    }
+    0.20
 }
 
 /// True when `owner_score` should use floor tip-SLA (not the 90s mid-tier).
@@ -979,16 +898,8 @@ pub(crate) fn tip_owner_uses_floor_sla(owner_score: f64) -> bool {
     owner_score <= tip_sla_floor_score_threshold()
 }
 
-/// W178/W179: arm after `IBD_LOCAL_BODY_AHEAD` clears (local inject → WAN tip).
-/// Default **180s** (was 90) — tip peer scores stay ~0.001 for minutes after rewind;
-/// wall-clock grace must outlast early warm-up, not just the first tip body.
 pub(crate) fn arm_post_local_ahead_grace() {
-    let secs: u64 = std::env::var("BLVM_IBD_POST_LOCAL_AHEAD_GRACE_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(180)
-        .clamp(60, 300);
-    let until = wall_ms().saturating_add(secs.saturating_mul(1000));
+    let until = wall_ms().saturating_add(180_000);
     POST_LOCAL_AHEAD_GRACE_UNTIL_MS.store(until, Ordering::Relaxed);
 }
 
@@ -1486,16 +1397,9 @@ pub(crate) fn mark_feeder(h: u64) {
     let _ = FEEDER_MS.compare_exchange(0, wall_ms(), Ordering::Relaxed, Ordering::Relaxed);
 }
 
-/// W34b: seconds without tip reaching feeder after body (default **2**).
+#[inline]
 pub(crate) fn handoff_sla_secs() -> u64 {
-    static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        std::env::var("BLVM_IBD_HANDOFF_SLA_SECS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(2)
-            .clamp(1, 30)
-    })
+    2
 }
 
 static HANDOFF_SLA_FIRED: AtomicBool = AtomicBool::new(false);

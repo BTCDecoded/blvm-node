@@ -152,19 +152,10 @@ pub fn probe_confirmed_body_height(blockstore: &BlockStore) -> Result<u64> {
     Ok(lo)
 }
 
-/// Peer body warehouse: advance live `wan_body_tip` as bodies are persisted, not only
-/// at spawn discovery. Default **on**. Opt out with `BLVM_IBD_BODY_WAREHOUSE=0`.
-///
-/// Genesis spawn has contiguous=0, so `wan_live_body_tip` stays 0 until this refresh
-/// walks the store. Fixture height-keys already have a range at spawn (step 0).
-/// Dens-192 bake stays burned — this is crawl disengage, not inject.
+/// Peer body warehouse: advance live `wan_body_tip` as bodies are persisted (always on).
+#[inline]
 pub fn body_warehouse_enabled() -> bool {
-    latch_env!(bool, {
-        !matches!(
-            std::env::var("BLVM_IBD_BODY_WAREHOUSE").as_deref(),
-            Ok("0") | Ok("false") | Ok("FALSE")
-        )
-    })
+    true
 }
 
 /// Contiguous tip published by [`note_flush_path_bodies`].
@@ -930,16 +921,9 @@ pub fn try_repair_missing_witness(
 /// With lookahead=10, blocks val+1..val+10 are all written to disk as they arrive, so
 /// the coordinator inject loop can chain through them instantly — 1 WAN fetch covers
 /// up to N consecutive heights.
+#[inline]
 fn gap_persist_lookahead() -> u64 {
-    // W66: allow up to 256 so tip-owner pipe (128) can persist-then-trim without
-    // silent drops outside the old clamp(1,64) window (live: 106M DOWNLOAD_RECEIVED_TRIM).
-    latch_env!(u64, {
-        std::env::var("BLVM_IBD_GAP_PERSIST_LOOKAHEAD")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(128)
-            .clamp(1, 512)
-    })
+    128
 }
 
 /// Whether GAP_PERSIST should write `height`.
@@ -1289,17 +1273,10 @@ fn accept_loaded_block(
     }
 }
 
-/// Apply takes H from the body store when the feeder is empty.
-///
-/// Default **off**. R-194b dump **192** vs R-193 **2278** with default on.
-/// Opt in with `BLVM_IBD_STORE_APPLY=1`. One height only — not inject-2048.
+/// Store-apply experiment retired (always off).
+#[inline]
 pub fn store_apply_enabled() -> bool {
-    latch_env!(bool, {
-        matches!(
-            std::env::var("BLVM_IBD_STORE_APPLY").as_deref(),
-            Ok("1") | Ok("true") | Ok("TRUE") | Ok("on") | Ok("yes")
-        )
-    })
+    false
 }
 
 static STORE_APPLY_N: AtomicU64 = AtomicU64::new(0);
@@ -1409,56 +1386,31 @@ pub fn ibd_stall_aborts_inflight_gap_fetch(
     }
 }
 
+#[inline]
 pub fn ibd_local_gap_fill_enabled() -> bool {
-    !matches!(
-        std::env::var("BLVM_IBD_LOCAL_GAP_FILL").ok().as_deref(),
-        Some("0") | Some("false") | Some("FALSE")
-    )
+    true
 }
 
-/// Optional hard ceiling for local gap inject (`BLVM_IBD_LOCAL_GAP_FILL_MAX_HEIGHT`).
-///
-/// Default is uncapped (`u64::MAX`). Inject is already bounded to
-/// `validation_height+1 .. +lookahead` by [`coordinator_inject_local_gap`]; capping at
-/// start-time `confirmed_body_height` broke GAP_PERSIST recovery once validation passed
-/// that watermark (live: inject stopped ≤648656 with confirmed=649265 while bodies were
-/// persisted at 656k+ and validation crawled via 8s micro-chunk races).
+#[inline]
 pub fn ibd_local_gap_fill_max_height(_confirmed_body_height_at_start: u64) -> u64 {
-    std::env::var("BLVM_IBD_LOCAL_GAP_FILL_MAX_HEIGHT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(u64::MAX)
+    u64::MAX
 }
 
 fn height_eligible_for_local_gap_fill(height: u64, confirmed_body_height_at_start: u64) -> bool {
     if !ibd_local_gap_fill_enabled() || height == 0 {
         return false;
     }
-    // Per-height try is cheap; caller already limits to val+1..lookahead.
-    // Do not freeze eligibility at start-time confirmed bodies — GAP_PERSIST extends
-    // the on-disk set during the run.
     height <= ibd_local_gap_fill_max_height(confirmed_body_height_at_start)
 }
 
 /// How many consecutive heights beyond `val+1` to pre-inject from disk in one coordinator loop.
-///
-/// After injecting val+1, the loop continues to val+2, val+3, … up to this limit, so a run
-/// of on-disk gap heights are all queued in the reorder_buffer in a single pass rather than
-/// waiting one full coordinator loop (potentially 5-10 s under load) per height.
 pub fn gap_inject_lookahead_pub() -> u64 {
     gap_inject_lookahead()
 }
 
+#[inline]
 fn gap_inject_lookahead() -> u64 {
-    // Match persist default 128. R-197/R-198 INJECT_CHAIN max 64 was this cap, not
-    // prefix length. Clamp stays 256 (do not widen; step 0/1 already spent 2048).
-    latch_env!(u64, {
-        std::env::var("BLVM_IBD_GAP_INJECT_LOOKAHEAD")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(128)
-            .clamp(1, 256)
-    })
+    128
 }
 
 /// Decode and validate a height from `GapRows` without mutating disk-loaded watermarks.

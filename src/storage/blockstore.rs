@@ -1556,16 +1556,8 @@ impl BlockStore {
             // without starving `start..end` behind far-ahead reads.
             const DEFAULT_GAP_WILLNEED_WINDOW: u64 = 256;
             const DEFAULT_GAP_WILLNEED_MAX_MB: usize = 96;
-            let willneed_window: u64 = std::env::var("BLVM_IBD_GAP_WILLNEED_WINDOW")
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(DEFAULT_GAP_WILLNEED_WINDOW);
-            let willneed_max_bytes: usize = std::env::var("BLVM_IBD_GAP_WILLNEED_MAX_MB")
-                .ok()
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(DEFAULT_GAP_WILLNEED_MAX_MB)
-                .clamp(16, 2048)
-                .saturating_mul(1024 * 1024);
+            let willneed_window: u64 = DEFAULT_GAP_WILLNEED_WINDOW;
+            let willneed_max_bytes: usize = DEFAULT_GAP_WILLNEED_MAX_MB * 1024 * 1024;
             if willneed_window > 0 {
                 let rearm = (willneed_window / 2).max(16);
                 let prev_through = self
