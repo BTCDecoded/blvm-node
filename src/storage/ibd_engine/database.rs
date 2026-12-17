@@ -1335,6 +1335,27 @@ impl UtxoDatabase {
         Ok(())
     }
 
+    /// Write the first commit after a legacy export seed and stay in commit mode.
+    ///
+    /// The seed already spilled its coins into a segment. This records that segment
+    /// so the next open treats the commit file as the coin tip.
+    pub fn seal_opened_seed(&self, height: i32, tip_hash: [u8; 32]) -> anyhow::Result<()> {
+        self.flush_table_tail()?;
+        self.commit_mode.store(true, Ordering::Release);
+        let table_len = self.table.file_size_bytes();
+        self.pending
+            .lock()
+            .expect("commit pending")
+            .push(CommitPending {
+                height,
+                wal_before: 0,
+                table_before: 0,
+                table_after: table_len,
+                wal_after: 0,
+            });
+        self.seal_commit(height, tip_hash, b"migrate")
+    }
+
     /// Number of live (unreclaimed) bytes in `.commit_wal` for the winning commit slot.
     pub fn commit_wal_live_bytes(&self) -> u64 {
         match super::commit::load(&self.table_path) {
@@ -1564,6 +1585,35 @@ mod tests {
             },
             transactions: txs.into_boxed_slice(),
         }
+    }
+
+    #[serial_test::serial(ibd)]
+    #[test]
+    fn seal_opened_seed_reopens_to_the_same_muhash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("utxo_table.bin");
+        let db = UtxoDatabase::open(&path, 64).unwrap();
+        assert!(!db.commit_mode(), "open() is the legacy non-commit path");
+        let block = make_block(vec![dummy_coinbase_tx(5_000_000_000)]);
+        db.append(&block, &[make_txid(1)], 1).unwrap();
+        assert!(db.test_flush_memory_to_disk().unwrap() > 0);
+        let before = db.live_set_muhash_bytes().unwrap();
+        db.seal_opened_seed(1, [7u8; 32]).unwrap();
+        drop(db);
+        let db2 = UtxoDatabase::open(&path, 64).unwrap();
+        assert!(db2.commit_mode());
+        assert_eq!(db2.contiguous_length(), 1);
+        assert_eq!(db2.live_set_muhash_bytes().unwrap(), before);
+        match crate::storage::ibd_engine::commit::load(&path).unwrap() {
+            crate::storage::ibd_engine::commit::LoadCommit::Record(rec) => {
+                assert_eq!(rec.height, 1);
+                assert_eq!(rec.tip_hash, [7u8; 32]);
+            }
+            crate::storage::ibd_engine::commit::LoadCommit::Absent => {
+                panic!("migration did not write a commit")
+            }
+        }
+        crate::storage::ibd_engine::set_gc_fence(i32::MAX);
     }
 
     #[serial_test::serial(ibd)]
