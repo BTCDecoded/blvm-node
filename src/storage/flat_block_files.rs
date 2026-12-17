@@ -24,7 +24,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{IoSlice, Write};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -171,7 +170,6 @@ struct AppendLog {
     readers: RwLock<HashMap<u32, Arc<File>>>,
     /// Last `fdatasync`-confirmed byte length for each segment file number.
     synced_lengths: Mutex<HashMap<u32, u64>>,
-    #[cfg(test)]
     skip_sync_for_test: AtomicBool,
 }
 
@@ -242,7 +240,6 @@ impl AppendLog {
             }),
             readers: RwLock::new(initial_readers),
             synced_lengths: Mutex::new(initial_synced),
-            #[cfg(test)]
             skip_sync_for_test: AtomicBool::new(false),
         })
     }
@@ -322,7 +319,6 @@ impl AppendLog {
         if st.pos <= st.synced_pos {
             return Ok(());
         }
-        #[cfg(test)]
         if self.skip_sync_for_test.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -356,14 +352,8 @@ impl AppendLog {
         let next_path = segment_path(&self.dir, self.prefix, next_no);
         let created = !next_path.exists();
         let next_file = open_append_file(&next_path)?;
-        if created {
-            #[cfg(test)]
-            let skip = self.skip_sync_for_test.load(Ordering::Acquire);
-            #[cfg(not(test))]
-            let skip = false;
-            if !skip {
-                sync_dir(&self.dir);
-            }
+        if created && !self.skip_sync_for_test.load(Ordering::Acquire) {
+            sync_dir(&self.dir);
         }
         let next_reader = Arc::new(next_file.try_clone().with_context(|| {
             format!(
@@ -478,7 +468,6 @@ impl AppendLog {
 
     /// Simulate OS crash / power loss by truncating every segment file to its last `fdatasync`ed
     /// byte length (dropping all unsynced page-cache bytes).
-    #[cfg(test)]
     fn simulate_os_crash_truncate_unsynced(&self) -> Result<usize> {
         let mut st = self
             .writer
@@ -704,7 +693,6 @@ impl FlatBlockFiles {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn set_skip_sync_for_test(&self, skip: bool) {
         self.blocks
             .skip_sync_for_test
@@ -712,7 +700,6 @@ impl FlatBlockFiles {
         self.undos.skip_sync_for_test.store(skip, Ordering::Release);
     }
 
-    #[cfg(test)]
     pub(crate) fn simulate_os_crash_truncate_unsynced(&self) -> Result<usize> {
         let a = self.blocks.simulate_os_crash_truncate_unsynced()?;
         let b = self.undos.simulate_os_crash_truncate_unsynced()?;

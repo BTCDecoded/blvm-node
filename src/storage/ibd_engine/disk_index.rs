@@ -699,33 +699,41 @@ impl DiskIndex {
     pub fn snapshot_and_protect_live_segments(
         &self,
         max_height: i32,
-    ) -> (Vec<String>, Option<i32>) {
-        let segs = self.segments.read();
-        let mut prot = self.protected_segments.lock();
-        let mut names = Vec::with_capacity(segs.len());
-        let mut excluded_min: Option<i32> = None;
-        for seg in segs.iter() {
-            let (lo, hi) = seg.height_range();
-            if hi > max_height {
-                excluded_min = Some(excluded_min.map_or(lo, |cur| cur.min(lo)));
-                continue;
+    ) -> anyhow::Result<(Vec<String>, Option<i32>)> {
+        let (to_sync, mut names, excluded_min) = {
+            let segs = self.segments.read();
+            let mut prot = self.protected_segments.lock();
+            let mut to_sync = Vec::with_capacity(segs.len());
+            let mut names = Vec::with_capacity(segs.len());
+            let mut excluded_min: Option<i32> = None;
+            for seg in segs.iter() {
+                let (lo, hi) = seg.height_range();
+                if hi > max_height {
+                    excluded_min = Some(excluded_min.map_or(lo, |cur| cur.min(lo)));
+                    continue;
+                }
+                if let Some(name) = seg.path.file_name().and_then(|n| n.to_str()) {
+                    let owned = name.to_string();
+                    prot.insert(owned.clone());
+                    names.push(owned);
+                    to_sync.push(Arc::clone(seg));
+                }
             }
-            if let Some(name) = seg.path.file_name().and_then(|n| n.to_str()) {
-                let owned = name.to_string();
-                prot.insert(owned.clone());
-                names.push(owned);
-            }
+            (to_sync, names, excluded_min)
+        };
+        // Ensure every segment's bytes are durable on disk before the commit slot points at
+        // them and before `.commit_wal`'s prefix is punched.
+        for seg in &to_sync {
+            seg.ensure_synced()?;
         }
-        drop(prot);
-        drop(segs);
         names.sort();
         // Ensure segment directory entries are durable before the commit slot points at them.
         if !names.is_empty()
             && let Ok(dir) = std::fs::File::open(&self.seg_dir)
         {
-            let _ = dir.sync_all();
+            dir.sync_all()?;
         }
-        (names, excluded_min)
+        Ok((names, excluded_min))
     }
 
     /// Replace the protected set after `commit::publish()` (passing the union of

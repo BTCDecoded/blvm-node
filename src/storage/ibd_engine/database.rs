@@ -577,10 +577,18 @@ impl UtxoDatabase {
         };
         let opened_fresh_commit =
             record.is_none() && commit_mode && matches!(enable_commit_on_fresh, Some(true));
+        if record.is_none() && commit_mode {
+            // Power loss before the very first `seal_commit`: truncate any unsealed
+            // WAL/undo/table bytes so reopen starts cleanly at height -1.
+            let _ = super::commit::truncate_file(&super::commit::wal_path(&table_path), 0);
+            let _ = super::commit::truncate_file(&super::commit::undo_path(&table_path), 0);
+        }
         let mutable_window = UtxoTable::mutable_window_for_avail_mb(avail_mb);
         let table = UtxoTable::open_with_mutable_window(&table_path, mutable_window)?;
         if let Some(rec) = record.as_ref() {
             table.truncate_to(rec.table_len)?;
+        } else if commit_mode {
+            table.truncate_to(0)?;
         }
         let (disk_index, restored_cl) = if let Some(rec) = record.as_ref() {
             if load_segments {
@@ -588,6 +596,10 @@ impl UtxoDatabase {
             } else {
                 DiskIndex::new_empty(&seg_dir)?
             }
+        } else if commit_mode {
+            // No commit slot exists yet; ignore any unsealed/0-byte segments from a crash
+            // before the first seal while advancing `next_idx` past existing filenames.
+            DiskIndex::new_named(&seg_dir, &[])?
         } else if load_segments {
             DiskIndex::new(&seg_dir)?
         } else {
@@ -601,12 +613,17 @@ impl UtxoDatabase {
             }
             disk_index.seed_protected_segments(&protected);
         }
+        let commit_height = if commit_mode {
+            Some(record.as_ref().map_or(-1, |r| r.height))
+        } else {
+            record.as_ref().map(|r| r.height)
+        };
         let index = UtxoIndex::open_with_disk(
             Arc::new(disk_index),
             avail_mb,
             restored_cl,
             Some(&table_path),
-            record.as_ref().map(|r| r.height),
+            commit_height,
         )?;
         if let Some(rec) = record.as_ref() {
             replay_wal(&index, &table_path, rec)?;
@@ -1230,6 +1247,10 @@ impl UtxoDatabase {
         let Some(pending) = pending else {
             anyhow::bail!("no commit wal for height {height}");
         };
+        super::power_loss::maybe_inject_crash(
+            &self.table_path,
+            super::power_loss::CrashPoint::BeforeWalSync,
+        )?;
         // 1. Durability barrier on `.commit_wal` (flush persistent BufWriter + fsync).
         {
             let writer_slot = self.wal_writer.lock().expect("commit wal writer");
@@ -1239,10 +1260,18 @@ impl UtxoDatabase {
                 super::commit::sync_wal_and_undo(&self.table_path)?;
             }
         }
+        super::power_loss::maybe_inject_crash(
+            &self.table_path,
+            super::power_loss::CrashPoint::AfterWalBeforeTableSync,
+        )?;
         // 2. Durability barrier on `utxo_table.bin` through `height`, recording exact
         //    end offset of `height` (never leaking future heights that flushed ahead).
         let synced_fence = self.table.sync_through(height.saturating_add(1))?;
         let table_len = pending.table_after.min(synced_fence);
+        super::power_loss::maybe_inject_crash(
+            &self.table_path,
+            super::power_loss::CrashPoint::AfterTableBeforeUndoSync,
+        )?;
         // 3. Append undo record + fsync `.commit_undo`.
         let pre = super::commit::Preimage {
             table_len: pending.table_before,
@@ -1251,16 +1280,28 @@ impl UtxoDatabase {
         };
         let undo_end = super::commit::append_undo(&self.table_path, pre, undo_payload)?;
         super::commit::sync_undo(&self.table_path)?;
+        super::power_loss::maybe_inject_crash(
+            &self.table_path,
+            super::power_loss::CrashPoint::AfterUndoBeforeSegSync,
+        )?;
         // 4. Monotone-handoff snapshot:
         //    (A) Find minimum height still in RAM / pending spills.
-        //    (B) Snapshot & protect live DiskSegments with max_height <= height.
+        //    (B) Snapshot, fsync, & protect live DiskSegments with max_height <= height.
         //    Because runs are pushed to DiskIndex *before* being removed from MemoryAges,
         //    every height <= height is covered by either `segments` or WAL >= min_unprotected_h.
         let min_mem_h = self.index.min_unspilled_height();
         let (segments, excluded_seg_min_h) = self
             .index
             .disk_index
-            .snapshot_and_protect_live_segments(height);
+            .snapshot_and_protect_live_segments(height)?;
+        super::power_loss::maybe_inject_crash(
+            &self.table_path,
+            super::power_loss::CrashPoint::AfterSegSyncBeforeSlotPublish,
+        )?;
+        super::power_loss::maybe_inject_crash(
+            &self.table_path,
+            super::power_loss::CrashPoint::AfterCompactionBeforeSlotPublish,
+        )?;
         let seg_dir = self.seg_dir_path();
         let mut segment_lens = Vec::with_capacity(segments.len());
         for name in &segments {
