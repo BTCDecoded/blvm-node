@@ -48,7 +48,7 @@ This reference lists every remaining `BLVM_*` environment variable read in `blvm
 | `BLVM_IBD_PEERS` | Unset | `src/node/parallel_ibd/mod.rs`, `network/` | Explicit comma-separated peer override list for IBD. |
 | `BLVM_IBD_PEER_HEIGHT_WAIT_MS` | `2000` | `src/node/mod.rs` | Initial wait for peer best-height discovery before launching IBD. |
 | `BLVM_IBD_PIN_PEERS` | Unset | `src/network/ibd_pin.rs` | Pins specific peer addresses during IBD so rotation cannot drop them. |
-| `BLVM_IBD_SCHEDULER` | `chunk` (→ `frontier` in Item 3) | `src/node/parallel_ibd/frontier_driver.rs` | Selects IBD download scheduler (`frontier` vs `chunk` opt-out). |
+| `BLVM_IBD_SCHEDULER` | `chunk` (default; `frontier` opt-in via PR #213) | `src/node/parallel_ibd/frontier_driver.rs` | Selects IBD download scheduler (`chunk` default vs `frontier` opt-in). |
 | `BLVM_IBD_SNAPSHOT_DIR` | Unset | `src/node/parallel_ibd/mod.rs` | Local snapshot directory for fast replay benchmarks. |
 | `BLVM_IBD_UNDO_HORIZON` | `288` | `src/node/parallel_ibd/local_block.rs` | Undo-data retention window below tip for reorg support. |
 | `BLVM_IBD_WIRE_BYTES_STORE` | `true` | `src/node/parallel_ibd/local_block.rs` | Stores raw wire bytes directly to flat block files during IBD. |
@@ -77,7 +77,7 @@ This reference lists every remaining `BLVM_*` environment variable read in `blvm
 | `BLVM_IBD_HOT_PIN_MAX_ENTRIES` | Tier default | `src/storage/ibd_engine/disk_segment.rs` | Maximum entries eligible for hot segment pinning. |
 | `BLVM_IBD_HOT_PIN_MAX_SEGS` | Tier default | `src/storage/ibd_engine/disk_segment.rs` | Maximum number of disk segments hot-pinned concurrently. |
 | `BLVM_IBD_HOT_PIN_MIN_ENTRIES` | Tier default | `src/storage/ibd_engine/disk_segment.rs` | Minimum segment size for hot-pin eligibility. |
-| `BLVM_IBD_RAM_INDEX` | Unset (→ `auto` in Item 2; `0` disables) | `src/storage/ibd_engine/ram_index.rs` | P9 flat open-addressed RAM UTXO index (`auto`, `full`, `bounded`, `0`). |
+| `BLVM_IBD_RAM_INDEX` | `auto` (default via PR #211; `0` disables) | `src/storage/ibd_engine/ram_index.rs` | P9 flat open-addressed RAM UTXO index (`auto`, `full`, `bounded`, `0`). |
 | `BLVM_IBD_RAM_INDEX_MAX_MB` | Auto from RSS budget | `src/storage/ibd_engine/ram_index.rs` | Explicit RAM cap (MiB) for the P9 `BoundedCache` tier. |
 | `BLVM_IBD_RAM_INDEX_SHADOW` | `false` | `src/storage/ibd_engine/ram_index.rs` | Cross-checks every P9 RAM index lookup against `DiskIndex` (`0` mismatch gate). |
 | `BLVM_IBD_SKIP_AUTOREPAIR` | `false` | `src/storage/ibd_autorepair.rs` | Disables startup autorepair for forensic crash inspection. |

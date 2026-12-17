@@ -4150,7 +4150,7 @@ mod intra_block_spend_c1_tests {
                 .collect();
             let witnesses_arc = Arc::new(witnesses);
 
-            // Path A: default SpendSessionLookup path (BLVM_IBD_SPEND_LOOKUP=1).
+            // Path A: production SpendSessionLookup path.
             let lookup = SpendSessionLookup(&session);
             let mut utxo_lookup = UtxoSet::default();
             session_fill_coinbase_utxos(&session, &mut utxo_lookup);
@@ -4175,7 +4175,7 @@ mod intra_block_spend_c1_tests {
                 )
                 .map(|_| ());
 
-            // Path B: fill path (BLVM_IBD_SPEND_LOOKUP=0).
+            // Path B: explicit HashMap fill reference path (tests equivalence).
             let mut utxo_fill = UtxoSet::default();
             session_fill_utxo_set(&session, &mut utxo_fill);
             let res_fill = self

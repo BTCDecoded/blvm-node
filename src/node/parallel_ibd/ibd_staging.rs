@@ -15,9 +15,8 @@ pub struct MissingStagedDelta {
     pub height: u64,
 }
 
-/// Apply one overlay delta to an in-memory `UtxoSet` (consensus outpoint space).
-/// Same UTXO semantics as [`crate::storage::ibd_utxo_store::IbdUtxoStore::apply_utxo_delta`]
-/// on the outpoint key space, but for the `UtxoSet` type used in `connect_block_ibd`.
+/// Apply one overlay delta to an in-memory `UtxoSet` (consensus outpoint space),
+/// matching `UtxoDatabase` block-delta semantics on the outpoint key space.
 pub fn apply_utxo_delta_to_utxo_set(set: &mut UtxoSet, delta: &UtxoDelta) {
     for dk in &delta.deletions {
         let op = utxo_deletion_key_to_outpoint(dk);
@@ -29,7 +28,7 @@ pub fn apply_utxo_delta_to_utxo_set(set: &mut UtxoSet, delta: &UtxoDelta) {
 }
 
 /// Fold all staged block deltas with heights in `(last_retired_height, connect_height)` into `set`
-/// in ascending height order. The set must already match `IbdUtxoStore` as-of
+/// in ascending height order. The set must already match the UTXO engine state as-of
 /// `last_retired_height` (state after the block at that height).
 ///
 /// `connect_height` is the block being **connected**; the view must reflect state *after* block

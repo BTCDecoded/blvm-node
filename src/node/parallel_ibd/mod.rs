@@ -5396,10 +5396,8 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
             let _ = h.join();
         }
         // Join all prefetch workers now that their input channels are closed (senders dropped
-        // above). Workers detect channel closure and exit; joining here ensures the
-        // Arc<IbdUtxoStore> → Arc<heed3::Env> chain is fully released before this function
-        // returns, so the next session's create_ibd_utxo_standalone_db can open the same
-        // LMDB path without "EnvOpenOptions::open failed".
+        // above). Workers detect channel closure and exit; joining here ensures all engine
+        // and storage handles are released before this function returns.
         let n = prefetch_join_handles.len();
         if n > 0 {
             tracing::debug!("[IBD_SHUTDOWN] joining {} prefetch worker thread(s)…", n);
@@ -8603,7 +8601,7 @@ impl ParallelIBD {
             return Err(anyhow::anyhow!("No peers available for parallel IBD"));
         }
 
-        // IBD requires storage (IbdUtxoStore needs disk for UTXO persistence). Fail fast with clear error.
+        // IBD requires storage (`UtxoDatabase` + `BlockStore` need disk for persistence). Fail fast with clear error.
         let storage = match storage {
             Some(s) => s,
             None => {

@@ -3462,9 +3462,8 @@ impl MemoryGuard {
     ///   - per-flush transient allocations,
     ///   - any other allocator that doesn't return memory to the OS promptly.
     ///
-    /// Returns `Some(new_cap)` when the cap should change (caller must apply it via
-    /// `IbdUtxoStore::tune_max_entries_for_pressure`); `None` when the current cap is still
-    /// appropriate or when the throttle interval hasn't elapsed.
+    /// Returns `Some(new_cap)` when the UTXO cache cap should change under memory pressure;
+    /// `None` when the current cap is still appropriate or when the throttle interval hasn't elapsed.
     pub(crate) fn compute_adaptive_cache_cap(&mut self) -> Option<usize> {
         let nominal = self.utxo_max_entries;
         if nominal == usize::MAX {
