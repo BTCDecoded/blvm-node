@@ -66,7 +66,6 @@ impl AutorepairEnvGuard {
         let g = crate::ibd_test_lock::guard();
         unsafe {
             std::env::remove_var("BLVM_IBD_AGGRESSIVE_REPAIR");
-            std::env::remove_var("BLVM_IBD_DEFER_CHECKPOINT_INTERVAL");
             std::env::set_var("BLVM_IBD_ENGINE", "0");
         }
         g
@@ -194,7 +193,6 @@ fn apply_autorepair_soft_engine_rolls_back_to_prev_slot_when_available() {
     let _guard = crate::ibd_test_lock::guard();
     unsafe {
         std::env::remove_var("BLVM_IBD_AGGRESSIVE_REPAIR");
-        std::env::remove_var("BLVM_IBD_DEFER_CHECKPOINT_INTERVAL");
         std::env::set_var("BLVM_IBD_ENGINE", "1");
     }
     let dir = TempDir::new().unwrap();
@@ -265,7 +263,6 @@ fn apply_autorepair_soft_engine_keeps_healthy_active_slot() {
     let _guard = crate::ibd_test_lock::guard();
     unsafe {
         std::env::remove_var("BLVM_IBD_AGGRESSIVE_REPAIR");
-        std::env::remove_var("BLVM_IBD_DEFER_CHECKPOINT_INTERVAL");
         std::env::set_var("BLVM_IBD_ENGINE", "1");
     }
     let dir = TempDir::new().unwrap();
@@ -494,7 +491,6 @@ fn apply_autorepair_dest_ak_8m_at_516k_must_not_look_healthy() {
     let _guard = crate::ibd_test_lock::guard();
     unsafe {
         std::env::remove_var("BLVM_IBD_AGGRESSIVE_REPAIR");
-        std::env::remove_var("BLVM_IBD_DEFER_CHECKPOINT_INTERVAL");
         std::env::set_var("BLVM_IBD_ENGINE", "1");
     }
     let dir = TempDir::new().unwrap();
@@ -551,7 +547,6 @@ fn apply_autorepair_soft_engine_wipes_poisoned_ckpt_when_no_prev_slot() {
     let _guard = crate::ibd_test_lock::guard();
     unsafe {
         std::env::remove_var("BLVM_IBD_AGGRESSIVE_REPAIR");
-        std::env::remove_var("BLVM_IBD_DEFER_CHECKPOINT_INTERVAL");
         std::env::set_var("BLVM_IBD_ENGINE", "1");
     }
     let dir = TempDir::new().unwrap();

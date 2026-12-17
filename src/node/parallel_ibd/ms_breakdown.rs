@@ -33,28 +33,14 @@ pub(crate) enum WallState {
     Other,
 }
 
+#[inline]
 fn enabled() -> bool {
-    super::latch_env!(bool, {
-        match std::env::var("BLVM_IBD_MS_BREAKDOWN")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            None => true,
-            Some("0") | Some("false") | Some("off") | Some("no") => false,
-            _ => true,
-        }
-    })
+    true
 }
 
+#[inline]
 fn emit_secs() -> u64 {
-    super::latch_env!(u64, {
-        std::env::var("BLVM_IBD_MS_BREAKDOWN_SECS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(2)
-            .clamp(1, 60)
-    })
+    2
 }
 
 /// Per-event wait-duration buckets for `[IBD_TIP_HOLE_HIST]` / `[IBD_GD_SLOW_HIST]`.

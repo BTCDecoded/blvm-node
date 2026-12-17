@@ -319,34 +319,6 @@ pub fn ibd_engine_durability_config(config: Option<&IbdConfig>) -> IbdEngineDura
             d.muhash_persist_interval = config.muhash_persist_interval;
         }
     }
-    if let Ok(v) = std::env::var("BLVM_IBD_CHECKPOINT_INTERVAL") {
-        let v = v.trim();
-        if v == "0" || v.eq_ignore_ascii_case("adaptive") {
-            d.checkpoint_interval = None;
-        } else if let Ok(n) = v.parse::<i32>()
-            && n > 0
-        {
-            d.checkpoint_interval = Some(n);
-        }
-    }
-    if let Ok(v) = std::env::var("BLVM_IBD_CHECKPOINT_MIN_INTERVAL")
-        && let Ok(n) = v.trim().parse::<i32>()
-        && n > 0
-    {
-        d.checkpoint_min_interval = n;
-    }
-    if let Ok(v) = std::env::var("BLVM_IBD_CHECKPOINT_MAX_INTERVAL")
-        && let Ok(n) = v.trim().parse::<i32>()
-        && n > 0
-    {
-        d.checkpoint_max_interval = n.max(d.checkpoint_min_interval);
-    }
-    if let Ok(v) = std::env::var("BLVM_IBD_CHECKPOINT_TARGET_SECS")
-        && let Ok(n) = v.trim().parse::<u64>()
-        && n > 0
-    {
-        d.checkpoint_target_secs = n;
-    }
     if let Ok(v) = std::env::var("BLVM_IBD_ENGINE_MUHASH_INTERVAL")
         && let Ok(n) = v.trim().parse::<u64>()
         && n > 0
@@ -413,12 +385,9 @@ pub fn resolve_engine_export_height(
     }
 }
 
-/// Read `BLVM_IBD_EXPORT_HEIGHT_OVERRIDE` (positive height only).
+/// Retired periodic-export override (commit-mode replaced periodic export).
 pub fn export_height_override_from_env() -> Option<u64> {
-    std::env::var("BLVM_IBD_EXPORT_HEIGHT_OVERRIDE")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&h| h > 0)
+    None
 }
 
 /// Checkpoint interval for engine-mode soft autorepair rollback.
@@ -844,9 +813,7 @@ mod ibd_engine_config_tests {
     #[test]
     fn ibd_engine_is_always_on() {
         assert!(ibd_engine_enabled(None));
-        with_env("BLVM_IBD_ENGINE", Some("0"), || {
-            assert!(ibd_engine_enabled(Some(&IbdConfig::default())));
-        });
+        assert!(ibd_engine_enabled(Some(&IbdConfig::default())));
         let parsed: IbdConfig = toml::from_str("utxo_engine = false\n").unwrap();
         assert!(ibd_engine_enabled(Some(&parsed)));
     }
@@ -854,44 +821,18 @@ mod ibd_engine_config_tests {
     #[serial_test::serial(ibd)]
     #[test]
     fn ibd_engine_durability_defaults() {
-        with_env("BLVM_IBD_CHECKPOINT_MIN_INTERVAL", None, || {
-            with_env("BLVM_IBD_CHECKPOINT_INTERVAL", None, || {
-                let d = ibd_engine_durability_config(None);
-                // R-353: sparse fixed cadence is the default (R-352 100k proven; 200k promoted).
-                assert_eq!(d.checkpoint_interval, Some(200_000));
-                assert_eq!(d.checkpoint_min_interval, 500);
-                assert_eq!(d.muhash_persist_interval, 200);
-            });
-        });
-    }
-
-    #[serial_test::serial(ibd)]
-    #[test]
-    fn r353_checkpoint_interval_zero_or_adaptive_restores_adaptive() {
-        with_env("BLVM_IBD_CHECKPOINT_INTERVAL", Some("0"), || {
-            assert_eq!(ibd_engine_durability_config(None).checkpoint_interval, None);
-        });
-        with_env("BLVM_IBD_CHECKPOINT_INTERVAL", Some("adaptive"), || {
-            assert_eq!(ibd_engine_durability_config(None).checkpoint_interval, None);
-        });
-        with_env("BLVM_IBD_CHECKPOINT_INTERVAL", Some("garbage"), || {
-            // Unparseable value keeps the tree default.
-            assert_eq!(
-                ibd_engine_durability_config(None).checkpoint_interval,
-                Some(200_000)
-            );
-        });
+        let d = ibd_engine_durability_config(None);
+        assert_eq!(d.checkpoint_interval, Some(200_000));
+        assert_eq!(d.checkpoint_min_interval, 500);
+        assert_eq!(d.muhash_persist_interval, 200);
     }
 
     #[serial_test::serial(ibd)]
     #[test]
     fn ibd_engine_durability_env_overrides() {
-        with_env("BLVM_IBD_CHECKPOINT_INTERVAL", Some("200"), || {
-            with_env("BLVM_IBD_ENGINE_MUHASH_INTERVAL", Some("100"), || {
-                let d = ibd_engine_durability_config(None);
-                assert_eq!(d.checkpoint_interval, Some(200));
-                assert_eq!(d.muhash_persist_interval, 100);
-            });
+        with_env("BLVM_IBD_ENGINE_MUHASH_INTERVAL", Some("100"), || {
+            let d = ibd_engine_durability_config(None);
+            assert_eq!(d.muhash_persist_interval, 100);
         });
     }
 
@@ -932,31 +873,17 @@ mod ibd_engine_config_tests {
 
     #[serial_test::serial(ibd)]
     #[test]
-    fn file_checkpoint_interval_then_env() {
+    fn file_checkpoint_interval_is_honored() {
         let file: IbdConfig = toml::from_str(
             r#"
             checkpoint_interval = 100000
             "#,
         )
         .expect("[ibd] checkpoint_interval");
-        with_env("BLVM_IBD_CHECKPOINT_INTERVAL", None, || {
-            assert_eq!(
-                ibd_engine_durability_config(Some(&file)).checkpoint_interval,
-                Some(100_000)
-            );
-        });
-        with_env("BLVM_IBD_CHECKPOINT_INTERVAL", Some("50000"), || {
-            assert_eq!(
-                ibd_engine_durability_config(Some(&file)).checkpoint_interval,
-                Some(50_000)
-            );
-        });
-        with_env("BLVM_IBD_CHECKPOINT_INTERVAL", Some("0"), || {
-            assert_eq!(
-                ibd_engine_durability_config(Some(&file)).checkpoint_interval,
-                None
-            );
-        });
+        assert_eq!(
+            ibd_engine_durability_config(Some(&file)).checkpoint_interval,
+            Some(100_000)
+        );
     }
 
     #[serial_test::serial(ibd)]

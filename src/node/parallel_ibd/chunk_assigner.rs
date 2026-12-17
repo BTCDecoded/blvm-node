@@ -42,16 +42,9 @@ struct TipTrial {
 static ASSIGNER_GW_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 static ASSIGNER_GW_HOLD_NS: AtomicU64 = AtomicU64::new(0);
 static ASSIGNER_GW_SAMPLES: AtomicU64 = AtomicU64::new(0);
+#[inline]
 fn assigner_lock_timers_enabled() -> bool {
-    match std::env::var("BLVM_IBD_ASSIGNER_LOCK_TIMERS")
-        .ok()
-        .as_deref()
-        .map(str::trim)
-    {
-        None => true,
-        Some("0") | Some("false") | Some("off") | Some("no") => false,
-        _ => true,
-    }
+    true
 }
 
 /// Records `in_flight` wait + hold for one `get_work` that acquired the outer lock.
@@ -471,27 +464,14 @@ fn a6m_min_bps() -> f64 {
 /// Default **22** (stretch toward 45–80). Must NOT alone open-slot/blacklist — live 2026-07-15
 /// `tenure_bps=12.57` OPEN_SLOT churned a historical-healthy sticky (band 12–18) into score=0.100
 /// pins with no tip-proven alt above bar. See [`a6m_floor_open_slot_min_bps`].
+#[inline]
 fn a6m_floor_min_bps() -> f64 {
-    prod_or_test!(
-        22.0,
-        std::env::var("BLVM_IBD_A6M_FLOOR_MIN_BPS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(22.0)
-    )
+    22.0
 }
 
-/// Only blacklist + open-slot when floor sticky recent BPS is below this **and** no tip-proven
-/// alternate clears the A6n bar. Default **12** = prior healthy WAN floor (plan: floor≥75% →
-/// tip p50 10.8; good stickies sat ~15–18). Env: `BLVM_IBD_A6M_FLOOR_OPEN_SLOT_MIN_BPS`.
+#[inline]
 fn a6m_floor_open_slot_min_bps() -> f64 {
-    prod_or_test!(
-        12.0,
-        std::env::var("BLVM_IBD_A6M_FLOOR_OPEN_SLOT_MIN_BPS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(12.0)
-    )
+    12.0
 }
 
 fn a6m_tenure_secs() -> u64 {
@@ -587,45 +567,19 @@ fn a6m_gd_slow_tip_bps_keep() -> f64 {
 /// E16: seconds after A6m OPEN before tip trial may displace the new pin (default **8**).
 /// Post-OPEN boost (`TIP_TRIAL_POST_OPEN_MS=500`) otherwise arms trials at await≈500ms
 /// during handoff and cools the OPEN pin before first tip body.
+#[inline]
 fn tip_trial_post_open_settle_secs() -> u64 {
-    prod_or_test!(
-        8,
-        std::env::var("BLVM_IBD_TIP_TRIAL_POST_OPEN_SETTLE_SECS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(8)
-            .clamp(0, 30)
-    )
+    8
 }
 
-/// W92 tip-owner cooldown after GD_SLOW rotate/open (default **180s**).
-/// E12: OPEN_SLOT blacklisted sticky but `pinned=None` → TIP_PIN re-elected same peer
-/// for 100% of tip-owner samples. Cooldown blocks `peer_may_take_tip_owner` even after
-/// blacklist expires / when no score-map pin is available.
-/// E13: 90s still allowed A↔B ping-pong (FORCE then ROTATE back within ~2m).
+#[inline]
 fn a6m_gd_slow_owner_cooldown_secs() -> u64 {
-    prod_or_test!(
-        180,
-        std::env::var("BLVM_IBD_A6M_GD_SLOW_OWNER_COOLDOWN_SECS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(180)
-            .clamp(30, 600)
-    )
+    180
 }
 
-/// Min tip-stream BPS for a GD_SLOW force-rotate target (default **20**).
-/// E13: FORCE pinned `24.253…` at candidate_tip_bps=3.86 — better than sticky GetData
-/// mask but not a real tip hero. Below this → OPEN_SLOT pin path instead.
+#[inline]
 fn a6m_gd_slow_force_min_tip_bps() -> f64 {
-    prod_or_test!(
-        20.0,
-        std::env::var("BLVM_IBD_A6M_GD_SLOW_FORCE_MIN_TIP_BPS")
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(20.0)
-            .clamp(1.0_f64, 200.0_f64)
-    )
+    20.0
 }
 
 /// dest-az: protect a just-pinned GD_SLOW `new=` from P1e 120s on first-H mute.

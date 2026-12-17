@@ -50,11 +50,11 @@ impl FeederBuffer {
         height: u64,
         value: FeederBufferValue,
     ) -> Option<FeederBufferValue> {
-        let add = value.6;
+        let add = value.4;
         let i = self.shard_idx(height);
         let old = self.shards[i].insert(height, value);
         if let Some(ref prev) = old {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.6);
+            self.total_bytes = self.total_bytes.saturating_sub(prev.4);
         }
         self.total_bytes = self.total_bytes.saturating_add(add);
         old
@@ -64,7 +64,7 @@ impl FeederBuffer {
         let i = self.shard_idx(height);
         let removed = self.shards[i].remove(&height);
         if let Some(ref v) = removed {
-            self.total_bytes = self.total_bytes.saturating_sub(v.6);
+            self.total_bytes = self.total_bytes.saturating_sub(v.4);
             self.max_removed_height = self.max_removed_height.max(height);
         }
         removed
@@ -117,7 +117,7 @@ impl FeederBuffer {
             let stale = std::mem::replace(shard, keep);
             n = n.saturating_add(stale.len());
             for v in stale.into_values() {
-                bytes = bytes.saturating_add(v.6);
+                bytes = bytes.saturating_add(v.4);
             }
         }
         self.total_bytes = self.total_bytes.saturating_sub(bytes);
@@ -125,12 +125,9 @@ impl FeederBuffer {
     }
 }
 
+#[inline]
 fn feeder_shard_count() -> usize {
-    std::env::var("BLVM_IBD_FEEDER_SHARDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1)
-        .clamp(1, 64)
+    1
 }
 
 /// Shared state between feeder thread and validation thread.
@@ -174,12 +171,11 @@ pub(crate) fn run_feeder_thread(
             }
             // Bounded wait so the feeder periodically re-checks `shutdown` even when no items
             // arrive (channel still open because the coordinator holds sender clones).
-            let (h, b, w, keys, u, tx_ids, spec_adds) =
-                match ready_rx.recv_timeout(Duration::from_millis(250)) {
-                    Ok(item) => item,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                };
+            let (h, b, w, keys, tx_ids) = match ready_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(item) => item,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
             let est_bytes = estimate_block_bytes(b.as_ref(), w.as_ref());
             let mut guard = feeder_state.0.lock();
             if h <= guard.0.max_removed_height() {
@@ -205,9 +201,7 @@ pub(crate) fn run_feeder_thread(
                 continue;
             }
             let buffer_was_empty = guard.0.is_empty();
-            guard
-                .0
-                .insert(h, (b, w, keys, u, tx_ids, spec_adds, est_bytes));
+            guard.0.insert(h, (b, w, keys, tx_ids, est_bytes));
             guard.2 = guard.0.total_bytes();
             // W26: keep TIP_CRAWL / gap_in_pipeline metrics honest — channel-path inserts
             // previously left IBD_FEEDER_BUFFER_BLOCKS stale at 0 while the buffer held tip.
@@ -239,15 +233,11 @@ pub(crate) fn run_feeder_thread(
 
 /// Whether the direct blockstore read-ahead feeder is enabled.
 ///
-/// Default **on**: streams contiguous `store=1` blocks straight from `blockstore` into
-/// `FeederState` using parallel Rayon decode, bypassing the single-threaded coordinator
-/// `LOCAL_GAP → reorder → bridge → ready_rx` round-trip and its 50 ms `timer_park`.
-/// Opt out with `BLVM_IBD_STORE_AHEAD_FEEDER=0`.
+/// Streams contiguous `store=1` blocks straight from `blockstore` into `FeederState`
+/// using parallel Rayon decode, bypassing the single-threaded coordinator round-trip.
+#[inline]
 pub(crate) fn store_ahead_feeder_enabled() -> bool {
-    !matches!(
-        std::env::var("BLVM_IBD_STORE_AHEAD_FEEDER").as_deref(),
-        Ok("0") | Ok("false") | Ok("FALSE") | Ok("off") | Ok("no")
-    )
+    true
 }
 
 /// Parameters for [`run_store_ahead_feeder_thread`].
@@ -404,18 +394,9 @@ pub(crate) fn run_store_ahead_feeder_thread(
                         {
                             break;
                         }
-                        guard.0.insert(
-                            h,
-                            (
-                                arc_b,
-                                arc_w,
-                                Vec::new(),
-                                super::prefetch::engine_empty_prefetch_arc(),
-                                Vec::new(),
-                                super::prefetch::engine_empty_spec_adds(),
-                                est_bytes,
-                            ),
-                        );
+                        guard
+                            .0
+                            .insert(h, (arc_b, arc_w, Vec::new(), Vec::new(), est_bytes));
                         crate::node::parallel_ibd::tip_stage::mark_feeder(h);
                         inserted += 1;
                         last_inserted_h = h;
@@ -470,15 +451,7 @@ mod tests {
             },
             transactions: vec![].into(),
         });
-        (
-            block,
-            Arc::new(Vec::new()),
-            Vec::new(),
-            Arc::new(rustc_hash::FxHashMap::default()),
-            Vec::new(),
-            Arc::new(blvm_consensus::types::UtxoSet::default()),
-            100,
-        )
+        (block, Arc::new(Vec::new()), Vec::new(), Vec::new(), 100)
     }
 
     #[test]
@@ -522,18 +495,8 @@ mod tests {
     }
 
     #[test]
-    fn feeder_shard_count_defaults_and_clamps() {
-        unsafe {
-            std::env::remove_var("BLVM_IBD_FEEDER_SHARDS");
-        }
+    fn feeder_shard_count_is_single_shard() {
         assert_eq!(feeder_shard_count(), 1);
-        unsafe {
-            std::env::set_var("BLVM_IBD_FEEDER_SHARDS", "999");
-        }
-        assert_eq!(feeder_shard_count(), 64);
-        unsafe {
-            std::env::remove_var("BLVM_IBD_FEEDER_SHARDS");
-        }
     }
 
     #[test]
@@ -613,11 +576,11 @@ mod tests {
     fn feeder_buffer_overwrite_and_remove_keep_exact_total_bytes_and_watermark() {
         let mut buf = FeederBuffer::new(2);
         let mut v1 = dummy_feeder_value(10);
-        v1.6 = 1_000;
+        v1.4 = 1_000;
         let mut v2 = dummy_feeder_value(10);
-        v2.6 = 2_500;
+        v2.4 = 2_500;
         let mut v3 = dummy_feeder_value(11);
-        v3.6 = 400;
+        v3.4 = 400;
 
         assert!(buf.insert(10, v1).is_none());
         assert_eq!(buf.total_bytes(), 1_000);

@@ -371,11 +371,7 @@ pub(crate) async fn download_chunk(
     // 45s default a no-op (live: bulk+micro still aborted at 30s). Env override still applies.
     // W10: tip-covering / far-ahead chunks override below (12s / 10s) so soft-retry storms
     // cannot pin peers for 3×45s while the validation tip starves.
-    let gap_micro_timeout_secs: u64 = std::env::var("BLVM_IBD_GAP_MICRO_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(45)
-        .clamp(15, 180);
+    let gap_micro_timeout_secs: u64 = 45;
     let tip_aware_secs = gap_timeout_for_chunk(
         start_height,
         end_height,
@@ -395,11 +391,7 @@ pub(crate) async fn download_chunk(
             })
             .unwrap_or(false);
     let (mut timeout_duration, first_block_wait) = if witness_hole {
-        let hole_secs = std::env::var("BLVM_IBD_WITNESS_HOLE_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(75)
-            .clamp(30, 180);
+        let hole_secs = 75u64;
         if hole_secs > tip_aware_secs {
             info!(
                 "[IBD_WITNESS_HOLE] height {}: extending micro-timeout {}s → {}s (body on disk, witness missing)",
@@ -584,20 +576,7 @@ pub(crate) async fn download_chunk(
     super::tip_stage::note_tip_hole_duty(tip_hole_grown);
     // W32d″: after tip streams, remaining pipe uses a long timeout (not 12s) so mid/deep
     // slots do not thrash while validation walks the buffered runway.
-    let tip_progressive_secs: u64 = {
-        #[cfg(not(test))]
-        {
-            45
-        }
-        #[cfg(test)]
-        {
-            std::env::var("BLVM_IBD_TIP_PROGRESSIVE_TIMEOUT_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(45)
-                .clamp(25, 90)
-        }
-    };
+    let tip_progressive_secs: u64 = 45;
     // A6: empty-witness hits on this peer/chunk before demotion / abort.
     // Live soak: peers that only serve MSG_BLOCK re-request forever (~38 hits/s) and pin
     // validation at the gap. Cap retries then abort so the worker excludes/blacklists the peer.
@@ -2295,13 +2274,7 @@ pub(crate) async fn download_chunk(
                 ARC_BLOCK_CREATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let block_arc = Arc::new(block);
                 let wit_arc = Arc::new(block_witnesses);
-                let sync_log = matches!(
-                    std::env::var("BLVM_IBD_GAP_PERSIST_SYNC_LOG")
-                        .ok()
-                        .as_deref()
-                        .map(|s| s.trim()),
-                    Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
-                );
+                let sync_log = false;
                 let t_persist = Instant::now();
                 // R-348 / Wave 18: hand WAN bodies to the RAM-bounded persist lane.
                 // Under `SkippedBackpressure` (lane byte cap full or Critical/Emergency pressure),

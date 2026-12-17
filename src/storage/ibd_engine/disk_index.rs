@@ -118,26 +118,18 @@ pub(crate) fn spill_writer_threads_for_cpus(cpus: usize, env_override: Option<&s
         .clamp(1, 4)
 }
 
+/// Spill writer threads derived from host CPUs.
 fn spill_writer_threads_from_env() -> usize {
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    spill_writer_threads_for_cpus(
-        cpus,
-        std::env::var("BLVM_IBD_SPILL_WRITER_THREADS")
-            .ok()
-            .as_deref(),
-    )
+    spill_writer_threads_for_cpus(cpus, None)
 }
 
-/// HP-M4: cap each DiskIndex spill segment by entry count. `0` = disabled (one segment
-/// per merged run). When set, mega runs are written as consecutive segments so tip can
-/// query early parts while later chunks still write, and compact can fire sooner.
+/// Spill-time entry split experiment retired (default 0 = one segment per merged run).
+#[inline]
 fn spill_max_entries_from_env() -> usize {
-    std::env::var("BLVM_IBD_SPILL_MAX_ENTRIES")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0)
+    0
 }
 
 /// dest-bc 650k: fan-in of 8 packed ~300M-entry megas (251 KiB directory buckets,

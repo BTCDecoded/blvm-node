@@ -85,27 +85,15 @@ pub(crate) fn release_peer_rx(n: usize) {
     });
 }
 
+#[inline]
 fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("BLVM_IBD_PARSE_OFFLOAD") {
-        Ok(v) => {
-            let t = v.trim();
-            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
-        }
-        Err(_) => false,
-    })
+    false
 }
 
-/// Concurrent deserialize workers. 6 sits in the asked 4..=8 band.
+/// Concurrent deserialize workers (parse offload experiment retired; default off).
+#[inline]
 fn pool_n() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("BLVM_IBD_PARSE_OFFLOAD_N")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(6)
-            .clamp(4, 8)
-    })
+    6
 }
 
 fn permits() -> &'static Semaphore {

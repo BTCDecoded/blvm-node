@@ -1,5 +1,5 @@
 use super::*;
-use blvm_protocol::{Block, BlockHeader, Hash, UtxoSet};
+use blvm_protocol::{Block, BlockHeader, Hash};
 use crossbeam_channel::unbounded;
 
 fn dummy_ready(height: u64) -> ReadyItem {
@@ -19,9 +19,7 @@ fn dummy_ready(height: u64) -> ReadyItem {
         block,
         Arc::new(Vec::new()),
         Vec::new(),
-        Arc::new(FxHashMap::default()),
         Vec::<Hash>::new(),
-        Arc::new(UtxoSet::default()),
     )
 }
 
@@ -429,9 +427,6 @@ fn ordered_ready_bridge_no_evict_when_under_cap() {
 #[test]
 fn ordered_ready_bridge_w17_wan_default_preserves_tip_pipe() {
     let _guard = crate::ibd_test_lock::guard();
-    // SAFETY: test-only; peel opt-in must not leak from parallel env tests.
-    unsafe { std::env::remove_var("BLVM_IBD_WAN_B1B_PEEL") };
-    // 2026-07-14: default WAN peel/tight_keep=16 wiped pending→0 every tip tick.
     // Near-ahead inside next+128 must be kept while tip is missing.
     let (tx, _rx) = unbounded();
     let bridge = OrderedReadyBridge::new(tx);
@@ -446,27 +441,6 @@ fn ordered_ready_bridge_w17_wan_default_preserves_tip_pipe() {
         "default WAN must not peel/wipe tip-pipe band (evicted={evicted})"
     );
     assert_eq!(bridge.pending_len(), 64);
-}
-
-#[serial_test::serial(ibd)]
-#[test]
-fn ordered_ready_bridge_w17_wan_peel_opt_in() {
-    // Opt-in peel still available for experiments.
-    // SAFETY: test-only env mutation; serial within this module.
-    unsafe { std::env::set_var("BLVM_IBD_WAN_B1B_PEEL", "1") };
-    let (tx, _rx) = unbounded();
-    let bridge = OrderedReadyBridge::new(tx);
-    bridge.coordinator_will_send_height(100);
-    for h in 101..=164 {
-        bridge.worker_complete(h, dummy_ready(h), 0);
-    }
-    let evicted = bridge.evict_far_ahead_pending_ex(100, 256, true, 256, true);
-    unsafe { std::env::remove_var("BLVM_IBD_WAN_B1B_PEEL") };
-    assert!(
-        evicted > 0,
-        "WAN peel with BLVM_IBD_WAN_B1B_PEEL=1 must evict (evicted={evicted})"
-    );
-    assert!(bridge.pending_len() < 64);
 }
 
 #[serial_test::serial(ibd)]
@@ -559,10 +533,10 @@ fn bridge_direct_feeder_emit_does_not_leak_bytes_or_reinsert_consumed_heights() 
         let mut fg = feeder.0.lock();
         let r50 = dummy_ready(50);
         let e50 = super::super::types::estimate_block_bytes(r50.1.as_ref(), r50.2.as_ref());
-        fg.0.insert(50, (r50.1, r50.2, r50.3, r50.4, r50.5, r50.6, e50));
+        fg.0.insert(50, (r50.1, r50.2, r50.3, r50.4, e50));
         let r51 = dummy_ready(51);
         let e51 = super::super::types::estimate_block_bytes(r51.1.as_ref(), r51.2.as_ref());
-        fg.0.insert(51, (r51.1, r51.2, r51.3, r51.4, r51.5, r51.6, e51));
+        fg.0.insert(51, (r51.1, r51.2, r51.3, r51.4, e51));
         let _ = fg.0.remove(50);
         fg.2 = fg.0.total_bytes();
     }

@@ -216,15 +216,11 @@ pub(crate) fn configured_retire_shards() -> usize {
         16..=23 => 3,
         _ => 4,
     };
-    let raw: usize = std::env::var("BLVM_IBD_RETIRE_SHARDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(auto_default);
-    if raw <= 1 {
+    if auto_default <= 1 {
         return 1;
     }
     let cap = (cpus / 2).max(1);
-    raw.min(cap).max(1)
+    auto_default.min(cap).max(1)
 }
 
 #[cfg(test)]
@@ -300,49 +296,11 @@ mod tests {
             _ => 4,
         };
 
-        unsafe {
-            std::env::remove_var("BLVM_IBD_RETIRE_SHARDS");
-        }
         assert_eq!(
             configured_retire_shards(),
             expected_default,
             "default must be auto-scaled ({cpus} cpus → {expected_default} shards)"
         );
-
-        unsafe {
-            std::env::set_var("BLVM_IBD_RETIRE_SHARDS", "0");
-        }
-        assert_eq!(configured_retire_shards(), 1, "0 must clamp to 1");
-
-        unsafe {
-            std::env::set_var("BLVM_IBD_RETIRE_SHARDS", "1");
-        }
-        assert_eq!(configured_retire_shards(), 1);
-
-        unsafe {
-            std::env::set_var("BLVM_IBD_RETIRE_SHARDS", "garbage");
-        }
-        assert_eq!(
-            configured_retire_shards(),
-            expected_default,
-            "unparseable must fall back to auto default ({expected_default} shards)"
-        );
-
-        // For values >=2, exact clamp depends on host's available_parallelism, but the
-        // result must always be in [1, available_parallelism / 2] and >= 1.
-        unsafe {
-            std::env::set_var("BLVM_IBD_RETIRE_SHARDS", "999");
-        }
-        let n = configured_retire_shards();
-        assert!(n >= 1);
-        let cap = std::thread::available_parallelism()
-            .map(|p| (p.get() / 2).max(1))
-            .unwrap_or(1);
-        assert_eq!(n, cap, "999 must clamp to available_parallelism / 2");
-
-        unsafe {
-            std::env::remove_var("BLVM_IBD_RETIRE_SHARDS");
-        }
     }
 
     /// Work at height `h` must land on shard `h % num_shards`.

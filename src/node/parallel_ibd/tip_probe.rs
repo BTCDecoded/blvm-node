@@ -68,23 +68,15 @@ pub(crate) fn enabled() -> bool {
     )
 }
 
+#[inline]
 fn mesh_abort_enabled() -> bool {
-    !matches!(
-        std::env::var("BLVM_IBD_PROBE_MESH_ABORT")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("0") | Some("false") | Some("off") | Some("no")
-    )
+    true
 }
 
 /// Drop a rank entry whose last OK is older than this (default 300s).
+#[inline]
 fn probe_stale_secs() -> u64 {
-    std::env::var("BLVM_IBD_PROBE_STALE_SECS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(PROBE_STALE_SECS_DEFAULT)
+    PROBE_STALE_SECS_DEFAULT
 }
 
 fn sample_fresh(e: &ProbeSample) -> bool {
@@ -583,9 +575,6 @@ mod tests {
     #[test]
     fn rank_skips_blacklisted_or_stale_top() {
         test_reset_probes();
-        unsafe {
-            std::env::remove_var("BLVM_IBD_PROBE_STALE_SECS");
-        }
         test_seed_probe("ghost", 37);
         test_seed_probe("second", 200);
         let (p, _) = best_probe_rank(None).expect("fresh ghost still #1");

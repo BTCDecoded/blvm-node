@@ -85,17 +85,7 @@ pub(crate) fn persist_lane_limits_for_ram(total_mb: u64) -> (usize, u64) {
     } else {
         (1_024, 512)
     };
-    let jobs = std::env::var("BLVM_IBD_PERSIST_QUEUE")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(default_jobs)
-        .clamp(32, 65_536);
-    let max_mb = std::env::var("BLVM_IBD_PERSIST_MAX_MB")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(default_mb)
-        .clamp(16, 4_096);
-    (jobs, max_mb * 1024 * 1024)
+    (default_jobs, default_mb * 1024 * 1024)
 }
 
 /// Conservative heap bytes held by one queued `PersistJob` (`Arc<Block>` + `Arc<Witnesses>` ≈ 2×
@@ -108,30 +98,19 @@ pub(crate) fn estimate_job_heap_bytes(bytes: u64, wire_len: usize) -> u64 {
         .saturating_add(wire_len as u64)
 }
 
+#[inline]
 pub(crate) fn enabled() -> bool {
-    latch_env!(bool, {
-        !matches!(
-            std::env::var("BLVM_IBD_PERSIST_LANE").as_deref(),
-            Ok("0") | Ok("false") | Ok("FALSE") | Ok("no") | Ok("NO")
-        )
-    })
+    true
 }
 
+#[inline]
 fn batch_blocks() -> usize {
-    std::env::var("BLVM_IBD_PERSIST_BATCH")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(32)
-        .clamp(1, 512)
+    32
 }
 
+#[inline]
 fn batch_bytes() -> usize {
-    std::env::var("BLVM_IBD_PERSIST_BATCH_MB")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(16)
-        .clamp(1, 512)
-        * 1_000_000
+    16 * 1_000_000
 }
 
 /// Channel capacity (jobs), derived from host RAM tier (`persist_lane_limits_for_ram`).
@@ -139,14 +118,10 @@ fn queue_cap() -> usize {
     persist_lane_limits_for_ram(super::memory::ibd_host_total_ram_mb()).0
 }
 
-/// Coalescing window (ms) to batch staggered WAN block arrivals into one LMDB write txn
-/// (`BLVM_IBD_PERSIST_COALESCE_MS`, default 25 ms; 0 = drain immediately with `try_recv` only).
+/// Coalescing window (ms) to batch staggered WAN block arrivals into one LMDB write txn.
+#[inline]
 fn coalesce_ms() -> u64 {
-    std::env::var("BLVM_IBD_PERSIST_COALESCE_MS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(25)
-        .min(200)
+    25
 }
 
 /// Idempotent. Starts the writer thread on first call when the lane is enabled.

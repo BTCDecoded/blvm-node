@@ -86,8 +86,6 @@ use crate::storage::database::IBD_UTXO_STORE_SUBDIR;
 use crate::storage::disk_utxo::{
     OutPointKey, block_input_keys_and_tx_ids_filtered, compute_tx_ids_only,
 };
-#[cfg(feature = "production")]
-use crate::storage::ibd_utxo_store::IbdUtxoStore;
 use crate::utils::{IBD_YIELD_SLEEP, MESSAGE_PROCESSOR_POLL_SLEEP};
 use anyhow::{Context, Result};
 use blvm_protocol::bip_validation::Bip30Index;
@@ -844,12 +842,10 @@ pub(crate) fn all_local_retake_backoff_ms(
     all_local_retake_backoff_base_ms()
 }
 
-/// Tunable for [`all_local_retake_backoff_ms`]. Default **0** after R-275 FAIL.
+/// Base retake backoff in ms (0 = disabled).
+#[inline]
 pub(crate) fn all_local_retake_backoff_base_ms() -> u64 {
-    std::env::var("BLVM_IBD_RETAKE_BACKOFF_MS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
+    0
 }
 
 /// Re-race the tip GetData when the seated cover has gone quiet (R-273 staging tail).
@@ -902,35 +898,15 @@ pub(crate) fn tip_stale_cover_should_rerace(
 }
 
 /// Quiet-cover threshold for [`tip_stale_cover_should_rerace`]. `0` disables the re-race.
-///
-/// Default **0** after the R-274 failure documented above.
+#[inline]
 pub(crate) fn tip_stale_cover_rerace_ms() -> u64 {
-    #[cfg(not(test))]
-    {
-        0
-    }
-    #[cfg(test)]
-    {
-        std::env::var("BLVM_IBD_TIP_RERACE_MS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0)
-    }
+    0
 }
 
 /// Total peers allowed to cover H once a re-race arms (incumbent + one racer).
+#[inline]
 pub(crate) fn tip_stale_cover_max_covering() -> usize {
-    #[cfg(not(test))]
-    {
-        2
-    }
-    #[cfg(test)]
-    {
-        std::env::var("BLVM_IBD_TIP_RERACE_MAX_COVER")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(2)
-    }
+    2
 }
 
 /// R-300: extra peers allowed to GetData the same next-needed height H after a
@@ -1219,28 +1195,17 @@ pub(crate) fn should_rotate_slow_peer(now_ms: u64, last_ms: u64, secs: u64) -> b
 }
 
 /// Height at or above which a locally-present body is promoted out of reorder
-/// without waiting for a stall (`BLVM_IBD_LEFTOVER_FEEDER_MIN_HEIGHT`).
-///
-/// 248_000 is R-273's floor, unchanged. `u64::MAX` disables the immediate path and
-/// leaves only the stall gate (the R-279–R-286 shape).
+/// without waiting for a stall.
+#[inline]
 pub(crate) fn leftover_feeder_min_height() -> u64 {
-    std::env::var("BLVM_IBD_LEFTOVER_FEEDER_MIN_HEIGHT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(248_000)
+    248_000
 }
 
 /// How long `next_needed` must sit unchanged before a locally-present body is
-/// promoted out of reorder into the feeder (`BLVM_IBD_LEFTOVER_FEEDER_STALL_MS`).
-///
-/// 0 disables the stall requirement (fires whenever the body is in reorder — the
-/// R-265 shape). The watchdog only reports a freeze after 30s, so anything well
-/// under that still collapses the freeze while leaving healthy bands untouched.
+/// promoted out of reorder into the feeder.
+#[inline]
 pub(crate) fn leftover_feeder_stall_ms() -> u64 {
-    std::env::var("BLVM_IBD_LEFTOVER_FEEDER_STALL_MS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1000)
+    1000
 }
 
 /// Validation-loop stall under leftover cheese (`next ≤ local_replay_max`).
@@ -1598,39 +1563,16 @@ pub(crate) fn emergency_may_bulk_recv(
     reorder_buffer.len() < pipeline_quarter
 }
 
-/// Max height above `next_needed` admitted into reorder while the gap is missing (S2).
-/// Default 256; override with `BLVM_IBD_GAP_ADMIT_WINDOW` (≥32).
+/// Max height above `next_needed` admitted into reorder while the gap is missing.
+#[inline]
 pub(crate) fn gap_admit_window() -> u64 {
-    static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        std::env::var("BLVM_IBD_GAP_ADMIT_WINDOW")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .filter(|&n| n >= 32)
-            .unwrap_or(256)
-    })
+    256
 }
 
-/// W29: tighter admit/evict window past on-disk body tip while the validation tip is missing.
-/// Default **64** (inject-chain friendly); override with `BLVM_IBD_WAN_GAP_ADMIT_WINDOW` (32–256).
-/// Dest R-81 uses **192** (hero 64 + two packed 64s). Do not dest default 256 (W28d
-/// throttle-at-half grew reorder ~270 and stalled feeder 37–74s).
+/// Tighter admit/evict window past on-disk body tip while the validation tip is missing.
+#[inline]
 pub(crate) fn wan_gap_admit_window() -> u64 {
-    #[cfg(not(test))]
-    {
-        64
-    }
-    #[cfg(test)]
-    {
-        static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            std::env::var("BLVM_IBD_WAN_GAP_ADMIT_WINDOW")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(64)
-                .clamp(32, 256)
-        })
-    }
+    64
 }
 
 pub(crate) fn missing_peer_semaphore(
@@ -1699,42 +1641,14 @@ pub(crate) fn bound_bulk_windows(base: usize, admit: usize, ram_cap: usize) -> (
 /// was written to disk and re-read through the 20 ms inject poll, and on-disk (`store=1`)
 /// holes were 60–75% of the feeder hole wait in every band past 200k. Whatever the
 /// assigner is allowed to fetch, the reorder must be allowed to keep.
+#[inline]
 pub(crate) fn wan_bulk_admit_window() -> u64 {
-    #[cfg(not(test))]
-    {
-        wan_bulk_ahead_cap().max(1024).clamp(256, 8192)
-    }
-    #[cfg(test)]
-    {
-        static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            std::env::var("BLVM_IBD_WAN_BULK_ADMIT_WINDOW")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or_else(|| wan_bulk_ahead_cap().max(1024))
-                .clamp(256, 8192)
-        })
-    }
+    wan_bulk_ahead_cap().max(1024).clamp(256, 8192)
 }
 
-/// Header tip must be at least this far past `next_needed` to treat WAN as bulk catch-up
-/// (multi-peer) rather than near-tip crawl. Env `BLVM_IBD_WAN_BULK_CATCHUP_GAP` (default **2048**).
+#[inline]
 pub(crate) fn wan_bulk_catchup_gap() -> u64 {
-    #[cfg(not(test))]
-    {
-        2048
-    }
-    #[cfg(test)]
-    {
-        static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            std::env::var("BLVM_IBD_WAN_BULK_CATCHUP_GAP")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(2048)
-                .clamp(512, 100_000)
-        })
-    }
+    2048
 }
 
 /// Past body tip but still far from header tip — open multi-peer pipeline (not tip-crawl).
@@ -1789,21 +1703,7 @@ pub(crate) fn sole_tip_workers_per_peer() -> usize {
 
 /// Ahead cap during bulk catch-up past body tip. Env `BLVM_IBD_WAN_BULK_AHEAD` (default **2048**).
 pub(crate) fn wan_bulk_ahead_cap() -> u64 {
-    #[cfg(not(test))]
-    {
-        2048
-    }
-    #[cfg(test)]
-    {
-        static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            std::env::var("BLVM_IBD_WAN_BULK_AHEAD")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(2048)
-                .clamp(512, 8192)
-        })
-    }
+    2048
 }
 
 /// Deep disk-backed download staging horizon beyond `next_needed`.
@@ -1989,126 +1889,46 @@ pub(crate) fn admit_window_for_height(next_needed: u64, admit: u64) -> u64 {
     }
 }
 
-/// A1/W5: shared floor for stall / bridge-full `max_ahead` clamps.
-/// Default **512** so ≥16 peers stay busy at `chunk_size=32`. Env `BLVM_IBD_GAP_AHEAD_FLOOR`.
+/// Shared floor for stall / bridge-full `max_ahead` clamps.
+#[inline]
 pub(crate) fn gap_ahead_floor() -> u64 {
-    static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        std::env::var("BLVM_IBD_GAP_AHEAD_FLOOR")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(512)
-            .clamp(128, 4096)
-    })
+    512
 }
 
-/// P1: max WAN download peers that receive worker slots (top scored). Default 24.
+/// Max WAN download peers that receive worker slots (top scored).
+#[inline]
 pub(crate) fn ibd_active_peer_cap() -> usize {
-    static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        std::env::var("BLVM_IBD_ACTIVE_PEERS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(24)
-            .clamp(4, 128)
-    })
+    24
 }
 
-/// W33d: fewer active workers past body tip — less retry noise, more depth per owner.
+/// Fewer active workers past body tip — less retry noise, more depth per owner.
+#[inline]
 pub(crate) fn ibd_wan_gap_active_peer_cap() -> usize {
-    #[cfg(not(test))]
-    {
-        10
-    }
-    #[cfg(test)]
-    {
-        static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            std::env::var("BLVM_IBD_WAN_GAP_ACTIVE_PEERS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(10)
-                .clamp(4, 24)
-        })
-    }
+    10
 }
 
-/// L1: when validating inside the on-disk body tip, cap download ahead so workers do not
-/// prefetch thousands of local heights into the bridge (live: 4k ahead → bridge wedge at 680k).
+/// When validating inside the on-disk body tip, cap download ahead.
+#[inline]
 pub(crate) fn local_body_ahead_cap() -> u64 {
-    static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        std::env::var("BLVM_IBD_LOCAL_AHEAD")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(256)
-            .clamp(64, 1024)
-    })
+    256
 }
 
-/// W11: past on-disk body tip, keep WAN download ahead bounded so workers do not open a
-/// 2k window while the tip gap starves (live: soft-retries at 685k–686k with tip≈6849xx).
+/// Past on-disk body tip, keep WAN download ahead bounded.
+#[inline]
 pub(crate) fn wan_body_ahead_cap() -> u64 {
-    #[cfg(not(test))]
-    {
-        384
-    }
-    #[cfg(test)]
-    {
-        static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            std::env::var("BLVM_IBD_WAN_AHEAD")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(384)
-                .clamp(128, 2048)
-        })
-    }
+    384
 }
 
-/// W11/W35″: when feeder empty / tip gap missing past body tip, bound ahead near the tip.
-///
-/// Default **256** (was 128). A6l gave sticky `max_in_flight=2`, but with max_ahead=128 the
-/// second 128-span starts at `next+128` which is past `max_start` — dual-pipe was a no-op.
-/// 256 lets sticky hold tip..tip+127 **and** tip+128..tip+255. Still tighter than
-/// `wan_body_ahead_cap` (384). Env `BLVM_IBD_WAN_TIP_AHEAD`.
+/// When feeder empty / tip gap missing past body tip, bound ahead near the tip.
+#[inline]
 pub(crate) fn wan_tip_gap_ahead_cap() -> u64 {
-    #[cfg(not(test))]
-    {
-        256
-    }
-    #[cfg(test)]
-    {
-        static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            std::env::var("BLVM_IBD_WAN_TIP_AHEAD")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(256)
-                .clamp(128, 512)
-        })
-    }
+    256
 }
 
-/// W18: contiguous heights above tip allowed into the bridge during WAN catchup so inject
-/// chains (live mean chained≈30) can flush in one burst. Beyond this band → defer (avoid holes).
-/// Env `BLVM_IBD_WAN_TIP_DISPATCH_BAND` (default 64, clamp 8–256).
+/// Contiguous heights above tip allowed into the bridge during WAN catchup.
+#[inline]
 pub(crate) fn wan_tip_dispatch_band() -> u64 {
-    #[cfg(not(test))]
-    {
-        64
-    }
-    #[cfg(test)]
-    {
-        static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            std::env::var("BLVM_IBD_WAN_TIP_DISPATCH_BAND")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(64)
-                .clamp(8, 256)
-        })
-    }
+    64
 }
 
 /// GAP-7 / L2: refuse dispatch of far-ahead heights into OrderedReadyBridge while the gap
@@ -2578,19 +2398,9 @@ pub(crate) fn utxo_scaled_checkpoint_interval(
     const HIGH_UTXO_THRESHOLD: u64 = 40_000_000;
     const VERY_HIGH_UTXO_THRESHOLD: u64 = 100_000_000;
     let max_interval = if last_utxo_count >= VERY_HIGH_UTXO_THRESHOLD {
-        std::env::var("BLVM_IBD_CHECKPOINT_MAX_INTERVAL_HIGH_UTXO")
-            .ok()
-            .and_then(|s| s.parse::<i32>().ok())
-            .filter(|&n| n >= durability.checkpoint_min_interval)
-            .unwrap_or(80_000)
-            .max(durability.checkpoint_max_interval)
+        80_000i32.max(durability.checkpoint_max_interval)
     } else if last_utxo_count >= HIGH_UTXO_THRESHOLD {
-        std::env::var("BLVM_IBD_CHECKPOINT_MAX_INTERVAL_HIGH_UTXO")
-            .ok()
-            .and_then(|s| s.parse::<i32>().ok())
-            .filter(|&n| n >= durability.checkpoint_min_interval)
-            .unwrap_or(50_000)
-            .max(durability.checkpoint_max_interval)
+        50_000i32.max(durability.checkpoint_max_interval)
     } else {
         durability.checkpoint_max_interval
     };
@@ -4288,7 +4098,6 @@ struct IbdCoordinatorCtx {
     headers_max_failures_for_coord: u32,
     headers_timeout_secs_for_coord: u64,
     ibd_pv_for_coord: blvm_protocol::ProtocolVersion,
-    ibd_store_v2_for_coord: Arc<IbdUtxoStore>,
     live_body_tip_for_coord: u64,
     max_ahead_blocks: u64,
     max_ahead_live: Arc<AtomicU64>,
@@ -4319,7 +4128,6 @@ struct ProactiveGapUnblock<'a, Inject, Dispatch> {
     dynamic_buffer_limit: usize,
     effective_end_live_for_coord: &'a Arc<AtomicU64>,
     feeder_state_for_coord: &'a feeder::FeederState,
-    ibd_store_v2_for_coord: &'a Arc<IbdUtxoStore>,
     live_body_tip_for_coord: u64,
     next_prefetch_height: &'a mut u64,
     ready_bridge_for_coord: &'a Option<Arc<prefetch::OrderedReadyBridge>>,
@@ -4341,13 +4149,11 @@ where
     ) -> bool,
     Dispatch: Fn(
         (
-            Arc<IbdUtxoStore>,
             Vec<OutPointKey>,
             Vec<Hash>,
             u64,
             SharedBlock,
             SharedWitnesses,
-            bool,
         ),
     ) -> Option<(u64, SharedBlock, SharedWitnesses)>,
 {
@@ -4367,7 +4173,6 @@ where
         dynamic_buffer_limit,
         effective_end_live_for_coord,
         feeder_state_for_coord,
-        ibd_store_v2_for_coord,
         live_body_tip_for_coord,
         next_prefetch_height,
         ready_bridge_for_coord,
@@ -4667,15 +4472,7 @@ where
             );
             let keys_owned = std::mem::take(coord_keys_buf);
             let tx_ids_owned = std::mem::take(coord_tx_ids_buf);
-            let ready: ReadyItem = (
-                next_needed,
-                block,
-                witnesses,
-                keys_owned,
-                prefetch::engine_empty_prefetch_arc(),
-                tx_ids_owned,
-                prefetch::engine_empty_spec_adds(),
-            );
+            let ready: ReadyItem = (next_needed, block, witnesses, keys_owned, tx_ids_owned);
             if let Some(bridge) = ready_bridge_for_coord {
                 bridge.force_emit_tip_to_feeder(ready, feeder_state_for_coord);
                 static LEFTOVER_FEEDER_LOG_MS: std::sync::atomic::AtomicU64 =
@@ -4732,18 +4529,11 @@ where
                     coord_tx_ids_buf,
                     coord_keys_buf,
                 );
-                let store = &ibd_store_v2_for_coord;
                 let keys_owned = std::mem::take(coord_keys_buf);
                 let tx_ids_owned = std::mem::take(coord_tx_ids_buf);
-                if let Some((h, block, witnesses)) = dispatch_to_prefetch((
-                    Arc::clone(store),
-                    keys_owned,
-                    tx_ids_owned,
-                    next_needed,
-                    block,
-                    witnesses,
-                    coord_engine_mode,
-                )) {
+                if let Some((h, block, witnesses)) =
+                    dispatch_to_prefetch((keys_owned, tx_ids_owned, next_needed, block, witnesses))
+                {
                     dispatched.remove(&h);
                     reorder_buffer.insert(h, (block, witnesses));
                 }
@@ -5182,7 +4972,6 @@ struct IbdSessionTail<'a> {
     event_publisher: Option<Arc<crate::node::event_publisher::EventPublisher>>,
     feeder_state: feeder::FeederState,
     gap_fill_tx_v2: crossbeam_channel::Sender<PrefetchWorkItemV2>,
-    ibd_store_v2: Arc<IbdUtxoStore>,
     max_ahead_blocks: u64,
     max_ahead_live_for_validation: Arc<AtomicU64>,
     mem_guard: MemoryGuard,
@@ -5274,7 +5063,6 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
         event_publisher,
         feeder_state,
         gap_fill_tx_v2,
-        ibd_store_v2,
         max_ahead_blocks,
         max_ahead_live_for_validation,
         mem_guard,
@@ -5361,7 +5149,6 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
     let utxo_mutex = Arc::new(std::sync::Mutex::new(std::mem::take(utxo_set)));
 
     let feeder_state_valid = Arc::clone(&feeder_state);
-    let ibd_store_v2_valid = Arc::clone(&ibd_store_v2);
     let blockstore_valid = Arc::clone(&blockstore);
     let storage_clone_valid = storage_clone.clone();
     let self_clone_valid = Arc::clone(&self_ibd);
@@ -5388,34 +5175,10 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
         let avail_bytes = read_kb("MemAvailable:").saturating_mul(1024);
         let _ = avail_bytes; // used in log below
 
-        // Empirical RSS cost per UTXO in no-LMDB mode: ~2300 bytes (UTXO heap alone).
-        // Measured on 94 GB machine: h=346k → 19M UTXOs → blvm RSS = 54 GB → 2842 bytes/UTXO
-        // (includes Arc<UTXO> heap, DashMap bucket overhead, allocator fragmentation).
-        // The process also carries ~10 GB of non-UTXO base overhead (debug binary, jemalloc
-        // arenas, code, thread stacks), which the formula must subtract before computing
-        // the UTXO budget, or the cap is too high and OOM occurs.
-        let bytes_per_utxo_rss: u64 = std::env::var("BLVM_IBD_BYTES_PER_UTXO")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(2800);
-        // UTXO set at height H: cumulative net additions ≈ 55 UTXOs/block on average
-        // from genesis through the SegWit era (empirically validated).
+        let bytes_per_utxo_rss: u64 = 2800;
         let utxos_per_block: u64 = 55;
-        // Base process overhead that is NOT part of the UTXO cache: debug binary sections,
-        // thread stacks, jemalloc arenas, DashMap metadata, LMDB env handle.
-        // Observed: ~10 GB on a debug build with 94 GB RAM. Use 12 GB to be safe.
-        let base_process_overhead_bytes: u64 = std::env::var("BLVM_IBD_BASE_OVERHEAD_MB")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(12_288) // 12 GB default
-            .saturating_mul(1024 * 1024);
-        // Budget: 40% of total RAM minus base overhead.  Remainder covers OS page cache,
-        // LMDB mmap pages for block reads (~30-40 GB on this machine), and other processes.
-        // On 94 GB: 40% = 37.7 GB - 12 GB base = 25.7 GB for UTXOs → ~11.2M UTXOs → 204k blocks.
-        let budget_pct: u64 = std::env::var("BLVM_IBD_REPLAY_RAM_PCT")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(40);
+        let base_process_overhead_bytes: u64 = 12_288u64.saturating_mul(1024 * 1024);
+        let budget_pct: u64 = 40;
         let budget_bytes =
             (total_ram_bytes * budget_pct / 100).saturating_sub(base_process_overhead_bytes);
         let max_utxos = budget_bytes / bytes_per_utxo_rss;
@@ -5559,7 +5322,6 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
 
     let params = validation_loop::ValidationParams {
         feeder_state: feeder_state_valid,
-        ibd_store: ibd_store_v2_valid,
         blockstore: blockstore_valid,
         storage: storage_clone_valid,
         parallel_ibd: self_clone_valid,
@@ -6087,7 +5849,6 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
         headers_max_failures_for_coord,
         headers_timeout_secs_for_coord,
         ibd_pv_for_coord,
-        ibd_store_v2_for_coord,
         mut live_body_tip_for_coord,
         max_ahead_blocks,
         max_ahead_live,
@@ -6202,29 +5963,19 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
     // reorder. Live genesis-b 91698: unbounded `.send` after CHEESE dump
     // froze the coordinator (CRAWL silent, SLA/C1T never ran).
     let dispatch_to_prefetch = |item: (
-        Arc<IbdUtxoStore>,
         Vec<OutPointKey>,
         Vec<Hash>,
         u64,
         SharedBlock,
         SharedWitnesses,
-        bool,
     )|
      -> Option<(u64, SharedBlock, SharedWitnesses)> {
-        let (_store, keys, tx_ids, h, block, witnesses, engine_mode) = item;
-        if engine_mode {
+        let (keys, tx_ids, h, block, witnesses) = item;
+        if coord_engine_mode {
             let bridge = ready_bridge_for_coord
                 .as_ref()
                 .expect("engine coordinator bridge");
-            let ready: ReadyItem = (
-                h,
-                block,
-                witnesses,
-                keys,
-                prefetch::engine_empty_prefetch_arc(),
-                tx_ids,
-                prefetch::engine_empty_spec_adds(),
-            );
+            let ready: ReadyItem = (h, block, witnesses, keys, tx_ids);
             // W23: in-order tip → feeder directly (skip bounded ready channel).
             tokio::task::block_in_place(|| {
                 let vh = validation_height_for_coord.load(Ordering::Relaxed);
@@ -6236,10 +5987,6 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
             });
             return None;
         }
-        // W21: validation tip / bridge next_expected must not sit behind thousands of
-        // ahead prefetches on the bulk queue (live WAN TIP_CRAWL: tip in reorder,
-        // bridge_pending=0, feeder=0, ~0.1 BPS while tip_covering=8+). Prefer the
-        // small gap-fill pool so tip reaches OrderedReadyBridge first.
         let tip_priority = ready_bridge_for_coord
             .as_ref()
             .and_then(|b| b.next_expected())
@@ -6249,15 +5996,13 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 .saturating_add(1)
                 == h;
         tokio::task::block_in_place(|| {
-            let item = (_store, keys, tx_ids, h, block, witnesses, false);
+            let item = (keys, tx_ids, h, block, witnesses);
             let reject_full = |it: (
-                Arc<IbdUtxoStore>,
                 Vec<OutPointKey>,
                 Vec<Hash>,
                 u64,
                 SharedBlock,
                 SharedWitnesses,
-                bool,
             )|
              -> Option<(u64, SharedBlock, SharedWitnesses)> {
                 static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -6270,10 +6015,10 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     LAST_MS.store(now_ms, Ordering::Relaxed);
                     warn!(
                         "[IBD_PREFETCH_FULL] h={} — both queues full, put back (do not block coordinator)",
-                        it.3
+                        it.2
                     );
                 }
-                Some((it.3, it.4, it.5))
+                Some((it.2, it.3, it.4))
             };
             if tip_priority {
                 let item = match gap_fill_tx_v2_for_coord.try_send(item) {
@@ -6304,16 +6049,11 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
     // chunks at h=285k-310k). WAN: must clear tip soft-retry budget (25s×3≈75) and
     // approach tip SLA (90s). Live A6h: clamp 15–30s fired "Coordinator stall at gap"
     // mid soft-retry → aborted deep tip pipes → owner tenure p50≈5s → ~4.5 blk/s.
-    // Override via BLVM_IBD_COORD_STALL_SECS.
     let coord_stall_secs: u64 = if wan_multi_peer {
         download_timeout_secs_for_coord.clamp(75, 120)
     } else {
         90
     };
-    let coord_stall_secs = std::env::var("BLVM_IBD_COORD_STALL_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(coord_stall_secs);
     let coord_stall_log_secs = coord_stall_secs;
     let mut coord_buffer_full_since: Option<std::time::Instant> = None;
     // B2b: debounce AHEAD_CLAMP logs; track feeder-nonempty duration before restore.
@@ -6337,19 +6077,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
     // R-190: covering=0 and H not dispatched (STREAM then drop).
     // W22: bridge cursor ahead of validation (tip emitted, not yet consumed / lost).
     let mut bridge_ahead_since: Option<(u64, std::time::Instant)> = None;
-    let tip_inflight_grace = Duration::from_secs({
-        #[cfg(not(test))]
-        {
-            10
-        }
-        #[cfg(test)]
-        {
-            std::env::var("BLVM_IBD_TIP_INFLIGHT_GRACE_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(10)
-        }
-    });
+    let tip_inflight_grace = Duration::from_secs(10);
     #[cfg(target_os = "linux")]
     let mut coord_emergency_log = std::time::Instant::now();
     loop {
@@ -6998,18 +6726,11 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     &mut coord_tx_ids_buf,
                     &mut coord_keys_buf,
                 );
-                let store = &ibd_store_v2_for_coord;
                 let keys_owned = std::mem::take(&mut coord_keys_buf);
                 let tx_ids_owned = std::mem::take(&mut coord_tx_ids_buf);
-                if let Some((h, block, witnesses)) = dispatch_to_prefetch((
-                    Arc::clone(store),
-                    keys_owned,
-                    tx_ids_owned,
-                    next_needed,
-                    block,
-                    witnesses,
-                    coord_engine_mode,
-                )) {
+                if let Some((h, block, witnesses)) =
+                    dispatch_to_prefetch((keys_owned, tx_ids_owned, next_needed, block, witnesses))
+                {
                     dispatched.remove(&h);
                     reorder_buffer.insert(h, (block, witnesses));
                 }
@@ -7378,7 +7099,6 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
             dynamic_buffer_limit,
             effective_end_live_for_coord: &effective_end_live_for_coord,
             feeder_state_for_coord: &feeder_state_for_coord,
-            ibd_store_v2_for_coord: &ibd_store_v2_for_coord,
             live_body_tip_for_coord,
             next_prefetch_height: &mut next_prefetch_height,
             ready_bridge_for_coord: &ready_bridge_for_coord,
@@ -7660,18 +7380,9 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     &mut coord_tx_ids_buf,
                     &mut coord_keys_buf,
                 );
-                let store = &ibd_store_v2_for_coord;
                 let keys_owned = std::mem::take(&mut coord_keys_buf);
                 let tx_ids_owned = std::mem::take(&mut coord_tx_ids_buf);
-                let item = (
-                    Arc::clone(store),
-                    keys_owned,
-                    tx_ids_owned,
-                    h,
-                    block,
-                    witnesses,
-                    coord_engine_mode,
-                );
+                let item = (keys_owned, tx_ids_owned, h, block, witnesses);
                 if let Some((h, block, witnesses)) = dispatch_to_prefetch(item) {
                     dispatched.remove(&h);
                     reorder_buffer.insert(h, (block, witnesses));
@@ -7708,15 +7419,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                         || download::download_diag_lock_busy(),
                 );
                 if wan_tip_crawl && !crawl_busy {
-                    // B-7: default 5s hid holes shorter than the sample.
-                    // Dest can set BLVM_IBD_CRAWL_LOG_MS=1000.
-                    let crawl_every = Duration::from_millis(latch_env!(u64, {
-                        std::env::var("BLVM_IBD_CRAWL_LOG_MS")
-                            .ok()
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(5000)
-                            .clamp(200, 10_000)
-                    }));
+                    let crawl_every = Duration::from_millis(5000);
                     let should_log = tip_crawl_logged_at
                         .map(|t| t.elapsed() >= crawl_every)
                         .unwrap_or(true);
@@ -7935,17 +7638,14 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                         &mut coord_tx_ids_buf,
                         &mut coord_keys_buf,
                     );
-                    let store = &ibd_store_v2_for_coord;
                     let keys_owned = std::mem::take(&mut coord_keys_buf);
                     let tx_ids_owned = std::mem::take(&mut coord_tx_ids_buf);
                     if let Some((h, block, witnesses)) = dispatch_to_prefetch((
-                        Arc::clone(store),
                         keys_owned,
                         tx_ids_owned,
                         next_needed,
                         block,
                         witnesses,
-                        coord_engine_mode,
                     )) {
                         dispatched.remove(&h);
                         reorder_buffer.insert(h, (block, witnesses));
@@ -8208,13 +7908,9 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
         let next_needed_for_poll = validation_height_for_coord
             .load(Ordering::Relaxed)
             .saturating_add(1);
-        let gap_poll_ms: u64 = std::env::var("BLVM_IBD_GAP_POLL_MS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| {
-                default_gap_poll_ms(next_needed_for_poll, confirmed_body_height_for_coord)
-            })
-            .clamp(1, 5_000);
+        let gap_poll_ms: u64 =
+            default_gap_poll_ms(next_needed_for_poll, confirmed_body_height_for_coord)
+                .clamp(1, 5_000);
         // Synth bulk & local replay: never park on the 30–90s stall recv. When tip sits
         // in reorder/feeder during local replay (`next_needed <= wan_body_tip`),
         // `block_rx` is quiet while `gap_poll=false` and `tip_handoff_urgent=false` —
@@ -8535,18 +8231,9 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     &mut coord_tx_ids_buf,
                     &mut coord_keys_buf,
                 );
-                let store = &ibd_store_v2_for_coord;
                 let keys_owned = std::mem::take(&mut coord_keys_buf);
                 let tx_ids_owned = std::mem::take(&mut coord_tx_ids_buf);
-                let item = (
-                    Arc::clone(store),
-                    keys_owned,
-                    tx_ids_owned,
-                    h,
-                    block,
-                    witnesses,
-                    coord_engine_mode,
-                );
+                let item = (keys_owned, tx_ids_owned, h, block, witnesses);
                 if let Some((h, block, witnesses)) = dispatch_to_prefetch(item) {
                     dispatched.remove(&h);
                     reorder_buffer.insert(h, (block, witnesses));
@@ -8633,18 +8320,9 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     &mut coord_tx_ids_buf,
                     &mut coord_keys_buf,
                 );
-                let store = &ibd_store_v2_for_coord;
                 let keys_owned = std::mem::take(&mut coord_keys_buf);
                 let tx_ids_owned = std::mem::take(&mut coord_tx_ids_buf);
-                let item = (
-                    Arc::clone(store),
-                    keys_owned,
-                    tx_ids_owned,
-                    h,
-                    block,
-                    witnesses,
-                    coord_engine_mode,
-                );
+                let item = (keys_owned, tx_ids_owned, h, block, witnesses);
                 if let Some((h, block, witnesses)) = dispatch_to_prefetch(item) {
                     let _ = insert_reorder_gap_aware(
                         &mut reorder_buffer,
@@ -8832,18 +8510,9 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     &mut coord_tx_ids_buf,
                     &mut coord_keys_buf,
                 );
-                let store = &ibd_store_v2_for_coord;
                 let keys_owned = std::mem::take(&mut coord_keys_buf);
                 let tx_ids_owned = std::mem::take(&mut coord_tx_ids_buf);
-                let item = (
-                    Arc::clone(store),
-                    keys_owned,
-                    tx_ids_owned,
-                    h,
-                    block,
-                    witnesses,
-                    coord_engine_mode,
-                );
+                let item = (keys_owned, tx_ids_owned, h, block, witnesses);
                 if let Some((h, block, witnesses)) = dispatch_to_prefetch(item) {
                     dispatched.remove(&h);
                     reorder_buffer.insert(h, (block, witnesses));
@@ -9564,15 +9233,8 @@ impl ParallelIBD {
             let (floor, ram_ceiling) =
                 memory::download_block_queue_ceiling_for_ram(mem_guard.system_total_ram_mb());
             let raw = base.max(parallel).clamp(floor, 8192);
-            let env_cap = std::env::var("BLVM_IBD_DOWNLOAD_QUEUE_MAX_BLOCKS")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|&n| n > 0);
             let capped = raw.min(ram_ceiling);
-            match env_cap {
-                Some(e) => capped.min(e).max(floor),
-                None => capped.max(floor),
-            }
+            capped.max(floor)
         };
         let (block_tx, mut block_rx) =
             tokio::sync::mpsc::channel::<(u64, SharedBlock, SharedWitnesses)>(
@@ -9661,36 +9323,7 @@ impl ParallelIBD {
         #[cfg(target_os = "linux")]
         memory::refresh_stale_emergency_pressure(coord_rss_budget_mb);
         info!("IBD UTXO path: engine");
-        let ibd_memory_only = true;
-        let ibd_store_v2: Arc<IbdUtxoStore> = {
-            let tree = storage
-                .open_tree("ibd_utxos")
-                .context("Failed to open IBD UTXO tree")?;
-            info!(
-                "IBD v2: IbdUtxoStore shell (inactive; engine holds the UTXO set), max_cache={} entries",
-                effective_max_entries
-            );
-            let eviction: crate::storage::ibd_utxo_store::EvictionStrategy = self
-                .config
-                .eviction
-                .parse()
-                .unwrap_or(crate::storage::ibd_utxo_store::EvictionStrategy::Fifo);
-            let utxo_disk_baseline = storage
-                .chain()
-                .get_utxo_watermark()
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| start_height.saturating_sub(1));
-            Arc::new(IbdUtxoStore::new_with_options(
-                tree,
-                utxo_flush_threshold,
-                ibd_memory_only,
-                effective_max_entries,
-                eviction,
-                utxo_disk_baseline,
-                storage.utxo_value_codec(),
-            ))
-        };
+        let _ = (utxo_flush_threshold, effective_max_entries);
         let utxo_engine: Option<Arc<crate::storage::ibd_engine::UtxoDatabase>> = {
             let engine_path = crate::config::ibd::ibd_engine_path(storage.data_dir().as_deref());
             let commit_present = crate::storage::ibd_engine::winning_height(&engine_path).is_some();
@@ -10048,7 +9681,6 @@ impl ParallelIBD {
                 let (gap_tx_v2, _gap_rx) = crossbeam_channel::bounded::<PrefetchWorkItemV2>(1);
                 (in_tx, gap_tx_v2, bridge, out_rx, Vec::new())
             } else {
-                let store = Arc::clone(&ibd_store_v2);
                 let (in_tx, in_rx) =
                     crossbeam_channel::bounded::<PrefetchWorkItemV2>(max_prefetches_in_flight);
                 let (gap_tx_v2, gap_rx_v2) =
@@ -10058,17 +9690,15 @@ impl ParallelIBD {
                 for _ in 0..prefetch_workers {
                     let rx_clone = in_rx.clone();
                     let bridge_clone = Arc::clone(&bridge);
-                    let store = Arc::clone(&store);
                     prefetch_join_handles.push(std::thread::spawn(move || {
-                        prefetch::run_prefetch_worker(rx_clone, bridge_clone, store)
+                        prefetch::run_prefetch_worker(rx_clone, bridge_clone)
                     }));
                 }
                 for _ in 0..gap_fill_workers {
                     let rx_clone = gap_rx_v2.clone();
                     let bridge_clone = Arc::clone(&bridge);
-                    let store = Arc::clone(&store);
                     prefetch_join_handles.push(std::thread::spawn(move || {
-                        prefetch::run_prefetch_worker(rx_clone, bridge_clone, store)
+                        prefetch::run_prefetch_worker(rx_clone, bridge_clone)
                     }));
                 }
                 info!(
@@ -10407,10 +10037,7 @@ impl ParallelIBD {
         // engine-mode dispatch dumps every ahead height into the bridge and pending grows to
         // 3–4k (~6–8 GB) while validation waits on a single gap. Default: ≤512 or reorder cap.
         // Override: BLVM_IBD_BRIDGE_PENDING_MAX (≥32).
-        let bridge_pending_max: usize = clamped_bridge_pending_max(
-            std::env::var("BLVM_IBD_BRIDGE_PENDING_MAX").ok().as_deref(),
-            coord_buffer_limit,
-        );
+        let bridge_pending_max: usize = clamped_bridge_pending_max(None, coord_buffer_limit);
         if wan_multi_peer {
             info!(
                 "Coordinator: WAN multi-peer reorder buffer={} blocks",
@@ -10419,7 +10046,6 @@ impl ParallelIBD {
         }
         let gap_fill_tx_v2_for_coord = gap_fill_tx_v2.clone();
         let prefetch_input_tx_v2_for_coord = prefetch_input_tx_v2.clone();
-        let ibd_store_v2_for_coord = Arc::clone(&ibd_store_v2);
         let stall_tx_for_coord = stall_tx.clone();
         // When engine mode is active, prefetch workers skip prefetch_build_utxo_map and
         // build_spec_adds (both results are discarded by the engine validation path), and the
@@ -10536,7 +10162,6 @@ impl ParallelIBD {
             headers_max_failures_for_coord,
             headers_timeout_secs_for_coord,
             ibd_pv_for_coord,
-            ibd_store_v2_for_coord,
             live_body_tip_for_coord,
             max_ahead_blocks,
             max_ahead_live,
@@ -10564,7 +10189,6 @@ impl ParallelIBD {
             event_publisher,
             feeder_state,
             gap_fill_tx_v2,
-            ibd_store_v2,
             max_ahead_blocks,
             max_ahead_live_for_validation,
             mem_guard,

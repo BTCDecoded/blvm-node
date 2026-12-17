@@ -354,16 +354,7 @@ impl MemoryAge {
     /// rises, contracts automatically (`Elevated` → `18_000`, `Critical`/`Emergency` → `10_000`)
     /// so `eviction_age = 3` shrinks from ~1.05 GiB down to ~300 MiB without permanently
     /// crippling small hosts at boot.
-    ///
-    /// Override via `BLVM_IBD_MUTABLE_RUN_MAX_ENTRIES` (`10_000..=50_000`).
     pub(crate) fn mutable_run_max_entries_for_pressure(level_u8: u8) -> usize {
-        if let Some(env_val) = std::env::var("BLVM_IBD_MUTABLE_RUN_MAX_ENTRIES")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| (10_000..=50_000).contains(&n))
-        {
-            return env_val;
-        }
         match level_u8 {
             0 => 35_000,
             1 => 18_000,

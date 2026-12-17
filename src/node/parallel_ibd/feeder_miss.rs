@@ -60,11 +60,7 @@ pub fn enabled() -> bool {
 }
 
 pub fn init_from_env() {
-    let on = !matches!(
-        std::env::var("BLVM_IBD_FEEDER_MISS").as_deref(),
-        Ok("0") | Ok("false") | Ok("FALSE") | Ok("off")
-    );
-    ENABLED.store(on, Ordering::Relaxed);
+    ENABLED.store(true, Ordering::Relaxed);
 }
 
 fn now_ns() -> u64 {

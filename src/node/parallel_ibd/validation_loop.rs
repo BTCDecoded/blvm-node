@@ -7,17 +7,15 @@
 use super::feeder::FeederState;
 use super::latch_env;
 use super::memory::{self, MemoryGuard, PressureLevel};
-use super::types::PrefetchedUtxoMap;
 use crate::storage::Storage;
 use crate::storage::blockstore::BlockStore;
 use crate::storage::disk_utxo::{
     OutPointKey, block_input_keys_batch_into_arc, block_input_keys_into_filtered,
-    block_input_keys_into_filtered_with_tx_ids, key_to_outpoint, outpoint_to_key,
+    block_input_keys_into_filtered_with_tx_ids, outpoint_to_key,
 };
 use crate::storage::ibd_engine::{
     PartialSpendSession, SortedSpendSession, SpendSession, UtxoDatabase, hotpath_timer_sample,
 };
-use crate::storage::ibd_utxo_store::{IbdUtxoStore, PendingFlushPackage};
 use crate::utils::time::current_timestamp;
 use anyhow::Result;
 use blvm_protocol::bip_validation::Bip30Index;

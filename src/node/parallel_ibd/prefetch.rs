@@ -1,59 +1,18 @@
-//! UTXO prefetch workers for parallel IBD.
+//! Ordered ready-bridge and pass-through workers for parallel IBD.
 //!
-//! Workers load UTXOs for upcoming blocks while validation runs, hiding disk latency.
-
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Aggregate multi_get disk latency across all prefetch workers (milliseconds).
-static PREFETCH_TOTAL_DISK_MS: AtomicU64 = AtomicU64::new(0);
-/// Total number of individual UTXO keys fetched from disk by prefetch workers.
-static PREFETCH_TOTAL_DISK_READS: AtomicU64 = AtomicU64::new(0);
-/// Total blocks processed by all prefetch workers (for avg disk-reads/block).
-static PREFETCH_TOTAL_BLOCKS: AtomicU64 = AtomicU64::new(0);
+//! Reorders out-of-order block completions into strict ascending height order before
+//! handing them to the feeder buffer. UTXO resolution runs in `ibd_engine::SpendSession`.
 
 #[cfg(feature = "production")]
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 #[cfg(feature = "production")]
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "production")]
-use std::sync::LazyLock;
-
-#[cfg(feature = "production")]
-use blvm_protocol::types::UTXO;
-#[cfg(feature = "production")]
-use blvm_protocol::{Block, Hash, UtxoSet};
-#[cfg(feature = "production")]
 use crossbeam_channel::{Receiver, Sender};
-#[cfg(feature = "production")]
-use rustc_hash::FxHashMap;
 
-#[cfg(feature = "production")]
-use crate::storage::disk_utxo::{OutPointKey, load_keys_from_disk};
-#[cfg(feature = "production")]
-use crate::storage::ibd_utxo_store::IbdUtxoStore;
-
-use super::types::{PrefetchWorkItemV2, PrefetchedUtxoMap, ReadyItem};
-
-#[cfg(feature = "production")]
-static ENGINE_EMPTY_PREFETCH_ARC: LazyLock<PrefetchedUtxoMap> =
-    LazyLock::new(|| Arc::new(FxHashMap::default()));
-
-#[cfg(feature = "production")]
-static ENGINE_EMPTY_SPEC_ADDS: LazyLock<Arc<UtxoSet>> =
-    LazyLock::new(|| Arc::new(UtxoSet::default()));
-
-/// Shared empty prefetch map for engine-mode `ReadyItem` field 5 (no per-block alloc).
-#[cfg(feature = "production")]
-pub(crate) fn engine_empty_prefetch_arc() -> PrefetchedUtxoMap {
-    Arc::clone(&ENGINE_EMPTY_PREFETCH_ARC)
-}
-
-/// Shared empty spec-adds set for engine-mode `ReadyItem` field 6.
-#[cfg(feature = "production")]
-pub(crate) fn engine_empty_spec_adds() -> Arc<UtxoSet> {
-    Arc::clone(&ENGINE_EMPTY_SPEC_ADDS)
-}
+use super::types::{PrefetchWorkItemV2, ReadyItem};
 
 /// Reorders prefetch completions so the feeder always receives blocks in ascending height.
 /// Parallel workers finish UTXO loads out of order; without this, `ready_tx` can deliver N+k
@@ -73,23 +32,9 @@ pub(crate) struct OrderedReadyBridge {
 /// missing (`BLVM_IBD_WAN_BRIDGE_TIGHT_KEEP`, default 128). R-340: also the dispatch band on
 /// the `bulk_catchup` path, so the coordinator never hands the bridge blocks it will evict
 /// (R-339: 1466 evictions × 32 blocks reloaded from disk and re-parsed).
-#[inline(never)]
+#[inline]
 pub(crate) fn wan_bridge_tight_keep() -> u64 {
-    #[cfg(not(test))]
-    {
-        128
-    }
-    #[cfg(test)]
-    {
-        static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            std::env::var("BLVM_IBD_WAN_BRIDGE_TIGHT_KEEP")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(128)
-                .clamp(32, 512)
-        })
-    }
+    128
 }
 
 struct OrderedReadyInner {
@@ -480,7 +425,7 @@ impl OrderedReadyBridge {
     }
 
     fn insert_ready_into_feeder(feeder: &super::feeder::FeederState, item: ReadyItem, est: usize) {
-        let (hh, b, w, keys, u, tx_ids, spec_adds) = item;
+        let (hh, b, w, keys, tx_ids) = item;
         let wait_tip = super::IBD_FEEDER_WAIT_TIP.load(Ordering::Relaxed);
         let should_wake = {
             let mut fg = feeder.0.lock();
@@ -489,15 +434,14 @@ impl OrderedReadyBridge {
             if hh <= fg.0.max_removed_height() {
                 return;
             }
-            // If already buffered (e.g. by `ibd-store-ahead`) and this item carries no
-            // prefetched UTXOs (engine mode), preserve the existing entry without churn.
-            if fg.0.get(hh).is_some() && u.is_empty() {
+            // If already buffered (e.g. by `ibd-store-ahead`), preserve the existing entry without churn.
+            if fg.0.get(hh).is_some() {
                 return;
             }
             // In-order tip always bypasses feeder backpressure (same rule as feeder thread
             // when `h < min_buffered_height` or buffer empty).
             let was_empty = fg.0.is_empty();
-            fg.0.insert(hh, (b, w, keys, u, tx_ids, spec_adds, est));
+            fg.0.insert(hh, (b, w, keys, tx_ids, est));
             fg.2 = fg.0.total_bytes();
             super::IBD_FEEDER_BUFFER_BLOCKS.store(fg.0.len(), Ordering::Relaxed);
             super::tip_stage::mark_feeder(hh);
@@ -519,13 +463,7 @@ impl OrderedReadyBridge {
         let Some(mut n) = g.next_expected else {
             return;
         };
-        let max_burst: u64 = super::latch_env!(u64, {
-            std::env::var("BLVM_IBD_FEEDER_FLUSH_BURST")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(64)
-                .clamp(8, 256)
-        });
+        let max_burst: u64 = 64;
         let wait_tip = super::IBD_FEEDER_WAIT_TIP.load(Ordering::Relaxed);
         // N16: estimate outside the feeder lock (same as `insert_ready_into_feeder`).
         // Holding feeder.0 across full witness walks stalled tip take under burst flush.
@@ -549,14 +487,14 @@ impl OrderedReadyBridge {
             let was_empty = fg.0.is_empty();
             let mut inserted_any = false;
             for (item, est) in prepared {
-                let (hh, b, w, keys, u, tx_ids, spec_adds) = item;
+                let (hh, b, w, keys, tx_ids) = item;
                 if hh <= fg.0.max_removed_height() {
                     continue;
                 }
-                if fg.0.get(hh).is_some() && u.is_empty() {
+                if fg.0.get(hh).is_some() {
                     continue;
                 }
-                fg.0.insert(hh, (b, w, keys, u, tx_ids, spec_adds, est));
+                fg.0.insert(hh, (b, w, keys, tx_ids, est));
                 super::tip_stage::mark_feeder(hh);
                 super::feeder_miss::note_feeder_insert(hh);
                 inserted_any = true;
@@ -831,25 +769,9 @@ impl OrderedReadyBridge {
         }
         // L2: inside-window peel opt-in for local (`BLVM_IBD_B1B_PEEL`).
         // WAN peel is separately opt-in (`BLVM_IBD_WAN_B1B_PEEL`) — default ON peel
-        // destroyed the tip pipe under next_expected_missing (2026-07-14 wan-bench).
-        let b1b_peel = if wan_tip_crawl {
-            #[cfg(not(test))]
-            {
-                false
-            }
-            #[cfg(test)]
-            {
-                matches!(
-                    std::env::var("BLVM_IBD_WAN_B1B_PEEL").ok().as_deref(),
-                    Some("1") | Some("true") | Some("TRUE")
-                )
-            }
-        } else {
-            matches!(
-                std::env::var("BLVM_IBD_B1B_PEEL").ok().as_deref(),
-                Some("1") | Some("true") | Some("TRUE")
-            )
-        };
+        // Inside-window peel experiment retired (always off).
+        let _ = wan_tip_crawl;
+        let b1b_peel = false;
         if b1b_peel
             && next_expected_missing
             && window >= tight_keep
@@ -1018,152 +940,19 @@ impl OrderedReadyBridge {
     }
 }
 
-/// Single-pass: cache lookup + disk load + map build.
-/// Used by prefetch workers to build UTXO map for a block.
-/// Updates global counters for [PREFETCH_PERF] logging in the worker loop.
-#[cfg(feature = "production")]
-pub(crate) fn prefetch_build_utxo_map(
-    store: &IbdUtxoStore,
-    keys: &[OutPointKey],
-) -> FxHashMap<OutPointKey, Arc<UTXO>> {
-    let mut full_map = FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
-    let mut to_load: Vec<OutPointKey> = Vec::new();
-    for key in keys {
-        if let Some(ref r) = store.cache_get(key) {
-            full_map.insert(*key, Arc::clone(&r.utxo));
-            continue;
-        }
-        to_load.push(*key);
-    }
-    if !to_load.is_empty() && !store.memory_only() {
-        let miss_count = to_load.len() as u64;
-        let t_disk = std::time::Instant::now();
-        if let Ok((loaded, keys_scanned)) =
-            load_keys_from_disk(store.disk_clone(), to_load, store.value_codec())
-        {
-            let disk_ms = t_disk.elapsed().as_millis() as u64;
-            PREFETCH_TOTAL_DISK_MS.fetch_add(disk_ms, Ordering::Relaxed);
-            PREFETCH_TOTAL_DISK_READS.fetch_add(miss_count, Ordering::Relaxed);
-            let skip_recache = store.skip_recache_disk_hits();
-            if skip_recache {
-                for (key, utxo) in loaded {
-                    let arc = Arc::new(utxo);
-                    full_map.insert(key, arc);
-                }
-            } else {
-                let mut pairs: Vec<(OutPointKey, Arc<UTXO>)> = Vec::with_capacity(loaded.len());
-                for (key, utxo) in loaded {
-                    let arc = Arc::new(utxo);
-                    full_map.insert(key, Arc::clone(&arc));
-                    pairs.push((key, arc));
-                }
-                if !pairs.is_empty() {
-                    store.cache_insert_and_track_batch(&pairs);
-                }
-            }
-            // Check in_flight for any keys the disk lookup missed. This handles the race
-            // where a flush is mid-commit (ADD not yet durable) when the disk lookup runs —
-            // the same race that causes IBD_MISSING_UTXO if supplement also misses them.
-            // Supplement has its own pre+post in_flight scan so this is defence-in-depth.
-            if store.max_entries_is_bounded() {
-                store.supplement_in_flight_for_keys(&keys_scanned, &mut full_map);
-            }
-        }
-    }
-    PREFETCH_TOTAL_BLOCKS.fetch_add(1, Ordering::Relaxed);
-    full_map
-}
-
-/// Build the speculative-additions `UtxoSet` for a block: every output the block creates, ready
-/// to plug View(h+k) holes for blocks that arrive at the validation worker before this block's
-/// own validation has retired. Equivalent to `D(h).additions` ∪ intra-block-spent outputs (which
-/// later blocks never reference, so the over-approximation is harmless).
-///
-/// Runs the same compute on the prefetch worker pool (`cpus * 2` threads), which is otherwise
-/// idle while disk MultiGet RTTs complete. Moving this off the validation dispatcher removes
-/// ~O(outputs) HashMap inserts + `Arc::new(UTXO)` allocations from the single-threaded hot path
-/// (~3-15 ms/block at h>300k where blocks have 2-4k outputs).
-/// Accepts `SharedBlock` (Arc<Block>) so callers pass the same Arc rather than a raw reference,
-/// matching the Arc-first pipeline convention.
-#[cfg(feature = "production")]
-pub(crate) fn build_spec_adds(block: &Block, tx_ids: &[Hash], height: u64) -> UtxoSet {
-    let mut map = UtxoSet::default();
-    for (tx_idx, (tx, txid)) in block.transactions.iter().zip(tx_ids.iter()).enumerate() {
-        let is_coinbase = tx_idx == 0;
-        for (out_idx, output) in tx.outputs.iter().enumerate() {
-            let op = blvm_protocol::OutPoint {
-                hash: *txid,
-                index: out_idx as u32,
-            };
-            let utxo = UTXO {
-                value: output.value,
-                script_pubkey: output.script_pubkey.as_slice().into(),
-                height,
-                is_coinbase,
-            };
-            map.insert(op, Arc::new(utxo));
-        }
-    }
-    map
-}
-
-/// Run a single prefetch worker. Receives work items, builds UTXO map, sends to ready queue
+/// Run a single ordered-ready worker. Forwards incoming blocks to the ready queue
 /// **via `OrderedReadyBridge`** so heights reach the feeder in strict ascending order even when
-/// parallel workers complete out of order. Without the bridge the feeder can land N+1 before N
-/// and the validation cursor stalls (min_buffered_height > next_validation_height).
-///
-/// Logs [PREFETCH_PERF] aggregate stats every 5000 blocks to track disk latency evolution.
+/// parallel workers complete out of order.
 #[cfg(feature = "production")]
 pub(crate) fn run_prefetch_worker(
     rx: Receiver<PrefetchWorkItemV2>,
     bridge: Arc<OrderedReadyBridge>,
-    store: Arc<IbdUtxoStore>,
 ) {
-    let _ = store; // store handed to closures via the work item; kept on signature for future reuse
-    let mut local_blocks: u64 = 0;
     // `block: SharedBlock` and `witnesses: SharedWitnesses` are Arc — no deep copy.
-    while let Ok((s, keys, tx_ids, h, block, witnesses, engine_mode)) = rx.recv() {
-        // In engine mode the age-tiered UtxoDatabase resolves all UTXOs on the worker thread
-        // via PartialSpendSession::complete(). The prefetch map and spec_adds are consumed only
-        // by the legacy IbdUtxoStore path — skip both to avoid ~440 wasted DashMap lookups +
-        // RocksDB MultiGet + ~2000 Arc<UTXO> allocs per block that are immediately discarded.
-        let (full_map, spec_adds) = if engine_mode {
-            (engine_empty_prefetch_arc(), engine_empty_spec_adds())
-        } else {
-            let full_map = Arc::new(prefetch_build_utxo_map(&s, &keys));
-            // Build spec_adds on this worker thread (was on the dispatcher; see `build_spec_adds`).
-            let spec_adds = Arc::new(build_spec_adds(&block, &tx_ids, h));
-            (full_map, spec_adds)
-        };
-        let item: ReadyItem = (h, block, witnesses, keys, full_map, tx_ids, spec_adds);
+    while let Ok((keys, tx_ids, h, block, witnesses)) = rx.recv() {
+        let item: ReadyItem = (h, block, witnesses, keys, tx_ids);
         let vh = super::tip_stage::tracked_tip_height().saturating_sub(1);
         bridge.worker_complete(h, item, vh);
-        local_blocks += 1;
-        // Log aggregate stats every 5000 blocks processed by this worker.
-        if local_blocks.is_multiple_of(5_000) {
-            let total_blocks = PREFETCH_TOTAL_BLOCKS.load(Ordering::Relaxed);
-            let total_reads = PREFETCH_TOTAL_DISK_READS.load(Ordering::Relaxed);
-            let total_ms = PREFETCH_TOTAL_DISK_MS.load(Ordering::Relaxed);
-            let avg_ms_per_read = if total_reads > 0 {
-                total_ms as f64 / total_reads as f64
-            } else {
-                0.0
-            };
-            let reads_per_block = if total_blocks > 0 {
-                total_reads as f64 / total_blocks as f64
-            } else {
-                0.0
-            };
-            tracing::info!(
-                "[PREFETCH_PERF] h={} total_blocks={} disk_reads={} disk_ms={} avg_ms_per_read={:.3} reads_per_block={:.1}",
-                h,
-                total_blocks,
-                total_reads,
-                total_ms,
-                avg_ms_per_read,
-                reads_per_block
-            );
-        }
     }
 }
 

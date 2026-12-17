@@ -10,15 +10,10 @@ use std::sync::Mutex;
 /// One-slot tip release latch. Replaces stale heights with the newest tip offer.
 static TIP_RELEASE_LATCH: Mutex<Option<(u64, SharedBlock, SharedWitnesses)>> = Mutex::new(None);
 
-/// Opt-in W6/N14 release-side tip drain (`BLVM_IBD_RELEASE_SIDE_DRAIN=1`).
+/// Release-side tip drain experiment retired (default off).
+#[inline]
 pub(crate) fn release_side_drain_enabled() -> bool {
-    matches!(
-        std::env::var("BLVM_IBD_RELEASE_SIDE_DRAIN")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("yes") | Some("on")
-    )
+    false
 }
 
 /// Latch tip body when `block_tx` is full. Returns previous latched height if replaced.

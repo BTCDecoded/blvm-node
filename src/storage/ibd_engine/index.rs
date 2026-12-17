@@ -135,131 +135,50 @@ pub(crate) fn should_serialize_merge(
 /// Threshold: age N is safe when `avail_mb > merge_peak_for_N + ~10 GB` (non-index blvm).
 /// We use `avail_mb` (MemAvailable), not total RAM — this already accounts for OS overhead
 /// and co-resident services. Using MemTotal over-estimates headroom on shared machines.
-///
-/// Spill-tier early merge batch size (`BLVM_IBD_SPILL_MERGE_TAKE`).
-///
-/// Default **0** (legacy fan_in-only). Opt-in take=2 was tried on synth 300→400 and
-/// **regressed** wall BPS vs lever C (≈451/205 vs ≈473/237) despite smaller spills;
-/// tip 400→500 also cliffed under take=2. Keep available for A/B, never default on.
+/// Spill-tier early merge experiment retired (default 0 = fan_in-only).
+#[inline]
 fn spill_merge_take_from_env() -> usize {
-    static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        std::env::var("BLVM_IBD_SPILL_MERGE_TAKE")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .filter(|&n| n <= K_FAN_IN)
-            .unwrap_or(0)
-    })
+    0
 }
 
-/// When set (`1`/`true`/`yes`), Elevated pressure (level 1) does **not** demote
-/// eviction age. Critical still demotes unless `BLVM_IBD_CRITICAL_NO_DEMOTE` is set;
-/// Emergency floors unless tip-crawl supply is healthy (C2 / KEEP C0).
-///
-/// Synth 300→400: Elevated demote 4→3 was measured as a phase-2 accelerator toward
-/// mega disk spills; this gate lets us A/B residency without losing Critical safety.
-/// Not OnceLock — must be flip-able in unit tests / adaptive A/B without process restart
-/// for the value itself (binary still restarted per adaptive iter).
+#[inline]
 fn elevated_no_demote_from_env() -> bool {
-    matches!(
-        std::env::var("BLVM_IBD_ELEVATED_NO_DEMOTE")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("yes") | Some("on")
-    )
+    false
 }
 
-/// When set (`1`/`true`/`yes`), Critical pressure (level 2) does **not** demote
-/// eviction age. Emergency (level 3) still demotes to the mutable floor.
-///
-/// F6 synth: tip **regressed** (Emergency still demoted; disk_ms worse). Leave off.
+#[inline]
 fn critical_no_demote_from_env() -> bool {
-    matches!(
-        std::env::var("BLVM_IBD_CRITICAL_NO_DEMOTE")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("yes") | Some("on")
-    )
+    false
 }
 
-/// When set (`1`/`true`/`yes`), Critical demotes **one step** (`boot-1`) instead of
-/// jumping to the mutable floor. Emergency still jumps to the floor.
-///
-/// F7: age=5 + elev still Critical `5→3` and tip cratered. Soft demote makes age=5
-/// Critical become `5→4` (keep one frozen age resident). No-op at boot=4 (4→3).
+#[inline]
 fn critical_soft_demote_from_env() -> bool {
-    matches!(
-        std::env::var("BLVM_IBD_CRITICAL_SOFT_DEMOTE")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("yes") | Some("on")
-    )
+    false
 }
 
-/// F11: when set, HotPin is **not** cleared on Critical (level 2) — only Emergency (3).
-/// Default off (F10 behavior: clear on Critical+).
+#[inline]
 fn hot_pin_keep_on_critical_from_env() -> bool {
-    matches!(
-        std::env::var("BLVM_IBD_HOT_PIN_KEEP_ON_CRITICAL")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("yes") | Some("on")
-    )
+    false
 }
 
-/// HP-M1: defer HotPin clear under Emergency until sustained for this many ms
-/// (default 0 = immediate clear, F11 behavior). Brief Emergency spikes (often <1s after
-/// mega-pin install) otherwise drop a multi-GiB HotPin and tip `disk_ms` cliffs.
-/// Critical still honors `HOT_PIN_KEEP_ON_CRITICAL`; this only gates level‑3 clears.
+#[inline]
 fn hot_pin_emergency_hold_ms_from_env() -> u64 {
-    std::env::var("BLVM_IBD_HOT_PIN_EMERGENCY_HOLD_MS")
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
+    0
 }
 
-/// P0c: Hornet-like tip residency. Elev+Critical keep boot age; merges stay in RAM
-/// (force-disk off; eviction treated as `K_AGES` until Emergency floors live age).
-/// Requires `EVICTION_AGE≥5` in practice — age=4 still has no RAM home past age[3].
+#[inline]
 fn tip_resident_from_env() -> bool {
-    matches!(
-        std::env::var("BLVM_IBD_TIP_RESIDENT")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("yes") | Some("on")
-    )
+    false
 }
 
-/// Hornet parity: oldest RAM age never merges to DiskIndex.
-///
-/// At boot `eviction_age=E`, merges that would spill (`age_idx+1 >= E`) fold the
-/// merged run back into `ages[E-1]` instead of `push_run_no_compact`. Elev+Critical
-/// keep boot age; Emergency still floors and allows disk spill. Prefer this over
-/// age5+`TIP_RESIDENT` on Zeus@64G — F20 Emergency'd on the age5 merge spike.
+#[inline]
 fn oldest_accumulate_from_env() -> bool {
-    matches!(
-        std::env::var("BLVM_IBD_OLDEST_ACCUMULATE")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("yes") | Some("on")
-    )
+    false
 }
 
-/// F17: defer Critical→mutable-floor demote until Critical has been sustained for this
-/// many milliseconds (default 0 = immediate demote, current behavior).
-/// Brief pin-install RSS spikes often clear in <2s; holding boot age across them avoids
-/// mega age[3] spills. Emergency still demotes immediately. Soft/no-demote envs win first.
+#[inline]
 fn critical_demote_hold_ms_from_env() -> u64 {
-    std::env::var("BLVM_IBD_CRITICAL_DEMOTE_HOLD_MS")
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
+    0
 }
 
 fn unix_now_ms() -> u64 {
@@ -269,34 +188,22 @@ fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// W52: spill a merge product to disk when it would otherwise stay in a deeper RAM age.
+/// Spill a merge product to disk when it would otherwise stay in a deeper RAM age.
 ///
-/// Dynamically scaled from live RSS limit (`live_rss_limit_mb_snapshot()`, falling back to
-/// `avail_mb` when unset): `min(1536, max(256, limit_mb / 8))` MiB and proportional entry
-/// cap (`1.5M..=6M`). High-RAM hosts (`>= 12 GiB` live limit) keep `1536 MiB / 6_000_000`.
-///
-/// Override with `BLVM_IBD_FORCE_DISK_MERGE_MB` / `BLVM_IBD_FORCE_DISK_MERGE_ENTRIES`
-/// (`0` disables that arm).
+/// Dynamically scaled from live RSS limit: `min(1536, max(256, limit_mb / 8))` MiB and
+/// proportional entry cap (`1.5M..=6M`). High-RAM hosts (`>= 12 GiB`) keep `1536 MiB / 6M`.
 fn force_merge_spill_to_disk_for_limit_mb(
     source_bytes: u64,
     merged_len: usize,
     limit_mb: u64,
 ) -> bool {
-    let (default_mb, default_entries): (u64, usize) = if limit_mb == 0 || limit_mb >= 12 * 1024 {
+    let (mb_thr, entry_thr): (u64, usize) = if limit_mb == 0 || limit_mb >= 12 * 1024 {
         (1536, 6_000_000)
     } else {
         let mb = (limit_mb / 8).clamp(256, 1536);
         let entries = ((mb as usize).saturating_mul(6_000_000) / 1536).clamp(1_000_000, 6_000_000);
         (mb, entries)
     };
-    let mb_thr: u64 = std::env::var("BLVM_IBD_FORCE_DISK_MERGE_MB")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default_mb);
-    let entry_thr: usize = std::env::var("BLVM_IBD_FORCE_DISK_MERGE_ENTRIES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default_entries);
     (mb_thr > 0 && source_bytes >= mb_thr.saturating_mul(1024 * 1024))
         || (entry_thr > 0 && merged_len >= entry_thr)
 }
@@ -306,19 +213,7 @@ fn force_merge_spill_to_disk(source_bytes: u64, merged_len: usize) -> bool {
     force_merge_spill_to_disk_for_limit_mb(source_bytes, merged_len, 0)
 }
 
-/// `BLVM_IBD_ENGINE_EVICTION_AGE` overrides auto-detection.
 fn choose_eviction_age(avail_mb: u64) -> usize {
-    if let Ok(s) = std::env::var("BLVM_IBD_ENGINE_EVICTION_AGE")
-        && let Ok(n) = s.trim().parse::<usize>()
-    {
-        let clamped = n.clamp(K_MUTABLE_AGES, K_AGES);
-        tracing::info!(
-            "UTXO engine: eviction age = {} (from BLVM_IBD_ENGINE_EVICTION_AGE)",
-            clamped
-        );
-        return clamped;
-    }
-
     // Use available RAM (MemAvailable from /proc/meminfo) as the headroom budget.
     // This already accounts for OS overhead, page cache, and co-resident processes
     // (vLLM, IDE, etc.) that have claimed physical pages.  Using MemTotal here
@@ -435,12 +330,7 @@ impl Compacter {
             .map(|n| n.get())
             .unwrap_or(K_COMPACTER_THREADS_MAX);
         let n_ram = compacter_threads_for_cpus(cpus);
-        let n_spill = spill_compacter_threads_for_cpus(
-            cpus,
-            std::env::var("BLVM_IBD_SPILL_COMPACT_THREADS")
-                .ok()
-                .as_deref(),
-        );
+        let n_spill = spill_compacter_threads_for_cpus(cpus, None);
         let mut ram_threads = Vec::with_capacity(n_ram);
         for _ in 0..n_ram {
             let rx = ram_rx.clone();
@@ -2170,13 +2060,6 @@ mod tests {
     fn critical_pressure_lowers_eviction_age_to_mutable_floor() {
         use std::sync::atomic::Ordering;
         let _guard = demote_env_lock();
-        // SAFETY: exclusive via demote_env_lock; env restored before return.
-        unsafe {
-            std::env::remove_var("BLVM_IBD_ELEVATED_NO_DEMOTE");
-            std::env::remove_var("BLVM_IBD_CRITICAL_NO_DEMOTE");
-            std::env::remove_var("BLVM_IBD_CRITICAL_SOFT_DEMOTE");
-            std::env::remove_var("BLVM_IBD_CRITICAL_DEMOTE_HOLD_MS");
-        }
         let tmp = tempfile::tempdir().expect("tempdir");
         let (disk_index, restored_cl) = DiskIndex::new(tmp.path()).expect("DiskIndex::new");
         let idx =
@@ -2198,13 +2081,6 @@ mod tests {
         let _guard = demote_env_lock();
         let _tip = crate::node::parallel_ibd::tip_stage::test_tip_atomics_lock();
         crate::node::parallel_ibd::tip_stage::test_reset_tip_stage();
-        // SAFETY: exclusive via demote_env_lock; env restored before return.
-        unsafe {
-            std::env::remove_var("BLVM_IBD_ELEVATED_NO_DEMOTE");
-            std::env::remove_var("BLVM_IBD_CRITICAL_NO_DEMOTE");
-            std::env::remove_var("BLVM_IBD_CRITICAL_SOFT_DEMOTE");
-            std::env::remove_var("BLVM_IBD_CRITICAL_DEMOTE_HOLD_MS");
-        }
         crate::node::parallel_ibd::tip_stage::publish_wan_body_tip(100);
         crate::node::parallel_ibd::tip_stage::mark_needed(200);
         crate::node::parallel_ibd::tip_stage::test_seed_getdata_body_ewma(40, 32);
@@ -2237,251 +2113,6 @@ mod tests {
         );
         crate::node::parallel_ibd::tip_stage::test_reset_tip_stage();
         crate::node::parallel_ibd::tip_stage::test_reset_getdata_body_ewma();
-        std::mem::forget(tmp);
-    }
-
-    #[serial_test::serial(ibd)]
-    #[test]
-    fn elevated_no_demote_keeps_boot_age_under_elevated() {
-        use std::sync::atomic::Ordering;
-        let _guard = demote_env_lock();
-        // SAFETY: exclusive via demote_env_lock; env restored before return.
-        unsafe {
-            std::env::set_var("BLVM_IBD_ELEVATED_NO_DEMOTE", "1");
-            std::env::remove_var("BLVM_IBD_CRITICAL_NO_DEMOTE");
-            std::env::remove_var("BLVM_IBD_CRITICAL_SOFT_DEMOTE");
-            std::env::remove_var("BLVM_IBD_CRITICAL_DEMOTE_HOLD_MS");
-        }
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let (disk_index, restored_cl) = DiskIndex::new(tmp.path()).expect("DiskIndex::new");
-        let idx =
-            UtxoIndex::open_with_disk(Arc::new(disk_index), 24 * 1024, restored_cl, None, None)
-                .expect("open_with_disk");
-        let boot = idx.boot_eviction_age;
-        assert!(boot >= 4);
-        idx.memory_pressure_tick(1); // Elevated — must not demote
-        assert_eq!(
-            idx.compacter.eviction_age_live.load(Ordering::Relaxed),
-            boot,
-        );
-        idx.memory_pressure_tick(2); // Critical — still demotes
-        assert_eq!(
-            idx.compacter.eviction_age_live.load(Ordering::Relaxed),
-            K_MUTABLE_AGES,
-        );
-        unsafe {
-            std::env::remove_var("BLVM_IBD_ELEVATED_NO_DEMOTE");
-            std::env::remove_var("BLVM_IBD_CRITICAL_NO_DEMOTE");
-        }
-        std::mem::forget(tmp);
-    }
-
-    #[serial_test::serial(ibd)]
-    #[test]
-    fn critical_no_demote_keeps_boot_age_under_critical() {
-        use std::sync::atomic::Ordering;
-        let _guard = demote_env_lock();
-        // SAFETY: exclusive via demote_env_lock; env restored before return.
-        unsafe {
-            std::env::set_var("BLVM_IBD_ELEVATED_NO_DEMOTE", "1");
-            std::env::set_var("BLVM_IBD_CRITICAL_NO_DEMOTE", "1");
-            std::env::remove_var("BLVM_IBD_CRITICAL_SOFT_DEMOTE");
-            std::env::remove_var("BLVM_IBD_CRITICAL_DEMOTE_HOLD_MS");
-        }
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let (disk_index, restored_cl) = DiskIndex::new(tmp.path()).expect("DiskIndex::new");
-        let idx =
-            UtxoIndex::open_with_disk(Arc::new(disk_index), 24 * 1024, restored_cl, None, None)
-                .expect("open_with_disk");
-        let boot = idx.boot_eviction_age;
-        assert!(boot >= 4);
-        idx.memory_pressure_tick(2); // Critical — must not demote
-        assert_eq!(
-            idx.compacter.eviction_age_live.load(Ordering::Relaxed),
-            boot,
-        );
-        idx.memory_pressure_tick(3); // Emergency — still demotes
-        assert_eq!(
-            idx.compacter.eviction_age_live.load(Ordering::Relaxed),
-            K_MUTABLE_AGES,
-        );
-        unsafe {
-            std::env::remove_var("BLVM_IBD_ELEVATED_NO_DEMOTE");
-            std::env::remove_var("BLVM_IBD_CRITICAL_NO_DEMOTE");
-        }
-        std::mem::forget(tmp);
-    }
-
-    #[serial_test::serial(ibd)]
-    #[test]
-    fn critical_soft_demote_steps_one_from_boot() {
-        use std::sync::atomic::Ordering;
-        let _guard = demote_env_lock();
-        // SAFETY: exclusive via demote_env_lock; env restored before return.
-        unsafe {
-            std::env::remove_var("BLVM_IBD_CRITICAL_NO_DEMOTE");
-            std::env::set_var("BLVM_IBD_CRITICAL_SOFT_DEMOTE", "1");
-            std::env::set_var("BLVM_IBD_ENGINE_EVICTION_AGE", "5");
-        }
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let (disk_index, restored_cl) = DiskIndex::new(tmp.path()).expect("DiskIndex::new");
-        let idx =
-            UtxoIndex::open_with_disk(Arc::new(disk_index), 24 * 1024, restored_cl, None, None)
-                .expect("open_with_disk");
-        assert_eq!(idx.boot_eviction_age, 5);
-        idx.memory_pressure_tick(2); // Critical — soft → 4, not mutable floor
-        assert_eq!(idx.compacter.eviction_age_live.load(Ordering::Relaxed), 4,);
-        idx.memory_pressure_tick(3); // Emergency — floor
-        assert_eq!(
-            idx.compacter.eviction_age_live.load(Ordering::Relaxed),
-            K_MUTABLE_AGES,
-        );
-        unsafe {
-            std::env::remove_var("BLVM_IBD_CRITICAL_SOFT_DEMOTE");
-            std::env::remove_var("BLVM_IBD_ENGINE_EVICTION_AGE");
-        }
-        std::mem::forget(tmp);
-    }
-
-    #[serial_test::serial(ibd)]
-    #[test]
-    fn critical_demote_hold_defers_floor_then_demotes() {
-        use std::sync::atomic::Ordering;
-        let _guard = demote_env_lock();
-        // SAFETY: exclusive via demote_env_lock; env restored before return.
-        unsafe {
-            std::env::remove_var("BLVM_IBD_CRITICAL_NO_DEMOTE");
-            std::env::remove_var("BLVM_IBD_CRITICAL_SOFT_DEMOTE");
-            std::env::set_var("BLVM_IBD_CRITICAL_DEMOTE_HOLD_MS", "200");
-            std::env::set_var("BLVM_IBD_ENGINE_EVICTION_AGE", "4");
-        }
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let (disk_index, restored_cl) = DiskIndex::new(tmp.path()).expect("DiskIndex::new");
-        let idx =
-            UtxoIndex::open_with_disk(Arc::new(disk_index), 24 * 1024, restored_cl, None, None)
-                .expect("open_with_disk");
-        let boot = idx.boot_eviction_age;
-        assert_eq!(boot, 4);
-        idx.memory_pressure_tick(2); // first Critical — hold boot
-        assert_eq!(
-            idx.compacter.eviction_age_live.load(Ordering::Relaxed),
-            boot,
-        );
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        idx.memory_pressure_tick(2); // sustained — floor
-        assert_eq!(
-            idx.compacter.eviction_age_live.load(Ordering::Relaxed),
-            K_MUTABLE_AGES,
-        );
-        idx.memory_pressure_tick(0); // clear streak
-        assert_eq!(
-            idx.compacter.eviction_age_live.load(Ordering::Relaxed),
-            boot,
-        );
-        unsafe {
-            std::env::remove_var("BLVM_IBD_CRITICAL_DEMOTE_HOLD_MS");
-            std::env::remove_var("BLVM_IBD_ENGINE_EVICTION_AGE");
-        }
-        std::mem::forget(tmp);
-    }
-
-    #[serial_test::serial(ibd)]
-    #[test]
-    fn hot_pin_emergency_hold_defers_clear() {
-        use std::sync::atomic::Ordering;
-        let _guard = demote_env_lock();
-        unsafe {
-            std::env::set_var("BLVM_IBD_HOT_PIN", "1");
-            std::env::set_var("BLVM_IBD_HOT_PIN_KEEP_ON_CRITICAL", "1");
-            std::env::set_var("BLVM_IBD_HOT_PIN_EMERGENCY_HOLD_MS", "200");
-            std::env::set_var("BLVM_IBD_ENGINE_EVICTION_AGE", "4");
-        }
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let (disk_index, restored_cl) = DiskIndex::new(tmp.path()).expect("DiskIndex::new");
-        let idx =
-            UtxoIndex::open_with_disk(Arc::new(disk_index), 24 * 1024, restored_cl, None, None)
-                .expect("open_with_disk");
-        idx.memory_pressure_tick(3); // first Emergency — defer clear
-        assert!(
-            idx.emergency_pin_entered_ms.load(Ordering::Relaxed) > 0,
-            "emergency hold streak should start"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        idx.memory_pressure_tick(3); // sustained — clear allowed (streak may remain)
-        idx.memory_pressure_tick(0); // pressure clear resets streak
-        assert_eq!(idx.emergency_pin_entered_ms.load(Ordering::Relaxed), 0);
-        unsafe {
-            std::env::remove_var("BLVM_IBD_HOT_PIN");
-            std::env::remove_var("BLVM_IBD_HOT_PIN_KEEP_ON_CRITICAL");
-            std::env::remove_var("BLVM_IBD_HOT_PIN_EMERGENCY_HOLD_MS");
-            std::env::remove_var("BLVM_IBD_ENGINE_EVICTION_AGE");
-        }
-        std::mem::forget(tmp);
-    }
-
-    #[serial_test::serial(ibd)]
-    #[test]
-    fn tip_resident_keeps_boot_under_critical_emergency_floors() {
-        unsafe {
-            std::env::set_var("BLVM_IBD_TIP_RESIDENT", "1");
-            std::env::set_var("BLVM_IBD_ENGINE_EVICTION_AGE", "5");
-            std::env::remove_var("BLVM_IBD_CRITICAL_NO_DEMOTE");
-            std::env::remove_var("BLVM_IBD_CRITICAL_SOFT_DEMOTE");
-            std::env::remove_var("BLVM_IBD_CRITICAL_DEMOTE_HOLD_MS");
-            std::env::remove_var("BLVM_IBD_ELEVATED_NO_DEMOTE");
-            std::env::remove_var("BLVM_IBD_OLDEST_ACCUMULATE");
-        }
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let (disk_index, restored_cl) = DiskIndex::new(tmp.path()).expect("DiskIndex::new");
-        let idx =
-            UtxoIndex::open_with_disk(Arc::new(disk_index), 24 * 1024, restored_cl, None, None)
-                .expect("open_with_disk");
-        assert_eq!(idx.boot_eviction_age, 5);
-        idx.memory_pressure_tick(1); // Elevated — tip_res keeps boot
-        assert_eq!(idx.compacter.eviction_age_live.load(Ordering::Relaxed), 5,);
-        idx.memory_pressure_tick(2); // Critical — tip_res keeps boot
-        assert_eq!(idx.compacter.eviction_age_live.load(Ordering::Relaxed), 5,);
-        idx.memory_pressure_tick(3); // Emergency — floor
-        assert_eq!(
-            idx.compacter.eviction_age_live.load(Ordering::Relaxed),
-            K_MUTABLE_AGES,
-        );
-        unsafe {
-            std::env::remove_var("BLVM_IBD_TIP_RESIDENT");
-            std::env::remove_var("BLVM_IBD_ENGINE_EVICTION_AGE");
-        }
-        std::mem::forget(tmp);
-    }
-
-    #[serial_test::serial(ibd)]
-    #[test]
-    fn oldest_accumulate_keeps_boot_under_critical_emergency_floors() {
-        unsafe {
-            std::env::set_var("BLVM_IBD_OLDEST_ACCUMULATE", "1");
-            std::env::set_var("BLVM_IBD_ENGINE_EVICTION_AGE", "4");
-            std::env::remove_var("BLVM_IBD_TIP_RESIDENT");
-            std::env::remove_var("BLVM_IBD_CRITICAL_NO_DEMOTE");
-            std::env::remove_var("BLVM_IBD_CRITICAL_SOFT_DEMOTE");
-            std::env::remove_var("BLVM_IBD_CRITICAL_DEMOTE_HOLD_MS");
-            std::env::remove_var("BLVM_IBD_ELEVATED_NO_DEMOTE");
-        }
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let (disk_index, restored_cl) = DiskIndex::new(tmp.path()).expect("DiskIndex::new");
-        let idx =
-            UtxoIndex::open_with_disk(Arc::new(disk_index), 24 * 1024, restored_cl, None, None)
-                .expect("open_with_disk");
-        assert_eq!(idx.boot_eviction_age, 4);
-        idx.memory_pressure_tick(2);
-        assert_eq!(idx.compacter.eviction_age_live.load(Ordering::Relaxed), 4,);
-        idx.memory_pressure_tick(3);
-        assert_eq!(
-            idx.compacter.eviction_age_live.load(Ordering::Relaxed),
-            K_MUTABLE_AGES,
-        );
-        unsafe {
-            std::env::remove_var("BLVM_IBD_OLDEST_ACCUMULATE");
-            std::env::remove_var("BLVM_IBD_ENGINE_EVICTION_AGE");
-        }
         std::mem::forget(tmp);
     }
 
@@ -2529,16 +2160,12 @@ mod tests {
         assert!(should_serialize_merge(1, 0, 1024, 64 * 1024));
 
         // Mutable run max starts at 35k under None and contracts dynamically under pressure.
-        if std::env::var_os("BLVM_IBD_MUTABLE_RUN_MAX_ENTRIES").is_none() {
-            assert_eq!(MemoryAge::mutable_run_max_entries_for_pressure(0), 35_000);
-            assert_eq!(MemoryAge::mutable_run_max_entries_for_pressure(1), 18_000);
-            assert_eq!(MemoryAge::mutable_run_max_entries_for_pressure(2), 10_000);
-            assert_eq!(MemoryAge::mutable_run_max_entries_for_pressure(3), 10_000);
-        }
+        assert_eq!(MemoryAge::mutable_run_max_entries_for_pressure(0), 35_000);
+        assert_eq!(MemoryAge::mutable_run_max_entries_for_pressure(1), 18_000);
+        assert_eq!(MemoryAge::mutable_run_max_entries_for_pressure(2), 10_000);
+        assert_eq!(MemoryAge::mutable_run_max_entries_for_pressure(3), 10_000);
 
         // Force-disk merge threshold scales dynamically from live RSS limit.
-        if std::env::var_os("BLVM_IBD_FORCE_DISK_MERGE_MB").is_none()
-            && std::env::var_os("BLVM_IBD_FORCE_DISK_MERGE_ENTRIES").is_none()
         {
             assert!(force_merge_spill_to_disk_for_limit_mb(
                 300 * 1024 * 1024,

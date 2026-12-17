@@ -484,12 +484,9 @@ pub(crate) fn should_extend_outer_while_streaming(
     gap_streams as f64 / secs >= 1.0
 }
 
+#[inline]
 fn outer_extend_secs() -> u64 {
-    std::env::var("BLVM_IBD_OUTER_EXTEND_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(60)
-        .clamp(30, 120)
+    60
 }
 
 /// Returns true if outer deadline was extended (caller should continue the download loop).
@@ -542,14 +539,9 @@ pub(crate) fn empty_witness_hit_cap() -> u32 {
 }
 
 /// W10: heights beyond `validation_tip + band` are far-ahead (default band 128).
+#[inline]
 pub(crate) fn far_ahead_band() -> u64 {
-    latch_env!(u64, {
-        std::env::var("BLVM_IBD_FAR_AHEAD_BAND")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(128)
-            .clamp(32, 1024)
-    })
+    128
 }
 
 /// W10/W28/P1-T/W80/W89: per-block timeout when the chunk covers the validation tip gap
@@ -713,70 +705,24 @@ fn tip_cap_during_export(cap: u64, base: u64) -> u64 {
     if !crate::node::parallel_ibd::IBD_CHECKPOINT_EXPORT_ACTIVE.load(Ordering::Relaxed) {
         return cap;
     }
-    let floor = {
-        #[cfg(not(test))]
-        {
-            16
-        }
-        #[cfg(test)]
-        {
-            let raw = latch_env!(u64, {
-                std::env::var("BLVM_IBD_TIP_EXPORT_ACTIVE_CAP_SECS")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(16)
-            });
-            raw.clamp(8, base)
-        }
-    };
+    let floor = 16u64.clamp(8, base);
     cap.max(floor).min(base)
 }
 
-/// W10: per-block timeout for far-ahead chunks. Was 10s ("abort fast to free the peer") —
-/// it did not abort, it re-GetData'd the same peer. R-327 slowest 300k+ 90s: 721 of them;
-/// count rose with block size (300k 56 → 360k 6041 per 10k). R-328 at 30s: 300–340k
-/// 68→98.9 BPS, 340–370k 40.7→65.4, wall 2579→1879. Default **30**.
+#[inline]
 pub(crate) fn far_ahead_timeout_secs() -> u64 {
-    latch_env!(u64, {
-        std::env::var("BLVM_IBD_FAR_AHEAD_TIMEOUT_SECS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(30)
-            .clamp(5, 30)
-    })
+    30
 }
 
-/// W24/W28/P1-T: soft-retry budget for the exact validation tip gap (default **3**).
-/// Deep WAN tip owner pipes need several in-place re-requests before peer rotate.
+#[inline]
 pub(crate) fn tip_gap_soft_retries() -> u32 {
-    #[cfg(not(test))]
-    {
-        3
-    }
-    #[cfg(test)]
-    {
-        latch_env!(u32, {
-            std::env::var("BLVM_IBD_TIP_GAP_SOFT_RETRIES")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(3)
-                .clamp(1, 12)
-        })
-    }
+    3
 }
 
-/// W2/N11: Hornet-style download **byte** budget (in addition to block-count caps).
-///
-/// `BLVM_IBD_DOWNLOAD_BYTE_BUDGET=0` / unset → off (W1b DNA). When set (bytes),
-/// GetData fill depth tracks `budget / est_block_bytes` so small-block eras deepen
-/// and fat-block eras stay memory-bounded. Clamp 8 MiB..=256 MiB.
+/// Download byte budget experiment retired (unset / off).
+#[inline]
 pub(crate) fn download_byte_budget() -> Option<u64> {
-    let raw = std::env::var("BLVM_IBD_DOWNLOAD_BYTE_BUDGET").ok()?;
-    let n: u64 = raw.parse().ok()?;
-    if n == 0 {
-        return None;
-    }
-    Some(n.clamp(8 * 1024 * 1024, 256 * 1024 * 1024))
+    None
 }
 
 /// Running estimate of serialized block size for W2 fill-depth (default 1 MiB).
@@ -1302,21 +1248,9 @@ pub(crate) fn tip_covering_fail_is_mute(err_str: &str) -> bool {
 
 /// P1d: after tip pipe is filled with network GetData and no network body arrives, abort.
 /// Default **3000** ms. Env `BLVM_IBD_MUTE_PIPE_MS` (clamp 1000–15000).
+#[inline]
 pub(crate) fn mute_pipe_ms() -> u64 {
-    #[cfg(not(test))]
-    {
-        3000
-    }
-    #[cfg(test)]
-    {
-        latch_env!(u64, {
-            std::env::var("BLVM_IBD_MUTE_PIPE_MS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(3000)
-                .clamp(1000, 15_000)
-        })
-    }
+    3000
 }
 
 /// P1d clock policy (unit-tested): keep across local tip advances; clear only on tip-band
@@ -1771,20 +1705,8 @@ pub(crate) fn wan_deep_pipe_timeout_secs(
     let offset = height.saturating_sub(tip_needed);
     let secs = match offset {
         0 => tip_gap_timeout_secs(),
-        1..=31 => latch_env!(u64, {
-            std::env::var("BLVM_IBD_PIPE_MID_TIMEOUT_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(30)
-                .clamp(15, 60)
-        }),
-        _ => latch_env!(u64, {
-            std::env::var("BLVM_IBD_PIPE_DEEP_TIMEOUT_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(45)
-                .clamp(25, 90)
-        }),
+        1..=31 => 30,
+        _ => 45,
     };
     Some(secs)
 }
@@ -1916,14 +1838,9 @@ fn push_network_inflight(
 /// R-329: max in-place re-arms for an ahead-of-gap height before falling back to the
 /// legacy cancel + same-peer re-GetData. Default **3**. `0` = legacy behavior.
 /// `BLVM_IBD_AHEAD_REARM_MAX`.
+#[inline]
 pub(crate) fn ahead_rearm_max() -> u32 {
-    latch_env!(u32, {
-        std::env::var("BLVM_IBD_AHEAD_REARM_MAX")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(3)
-            .min(64)
-    })
+    3
 }
 
 /// R-329: re-arm a timed-out ahead-of-gap wait on the **same** oneshot. The peer still

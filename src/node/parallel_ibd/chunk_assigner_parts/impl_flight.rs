@@ -14,20 +14,7 @@ impl ChunkAssigner {
         if super::synthetic_wan::bulk_local_disk_stream()
             && super::download::is_local_disk_peer(peer_id)
         {
-            return {
-                #[cfg(not(test))]
-                {
-                    4
-                }
-                #[cfg(test)]
-                {
-                    std::env::var("BLVM_IBD_SYNTH_LOCAL_IN_FLIGHT")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(4)
-                        .clamp(2, 4)
-                }
-            };
+            return 4;
         }
         if self.preferred_tip_owner().as_deref() == Some(peer_id) && self.tip_sticky_usable(peer_id)
         {
@@ -566,12 +553,9 @@ impl ChunkAssigner {
         my >= floor
     }
 
+    #[inline]
     fn stall_requeue_debounce() -> Duration {
-        std::env::var("BLVM_IBD_STALL_REQUEUE_DEBOUNCE")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .map(Duration::from_secs)
-            .unwrap_or(Duration::from_secs(5))
+        Duration::from_secs(5)
     }
 
     /// Blacklist a peer for `duration`. During this window, `get_work` will not assign it chunks.
@@ -749,21 +733,9 @@ impl ChunkAssigner {
 
     /// C1e: max contiguous assign band from tip while tip body missing (multi-peer stripes).
     /// Default **256**. Env `BLVM_IBD_TIP_RUNWAY_CAP` (clamp 32–256).
+    #[inline]
     pub(crate) fn tip_runway_cap() -> u64 {
-        #[cfg(not(test))]
-        {
-            256
-        }
-        #[cfg(test)]
-        {
-            latch_env!(u64, {
-                std::env::var("BLVM_IBD_TIP_RUNWAY_CAP")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(256)
-                    .clamp(32, 256)
-            })
-        }
+        256
     }
 
     /// C1e: stripe width for tip-owner / ahead peers inside the runway.
@@ -917,12 +889,9 @@ impl ChunkAssigner {
 
     /// On coordinator stall, prefetch this many consecutive gap heights so peers can race ahead
     /// of validation instead of one micro-chunk per stall tick.
+    #[inline]
     fn gap_micro_chunk_batch(&self) -> u64 {
-        std::env::var("BLVM_IBD_GAP_MICRO_BATCH")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(if self.work_stealing { 32 } else { 8 })
-            .clamp(1, 128)
+        if self.work_stealing { 32 } else { 8 }
     }
 
     pub(crate) fn is_bootstrap_complete(&self) -> bool {

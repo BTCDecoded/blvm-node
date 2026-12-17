@@ -1019,36 +1019,16 @@ impl Drop for UtxoTable {
 
 // ─── Batch disk read ──────────────────────────────────────────────────────────
 
-/// E3: max gap (bytes) between sorted flat-file reads to coalesce into one `pread`.
-/// `0` / unset = legacy per-entry io_uring (default). Set e.g. `16384` for export soaks.
+/// Per-entry io_uring flat-table fetch (coalesced pread experiment retired; gap = 0).
+#[inline]
 fn fetch_coalesce_gap_bytes() -> u64 {
-    #[cfg(not(test))]
-    {
-        static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            std::env::var("BLVM_IBD_UTXO_FETCH_COALESCE_GAP")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0)
-        })
-    }
-    #[cfg(test)]
-    {
-        std::env::var("BLVM_IBD_UTXO_FETCH_COALESCE_GAP")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0)
-    }
+    0
 }
 
-/// E3b: io_uring submission queue depth for flat-table fetch.
-/// Default `1024`. Clamp to `[64, 16384]`. Process-lifetime (ring created once).
+/// io_uring submission queue depth for flat-table fetch.
+#[inline]
 fn fetch_uring_depth() -> u32 {
-    std::env::var("BLVM_IBD_UTXO_FETCH_URING_DEPTH")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(1024)
-        .clamp(64, 16384)
+    1024
 }
 
 #[cfg(target_os = "linux")]

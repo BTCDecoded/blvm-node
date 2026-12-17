@@ -10,14 +10,6 @@ pub type SharedBlock = Arc<Block>;
 pub type SharedWitnesses = Arc<Vec<Vec<Witness>>>;
 
 use crate::storage::disk_utxo::OutPointKey;
-use blvm_protocol::types::UTXO;
-use rustc_hash::FxHashMap;
-
-#[cfg(feature = "production")]
-use crate::storage::ibd_utxo_store::IbdUtxoStore;
-
-/// Prefetched UTXOs keyed by outpoint key — shared via `Arc` in the pipeline (engine mode uses a static empty sentinel).
-pub type PrefetchedUtxoMap = Arc<FxHashMap<OutPointKey, Arc<UTXO>>>;
 
 /// Estimate in-memory bytes for a block + witnesses in the feeder buffer.
 ///
@@ -32,16 +24,9 @@ pub type PrefetchedUtxoMap = Arc<FxHashMap<OutPointKey, Arc<UTXO>>>;
 ///   post-SegWit: script_sig is usually empty (data in witness); script_pubkey ≈ 22B.
 /// - Witnesses: each element is a Vec<u8> with 24B overhead regardless of data size.
 /// - Box<[Transaction]>: one allocation for all transactions in the block (no per-tx heap alloc).
+#[inline]
 fn estimate_block_bytes_cheap_enabled() -> bool {
-    super::latch_env!(bool, {
-        matches!(
-            std::env::var("BLVM_IBD_ESTIMATE_CHEAP")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("1") | Some("true") | Some("yes") | Some("on")
-        )
-    })
+    false
 }
 
 /// N16: O(n_tx) estimate — skips per-witness-element `len()` walks.
@@ -124,15 +109,7 @@ pub fn estimate_block_bytes(block: &Block, witnesses: &[Vec<Witness>]) -> usize 
     (base + tx_bytes + wit_bytes).max(200)
 }
 
-/// Ready-queue item: block + pre-loaded UTXOs. Arc avoids clone when sending to validation.
-/// `input_keys`: same order as `block_input_keys_into` for this block — validation reuses this
-/// instead of re-scanning all inputs on the hot path.
-/// `tx_ids`: precomputed transaction hashes (same order as `block.transactions`) — feeder
-/// skips a duplicate `compute_block_tx_ids` pass.
-/// `spec_adds`: this block's speculative outputs, precomputed on the prefetch worker pool so
-/// the validation dispatcher (single-threaded) does **not** rebuild a per-block `UtxoSet`
-/// (~O(outputs) HashMap inserts + Arc allocations) on its hot path — pre-append outputs on
-/// the prefetch pool before validation starts (same role as a spend-prep worker thread).
+/// Ready-queue item: block + witnesses + optional precomputed input keys and txids.
 /// Block and witnesses are `Arc`-wrapped so this item (and all earlier pipeline stages)
 /// share a single heap allocation rather than duplicating block bytes at every stage.
 pub type ReadyItem = (
@@ -140,42 +117,31 @@ pub type ReadyItem = (
     SharedBlock,
     SharedWitnesses,
     Vec<OutPointKey>,
-    PrefetchedUtxoMap,
     Vec<Hash>,
-    Arc<blvm_consensus::types::UtxoSet>,
 );
 
 /// Block feeder buffer: shared between feeder thread (drains ready_rx) and validation thread.
-/// Feeder inserts; validation removes next block and reads lookahead for protect_keys.
-/// Precomputed tx_ids: may be empty in engine mode (N15 — validation fills before append).
-/// Sixth field: precomputed `Arc<UtxoSet>` of this block's speculative outputs (built on the
-/// prefetch worker pool — see `ReadyItem`).
+/// Feeder inserts; validation removes next block.
+/// Precomputed tx_ids: may be empty in engine mode (validation fills before append).
 /// Last field: estimated bytes for this entry (used by feeder byte cap tracking).
 /// Both block and witnesses are Arc-shared with earlier pipeline stages — no deep copy here.
 pub type FeederBufferValue = (
     SharedBlock,
     SharedWitnesses,
     Vec<OutPointKey>,
-    PrefetchedUtxoMap,
     Vec<Hash>,
-    Arc<blvm_consensus::types::UtxoSet>,
     usize,
 );
 
-/// IBD v2 prefetch work item: (store, keys_raw, tx_ids, height, block, witnesses, engine_mode).
+/// IBD v2 prefetch work item: (keys_raw, tx_ids, height, block, witnesses).
 /// Block and witnesses are Arc-shared from the download layer — no per-stage deep copies.
-/// `engine_mode`: when true the age-tiered engine owns UTXO resolution; the prefetch worker
-/// skips `prefetch_build_utxo_map` and `build_spec_adds` (their outputs are never consumed by
-/// the engine validation path), saving ~440 cache lookups and ~2000 Arc allocs per block.
 #[cfg(feature = "production")]
 pub type PrefetchWorkItemV2 = (
-    Arc<IbdUtxoStore>,
     Vec<OutPointKey>,
     Vec<Hash>,
     u64,
     SharedBlock,
     SharedWitnesses,
-    bool, // engine_mode
 );
 
 /// Chunk work item for re-queue on drop. Live log 2026-02-21: workers_in_flight=[], chunks lost every 100 blocks.

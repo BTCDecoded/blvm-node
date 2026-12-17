@@ -71,11 +71,13 @@ pub use meta::{
     write_contiguous_length_sidecar,
 };
 pub use ram_index::{RamIndexConfig, RamIndexMode, RamIndexStats, RamUtxoHashIndex};
+#[allow(deprecated)]
 pub use spend_session::{
     PartialSpendSession, SortedSpendSession, SpendSession, hotpath_timer_sample,
     session_fill_coinbase_utxos, session_fill_utxo_set, session_to_utxo_set,
 };
 #[cfg(feature = "production")]
+#[allow(deprecated)]
 pub use spend_session::{
     SortedSpendSessionLookup, SpendSessionLookup, session_lookup_matches_fill,
     sorted_session_lookup_matches_fill, spend_session_lookup_enabled,
@@ -106,19 +108,14 @@ pub fn tip_disk_ms_hint() -> u64 {
     TIP_DISK_MS_HINT.load(Ordering::Relaxed)
 }
 
-/// P1 lock wait accumulators (`BLVM_IBD_LOCK_TIMERS=1`).
+/// Lock wait timers (retired diagnostic knob; always off).
 static LOCK_SEG_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 static LOCK_AGE_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 static LOCK_TIMER_SAMPLES: AtomicU64 = AtomicU64::new(0);
 
+#[inline]
 fn lock_timers_enabled() -> bool {
-    matches!(
-        std::env::var("BLVM_IBD_LOCK_TIMERS")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("yes") | Some("on")
-    )
+    false
 }
 
 #[inline]

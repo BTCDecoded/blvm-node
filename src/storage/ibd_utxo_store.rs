@@ -36,27 +36,10 @@ use tracing::{debug, info, warn};
 /// Default off: MuHash is recomputed in bulk from the committed UTXO set at the IBD watermark
 /// (Phase 3 export), where a single sequential scan is far cheaper than per-op disk reads.
 ///
-/// Set `BLVM_IBD_ENABLE_PER_OP_MUHASH=1` to restore running per-op MuHash updates (e.g. for
-/// checkpoint consistency debugging). `BLVM_IBD_SKIP_PER_OP_MUHASH=1` is now a no-op (already
-/// the default) but kept for backwards compatibility.
+/// Per-op MuHash is disabled during IBD (computed in bulk from the committed UTXO set).
+#[inline]
 pub(crate) fn ibd_per_op_muhash_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        // Explicit opt-in overrides the default-off.
-        if std::env::var("BLVM_IBD_ENABLE_PER_OP_MUHASH")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-        {
-            return true;
-        }
-        // Legacy env var: BLVM_IBD_SKIP_PER_OP_MUHASH=0 re-enables (skip=false → enabled=true).
-        // BLVM_IBD_SKIP_PER_OP_MUHASH=1 is now the default behaviour, so it's a no-op.
-        if let Ok(val) = std::env::var("BLVM_IBD_SKIP_PER_OP_MUHASH") {
-            let skip = val == "1" || val.eq_ignore_ascii_case("true");
-            return !skip;
-        }
-        false // default: per-op MuHash disabled during IBD
-    })
+    false
 }
 
 type OutPointKey = [u8; 40];
@@ -443,8 +426,7 @@ impl FromStr for EvictionStrategy {
 #[cfg(feature = "production")]
 impl EvictionStrategy {
     fn from_env() -> Self {
-        let s = std::env::var("BLVM_IBD_EVICTION").unwrap_or_default();
-        s.parse().unwrap_or(Self::Fifo)
+        Self::Fifo
     }
 }
 
@@ -2236,7 +2218,7 @@ impl IbdUtxoStore {
     }
 
     fn adaptive_drain_cap_for_pending(pending_depth: usize) -> usize {
-        let adaptive = if pending_depth > 2_000_000 {
+        if pending_depth > 2_000_000 {
             400_000
         } else if pending_depth > 1_000_000 {
             300_000
@@ -2244,12 +2226,7 @@ impl IbdUtxoStore {
             200_000
         } else {
             100_000
-        };
-        std::env::var("BLVM_IBD_DRAIN_CAP")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .map(|env_cap| adaptive.min(env_cap))
-            .unwrap_or(adaptive)
+        }
     }
 
     /// True when any ADD in `add_shards` has block height `<= max_h`.
@@ -2946,21 +2923,15 @@ mod del_backlog_unit_tests {
     use super::IbdUtxoStore;
 
     #[test]
-    fn adaptive_drain_cap_respects_env_ceiling() {
-        unsafe {
-            std::env::set_var("BLVM_IBD_DRAIN_CAP", "150000");
-        }
+    fn adaptive_drain_cap_scales_with_pending_depth() {
         assert_eq!(
             IbdUtxoStore::adaptive_drain_cap_for_pending(3_000_000),
-            150_000
+            400_000
         );
         assert_eq!(
             IbdUtxoStore::adaptive_drain_cap_for_pending(100_000),
             100_000
         );
-        unsafe {
-            std::env::remove_var("BLVM_IBD_DRAIN_CAP");
-        }
     }
 
     #[test]

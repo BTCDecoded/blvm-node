@@ -517,11 +517,8 @@ fn capped_adds_only_drain_defers_height_release_until_fully_drained() {
     assert_eq!(store.pending_add_count_for_height(HEIGHT as u32), N_OUTS);
     assert!(store.protected_len() >= 1);
 
-    unsafe {
-        std::env::set_var("BLVM_IBD_DRAIN_CAP", "32");
-    }
     let pkg1 = store
-        .take_flush_batch_adds_only()
+        .take_flush_batch_adds_only_through_capped(HEIGHT, 32)
         .expect("first capped drain");
     assert_eq!(pkg1.ops.len(), 32);
     assert!(
@@ -568,8 +565,4 @@ fn capped_adds_only_drain_defers_height_release_until_fully_drained() {
         store.release_protected_heights(&heights);
     }
     assert_eq!(store.pending_add_count_for_height(HEIGHT as u32), 0);
-
-    unsafe {
-        std::env::remove_var("BLVM_IBD_DRAIN_CAP");
-    }
 }

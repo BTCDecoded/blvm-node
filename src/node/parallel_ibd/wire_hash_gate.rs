@@ -64,16 +64,10 @@ fn state() -> &'static State {
 
 static NEXT: OnceLock<Arc<AtomicU64>> = OnceLock::new();
 
+/// Wire hash gate experiment retired (default off).
+#[inline]
 pub(crate) fn enabled() -> bool {
-    latch_env!(bool, {
-        match std::env::var("BLVM_IBD_WIRE_HASH_GATE") {
-            Ok(v) => {
-                let t = v.trim();
-                t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
-            }
-            Err(_) => false,
-        }
-    })
+    false
 }
 
 /// IBD start: live `validation_height` so the gate can read `next_needed`.
@@ -255,13 +249,9 @@ mod tests {
     }
 
     #[test]
-    fn r304_hash_gate_defaults_off_so_unset_is_current_parse() {
+    fn r304_hash_gate_is_disabled_so_every_frame_parses() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe { std::env::remove_var("BLVM_IBD_WIRE_HASH_GATE") };
-        assert!(
-            !enabled(),
-            "R-304: BLVM_IBD_WIRE_HASH_GATE unset must parse every frame; got on"
-        );
+        assert!(!enabled(), "wire hash gate must remain disabled");
         let mut hdr = [0u8; 80];
         hdr[0] = 0xA4;
         let hash = double_sha256(&hdr);
@@ -270,75 +260,8 @@ mod tests {
         tip().store(10_000, Ordering::Relaxed);
         assert!(
             try_skip_obsolete_block_frame(&block_frame(hdr)).is_none(),
-            "default-off must not skip even an obsolete pending hash"
+            "disabled gate must not skip frames"
         );
-        forget_want(hash);
-    }
-
-    #[test]
-    fn r304_skips_when_pending_getdata_height_already_below_next_needed() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe { std::env::set_var("BLVM_IBD_WIRE_HASH_GATE", "1") };
-        let mut hdr = [0u8; 80];
-        hdr[0] = 0xB4;
-        let hash = double_sha256(&hdr);
-        let _ = tip();
-        note_want(hash, 50);
-        tip().store(100, Ordering::Relaxed);
-        let got = try_skip_obsolete_block_frame(&block_frame(hdr));
-        unsafe { std::env::remove_var("BLVM_IBD_WIRE_HASH_GATE") };
-        assert_eq!(got, Some(hash), "obsolete pending GetData must skip parse");
-        assert!(was_skipped(hash), "fetch RecvError must see the skip");
-        forget_want(hash);
-    }
-
-    #[test]
-    fn r304_does_not_skip_pending_hash_whose_height_is_still_needed() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe { std::env::set_var("BLVM_IBD_WIRE_HASH_GATE", "1") };
-        let mut hdr = [0u8; 80];
-        hdr[0] = 0xD4;
-        let hash = double_sha256(&hdr);
-        let _ = tip();
-        note_want(hash, 200);
-        tip().store(50, Ordering::Relaxed);
-        let got = try_skip_obsolete_block_frame(&block_frame(hdr));
-        unsafe { std::env::remove_var("BLVM_IBD_WIRE_HASH_GATE") };
-        assert!(got.is_none(), "still-needed pending GetData must parse");
-        forget_want(hash);
-    }
-
-    #[test]
-    fn r304_does_not_skip_unknown_hash_relay_still_parses() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe { std::env::set_var("BLVM_IBD_WIRE_HASH_GATE", "1") };
-        let mut hdr = [0u8; 80];
-        hdr[0] = 0xC4;
-        let _ = tip();
-        tip().store(100, Ordering::Relaxed);
-        let got = try_skip_obsolete_block_frame(&block_frame(hdr));
-        unsafe { std::env::remove_var("BLVM_IBD_WIRE_HASH_GATE") };
-        assert!(
-            got.is_none(),
-            "unknown/relay hash must still parse — a wrong drop stalls IBD"
-        );
-    }
-
-    #[test]
-    fn r304_want_map_from_batch_getdata_is_what_the_gate_looks_up() {
-        // IBD fill uses enqueue_network_block_batch, not register_and_request_block.
-        // The gate only sees hashes note_want recorded. The batch path must call it.
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe { std::env::set_var("BLVM_IBD_WIRE_HASH_GATE", "1") };
-        let mut hdr = [0u8; 80];
-        hdr[0] = 0xE4;
-        let hash = double_sha256(&hdr);
-        let _ = tip();
-        note_want(hash, 80);
-        tip().store(200, Ordering::Relaxed);
-        let got = try_skip_obsolete_block_frame(&block_frame(hdr));
-        unsafe { std::env::remove_var("BLVM_IBD_WIRE_HASH_GATE") };
-        assert_eq!(got, Some(hash));
         forget_want(hash);
     }
 }

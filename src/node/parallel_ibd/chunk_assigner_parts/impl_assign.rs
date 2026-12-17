@@ -1853,13 +1853,7 @@ impl ChunkAssigner {
                 && self.tip_sticky_usable(peer_id)
             {
                 // Sticky dual-pipe after tip lands (C1g: not while tip_missing).
-                let sticky_window: u64 = latch_env!(u64, {
-                    std::env::var("BLVM_IBD_STICKY_PIPE_WINDOW")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(512)
-                        .clamp(256, 2048)
-                });
+                let sticky_window: u64 = 512;
                 // Mousetrap F1 REVERT: sticky frontier = claim pipeline (pre-F KEEP).
                 let frontier = Self::tip_pipeline_frontier(&guard, next_needed, sticky_window);
                 let assign_f = frontier;
@@ -2622,22 +2616,7 @@ impl ChunkAssigner {
             .iter()
             .any(|(s, e)| *s <= next_needed && next_needed <= *e);
         if tip_in_map {
-            let tip_band: u64 = {
-                #[cfg(not(test))]
-                {
-                    64
-                }
-                #[cfg(test)]
-                {
-                    latch_env!(u64, {
-                        std::env::var("BLVM_IBD_TIP_ASSIGN_BAND")
-                            .ok()
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(64)
-                            .clamp(16, 256)
-                    })
-                }
-            };
+            let tip_band: u64 = 64;
             let covering_next = Self::covering_next_count(&guard, next_needed);
             leftover_get_work_phase(
                 peer_id,
@@ -2797,16 +2776,9 @@ impl ChunkAssigner {
     /// 3× the churn (`Downloading chunk` 420/s, log 2.5G by 339k vs 0.7G for
     /// R-334's whole run) and `[IBD_C1J_LOOKAHEAD_HOLD]` spam on the reserved
     /// far stripes. The freeze is not what holds the frontier; reverted.
+    #[inline]
     fn mq_freeze_past_h_enabled() -> bool {
-        latch_env!(bool, {
-            !matches!(
-                std::env::var("BLVM_IBD_MQ_FREEZE_PAST_H")
-                    .ok()
-                    .as_deref()
-                    .map(str::trim),
-                Some("0") | Some("false") | Some("off") | Some("no")
-            )
-        })
+        true
     }
 
     fn wan_tip_claim_keep_enabled() -> bool {

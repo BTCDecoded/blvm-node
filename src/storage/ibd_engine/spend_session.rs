@@ -51,21 +51,12 @@ thread_local! {
     /// Reuse per-block query shells (plan backlog: SpendSession::complete alloc).
     static IDS_SCRATCH: RefCell<Vec<OutputId>> = const { RefCell::new(Vec::new()) };
     static FETCH_ORDER_SCRATCH: RefCell<Vec<(usize, OutputId)>> = const { RefCell::new(Vec::new()) };
-    static KEY_TO_IDX_SCRATCH: RefCell<FxHashMap<OutputKey, usize>> =
-        RefCell::new(FxHashMap::with_hasher(Default::default()));
 }
 
-/// `BLVM_IBD_HOTPATH_TIMERS=N` → log `[IBD_HOTPATH]` every N heights.
-/// Default **1000**. `0` disables.
-/// Works without `--features profile` so release-fast can attribute query/fetch/fill.
+/// Log `[IBD_HOTPATH]` every 1,000 heights so release runs attribute query/fetch/fill.
+#[inline]
 pub fn hotpath_timer_sample() -> u64 {
-    static SAMPLE: OnceLock<u64> = OnceLock::new();
-    *SAMPLE.get_or_init(|| {
-        std::env::var("BLVM_IBD_HOTPATH_TIMERS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1000)
-    })
+    1000
 }
 
 // ─── Phase 1 result ─────────────────────────────────────────────────────────
@@ -332,124 +323,41 @@ impl PartialSpendSession {
         })
     }
 
-    /// Phase 2: query the index and fetch UTXO details. Runs on a worker thread.
-    ///
-    /// Safe to call in parallel across workers because:
-    /// 1. All Phase 1 appends are done before any Phase 2 starts (dispatch is ahead).
-    /// 2. Workers use `before=height` which filters out concurrent same-height additions.
-    /// 3. The table's fetch path is lock-safe (one mutex per fetch call; no per-record lock).
+    /// Phase 2 (deprecated legacy map builder): delegates to [`Self::complete_sorted`] and
+    /// materialises an `FxHashMap` for backwards-compatible callers until `0.4.0`.
+    /// IBD validation uses [`Self::complete_sorted`] + [`SortedSpendSessionLookup`] exclusively.
+    #[deprecated(
+        note = "IBD uses PartialSpendSession::complete_sorted + SortedSpendSessionLookup; retained for 0.3.x SemVer"
+    )]
     pub fn complete(self) -> anyhow::Result<SpendSession> {
-        let stashed = self.db.take_intra_block_ids(self.height);
-        let PartialSpendSession {
-            pin,
-            external_keys,
-            intra_block_keys,
-            height,
-            db,
-        } = self;
-
-        // Step 1: query external keys (batch binary-search in age-tiered index).
-        let t_query = Instant::now();
-        let (
-            query_ms,
-            ages_ms,
-            disk_ms,
-            disk_preads,
-            disk_pread_kb,
-            disk_max_pread_kb,
-            disk_cands,
-            disk_segs,
-            details,
-            key_to_idx,
-            fetch_ms,
-            map_ms,
-        ) = IDS_SCRATCH.with(|ids_cell| {
-            FETCH_ORDER_SCRATCH.with(|order_cell| {
-                KEY_TO_IDX_SCRATCH.with(|map_cell| {
-                    let mut ids = ids_cell.borrow_mut();
-                    ids.clear();
-                    ids.resize(external_keys.len(), OutputId::MAX);
-                    db.query(&external_keys, &mut ids, height);
-                    let query_ms = t_query.elapsed().as_millis() as u64;
-                    let (ages_ms, disk_ms) = super::index::take_last_query_split_ms();
-                    let (disk_preads, disk_pread_kb, disk_max_pread_kb, disk_cands, disk_segs) =
-                        super::index::take_last_disk_io_stats();
-
-                    let t_fetch = Instant::now();
-                    let mut fetch_order = order_cell.borrow_mut();
-                    fetch_order.clear();
-                    for (i, id) in ids.iter().enumerate() {
-                        if *id != OutputId::MAX && *id != OUTPUT_ID_DELETED {
-                            fetch_order.push((i, *id));
-                        }
-                    }
-                    fetch_order.sort_unstable_by_key(|&(_, id)| IdCodec::decode(id).0);
-
-                    let mut raw_details: Vec<OutputDetail> = Vec::new();
-                    FETCH_IDS_SCRATCH.with(|cell| {
-                        let mut fetch_ids = cell.borrow_mut();
-                        fetch_ids.clear();
-                        fetch_ids.reserve(fetch_order.len());
-                        fetch_ids.extend(fetch_order.iter().map(|&(_, id)| id));
-                        raw_details.reserve(fetch_ids.len());
-                        db.fetch(&fetch_ids, &mut raw_details)?;
-                        Ok::<(), anyhow::Error>(())
-                    })?;
-                    let fetch_ms = t_fetch.elapsed().as_millis() as u64;
-
-                    let t_map = Instant::now();
-                    let mut key_to_idx = map_cell.borrow_mut();
-                    key_to_idx.clear();
-                    key_to_idx.reserve(fetch_order.len());
-                    for (fetch_rank, (key_idx, _id)) in fetch_order.iter().enumerate() {
-                        let key = external_keys[*key_idx];
-                        key_to_idx.insert(key, fetch_rank);
-                    }
-                    let key_to_idx = std::mem::take(&mut *key_to_idx);
-                    let map_ms = t_map.elapsed().as_millis() as u64;
-
-                    Ok::<_, anyhow::Error>((
-                        query_ms,
-                        ages_ms,
-                        disk_ms,
-                        disk_preads,
-                        disk_pread_kb,
-                        disk_max_pread_kb,
-                        disk_cands,
-                        disk_segs,
-                        raw_details,
-                        key_to_idx,
-                        fetch_ms,
-                        map_ms,
-                    ))
-                })
-            })
-        })?;
-
-        // Step 4: in-crate appends stashed `(key, OutputId)` pairs. A struct literal
-        // built outside this crate has only `intra_block_keys` and uses the query path.
-        let local_spends = match stashed {
-            Some(pairs) => resolve_intra_block_ids(&db, pairs)?,
-            None => resolve_intra_block(&db, intra_block_keys, height)?,
-        };
-
-        // Pin only protects query+fetch from merging away this height's Add entries.
-        // Drop before returning so validation / result queue do not stall age-0 merges.
-        drop(pin);
-
+        let sorted = self.complete_sorted()?;
+        let t_map = Instant::now();
+        let mut key_to_idx: FxHashMap<OutputKey, usize> =
+            FxHashMap::with_capacity_and_hasher(sorted.resolved_external_count, Default::default());
+        for (key, &detail_idx) in sorted.sorted_keys.iter().zip(sorted.key_to_detail.iter()) {
+            if detail_idx != u32::MAX {
+                key_to_idx.insert(*key, detail_idx as usize);
+            }
+        }
+        let mut local_spends: FxHashMap<[u8; 36], OutputDetail> =
+            FxHashMap::with_capacity_and_hasher(sorted.local_spends.len(), Default::default());
+        for (k, v) in sorted.local_spends {
+            local_spends.insert(k, v);
+        }
+        let map_ms = t_map.elapsed().as_millis() as u64;
         Ok(SpendSession {
-            details,
+            details: sorted.details,
             key_to_idx,
             local_spends,
-            query_ms,
-            ages_ms,
-            disk_ms,
-            disk_preads,
-            disk_pread_kb,
-            disk_max_pread_kb,
-            disk_cands,
-            disk_segs,
-            fetch_ms,
+            query_ms: sorted.query_ms,
+            ages_ms: sorted.ages_ms,
+            disk_ms: sorted.disk_ms,
+            disk_preads: sorted.disk_preads,
+            disk_pread_kb: sorted.disk_pread_kb,
+            disk_max_pread_kb: sorted.disk_max_pread_kb,
+            disk_cands: sorted.disk_cands,
+            disk_segs: sorted.disk_segs,
+            fetch_ms: sorted.fetch_ms,
             map_ms,
         })
     }
@@ -773,6 +681,7 @@ impl UtxoLookup for SortedSpendSessionLookup<'_> {
 /// One `Arc<UTXO>` per entry.
 /// `SharedByteString::from` is inline (no heap alloc) for P2PKH/P2SH/P2WPKH (≤25B scripts).
 #[cfg(feature = "production")]
+#[allow(deprecated)]
 pub fn session_to_utxo_set(session: &SpendSession) -> blvm_protocol::UtxoSet {
     let mut map: blvm_protocol::UtxoSet = Default::default();
     map.reserve(session.details.len());
@@ -781,8 +690,8 @@ pub fn session_to_utxo_set(session: &SpendSession) -> blvm_protocol::UtxoSet {
 }
 
 /// In-place variant: clears `out` and fills it with external (pre-block) coins from the
-/// session. Intra-block spends are handled sequentially via `UtxoOverlay::additions` and
-/// intentionally omitted from the base view.
+/// session. Retained for 0.3.x SemVer compatibility; IBD uses `SortedSpendSessionLookup`.
+#[deprecated(note = "IBD uses SortedSpendSessionLookup; retained for 0.3.x SemVer")]
 #[cfg(feature = "production")]
 pub fn session_fill_utxo_set(session: &SpendSession, out: &mut blvm_protocol::UtxoSet) {
     out.clear();
@@ -795,8 +704,8 @@ pub fn session_fill_utxo_set(session: &SpendSession, out: &mut blvm_protocol::Ut
 }
 
 /// N28: prove `SpendSessionLookup` ≡ `session_fill_utxo_set` for every key in the session.
-/// Must pass before enabling `BLVM_IBD_SPEND_LOOKUP=1` on live IBD.
 #[cfg(feature = "production")]
+#[allow(deprecated)]
 pub fn session_lookup_matches_fill(session: &SpendSession) -> bool {
     let mut filled = blvm_protocol::UtxoSet::default();
     session_fill_utxo_set(session, &mut filled);
@@ -841,43 +750,24 @@ pub fn sorted_session_lookup_matches_fill(session: &SortedSpendSession) -> bool 
     true
 }
 
-/// Zero-copy [`SpendSessionLookup`] path (default **on**; opt-out `BLVM_IBD_SPEND_LOOKUP=0`).
-///
-/// Paired with `fill_coinbase_utxos` (preserving spent coinbase prevouts in `utxo_set`
-/// for BIP30) and `undo_log_from_overlay` reading spent coins from `ibd_utxo_lookup`, this avoids
-/// building a per-block `UtxoSet` HashMap and cloning thousands of `Arc<UTXO>`s per block.
-///
-/// Cached in a `OnceLock` outside tests (`H1`) so workers do not lock the process environment on
-/// every block.
+/// Zero-copy [`SortedSpendSessionLookup`] is unconditionally enabled during IBD (the legacy
+/// HashMap fill toggle `BLVM_IBD_SPEND_LOOKUP` was removed in Round 3). Retained as a
+/// constant `true` helper for 0.3.x SemVer compatibility.
+#[deprecated(note = "Zero-copy spend lookup is unconditional; retained for 0.3.x SemVer")]
 #[cfg(feature = "production")]
 pub fn spend_session_lookup_enabled() -> bool {
-    let parse = || {
-        !matches!(
-            std::env::var("BLVM_IBD_SPEND_LOOKUP")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
-        )
-    };
-    #[cfg(test)]
-    {
-        parse()
-    }
-    #[cfg(not(test))]
-    {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(parse)
-    }
+    true
 }
 
 #[cfg(not(feature = "production"))]
+#[allow(deprecated)]
 pub fn session_to_utxo_set(session: &SpendSession) -> blvm_protocol::UtxoSet {
     let mut map = std::collections::HashMap::with_capacity(session.details.len());
     session_fill_utxo_set_non_prod(session, &mut map);
     map
 }
 
+#[deprecated(note = "IBD uses SortedSpendSessionLookup; retained for 0.3.x SemVer")]
 #[cfg(not(feature = "production"))]
 pub fn session_fill_utxo_set(session: &SpendSession, out: &mut blvm_protocol::UtxoSet) {
     session_fill_utxo_set_non_prod(session, out);
@@ -908,6 +798,7 @@ pub fn session_fill_coinbase_utxos(session: &SpendSession, out: &mut blvm_protoc
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::super::database::UtxoDatabase;
     use super::*;
@@ -1107,24 +998,10 @@ mod tests {
     }
 
     #[cfg(feature = "production")]
-    #[serial_test::serial(ibd)]
     #[test]
-    fn spend_session_lookup_defaults_on_and_honors_opt_out() {
-        let prev = std::env::var("BLVM_IBD_SPEND_LOOKUP").ok();
-        unsafe {
-            std::env::remove_var("BLVM_IBD_SPEND_LOOKUP");
-        }
+    #[allow(deprecated)]
+    fn spend_session_lookup_is_unconditionally_enabled() {
         assert!(spend_session_lookup_enabled());
-        unsafe {
-            std::env::set_var("BLVM_IBD_SPEND_LOOKUP", "0");
-        }
-        assert!(!spend_session_lookup_enabled());
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("BLVM_IBD_SPEND_LOOKUP", v),
-                None => std::env::remove_var("BLVM_IBD_SPEND_LOOKUP"),
-            }
-        }
     }
 
     #[cfg(feature = "production")]
