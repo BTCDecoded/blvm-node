@@ -17,10 +17,12 @@
 //! where `offset` points directly to the first byte of `payload` inside `{blk|rev}{file_no:05}.dat`.
 
 use anyhow::{Context, Result, anyhow};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{IoSlice, Write};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Magic tag for flat-file block body records and 24-byte LMDB locators.
@@ -142,10 +144,19 @@ struct WriterState {
     file_no: u32,
     file: File,
     pos: u64,
+    synced_pos: u64,
     #[cfg(target_os = "linux")]
     writeback_issued_through: u64,
     #[cfg(target_os = "linux")]
     dontneed_issued_through: u64,
+}
+
+/// Statistics returned by [`FlatBlockFiles::reclaim_unreferenced`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FlatReclaimStats {
+    pub blk_files_removed: usize,
+    pub rev_files_removed: usize,
+    pub bytes_freed: u64,
 }
 
 struct AppendLog {
@@ -155,6 +166,10 @@ struct AppendLog {
     max_file_bytes: u64,
     writer: Mutex<WriterState>,
     readers: RwLock<HashMap<u32, Arc<File>>>,
+    /// Last `fdatasync`-confirmed byte length for each segment file number.
+    synced_lengths: Mutex<HashMap<u32, u64>>,
+    #[cfg(test)]
+    skip_sync_for_test: AtomicBool,
 }
 
 impl AppendLog {
@@ -168,6 +183,7 @@ impl AppendLog {
             .with_context(|| format!("create flat block directory {}", dir.display()))?;
 
         let mut max_no: Option<u32> = None;
+        let mut initial_synced = HashMap::new();
         for entry in fs::read_dir(&dir)
             .with_context(|| format!("scan flat block directory {}", dir.display()))?
         {
@@ -176,20 +192,30 @@ impl AppendLog {
                 continue;
             };
             if let Some(no) = parse_segment_file_no(&name, prefix) {
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                initial_synced.insert(no, len);
                 max_no = Some(max_no.map_or(no, |prev| prev.max(no)));
             }
         }
 
         let mut file_no = max_no.unwrap_or(0);
         let mut path = segment_path(&dir, prefix, file_no);
+        let created_initial = !path.exists();
         let mut file = open_append_file(&path)?;
         let mut pos = file.metadata()?.len();
         if pos >= max_file_bytes {
             file_no = file_no.saturating_add(1);
             path = segment_path(&dir, prefix, file_no);
+            let created_roll = !path.exists();
             file = open_append_file(&path)?;
             pos = file.metadata()?.len();
+            if created_roll {
+                sync_dir(&dir);
+            }
+        } else if created_initial {
+            sync_dir(&dir);
         }
+        initial_synced.entry(file_no).or_insert(pos);
         let active_reader = Arc::new(file.try_clone().with_context(|| {
             format!("clone active flat-file segment handle {}", path.display())
         })?);
@@ -205,12 +231,16 @@ impl AppendLog {
                 file_no,
                 file,
                 pos,
+                synced_pos: pos,
                 #[cfg(target_os = "linux")]
                 writeback_issued_through: pos,
                 #[cfg(target_os = "linux")]
                 dontneed_issued_through: pos,
             }),
             readers: RwLock::new(initial_readers),
+            synced_lengths: Mutex::new(initial_synced),
+            #[cfg(test)]
+            skip_sync_for_test: AtomicBool::new(false),
         })
     }
 
@@ -285,8 +315,24 @@ impl AppendLog {
         })
     }
 
-    fn roll_segment_locked(&self, st: &mut WriterState) -> Result<()> {
+    fn sync_locked(&self, st: &mut WriterState) -> Result<()> {
+        if st.pos <= st.synced_pos {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if self.skip_sync_for_test.load(Ordering::Acquire) {
+            return Ok(());
+        }
         st.file.sync_data()?;
+        st.synced_pos = st.pos;
+        if let Ok(mut map) = self.synced_lengths.lock() {
+            map.insert(st.file_no, st.pos);
+        }
+        Ok(())
+    }
+
+    fn roll_segment_locked(&self, st: &mut WriterState) -> Result<()> {
+        self.sync_locked(st)?;
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
@@ -305,7 +351,17 @@ impl AppendLog {
         }
         let next_no = st.file_no.saturating_add(1);
         let next_path = segment_path(&self.dir, self.prefix, next_no);
+        let created = !next_path.exists();
         let next_file = open_append_file(&next_path)?;
+        if created {
+            #[cfg(test)]
+            let skip = self.skip_sync_for_test.load(Ordering::Acquire);
+            #[cfg(not(test))]
+            let skip = false;
+            if !skip {
+                sync_dir(&self.dir);
+            }
+        }
         let next_reader = Arc::new(next_file.try_clone().with_context(|| {
             format!(
                 "clone active flat-file segment handle {}",
@@ -316,6 +372,10 @@ impl AppendLog {
         st.file_no = next_no;
         st.file = next_file;
         st.pos = next_pos;
+        st.synced_pos = next_pos;
+        if let Ok(mut map) = self.synced_lengths.lock() {
+            map.entry(next_no).or_insert(next_pos);
+        }
         #[cfg(target_os = "linux")]
         {
             st.writeback_issued_through = next_pos;
@@ -331,12 +391,139 @@ impl AppendLog {
     }
 
     fn flush(&self) -> Result<()> {
+        let mut st = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("flat-file writer mutex poisoned"))?;
+        self.sync_locked(&mut st)
+    }
+
+    fn has_inactive_segments(&self) -> bool {
+        let active_no = match self.writer.lock() {
+            Ok(st) => st.file_no,
+            Err(_) => return false,
+        };
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && let Some(no) = parse_segment_file_no(name, self.prefix)
+                && no < active_no
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn reclaim_unreferenced(&self, referenced: &HashSet<u32>) -> Result<(usize, u64)> {
         let st = self
             .writer
             .lock()
             .map_err(|_| anyhow!("flat-file writer mutex poisoned"))?;
-        st.file.sync_data()?;
-        Ok(())
+        let active_no = st.file_no;
+        let mut candidates = Vec::new();
+        for entry in fs::read_dir(&self.dir)
+            .with_context(|| format!("scan flat block directory {}", self.dir.display()))?
+        {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if let Some(no) = parse_segment_file_no(&name, self.prefix)
+                && no < active_no
+                && !referenced.contains(&no)
+            {
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                candidates.push((no, entry.path(), len));
+            }
+        }
+        if candidates.is_empty() {
+            return Ok((0, 0));
+        }
+        let mut removed = 0usize;
+        let mut freed = 0u64;
+        for (no, path, len) in candidates {
+            if let Ok(mut guard) = self.readers.write() {
+                guard.remove(&no);
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    removed += 1;
+                    freed = freed.saturating_add(len);
+                    if let Ok(mut map) = self.synced_lengths.lock() {
+                        map.remove(&no);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("unlink unreferenced flat-file segment {}", path.display())
+                    });
+                }
+            }
+        }
+        drop(st);
+        Ok((removed, freed))
+    }
+
+    #[cfg(test)]
+    fn active_len(&self) -> u64 {
+        self.writer.lock().map(|st| st.pos).unwrap_or(0)
+    }
+
+    /// Simulate OS crash / power loss by truncating every segment file to its last `fdatasync`ed
+    /// byte length (dropping all unsynced page-cache bytes).
+    #[cfg(test)]
+    fn simulate_os_crash_truncate_unsynced(&self) -> Result<usize> {
+        let mut st = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("flat-file writer mutex poisoned"))?;
+        let synced = self
+            .synced_lengths
+            .lock()
+            .map_err(|_| anyhow!("flat-file synced_lengths mutex poisoned"))?
+            .clone();
+        if let Ok(mut guard) = self.readers.write() {
+            guard.clear();
+        }
+        let mut truncated = 0usize;
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if let Some(no) = parse_segment_file_no(&name, self.prefix) {
+                let path = entry.path();
+                let cur_len = entry.metadata()?.len();
+                let target_len = synced.get(&no).copied().unwrap_or(0);
+                if cur_len > target_len {
+                    let f = OpenOptions::new().write(true).open(&path)?;
+                    f.set_len(target_len)?;
+                    truncated += 1;
+                }
+            }
+        }
+        // Re-open the active segment cleanly at its synced length so post-crash operations see
+        // the truncated disk state.
+        let active_path = segment_path(&self.dir, self.prefix, st.file_no);
+        let active_file = open_append_file(&active_path)?;
+        let active_pos = active_file.metadata()?.len();
+        let active_reader = Arc::new(active_file.try_clone()?);
+        st.file = active_file;
+        st.pos = active_pos;
+        st.synced_pos = active_pos;
+        #[cfg(target_os = "linux")]
+        {
+            st.writeback_issued_through = active_pos;
+            st.dontneed_issued_through = active_pos;
+        }
+        if let Ok(mut guard) = self.readers.write() {
+            guard.insert(st.file_no, active_reader);
+        }
+        Ok(truncated)
     }
 
     fn read(&self, loc: FlatLocator) -> Result<Vec<u8>> {
@@ -475,13 +662,73 @@ impl FlatBlockFiles {
         Ok(Some(self.undos.read(loc)?))
     }
 
-    /// Sync active segment files to disk.
-    #[allow(dead_code)]
+    /// `fdatasync` the active `blkNNNNN.dat` segment through its highest written offset.
+    pub(crate) fn sync_blocks(&self) -> Result<()> {
+        self.blocks.flush()
+    }
+
+    /// `fdatasync` the active `revNNNNN.dat` segment through its highest written offset.
+    #[cfg(feature = "production")]
+    pub(crate) fn sync_undos(&self) -> Result<()> {
+        self.undos.flush()
+    }
+
+    /// Sync both active segment files (`blk` and `rev`) to disk.
     pub(crate) fn flush_all(&self) -> Result<()> {
         self.blocks.flush()?;
         self.undos.flush()?;
         Ok(())
     }
+
+    /// Fast-path check before scanning LMDB at open: true when at least one older segment exists.
+    pub(crate) fn has_inactive_segments(&self) -> bool {
+        self.blocks.has_inactive_segments() || self.undos.has_inactive_segments()
+    }
+
+    /// Unlink older (`file_no < active_file_no`) `blk` and `rev` segments not referenced by any
+    /// surviving LMDB locator. Never unlinks the active segment.
+    pub(crate) fn reclaim_unreferenced(
+        &self,
+        referenced_blk: &HashSet<u32>,
+        referenced_rev: &HashSet<u32>,
+    ) -> Result<FlatReclaimStats> {
+        let (blk_files_removed, blk_freed) = self.blocks.reclaim_unreferenced(referenced_blk)?;
+        let (rev_files_removed, rev_freed) = self.undos.reclaim_unreferenced(referenced_rev)?;
+        Ok(FlatReclaimStats {
+            blk_files_removed,
+            rev_files_removed,
+            bytes_freed: blk_freed.saturating_add(rev_freed),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_skip_sync_for_test(&self, skip: bool) {
+        self.blocks
+            .skip_sync_for_test
+            .store(skip, Ordering::Release);
+        self.undos.skip_sync_for_test.store(skip, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_os_crash_truncate_unsynced(&self) -> Result<usize> {
+        let a = self.blocks.simulate_os_crash_truncate_unsynced()?;
+        let b = self.undos.simulate_os_crash_truncate_unsynced()?;
+        Ok(a + b)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_block_segment_len(&self) -> u64 {
+        self.blocks.active_len()
+    }
+}
+
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 fn segment_path(dir: &Path, prefix: &str, file_no: u32) -> PathBuf {

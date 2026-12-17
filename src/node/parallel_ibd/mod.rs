@@ -2512,36 +2512,6 @@ pub(crate) fn engine_gap_export_defer_until_height(
         .max(start_height.saturating_sub(1))
 }
 
-/// When the periodic checkpoint export thread may exit so `sync_parallel` can join.
-///
-/// Do **not** join because `validation_height` or `contiguous_length` reached `end_h`.
-/// Skip-path can race the durable tip to `END_HEIGHT` while `last_exported` is still
-/// an interval behind (Slice A 2026-08-28T02:22: vh=669992 cl=670000 last_exported=468301
-/// → four-hour pause, dirty rewind of ~200k blocks). Gate on the last *committed*
-/// export being within one schedule interval of `end_h`. If validation is already at
-/// end, the caller keeps looping so exports can catch up.
-///
-/// `interval <= 0` means "must have committed at `end_h` itself".
-/// `end_h <= 0` still exits (no IBD range).
-#[inline]
-pub(crate) fn checkpoint_export_thread_should_exit(
-    _validation_height: u64,
-    _contiguous_length: i32,
-    end_h: i32,
-    last_ckpt: i32,
-    interval: i32,
-) -> bool {
-    if end_h <= 0 {
-        return true;
-    }
-    let near = if interval > 0 {
-        end_h.saturating_sub(interval)
-    } else {
-        end_h
-    };
-    last_ckpt >= near
-}
-
 /// Wall-time threshold used to decide that the last export was "expensive".
 ///
 /// `checkpoint_target_secs` alone is a poor signal: wan-bench sets
@@ -5753,9 +5723,6 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
             "[IBD_TIP_SYNC] pre-join sync_chain_info_to_height({validated_through}) failed: {e:#}"
         );
     }
-    // Checkpoint thread exits when last committed export is within one interval of
-    // end_h (see `checkpoint_export_thread_should_exit`). Do **not** rely on Arc drop
-    // / cl==0 — that path only `continue`s and cannot terminate the loop.
     if let Some(h) = periodic_checkpoint_handle {
         let _ = h.join();
     }
@@ -11417,9 +11384,15 @@ impl ParallelIBD {
                     for &i in &flush_order {
                         let height = chunk[i].2;
                         let key = block_height_row_key(height, &block_hashes[i]);
-                        let stored = blockstore.maybe_offload_block_blob(block_data[i].clone())?;
+                        let stored = blockstore.maybe_offload_block_blob_unsynced_if_absent(
+                            Some(key.as_slice()),
+                            &block_hashes[i],
+                            block_data[i].clone(),
+                        )?;
                         batch.put(&key, &stored);
                     }
+                    // Durability ordering: fdatasync flat-file bytes once for the batch before DB commit.
+                    blockstore.sync_flat_blocks()?;
                     batch.commit_no_wal()?;
                 }
                 {

@@ -2141,41 +2141,6 @@ fn test_config_timeout_reasonable() {
 
 #[serial_test::serial(ibd)]
 #[test]
-fn checkpoint_export_does_not_exit_when_vh_or_cl_hit_end_while_export_lags() {
-    // Slice A 2026-08-28T02:22: skip-path raced tip to END; last_exported=468301.
-    assert!(!checkpoint_export_thread_should_exit(
-        669992, 670000, 670000, 468301, 32863
-    ));
-    // July F-C1 shape: vh at end, last_ckpt an interval behind — hold, do not join.
-    assert!(!checkpoint_export_thread_should_exit(
-        957804, 957000, 957804, 880000, 10000
-    ));
-    assert!(!checkpoint_export_thread_should_exit(
-        957804, 0, 957804, 0, 10000
-    ));
-}
-
-#[serial_test::serial(ibd)]
-#[test]
-fn checkpoint_export_exits_when_last_committed_near_end() {
-    // last_ckpt >= end - interval
-    assert!(checkpoint_export_thread_should_exit(
-        670000, 670000, 670000, 637137, 32863
-    ));
-    assert!(checkpoint_export_thread_should_exit(
-        0, 957000, 957804, 957804, 10000
-    ));
-    assert!(!checkpoint_export_thread_should_exit(
-        0, 957000, 957804, 880000, 10000
-    ));
-    assert!(checkpoint_export_thread_should_exit(0, 0, 0, 0, 0)); // end_h<=0
-    // interval<=0: must have committed at end_h itself
-    assert!(!checkpoint_export_thread_should_exit(100, 100, 100, 99, 0));
-    assert!(checkpoint_export_thread_should_exit(100, 100, 100, 100, 0));
-}
-
-#[serial_test::serial(ibd)]
-#[test]
 fn tip_skip_advances_near_effective_end_without_1000_boundary() {
     // Live: tip stuck 957632..957804 with no %1000 in range.
     assert!(should_advance_tip_on_skip_path(957632, 957804));

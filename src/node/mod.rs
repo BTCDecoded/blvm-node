@@ -1975,23 +1975,34 @@ impl Node {
                                     }
                                     _ => false,
                                 };
-                                if body_ok {
+                                let bad_undo_at_or_below = self
+                                    .storage
+                                    .blocks()
+                                    .last_flat_repair()
+                                    .lowest_bad_undo_height
+                                    .is_some_and(|h| h <= height_u);
+                                if body_ok && !bad_undo_at_or_below {
                                     Some(rec.height)
                                 } else {
+                                    let reason = if bad_undo_at_or_below {
+                                        "flat undo damaged at or below commit height"
+                                    } else {
+                                        "commit body missing"
+                                    };
                                     match crate::storage::ibd_engine::commit::demote_winner(
                                         &engine_path,
                                     ) {
                                         Ok(prev) => {
                                             warn!(
-                                                "[IBD_RESUME] commit body missing at height {} — \
-                                                 previous slot {prev}",
+                                                "[IBD_RESUME] {reason} at height {} — \
+                                                 demoted to previous slot {prev}",
                                                 rec.height
                                             );
                                             Some(prev)
                                         }
                                         Err(e) => {
                                             warn!(
-                                                "[IBD_RESUME] commit body missing at height {} \
+                                                "[IBD_RESUME] {reason} at height {} \
                                                  and no previous slot ({e:#}) — resume stays at \
                                                  that height, not 0",
                                                 rec.height
