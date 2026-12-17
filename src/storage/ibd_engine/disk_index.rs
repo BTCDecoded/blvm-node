@@ -511,7 +511,7 @@ pub struct DiskIndex {
     last_fanin_gc_fence: AtomicI32,
     /// Anonymous-RAM budget (`BLVM_IBD_VIEW_RAM_MB` slice) for keeping on-disk
     /// segment bodies resident in `hot_body` across `kswapd0` reclaim and fresh spills.
-    view_ram_budget_bytes: AtomicUsize,
+    pub(super) view_ram_budget_bytes: AtomicUsize,
     /// True while a checkpoint export is waiting for (or running) compaction so
     /// background multi-pass `run_fanin_and_stall_split` yields after its current pass.
     checkpoint_waiting: AtomicBool,

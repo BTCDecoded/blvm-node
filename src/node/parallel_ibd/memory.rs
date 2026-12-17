@@ -671,21 +671,19 @@ pub(crate) fn mb_floor(total_mb: u64, absolute_mb: u64, pct: u64) -> u64 {
     absolute_mb.min(total_mb.saturating_mul(pct) / 100)
 }
 
-/// Index budget inside an RSS envelope.
+/// Process RSS envelope (MiB) passed into `ibd_engine` for tiering and view-RAM sizing.
 ///
-/// The 6144 MiB pipeline reserve and the 2048 MiB floor are the large-envelope
-/// numbers. The reserve still applies only when the envelope can pay it. The floor
-/// cannot exceed half of this envelope, so a 4 GiB host is not asked for 2048 MiB
-/// after the reserve has already consumed the budget.
-pub(crate) fn engine_index_budget_mb(rss_budget_mb: u64, utxo_cache_mb: u64) -> u64 {
-    const PIPELINE_RESERVE_MB: u64 = 6144;
-    const LEGACY_CACHE_CAP_MB: u64 = 4096;
-    let legacy = utxo_cache_mb.min(LEGACY_CACHE_CAP_MB);
-    let engine_mb = rss_budget_mb
-        .saturating_sub(PIPELINE_RESERVE_MB)
-        .saturating_sub(legacy);
-    let floor = 2048.min(rss_budget_mb / 2);
-    engine_mb.max(floor)
+/// Every consumer inside `ibd_engine` (`choose_eviction_age`, `RamIndexConfig::from_spec`,
+/// `view_ram_budget_bytes`, `UtxoTable::mutable_window_for_avail_mb`, and `DiskIndex`'s
+/// live-limit fallback) expects the full process RSS envelope — each already reserves
+/// pipeline/non-index headroom internally, and legacy `utxo_cache_mb` is unused in engine
+/// mode. Passing `min(rss_budget_mb, cgroup_limit_mb)` avoids double-subtracting ~10 GiB
+/// while still respecting cgroup `MemoryMax` limits.
+pub(crate) fn engine_index_budget_mb(rss_budget_mb: u64, cgroup_limit_mb: Option<u64>) -> u64 {
+    match cgroup_limit_mb {
+        Some(cg) => rss_budget_mb.min(cg).max(1),
+        None => rss_budget_mb.max(1),
+    }
 }
 
 /// Limit the node may consume: min(RSS budget, cgroup max).
@@ -3133,14 +3131,13 @@ impl MemoryGuard {
         level
     }
 
-    /// RAM budget (MiB) for sizing the IBD engine index at open — derived from `rss_budget_mb`,
-    /// not raw MemAvailable (which ignores other workloads on the host).
+    /// RAM envelope (MiB) for sizing the IBD engine at open — derived from `rss_budget_mb`
+    /// capped by cgroup `MemoryMax`, not raw MemAvailable (which ignores other workloads).
     pub(crate) fn engine_avail_mb(&self) -> u64 {
-        // Size the index from the IBD RSS envelope, not boot-time MemAvailable. On Zeus with
-        // vLLM running, MemAvailable at IBD start can be ~10 GiB while rss_budget is ~37 GiB;
-        // clamping to avail_mb forced eviction age 3 and left memory_pressure_tick with no
-        // room to spill (Emergency also maps to age 3).
-        engine_index_budget_mb(self.rss_budget_mb, self.utxo_cache_mb as u64)
+        // Size the engine from the process RSS envelope, not boot-time MemAvailable and
+        // without pre-subtracting pipeline / dead legacy cache reserves that ibd_engine
+        // consumers already account for internally.
+        engine_index_budget_mb(self.rss_budget_mb, cgroup_memory_limit_mb())
     }
 
     #[allow(dead_code)]
@@ -4207,22 +4204,52 @@ mod memory_tier_tests {
     }
 
     #[test]
-    fn engine_avail_mb_formula_not_clamped_to_boot_avail() {
-        let rss_budget_mb = 37_664_u64;
-        let boot_avail_mb = 10_300_u64;
-        let engine_mb = rss_budget_mb.saturating_sub(6144).saturating_sub(4096);
-        assert!(engine_mb > 20_000, "engine_mb={engine_mb}");
-        let old_capped = (rss_budget_mb * 28 / 100)
-            .max(2048)
-            .min(engine_mb)
-            .min(boot_avail_mb);
-        assert_eq!(old_capped, boot_avail_mb, "old formula forced age-3 sizing");
-        let new_hint = engine_index_budget_mb(rss_budget_mb, 4096);
-        assert_eq!(new_hint, 27_424, "new formula uses RSS budget headroom");
-        // 16 GiB envelope still pays the 2048 floor. A 4 GiB envelope does not.
-        assert_eq!(engine_index_budget_mb(7000, 1400), 2048);
-        let small = engine_index_budget_mb(2662, 256);
-        assert!(small <= 2662 / 2, "small={small}");
+    fn engine_avail_mb_passes_process_envelope_without_double_subtraction() {
+        // 94 GiB Shared host (rss_budget = 18,918 MiB) must not be starved below 9,216 MiB
+        // (8 GiB weak-laptop view_ram cap) or 16,384 MiB (P9 auto BoundedCache threshold).
+        let shared_94g = engine_index_budget_mb(18_918, None);
+        assert_eq!(shared_94g, 18_918);
+        assert!(shared_94g > 16_384, "shared_94g={shared_94g}");
+
+        // 64 GiB Dedicated host (rss_budget = 32,768 MiB) reaches P9 FullResident (>= 32 GiB).
+        let ded_64g = engine_index_budget_mb(32_768, None);
+        assert_eq!(ded_64g, 32_768);
+
+        // 94 GiB Dedicated host inside a 24 GiB cgroup MemoryMax is capped to 24 GiB so
+        // ibd_engine selects BoundedCache rather than FullResident inside the cgroup.
+        let ded_94g_cg24 = engine_index_budget_mb(47_080, Some(24 * 1024));
+        assert_eq!(ded_94g_cg24, 24 * 1024);
+
+        // Small hosts keep their exact rss_budget without clamping to a higher floor.
+        assert_eq!(engine_index_budget_mb(2_662, None), 2_662);
+        assert_eq!(engine_index_budget_mb(5_400, None), 5_400);
+        assert_eq!(engine_index_budget_mb(7_000, None), 7_000);
+        assert_eq!(engine_index_budget_mb(0, None), 1);
+
+        // Verify downstream RamIndexConfig::from_spec("auto", ...) tiers line up with each envelope.
+        use crate::storage::ibd_engine::ram_index::{RamIndexConfig, RamIndexMode};
+        assert_eq!(
+            RamIndexConfig::from_spec(
+                Some("auto"),
+                engine_index_budget_mb(7_000, None),
+                None,
+                false
+            )
+            .mode,
+            RamIndexMode::Disabled
+        );
+        assert!(matches!(
+            RamIndexConfig::from_spec(Some("auto"), shared_94g, None, false).mode,
+            RamIndexMode::BoundedCache { max_bytes } if max_bytes >= 2 * 1024 * 1024 * 1024
+        ));
+        assert!(matches!(
+            RamIndexConfig::from_spec(Some("auto"), ded_94g_cg24, None, false).mode,
+            RamIndexMode::BoundedCache { max_bytes } if max_bytes == 4 * 1024 * 1024 * 1024
+        ));
+        assert!(matches!(
+            RamIndexConfig::from_spec(Some("auto"), ded_64g, None, false).mode,
+            RamIndexMode::FullResident { max_bytes } if max_bytes == 16 * 1024 * 1024 * 1024
+        ));
     }
 
     #[test]

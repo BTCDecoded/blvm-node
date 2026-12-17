@@ -10545,9 +10545,7 @@ impl ParallelIBD {
                     engine_path.display()
                 );
             }
-            if !db.commit_mode() {
-                db.warm_view_files_with_rss_budget(mem_guard.rss_budget_mb);
-            }
+            db.warm_view_files_with_rss_budget(mem_guard.rss_budget_mb);
             Some(Arc::new(db))
         };
 

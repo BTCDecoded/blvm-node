@@ -349,13 +349,23 @@ impl UtxoDatabase {
     }
 
     pub fn warm_view_files_with_rss_budget(&self, rss_budget_mb: u64) {
-        self.start_bg_memguard(rss_budget_mb);
+        let effective_rss_budget_mb = if rss_budget_mb > 0 {
+            crate::node::parallel_ibd::memory::footprint_limit_mb(rss_budget_mb)
+        } else {
+            0
+        };
+        self.start_bg_memguard(effective_rss_budget_mb);
         // P9: If opt-in RAM UTXO index is active on a resumed session, warm it from live
         // entries before deciding whether to spend view-RAM budget pinning DiskSegments.
         self.index.warm_ram_index_from_live();
         let ram_full_resident = self.index.ram_index().is_some_and(|r| r.is_full_resident());
+        let ram_bounded_bytes = self.index.ram_index().map_or(0, |r| match r.mode() {
+            super::ram_index::RamIndexMode::BoundedCache { max_bytes } => max_bytes,
+            super::ram_index::RamIndexMode::Disabled
+            | super::ram_index::RamIndexMode::FullResident { .. } => 0,
+        });
         let started = std::time::Instant::now();
-        let ram_budget = view_ram_budget_bytes(self.avail_mb, rss_budget_mb);
+        let ram_budget = view_ram_budget_bytes(self.avail_mb, effective_rss_budget_mb);
         let mut ram_files = 0u32;
         let mut ram_bytes = 0u64;
         let mut table_cached = false;
@@ -374,7 +384,9 @@ impl UtxoDatabase {
                 .saturating_mul(1024 * 1024);
             let table_total_budget = (ram_budget / 4).min(max_table_view_ram_bytes);
             if !ram_full_resident {
-                seg_budget = ram_budget.saturating_sub(table_total_budget);
+                seg_budget = ram_budget
+                    .saturating_sub(table_total_budget)
+                    .saturating_sub(ram_bounded_bytes);
                 let (seg_files, seg_bytes) = self.index.cache_disk_segments_in_ram(seg_budget);
                 ram_files += seg_files;
                 ram_bytes += seg_bytes;
@@ -2480,6 +2492,74 @@ mod tests {
         assert!(
             db.index.disk_index.segments.read()[0].has_hot_body(),
             "DiskIndex segment must be cached in view RAM ahead of utxo_table prefix"
+        );
+        reset_ibd_pressure_on_session_end();
+    }
+
+    #[serial_test::serial(ibd_pressure)]
+    #[test]
+    fn test_warm_view_files_in_commit_mode_sets_disk_budget_and_shares_with_bounded_ram() {
+        use crate::node::parallel_ibd::memory::reset_ibd_pressure_on_session_end;
+        use crate::storage::ibd_engine::ram_index::RamUtxoHashIndex;
+        use crate::storage::ibd_engine::{IdCodec, OutputKV};
+        reset_ibd_pressure_on_session_end();
+
+        let tmp = NamedTempFile::new().unwrap();
+        let mut db = UtxoDatabase::open_with_commit_mode(tmp.path(), 18_918, true).unwrap();
+        assert!(db.commit_mode(), "commit mode must be enabled");
+
+        let bounded_bytes = 2_210 * 1024 * 1024;
+        db.set_ram_index(Some(Arc::new(RamUtxoHashIndex::new_bounded_cache(
+            bounded_bytes,
+            false,
+        ))));
+        let entries: Vec<OutputKV> = (0u32..128)
+            .map(|i| {
+                let mut key = [0u8; 36];
+                key[0..4].copy_from_slice(&i.to_be_bytes());
+                OutputKV::new_add(key, 1, IdCodec::encode((i as u64) * 64, 32))
+            })
+            .collect();
+        db.index
+            .disk_index
+            .push_sorted_segment_owned(entries)
+            .unwrap();
+
+        db.warm_view_files_with_rss_budget(18_918);
+        let seg_budget = db
+            .index
+            .disk_index
+            .view_ram_budget_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let expected_ram_budget = view_ram_budget_bytes(18_918, 18_918);
+        let expected_table = (expected_ram_budget / 4).min(256 * 1024 * 1024);
+        let expected_seg_budget = expected_ram_budget - expected_table - bounded_bytes;
+        assert_eq!(
+            seg_budget, expected_seg_budget,
+            "BoundedCache max_bytes must be deducted from DiskIndex view-RAM budget"
+        );
+        assert!(
+            db.index.disk_index.segments.read()[0].has_hot_body(),
+            "DiskIndex segment must stay hot in commit mode after warm_view_files"
+        );
+
+        // FullResident skips DiskIndex view-RAM pinning completely.
+        let tmp_full = NamedTempFile::new().unwrap();
+        let mut db_full =
+            UtxoDatabase::open_with_commit_mode(tmp_full.path(), 32_768, true).unwrap();
+        db_full.set_ram_index(Some(Arc::new(RamUtxoHashIndex::new_full_resident(
+            16 * 1024 * 1024 * 1024,
+            false,
+        ))));
+        db_full.warm_view_files_with_rss_budget(32_768);
+        assert_eq!(
+            db_full
+                .index
+                .disk_index
+                .view_ram_budget_bytes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "FullResident P9 must leave DiskIndex view_ram_budget_bytes at 0"
         );
         reset_ibd_pressure_on_session_end();
     }
