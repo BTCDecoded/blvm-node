@@ -371,20 +371,16 @@ fn join_all_utxo_flush_handles_releases_mutex_before_join() {
 fn r361_deferred_dropper_frees_last_refs() {
     use blvm_consensus::{Block, BlockHeader};
     let mk = || {
-        Arc::new(Block {
-            header: BlockHeader {
-                version: 4,
-                ..Default::default()
-            },
-            transactions: Vec::new().into(),
+        crate::node::parallel_ibd::types::test_shared_block(BlockHeader {
+            version: 4,
+            ..Default::default()
         })
     };
-    let block = mk();
-    let weak = Arc::downgrade(&block);
+    let flat_block = mk();
+    let weak = Arc::downgrade(&flat_block);
     let mut dropper = DeferredDropper::spawn();
     assert!(dropper.send(DeferredDrop {
-        block,
-        witnesses: Arc::new(Vec::new()),
+        flat_block,
         undo_log: Some(blvm_consensus::reorganization::BlockUndoLog::new()),
     }));
     dropper.close_and_join();
@@ -394,21 +390,19 @@ fn r361_deferred_dropper_frees_last_refs() {
     );
     // A second close is a no-op; a send after close reports false and drops inline.
     dropper.close_and_join();
-    let block2 = mk();
-    let weak2 = Arc::downgrade(&block2);
+    let flat_block2 = mk();
+    let weak2 = Arc::downgrade(&flat_block2);
     assert!(!dropper.send(DeferredDrop {
-        block: block2,
-        witnesses: Arc::new(Vec::new()),
+        flat_block: flat_block2,
         undo_log: None,
     }));
     assert!(weak2.upgrade().is_none());
 
     let off = DeferredDropper::disabled();
-    let block3 = mk();
-    let weak3 = Arc::downgrade(&block3);
+    let flat_block3 = mk();
+    let weak3 = Arc::downgrade(&flat_block3);
     assert!(!off.send(DeferredDrop {
-        block: block3,
-        witnesses: Arc::new(Vec::new()),
+        flat_block: flat_block3,
         undo_log: None,
     }));
     assert!(weak3.upgrade().is_none(), "disabled dropper frees inline");

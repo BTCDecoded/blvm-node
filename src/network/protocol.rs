@@ -1077,6 +1077,48 @@ impl ProtocolParser {
     }
 
     /// Parse a raw message into a protocol message
+    /// Validate a Bitcoin P2P `"block"` frame header + double-SHA256 checksum and return
+    /// `(payload_slice, header_hash)` without deserializing transactions or witnesses (`P7` Phase B).
+    ///
+    /// Returns `Ok(None)` if the frame is not a `"block"` command. Returns `Err(_)` on invalid
+    /// magic, oversized/truncated payload, checksum mismatch, or payload shorter than an 80-byte
+    /// block header.
+    pub fn parse_block_frame_payload(data: &[u8]) -> Result<Option<(&[u8], blvm_protocol::Hash)>> {
+        if data.len() < 24 {
+            return Err(anyhow::anyhow!("Message too short"));
+        }
+        let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        let expected_magic = ACTIVE_MAGIC.load(std::sync::atomic::Ordering::Relaxed);
+        if magic != expected_magic {
+            return Err(anyhow::anyhow!("Invalid magic number 0x{magic:08x}"));
+        }
+        let cmd_end = data[4..16].iter().position(|&b| b == 0).unwrap_or(12);
+        if &data[4..4 + cmd_end] != b"block" {
+            return Ok(None);
+        }
+        let payload_length = u32::from_le_bytes([data[16], data[17], data[18], data[19]]);
+        if payload_length as usize > MAX_PROTOCOL_PAYLOAD {
+            return Err(anyhow::anyhow!("Payload too large"));
+        }
+        if data.len() < 24 + payload_length as usize {
+            return Err(anyhow::anyhow!("Incomplete message"));
+        }
+        let payload = &data[24..24 + payload_length as usize];
+        let checksum = &data[20..24];
+        if Self::calculate_checksum(payload) != checksum {
+            return Err(anyhow::anyhow!("Invalid checksum"));
+        }
+        if payload.len() < 80 {
+            return Err(anyhow::anyhow!("Block payload shorter than 80-byte header"));
+        }
+        use sha2::{Digest, Sha256};
+        let first = Sha256::digest(&payload[..80]);
+        let second = Sha256::digest(first);
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&second);
+        Ok(Some((payload, hash)))
+    }
+
     /// Orange Paper 10.1.1: ParseMessage, size bounds, checksum rejection
     #[cfg_attr(feature = "spec-lock", spec_locked("10.1.1"))]
     pub fn parse_message(data: &[u8]) -> Result<ProtocolMessage> {

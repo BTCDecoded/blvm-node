@@ -330,6 +330,17 @@ pub struct NetworkManager {
             >,
         >,
     >,
+    /// Pending zero-copy `FlatBlock` requests for parallel IBD (`P7` Phase B).
+    /// Key: (peer_ip, block_hash). Delivers `Arc<FlatBlock>` straight from the wire frame
+    /// without constructing an owned `Block` or `Vec<Vec<Witness>>`.
+    pending_flat_block_requests: Arc<
+        Mutex<
+            HashMap<
+                (IpAddr, blvm_protocol::Hash),
+                Vec<tokio::sync::oneshot::Sender<Arc<blvm_primitives::FlatBlock>>>,
+            >,
+        >,
+    >,
     /// DoS protection manager
     dos_protection: Arc<super::dos_protection::DosProtectionManager>,
     /// IBD bandwidth protection manager
@@ -695,6 +706,7 @@ impl NetworkManager {
             pending_requests: Arc::new(Mutex::new(HashMap::new())),
             pending_headers_requests: Arc::new(Mutex::new(HashMap::new())),
             pending_block_requests: Arc::new(Mutex::new(HashMap::new())),
+            pending_flat_block_requests: Arc::new(Mutex::new(HashMap::new())),
             dos_protection,
             ibd_protection,
             bandwidth_protection,
@@ -1618,6 +1630,173 @@ impl NetworkManager {
         });
     }
 
+    /// Register a pending zero-copy `FlatBlock` request for IBD (`P7` Phase B).
+    pub fn register_flat_block_request(
+        &self,
+        peer_addr: SocketAddr,
+        block_hash: blvm_protocol::Hash,
+    ) -> tokio::sync::oneshot::Receiver<Arc<blvm_primitives::FlatBlock>> {
+        let key = (Self::block_request_key(peer_addr), block_hash);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                self.pending_flat_block_requests
+                    .lock()
+                    .await
+                    .entry(key)
+                    .or_default()
+                    .push(tx);
+            })
+        });
+        rx
+    }
+
+    /// Batch version of [`Self::register_flat_block_request`] under one lock acquisition.
+    pub fn register_flat_block_requests_batch(
+        &self,
+        peer_addr: SocketAddr,
+        block_hashes: &[blvm_protocol::Hash],
+    ) -> Vec<tokio::sync::oneshot::Receiver<Arc<blvm_primitives::FlatBlock>>> {
+        let key_prefix = Self::block_request_key(peer_addr);
+        let mut rxs = Vec::with_capacity(block_hashes.len());
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let mut pending = self.pending_flat_block_requests.lock().await;
+                for &hash in block_hashes {
+                    let key = (key_prefix, hash);
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    pending.entry(key).or_default().push(tx);
+                    rxs.push(rx);
+                }
+            })
+        });
+        rxs
+    }
+
+    /// Cancel an abandoned zero-copy `FlatBlock` request while keeping live sibling receivers.
+    pub fn cancel_flat_block_request(
+        &self,
+        peer_addr: SocketAddr,
+        block_hash: blvm_protocol::Hash,
+    ) {
+        let key = (Self::block_request_key(peer_addr), block_hash);
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let mut pending = self.pending_flat_block_requests.lock().await;
+                if let Some(senders) = pending.get_mut(&key) {
+                    senders.retain(|s| !s.is_closed());
+                    if senders.is_empty() {
+                        pending.remove(&key);
+                        crate::node::parallel_ibd::wire_hash_gate::forget_want(block_hash);
+                    }
+                }
+            })
+        });
+    }
+
+    /// Force-drop all pending zero-copy `FlatBlock` requests for `(peer_addr, block_hash)`.
+    pub fn cancel_flat_block_request_force(
+        &self,
+        peer_addr: SocketAddr,
+        block_hash: blvm_protocol::Hash,
+    ) {
+        let key = (Self::block_request_key(peer_addr), block_hash);
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let mut pending = self.pending_flat_block_requests.lock().await;
+                pending.remove(&key);
+                crate::node::parallel_ibd::wire_hash_gate::forget_want(block_hash);
+            })
+        });
+    }
+
+    /// True if at least one pending zero-copy `FlatBlock` request exists for `(peer_addr, block_hash)`.
+    async fn has_pending_flat_block_request(
+        &self,
+        peer_addr: SocketAddr,
+        block_hash: blvm_protocol::Hash,
+    ) -> bool {
+        let key = (Self::block_request_key(peer_addr), block_hash);
+        let pending = self.pending_flat_block_requests.lock().await;
+        pending.contains_key(&key)
+    }
+
+    /// Complete a pending zero-copy `FlatBlock` request without constructing an owned `Block`.
+    pub fn complete_flat_block_request(
+        &self,
+        peer_addr: SocketAddr,
+        block_hash: blvm_protocol::Hash,
+        flat_block: Arc<blvm_primitives::FlatBlock>,
+    ) -> bool {
+        let key = (Self::block_request_key(peer_addr), block_hash);
+        let wire_bytes = flat_block.raw_bytes().len() as u64;
+        let handled = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let mut pending = self.pending_flat_block_requests.lock().await;
+                let Some(senders) = pending.remove(&key) else {
+                    crate::node::parallel_ibd::body_dup::note_loser_branch_missing();
+                    if crate::node::parallel_ibd::late_body::try_admit(
+                        peer_addr, block_hash, flat_block,
+                    ) {
+                        crate::node::parallel_ibd::body_dup::note_discard(
+                            crate::node::parallel_ibd::body_dup::DiscardReason::LateAdmit,
+                            None,
+                            wire_bytes,
+                        );
+                        return true;
+                    }
+                    crate::node::parallel_ibd::body_dup::note_discard(
+                        crate::node::parallel_ibd::body_dup::DiscardReason::RequeueLoser,
+                        None,
+                        wire_bytes,
+                    );
+                    return false;
+                };
+                let live: Vec<_> = senders
+                    .into_iter()
+                    .filter(|sender| !sender.is_closed())
+                    .collect();
+                if live.is_empty() {
+                    crate::node::parallel_ibd::body_dup::note_loser_branch_dropped();
+                    if crate::node::parallel_ibd::late_body::try_admit(
+                        peer_addr, block_hash, flat_block,
+                    ) {
+                        crate::node::parallel_ibd::body_dup::note_discard(
+                            crate::node::parallel_ibd::body_dup::DiscardReason::LateAdmit,
+                            None,
+                            wire_bytes,
+                        );
+                        return true;
+                    }
+                    crate::node::parallel_ibd::body_dup::note_discard(
+                        crate::node::parallel_ibd::body_dup::DiscardReason::RequeueLoser,
+                        None,
+                        wire_bytes,
+                    );
+                    return false;
+                }
+                let mut delivered = false;
+                let last = live.len().saturating_sub(1);
+                let mut payload = Some(flat_block);
+                for (i, sender) in live.into_iter().enumerate() {
+                    let msg = if i == last {
+                        payload.take().expect("flat_block")
+                    } else {
+                        Arc::clone(payload.as_ref().expect("flat_block"))
+                    };
+                    if sender.send(msg).is_ok() {
+                        delivered = true;
+                    }
+                }
+                delivered
+            })
+        });
+        if handled {
+            crate::node::parallel_ibd::wire_hash_gate::forget_want(block_hash);
+        }
+        handled
+    }
+
     /// Complete a pending Block request (no original wire payload).
     pub fn complete_block_request(
         &self,
@@ -1645,7 +1824,7 @@ impl NetworkManager {
                 let mut pending = self.pending_block_requests.lock().await;
                 let Some(senders) = pending.remove(&key) else {
                     crate::node::parallel_ibd::body_dup::note_loser_branch_missing();
-                    if crate::node::parallel_ibd::late_body::try_admit(
+                    if crate::node::parallel_ibd::late_body::try_admit_owned(
                         peer_addr,
                         block_hash,
                         block,
@@ -1674,7 +1853,7 @@ impl NetworkManager {
                     .collect();
                 if live.is_empty() {
                     crate::node::parallel_ibd::body_dup::note_loser_branch_dropped();
-                    if crate::node::parallel_ibd::late_body::try_admit(
+                    if crate::node::parallel_ibd::late_body::try_admit_owned(
                         peer_addr,
                         block_hash,
                         block,
@@ -2933,7 +3112,89 @@ impl NetworkManager {
                 crate::node::parallel_ibd::wire_hash_gate::try_skip_obsolete_block_frame(&data)
         {
             self.cancel_block_request_force(peer_addr, hash);
+            self.cancel_flat_block_request_force(peer_addr, hash);
             return Ok(());
+        }
+
+        // P7 Phase B: zero-copy FlatBlock fast path for parallel IBD.
+        // Validates the 24-byte Bitcoin P2P header + checksum and parses the block payload
+        // directly into `Arc<FlatBlock>` (5 heap allocations) without ever invoking
+        // `deserialize_block_with_witnesses` or constructing an owned `Block`.
+        if crate::network::parse_offload::is_block_frame(&data) {
+            let t0 = std::time::Instant::now();
+            match ProtocolParser::parse_block_frame_payload(&data) {
+                Ok(Some((payload, block_hash))) => {
+                    let has_flat_waiter = self
+                        .has_pending_flat_block_request(peer_addr, block_hash)
+                        .await;
+                    let late_wants = !has_flat_waiter
+                        && crate::node::parallel_ibd::late_body::wants_hash(block_hash);
+                    if has_flat_waiter || late_wants {
+                        let flat = match blvm_primitives::FlatBlock::parse(Arc::from(payload)) {
+                            Ok(f) => Arc::new(f),
+                            Err(err) => {
+                                let _ = self.peer_tx().send(NetworkMessage::PeerDisconnected(
+                                    TransportAddr::Tcp(peer_addr),
+                                ));
+                                return Err(anyhow::anyhow!(
+                                    "Failed to parse FlatBlock from {peer_addr}: {err}"
+                                ));
+                            }
+                        };
+                        crate::node::parallel_ibd::note_block_parse(
+                            t0.elapsed().as_millis() as u64,
+                            false,
+                        );
+                        if let Some(ref ep) = *self.event_publisher.lock().await {
+                            let peer_str = peer_addr.to_string();
+                            let size = data.len();
+                            let ep_clone = Arc::clone(ep);
+                            tokio::spawn(async move {
+                                ep_clone
+                                    .publish_message_received(&peer_str, "block", size, 0)
+                                    .await;
+                            });
+                        }
+                        let handshake_complete = self
+                            .peer_states()
+                            .read()
+                            .await
+                            .get(&peer_addr)
+                            .is_some_and(|state| state.handshake_complete);
+                        if !handshake_complete {
+                            debug!("Peer {} sent a block before Verack — ignoring", peer_addr);
+                            return Ok(());
+                        }
+                        crate::node::parallel_ibd::body_dup::note_wire_block(data.len() as u64);
+                        if self.complete_flat_block_request(peer_addr, block_hash, flat) {
+                            debug!(
+                                "FlatBlock routed to pending IBD request from {} (hash {})",
+                                peer_addr,
+                                hex::encode(block_hash)
+                            );
+                            return Ok(());
+                        }
+                        // Unmatched after waiter vanished and late_body declined — fall through
+                        // to relay queue with raw payload (still no owned Block parse needed!).
+                        return self
+                            .enqueue_unsolicited_block_payload(
+                                peer_addr,
+                                block_hash,
+                                payload.to_vec(),
+                            )
+                            .await;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let _ =
+                        self.peer_tx()
+                            .send(NetworkMessage::PeerDisconnected(TransportAddr::Tcp(
+                                peer_addr,
+                            )));
+                    return Err(err);
+                }
+            }
         }
 
         let parsed = {

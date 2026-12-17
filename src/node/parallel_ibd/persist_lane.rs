@@ -13,9 +13,8 @@
 //!
 //! Off switch: `BLVM_IBD_PERSIST_LANE=0` → inline (R-347 behaviour).
 
-use super::latch_env;
-use super::local_block::{GapPersistGate, gap_persist_gate, gap_persist_write_one};
-use super::types::{SharedBlock, SharedWitnesses};
+use super::local_block::{GapPersistGate, gap_persist_gate_flat, gap_persist_write_one_flat};
+use super::types::SharedBlock;
 use crate::storage::blockstore::BlockStore;
 use blvm_protocol::{Hash, ProtocolVersion};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -28,10 +27,7 @@ pub(crate) struct PersistJob {
     pub height: u64,
     pub hash: Hash,
     pub block: SharedBlock,
-    pub witnesses: SharedWitnesses,
-    pub wire: Option<Arc<Vec<u8>>>,
-    /// Wire size (batch byte cap accounting; the payload itself is only carried when
-    /// `BLVM_IBD_WIRE_BYTES_STORE=1`).
+    /// Wire size (batch byte cap accounting).
     pub bytes: u64,
 }
 
@@ -214,8 +210,7 @@ pub(crate) fn submit(job: PersistJob) -> PersistSubmitOutcome {
         STAT_BACKPRESSURE_SKIP.fetch_add(1, Ordering::Relaxed);
         return PersistSubmitOutcome::SkippedBackpressure;
     }
-    let job_bytes =
-        estimate_job_heap_bytes(job.bytes, job.wire.as_ref().map(|w| w.len()).unwrap_or(0));
+    let job_bytes = estimate_job_heap_bytes(job.bytes, 0);
     let cur_bytes = QUEUED_BYTES.load(Ordering::Relaxed);
     let cur_jobs = QUEUED.load(Ordering::Relaxed);
     if cur_jobs > 0 && cur_bytes.saturating_add(job_bytes) > lane.max_bytes {
@@ -326,9 +321,7 @@ fn run(
         );
         let batch_heap_bytes: u64 = jobs
             .iter()
-            .map(|j| {
-                estimate_job_heap_bytes(j.bytes, j.wire.as_ref().map(|w| w.len()).unwrap_or(0))
-            })
+            .map(|j| estimate_job_heap_bytes(j.bytes, 0))
             .sum();
         let batch_n = jobs.len();
         let t0 = Instant::now();
@@ -363,13 +356,12 @@ fn persist_batch(
     let mut to_write: Vec<&PersistJob> = Vec::with_capacity(jobs.len());
     let mut on_disk: Vec<(u64, blvm_protocol::Hash)> = Vec::new();
     for j in jobs {
-        match gap_persist_gate(
+        match gap_persist_gate_flat(
             blockstore,
             validation_height,
             j.height,
             j.hash,
             j.block.as_ref(),
-            j.witnesses.as_ref(),
             protocol_version,
         ) {
             Ok(GapPersistGate::Write) => to_write.push(j),
@@ -384,110 +376,21 @@ fn persist_batch(
     if to_write.is_empty() {
         return;
     }
-    if super::local_block::wire_bytes_store_enabled() {
-        let mut wire_jobs: Vec<&PersistJob> = Vec::with_capacity(to_write.len());
-        let mut bincode_jobs: Vec<&PersistJob> = Vec::new();
-        for j in &to_write {
-            if j.wire.as_deref().is_some_and(|w| !w.is_empty()) {
-                wire_jobs.push(j);
-            } else {
-                bincode_jobs.push(j);
-            }
-        }
-        if !wire_jobs.is_empty() {
-            let wire_items: Vec<(&blvm_protocol::Block, u64, &[u8])> = wire_jobs
-                .iter()
-                .map(|j| {
-                    (
-                        j.block.as_ref(),
-                        j.height,
-                        j.wire.as_deref().map(|v| v.as_slice()).unwrap_or(&[]),
-                    )
-                })
-                .collect();
-            if let Err(e) = blockstore.store_blocks_wire_bytes_batch(&wire_items) {
-                warn!(
-                    "[IBD_GAP_PERSIST] wire batch of {} ({}..{}) failed: {e} — retrying one by one",
-                    wire_items.len(),
-                    wire_items.first().map(|i| i.1).unwrap_or(0),
-                    wire_items.last().map(|i| i.1).unwrap_or(0)
-                );
-                for j in &wire_jobs {
-                    if let Err(e) = gap_persist_write_one(
-                        blockstore,
-                        j.height,
-                        j.hash,
-                        j.block.as_ref(),
-                        j.witnesses.as_ref(),
-                        j.wire.as_deref().map(|v| v.as_slice()),
-                    ) {
-                        warn!("[IBD_GAP_PERSIST] height {}: persist failed: {e}", j.height);
-                    }
-                }
-            } else {
-                super::local_block::note_blocks_persisted_by_lane(
-                    wire_jobs.iter().map(|j| (j.height, j.hash)),
-                );
-            }
-        }
-        if !bincode_jobs.is_empty() {
-            let items: Vec<(
-                &blvm_protocol::Block,
-                &[Vec<blvm_protocol::segwit::Witness>],
-                u64,
-            )> = bincode_jobs
-                .iter()
-                .map(|j| (j.block.as_ref(), j.witnesses.as_ref().as_slice(), j.height))
-                .collect();
-            if let Err(e) = blockstore.store_blocks_with_witness_batch(&items) {
-                warn!(
-                    "[IBD_GAP_PERSIST] fallback bincode batch of {} failed: {e} — retrying one by one",
-                    items.len()
-                );
-                for j in &bincode_jobs {
-                    if let Err(e) = gap_persist_write_one(
-                        blockstore,
-                        j.height,
-                        j.hash,
-                        j.block.as_ref(),
-                        j.witnesses.as_ref(),
-                        None,
-                    ) {
-                        warn!("[IBD_GAP_PERSIST] height {}: persist failed: {e}", j.height);
-                    }
-                }
-            } else {
-                super::local_block::note_blocks_persisted_by_lane(
-                    bincode_jobs.iter().map(|j| (j.height, j.hash)),
-                );
-            }
-        }
-        return;
-    }
-    let items: Vec<(
-        &blvm_protocol::Block,
-        &[Vec<blvm_protocol::segwit::Witness>],
-        u64,
-    )> = to_write
+    let items: Vec<(&blvm_primitives::FlatBlock, u64)> = to_write
         .iter()
-        .map(|j| (j.block.as_ref(), j.witnesses.as_ref().as_slice(), j.height))
+        .map(|j| (j.block.as_ref(), j.height))
         .collect();
-    if let Err(e) = blockstore.store_blocks_with_witness_batch(&items) {
+    if let Err(e) = blockstore.store_flat_blocks_batch(&items) {
         warn!(
-            "[IBD_GAP_PERSIST] batch of {} ({}..{}) failed: {e} — retrying one by one",
+            "[IBD_GAP_PERSIST] flat batch of {} ({}..{}) failed: {e} — retrying one by one",
             items.len(),
-            items.first().map(|i| i.2).unwrap_or(0),
-            items.last().map(|i| i.2).unwrap_or(0)
+            items.first().map(|i| i.1).unwrap_or(0),
+            items.last().map(|i| i.1).unwrap_or(0)
         );
         for j in &to_write {
-            if let Err(e) = gap_persist_write_one(
-                blockstore,
-                j.height,
-                j.hash,
-                j.block.as_ref(),
-                j.witnesses.as_ref(),
-                None,
-            ) {
+            if let Err(e) =
+                gap_persist_write_one_flat(blockstore, j.height, j.hash, j.block.as_ref())
+            {
                 warn!("[IBD_GAP_PERSIST] height {}: persist failed: {e}", j.height);
             }
         }

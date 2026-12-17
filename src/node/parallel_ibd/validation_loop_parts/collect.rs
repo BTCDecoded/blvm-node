@@ -117,7 +117,7 @@ fn collect_next_in_order(
         )
     })?;
     if next_process_h.is_multiple_of(5000) {
-        let sc_pre = Arc::strong_count(&entry.block_arc);
+        let sc_pre = Arc::strong_count(&entry.flat_block);
         info!("[ARC_BLOCK_PRE] h={next_process_h} strong_count_at_pop={sc_pre}");
     }
     let mut vres = state.pending_results.remove(&next_process_h).ok_or_else(|| {
@@ -126,23 +126,23 @@ fn collect_next_in_order(
 
     let next_height = entry.height;
     if next_height == BLOCK_SAMPLE_HEIGHT {
-        let weak = Arc::downgrade(&entry.block_arc);
+        let weak = Arc::downgrade(&entry.flat_block);
         let cell = SAMPLE_BLOCK_WEAK.get_or_init(|| std::sync::Mutex::new(None));
         *cell.lock().unwrap() = Some(weak);
         info!(
             "[SAMPLE_BLOCK_SAVED] h={next_height} strong_count={}",
-            Arc::strong_count(&entry.block_arc)
+            Arc::strong_count(&entry.flat_block)
         );
     }
     state.keys_v2_buf.clear();
-    let block_hash = state.blockstore.get_block_hash(entry.block_arc.as_ref());
+    let block_hash = crate::node::parallel_ibd::types::flat_block_hash(&entry.flat_block);
 
     let deferred_commit_persist_tip = finalize_bip30_and_muhash_barriers(
         state,
         workers,
         next_height,
         &block_hash,
-        &entry.block_arc,
+        &entry.flat_block,
         &vres,
     )?;
     let _ = std::mem::take(&mut vres.bip30_post);
@@ -161,7 +161,7 @@ fn finalize_bip30_and_muhash_barriers(
     workers: &mut ValidationWorkers,
     next_height: u64,
     block_hash: &Hash,
-    block_arc: &Arc<Block>,
+    flat_block: &super::types::SharedBlock,
     vres: &ValidateResult,
 ) -> Result<bool> {
     if !state.bip34_hash_matches
@@ -190,17 +190,16 @@ fn finalize_bip30_and_muhash_barriers(
                 Err(e) => Err(e),
             };
         }
-        if let Err(e) = verify_and_update_bip30_index_with_table(
+        if let Err(e) = verify_and_update_bip30_index_flat_with_table(
             &mut state.bip30_index,
             &state.bip30_activation,
-            &state.bip30_empty_utxo,
             vres.height,
-            block_arc.as_ref(),
+            flat_block.as_ref(),
             Some(block_hash),
             utxo_delta_opt.as_ref(),
             false,
         ) {
-            flush_all_before_bip30_error(state, block_arc, vres.height, &e);
+            flush_all_before_bip30_error(state, flat_block, vres.height, &e);
             return match retire_thread_shutdown(&mut workers.retire_dispatcher, &state.retire_err) {
                 Ok(()) => Err(e),
                 Err(e2) => Err(e2),
@@ -308,7 +307,7 @@ fn finalize_bip30_and_muhash_barriers(
 
 fn flush_all_before_bip30_error(
     state: &mut ValidationLoopState,
-    block_arc: &Arc<Block>,
+    flat_block: &super::types::SharedBlock,
     vres_height: u64,
     err: &anyhow::Error,
 ) {
@@ -331,7 +330,7 @@ fn flush_all_before_bip30_error(
         );
     }
     if crate::node::parallel_ibd::should_mark_block_invalid(err) {
-        let failed_hash = state.blockstore.get_block_hash(block_arc.as_ref());
+        let failed_hash = crate::node::parallel_ibd::types::flat_block_hash(flat_block);
         match crate::node::parallel_ibd::headers::handle_consensus_invalid_block(
             &state.storage,
             state.blockstore.as_ref(),

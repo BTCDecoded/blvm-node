@@ -1706,8 +1706,10 @@ fn inject_chain_stops_when_the_reorder_buffer_is_at_its_limit() {
         )
         .unwrap()
     );
-    let mut reorder_buffer: std::collections::BTreeMap<u64, (SharedBlock, SharedWitnesses)> =
-        std::collections::BTreeMap::new();
+    let mut reorder_buffer: std::collections::BTreeMap<
+        u64,
+        (LegacySharedBlock, LegacySharedWitnesses),
+    > = std::collections::BTreeMap::new();
     reorder_buffer.insert(1, (Arc::new(block), Arc::new(Vec::new())));
     let already_dispatched = rustc_hash::FxHashSet::default();
     let mut log_miss = rustc_hash::FxHashSet::default();
@@ -2000,7 +2002,7 @@ fn load_contiguous_store_batch_streams_prefix_and_stops_at_gap() {
         |h| h == 100,
     )
     .expect("load_contiguous_store_batch");
-    let heights: Vec<u64> = loaded.iter().map(|(h, _, _)| *h).collect();
+    let heights: Vec<u64> = loaded.iter().map(|(h, _)| *h).collect();
     assert_eq!(heights, vec![101, 102]);
 }
 

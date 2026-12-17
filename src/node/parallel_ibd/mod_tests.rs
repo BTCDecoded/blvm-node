@@ -786,22 +786,17 @@ fn pinned_ibd_peers_skips_archive_dns_seed() {
 #[serial_test::serial(ibd)]
 #[test]
 fn c1f_reorder_contig_runway_counts_from_tip() {
-    use std::sync::Arc;
-    let mut reorder: std::collections::BTreeMap<u64, (SharedBlock, SharedWitnesses)> =
+    let mut reorder: std::collections::BTreeMap<u64, SharedBlock> =
         std::collections::BTreeMap::new();
     let tip = 100u64;
     // Tip hole, ahead present — contig=0, ahead=2
-    let dummy_block = Arc::new(Block {
-        header: BlockHeader {
-            version: 1,
-            timestamp: 1,
-            ..Default::default()
-        },
-        transactions: vec![].into(),
+    let dummy_block = crate::node::parallel_ibd::types::test_shared_block(BlockHeader {
+        version: 1,
+        timestamp: 1,
+        ..Default::default()
     });
-    let dummy_w: SharedWitnesses = Arc::new(vec![]);
-    reorder.insert(tip + 2, (dummy_block.clone(), dummy_w.clone()));
-    reorder.insert(tip + 3, (dummy_block.clone(), dummy_w.clone()));
+    reorder.insert(tip + 2, dummy_block.clone());
+    reorder.insert(tip + 3, dummy_block.clone());
     assert_eq!(reorder_contig_runway(&reorder, tip), 0);
     assert_eq!(reorder_ahead_buffered(&reorder, tip), 2);
     assert_eq!(reorder_first_ahead(&reorder, tip), Some(tip + 2));
@@ -836,8 +831,8 @@ fn c1f_reorder_contig_runway_counts_from_tip() {
         "nothing held stays a one-height reissue"
     );
     // Fill tip..tip+1 → contiguous through tip+3 (already buffered).
-    reorder.insert(tip, (dummy_block.clone(), dummy_w.clone()));
-    reorder.insert(tip + 1, (dummy_block, dummy_w));
+    reorder.insert(tip, dummy_block.clone());
+    reorder.insert(tip + 1, dummy_block);
     assert_eq!(reorder_contig_runway(&reorder, tip), 4);
 }
 
@@ -846,18 +841,13 @@ fn c1f_reorder_contig_runway_counts_from_tip() {
 #[serial_test::serial(ibd)]
 #[test]
 fn r103_have_contig_walks_feeder_not_gap() {
-    use std::sync::Arc;
-    let mut reorder: std::collections::BTreeMap<u64, (SharedBlock, SharedWitnesses)> =
+    let mut reorder: std::collections::BTreeMap<u64, SharedBlock> =
         std::collections::BTreeMap::new();
-    let dummy_block = Arc::new(Block {
-        header: BlockHeader {
-            version: 1,
-            timestamp: 1,
-            ..Default::default()
-        },
-        transactions: vec![].into(),
+    let dummy_block = crate::node::parallel_ibd::types::test_shared_block(BlockHeader {
+        version: 1,
+        timestamp: 1,
+        ..Default::default()
     });
-    let dummy_w: SharedWitnesses = Arc::new(vec![]);
     let tip = 8254u64;
     // Stripe in feeder only (L2b emit). Gap at tip+2048.
     let feeder: std::collections::BTreeSet<u64> = (tip..tip + 2048).collect();
@@ -873,8 +863,8 @@ fn r103_have_contig_walks_feeder_not_gap() {
         64
     );
     // Union: H in feeder, H+1.. in reorder.
-    reorder.insert(tip + 1, (dummy_block.clone(), dummy_w.clone()));
-    reorder.insert(tip + 2, (dummy_block, dummy_w));
+    reorder.insert(tip + 1, dummy_block.clone());
+    reorder.insert(tip + 2, dummy_block);
     let feeder_tip: std::collections::BTreeSet<u64> = [tip].into_iter().collect();
     assert_eq!(
         have_contig_runway(&reorder, |h| feeder_tip.contains(&h), tip),
@@ -936,13 +926,15 @@ fn n15_prepare_coord_dispatch_defers_engine_txids() {
         }]
         .into(),
     };
+    let flat =
+        crate::node::parallel_ibd::types::shared_block_from_owned(&block, &[]).expect("flat");
     let mut tx_ids = vec![[9u8; 32]];
     let mut keys = vec![[1u8; 40]];
-    prepare_coord_dispatch_bufs(true, &block, &mut tx_ids, &mut keys);
+    prepare_coord_dispatch_bufs(true, flat.as_ref(), &mut tx_ids, &mut keys);
     assert!(tx_ids.is_empty(), "engine defer: no SHA on admit");
     assert!(keys.is_empty());
     // Validation-side fill matches non-empty hash count.
-    compute_tx_ids_only(&block, &mut tx_ids);
+    flat.compute_tx_ids_into(&mut tx_ids);
     assert_eq!(tx_ids.len(), block.transactions.len());
 }
 
@@ -2255,17 +2247,11 @@ fn emergency_drain_block_rx_admits_gap_height_only() {
     use std::sync::Arc;
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    let block = Arc::new(Block {
-        header: BlockHeader::default(),
-        transactions: Default::default(),
-    });
-    let w: SharedWitnesses = Arc::new(vec![]);
-    tx.try_send((100u64, Arc::clone(&block), Arc::clone(&w)))
-        .unwrap();
-    tx.try_send((102u64, Arc::clone(&block), Arc::clone(&w)))
-        .unwrap();
+    let block = crate::node::parallel_ibd::types::test_shared_block(BlockHeader::default());
+    tx.try_send((100u64, Arc::clone(&block))).unwrap();
+    tx.try_send((102u64, Arc::clone(&block))).unwrap();
 
-    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let mut reorder: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     let mut total = 0u64;
     assert!(!emergency_drain_block_rx_for_gap(
         &mut rx,
@@ -2296,7 +2282,7 @@ fn emergency_drain_block_rx_admits_gap_height_only() {
 #[serial_test::serial(ibd)]
 #[test]
 fn emergency_gap_admission_requires_present_height() {
-    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let mut reorder: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     assert!(!emergency_gap_admission_unblocked(&reorder, 1, 16));
 }
 
@@ -2306,14 +2292,10 @@ fn emergency_gap_admission_requires_buffer_headroom() {
     use blvm_protocol::{Block, BlockHeader};
     use std::sync::Arc;
 
-    let block = Arc::new(Block {
-        header: BlockHeader::default(),
-        transactions: Default::default(),
-    });
-    let w: SharedWitnesses = Arc::new(vec![]);
-    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let block = crate::node::parallel_ibd::types::test_shared_block(BlockHeader::default());
+    let mut reorder: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     for h in 1..=16u64 {
-        reorder.insert(h, (Arc::clone(&block), Arc::clone(&w)));
+        reorder.insert(h, Arc::clone(&block));
     }
     assert!(!emergency_may_bulk_recv(&reorder, 16));
     assert!(emergency_has_gap_block(&reorder, 1));
@@ -2326,12 +2308,8 @@ fn insert_reorder_gap_aware_drops_far_ahead_when_gap_missing() {
     use blvm_protocol::{Block, BlockHeader};
     use std::sync::Arc;
 
-    let block = Arc::new(Block {
-        header: BlockHeader::default(),
-        transactions: Default::default(),
-    });
-    let w: SharedWitnesses = Arc::new(vec![]);
-    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let block = crate::node::parallel_ibd::types::test_shared_block(BlockHeader::default());
+    let mut reorder: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     let next_needed = 100u64;
     let limit = 64usize;
     let window = 16u64;
@@ -2342,7 +2320,6 @@ fn insert_reorder_gap_aware_drops_far_ahead_when_gap_missing() {
             &mut reorder,
             h,
             Arc::clone(&block),
-            Arc::clone(&w),
             next_needed,
             limit,
             window,
@@ -2355,7 +2332,6 @@ fn insert_reorder_gap_aware_drops_far_ahead_when_gap_missing() {
         &mut reorder,
         next_needed + window + 1,
         Arc::clone(&block),
-        Arc::clone(&w),
         next_needed,
         limit,
         window,
@@ -2366,7 +2342,6 @@ fn insert_reorder_gap_aware_drops_far_ahead_when_gap_missing() {
         &mut reorder,
         next_needed,
         Arc::clone(&block),
-        Arc::clone(&w),
         next_needed,
         limit,
         window,
@@ -2377,7 +2352,6 @@ fn insert_reorder_gap_aware_drops_far_ahead_when_gap_missing() {
         &mut reorder,
         next_needed + window + 50,
         Arc::clone(&block),
-        Arc::clone(&w),
         next_needed,
         limit,
         window,
@@ -2392,12 +2366,8 @@ fn r97_reserved_far_inserts_while_gap_missing() {
     use std::sync::Arc;
 
     test_clear_lookahead_reserved();
-    let block = Arc::new(Block {
-        header: BlockHeader::default(),
-        transactions: Default::default(),
-    });
-    let w: SharedWitnesses = Arc::new(vec![]);
-    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let block = crate::node::parallel_ibd::types::test_shared_block(BlockHeader::default());
+    let mut reorder: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     let next_needed = 100u64;
     let far = next_needed + 2048;
     publish_lookahead_reserved(vec![(far, far + 2047)]);
@@ -2406,7 +2376,6 @@ fn r97_reserved_far_inserts_while_gap_missing() {
             &mut reorder,
             far,
             Arc::clone(&block),
-            Arc::clone(&w),
             next_needed,
             64,
             16,
@@ -2420,7 +2389,6 @@ fn r97_reserved_far_inserts_while_gap_missing() {
             &mut reorder,
             far + 1,
             Arc::clone(&block),
-            Arc::clone(&w),
             next_needed,
             64,
             16,
@@ -2437,18 +2405,14 @@ fn r97_evict_skips_reserved_key() {
     use std::sync::Arc;
 
     test_clear_lookahead_reserved();
-    let block = Arc::new(Block {
-        header: BlockHeader::default(),
-        transactions: Default::default(),
-    });
-    let w: SharedWitnesses = Arc::new(vec![]);
-    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let block = crate::node::parallel_ibd::types::test_shared_block(BlockHeader::default());
+    let mut reorder: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     let next_needed = 100u64;
     let window = 16u64;
     let reserved = next_needed + 50;
     publish_lookahead_reserved(vec![(reserved, reserved)]);
     for h in (next_needed + window + 1)..=(next_needed + 50) {
-        reorder.insert(h, (Arc::clone(&block), Arc::clone(&w)));
+        reorder.insert(h, Arc::clone(&block));
     }
     let evicted = evict_reorder_gap_pressure(&mut reorder, next_needed, 64, window, 0);
     assert!(evicted > 0);
@@ -2467,12 +2431,8 @@ fn admit_throttle_preserves_already_buffered_near_gap() {
     use blvm_protocol::{Block, BlockHeader};
     use std::sync::Arc;
 
-    let block = Arc::new(Block {
-        header: BlockHeader::default(),
-        transactions: Default::default(),
-    });
-    let w: SharedWitnesses = Arc::new(vec![]);
-    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let block = crate::node::parallel_ibd::types::test_shared_block(BlockHeader::default());
+    let mut reorder: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     let next_needed = 100u64;
     let limit = 64usize;
     let window = 16u64;
@@ -2484,7 +2444,6 @@ fn admit_throttle_preserves_already_buffered_near_gap() {
             &mut reorder,
             h,
             Arc::clone(&block),
-            Arc::clone(&w),
             next_needed,
             limit,
             window,
@@ -2498,7 +2457,6 @@ fn admit_throttle_preserves_already_buffered_near_gap() {
         &mut reorder,
         next_needed + window + 40,
         Arc::clone(&block),
-        Arc::clone(&w),
         next_needed,
         limit,
         window,
@@ -2519,7 +2477,6 @@ fn admit_throttle_preserves_already_buffered_near_gap() {
         &mut reorder,
         next_needed,
         Arc::clone(&block),
-        Arc::clone(&w),
         next_needed,
         limit,
         window,
@@ -2562,26 +2519,21 @@ fn insert_reorder_gap_aware_s2b_drops_when_bridge_full_even_if_gap_present() {
     use blvm_protocol::{Block, BlockHeader};
     use std::sync::Arc;
 
-    let block = Arc::new(Block {
-        header: BlockHeader::default(),
-        transactions: Default::default(),
-    });
-    let w: SharedWitnesses = Arc::new(vec![]);
-    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let block = crate::node::parallel_ibd::types::test_shared_block(BlockHeader::default());
+    let mut reorder: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     let next_needed = 100u64;
     let limit = 64usize;
     let window = 16u64;
     let bridge_max = 512usize;
 
     // Gap present in reorder.
-    reorder.insert(next_needed, (Arc::clone(&block), Arc::clone(&w)));
+    reorder.insert(next_needed, Arc::clone(&block));
     // Fill to half capacity with near-gap heights.
     for h in (next_needed + 1)..=(next_needed + 31) {
         assert!(insert_reorder_gap_aware(
             &mut reorder,
             h,
             Arc::clone(&block),
-            Arc::clone(&w),
             next_needed,
             limit,
             window,
@@ -2597,7 +2549,6 @@ fn insert_reorder_gap_aware_s2b_drops_when_bridge_full_even_if_gap_present() {
             &mut reorder,
             next_needed + window + 1,
             Arc::clone(&block),
-            Arc::clone(&w),
             next_needed,
             limit,
             window,
@@ -2610,7 +2561,6 @@ fn insert_reorder_gap_aware_s2b_drops_when_bridge_full_even_if_gap_present() {
         &mut reorder,
         next_needed,
         Arc::clone(&block),
-        Arc::clone(&w),
         next_needed,
         limit,
         window,
@@ -2621,7 +2571,6 @@ fn insert_reorder_gap_aware_s2b_drops_when_bridge_full_even_if_gap_present() {
         &mut reorder,
         next_needed + window,
         Arc::clone(&block),
-        Arc::clone(&w),
         next_needed,
         limit,
         window,
@@ -2636,21 +2585,16 @@ fn emergency_drain_s2a_uses_coordinator_admit_limit() {
     use blvm_protocol::{Block, BlockHeader};
     use std::sync::Arc;
 
-    let block = Arc::new(Block {
-        header: BlockHeader::default(),
-        transactions: Default::default(),
-    });
-    let w: SharedWitnesses = Arc::new(vec![]);
-    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let block = crate::node::parallel_ibd::types::test_shared_block(BlockHeader::default());
+    let mut reorder: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     let next_needed = 100u64;
     for h in 101..=120u64 {
-        reorder.insert(h, (Arc::clone(&block), Arc::clone(&w)));
+        reorder.insert(h, Arc::clone(&block));
     }
     assert_eq!(reorder.len(), 20);
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    tx.try_send((200u64, Arc::clone(&block), Arc::clone(&w)))
-        .unwrap();
+    tx.try_send((200u64, Arc::clone(&block))).unwrap();
 
     let mut total = 0u64;
     // len=20 < half(32) of coordinator admit_limit=64 — far-ahead must admit.
@@ -2676,22 +2620,18 @@ fn evict_reorder_gap_pressure_prunes_stale_and_far_ahead() {
     use blvm_protocol::{Block, BlockHeader};
     use std::sync::Arc;
 
-    let block = Arc::new(Block {
-        header: BlockHeader::default(),
-        transactions: Default::default(),
-    });
-    let w: SharedWitnesses = Arc::new(vec![]);
-    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let block = crate::node::parallel_ibd::types::test_shared_block(BlockHeader::default());
+    let mut reorder: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     let next_needed = 100u64;
     let limit = 64usize;
     let window = 16u64;
 
-    reorder.insert(90, (Arc::clone(&block), Arc::clone(&w)));
+    reorder.insert(90, Arc::clone(&block));
     for h in (next_needed + 1)..=(next_needed + 32) {
-        reorder.insert(h, (Arc::clone(&block), Arc::clone(&w)));
+        reorder.insert(h, Arc::clone(&block));
     }
     for h in (next_needed + window + 1)..=(next_needed + 50) {
-        reorder.insert(h, (Arc::clone(&block), Arc::clone(&w)));
+        reorder.insert(h, Arc::clone(&block));
     }
     assert!(reorder.len() >= limit / 2);
     assert!(reorder.contains_key(&90));
@@ -2720,20 +2660,16 @@ fn evict_reorder_s2e_deeper_target_when_bridge_full() {
     use blvm_protocol::{Block, BlockHeader};
     use std::sync::Arc;
 
-    let block = Arc::new(Block {
-        header: BlockHeader::default(),
-        transactions: Default::default(),
-    });
-    let w: SharedWitnesses = Arc::new(vec![]);
-    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let block = crate::node::parallel_ibd::types::test_shared_block(BlockHeader::default());
+    let mut reorder: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     let next_needed = 100u64;
     let limit = 2000usize;
     let window = 256u64;
     // Gap present so W29 gap-missing eviction does not fire — isolate S2e bridge_full path.
-    reorder.insert(next_needed, (Arc::clone(&block), Arc::clone(&w)));
+    reorder.insert(next_needed, Arc::clone(&block));
     // Fill to the old pressure_target (half-64 = 936) with far-ahead heights.
     for h in (next_needed + window + 1)..(next_needed + window + 1 + 936) {
-        reorder.insert(h, (Arc::clone(&block), Arc::clone(&w)));
+        reorder.insert(h, Arc::clone(&block));
     }
     assert_eq!(reorder.len(), 937);
     // Without bridge_full: at pressure_target → no eviction (gap present).
@@ -2762,17 +2698,13 @@ fn w29_evict_reorder_to_window_when_gap_missing() {
     use blvm_protocol::{Block, BlockHeader};
     use std::sync::Arc;
 
-    let block = Arc::new(Block {
-        header: BlockHeader::default(),
-        transactions: Default::default(),
-    });
-    let w: SharedWitnesses = Arc::new(vec![]);
-    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let block = crate::node::parallel_ibd::types::test_shared_block(BlockHeader::default());
+    let mut reorder: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     let next_needed = 100u64;
     let window = 64u64;
     // Tip missing; fill far ahead past window (live W28d signature).
     for h in (next_needed + 1)..=(next_needed + 270) {
-        reorder.insert(h, (Arc::clone(&block), Arc::clone(&w)));
+        reorder.insert(h, Arc::clone(&block));
     }
     assert_eq!(reorder.len(), 270);
     let mut total = 0usize;
@@ -2800,16 +2732,12 @@ fn evict_reorder_gap_pressure_noop_when_gap_present_and_bridge_empty() {
     use blvm_protocol::{Block, BlockHeader};
     use std::sync::Arc;
 
-    let block = Arc::new(Block {
-        header: BlockHeader::default(),
-        transactions: Default::default(),
-    });
-    let w: SharedWitnesses = Arc::new(vec![]);
-    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let block = crate::node::parallel_ibd::types::test_shared_block(BlockHeader::default());
+    let mut reorder: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     let next_needed = 100u64;
-    reorder.insert(next_needed, (Arc::clone(&block), Arc::clone(&w)));
+    reorder.insert(next_needed, Arc::clone(&block));
     for h in 150..=200u64 {
-        reorder.insert(h, (Arc::clone(&block), Arc::clone(&w)));
+        reorder.insert(h, Arc::clone(&block));
     }
     let before = reorder.len();
     let evicted = evict_reorder_gap_pressure(&mut reorder, next_needed, 64, 16, 0);
@@ -3234,18 +3162,14 @@ fn reorder_has_feeder_prefetch_band_detects_near_blocks() {
     use blvm_protocol::{Block, BlockHeader};
     use std::sync::Arc;
 
-    let block = Arc::new(Block {
-        header: BlockHeader::default(),
-        transactions: Default::default(),
-    });
-    let w: SharedWitnesses = Arc::new(vec![]);
-    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let block = crate::node::parallel_ibd::types::test_shared_block(BlockHeader::default());
+    let mut reorder: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     let next = 1000u64;
     assert!(!reorder_has_feeder_prefetch_band(&reorder, next, 16));
-    reorder.insert(next + 8, (Arc::clone(&block), Arc::clone(&w)));
+    reorder.insert(next + 8, Arc::clone(&block));
     assert!(reorder_has_feeder_prefetch_band(&reorder, next, 16));
     reorder.clear();
-    reorder.insert(next + 20, (Arc::clone(&block), Arc::clone(&w)));
+    reorder.insert(next + 20, Arc::clone(&block));
     assert!(!reorder_has_feeder_prefetch_band(&reorder, next, 16));
 }
 
@@ -3255,17 +3179,13 @@ fn evict_reorder_gap_pressure_runs_when_one_below_half() {
     use blvm_protocol::{Block, BlockHeader};
     use std::sync::Arc;
 
-    let block = Arc::new(Block {
-        header: BlockHeader::default(),
-        transactions: Default::default(),
-    });
-    let w: SharedWitnesses = Arc::new(vec![]);
-    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let block = crate::node::parallel_ibd::types::test_shared_block(BlockHeader::default());
+    let mut reorder: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     let next_needed = 526_335u64;
     let limit = 2000usize;
     let window = 256u64;
     for h in (next_needed + 1)..=(next_needed + 999) {
-        reorder.insert(h, (Arc::clone(&block), Arc::clone(&w)));
+        reorder.insert(h, Arc::clone(&block));
     }
     assert_eq!(reorder.len(), 999);
 
@@ -3287,17 +3207,13 @@ fn evict_reorder_gap_pressure_batch_caps_at_32_per_tick() {
     use blvm_protocol::{Block, BlockHeader};
     use std::sync::Arc;
 
-    let block = Arc::new(Block {
-        header: BlockHeader::default(),
-        transactions: Default::default(),
-    });
-    let w: SharedWitnesses = Arc::new(vec![]);
-    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let block = crate::node::parallel_ibd::types::test_shared_block(BlockHeader::default());
+    let mut reorder: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     let next_needed = 100u64;
     let limit = 128usize;
     let window = 8u64;
     for h in (next_needed + window + 1)..=(next_needed + 200) {
-        reorder.insert(h, (Arc::clone(&block), Arc::clone(&w)));
+        reorder.insert(h, Arc::clone(&block));
     }
     let before = reorder.len();
     let evicted = evict_reorder_gap_pressure(&mut reorder, next_needed, limit, window, 0);
@@ -3316,15 +3232,11 @@ fn w54_tip_handoff_ignores_feeder_depth_when_tip_stranded() {
     use rustc_hash::FxHashSet;
     use std::sync::Arc;
 
-    let block = Arc::new(Block {
-        header: BlockHeader::default(),
-        transactions: Default::default(),
-    });
-    let w: SharedWitnesses = Arc::new(vec![]);
-    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let block = crate::node::parallel_ibd::types::test_shared_block(BlockHeader::default());
+    let mut reorder: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     let mut dispatched = FxHashSet::default();
     let next_needed = 428_344u64;
-    reorder.insert(next_needed, (Arc::clone(&block), Arc::clone(&w)));
+    reorder.insert(next_needed, Arc::clone(&block));
 
     // Pre-W54: feeder_len > 16 returned None and left tip stranded under soft-resume.
     let out = prepare_coordinator_tip_handoff(
@@ -3347,7 +3259,7 @@ fn w54_tip_handoff_ignores_feeder_depth_when_tip_stranded() {
     assert!(!reorder.contains_key(&next_needed));
     assert!(dispatched.contains(&next_needed));
 
-    reorder.insert(next_needed, (Arc::clone(&block), Arc::clone(&w)));
+    reorder.insert(next_needed, Arc::clone(&block));
     let blocked = prepare_coordinator_tip_handoff(
         next_needed,
         false,
@@ -4031,16 +3943,13 @@ fn deferred_flush_never_rewinds_chain_tip_backwards() {
 #[test]
 fn wave18_evict_reorder_memory_pressure_preserves_tip_runway() {
     use blvm_protocol::{Block, BlockHeader};
-    let blk: SharedBlock = Arc::new(Block {
-        header: BlockHeader::default(),
-        transactions: vec![].into(),
-    });
-    let w: SharedWitnesses = Arc::new(vec![]);
-    let mut reorder: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let blk: SharedBlock =
+        crate::node::parallel_ibd::types::test_shared_block(BlockHeader::default());
+    let mut reorder: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     let next_needed = 850_000u64;
     // Populate stale (< next_needed), protected tip runway [0..=32], and far-ahead [33..=119].
     for h in (next_needed - 5)..(next_needed + 120) {
-        reorder.insert(h, (Arc::clone(&blk), Arc::clone(&w)));
+        reorder.insert(h, Arc::clone(&blk));
     }
     let evicted1 = evict_reorder_memory_pressure(&mut reorder, next_needed, 64);
     assert!(evicted1 > 0);
@@ -4796,13 +4705,9 @@ mod invalid_block_marking_c2_tests {
                     .iter()
                     .map(|tx| vec![Vec::new(); tx.inputs.len()])
                     .collect();
-                let item = (
-                    Arc::new(blk.clone()),
-                    Arc::new(witnesses),
-                    Vec::new(),
-                    Vec::new(),
-                    1024usize,
-                );
+                let flat =
+                    crate::node::parallel_ibd::types::shared_block_from_owned(blk, &witnesses)?;
+                let item = (flat, Vec::new(), Vec::new(), 1024usize);
                 g.0.insert(*h, item);
             }
             g.1 = true; // Channel closed after pre-loading all test blocks.
@@ -5390,6 +5295,7 @@ mod invalid_block_marking_c2_tests {
     }
 
     #[test]
+    #[serial_test::serial(ibd)]
     fn spend_of_coin_already_spent_by_parent_stays_invalid() {
         let dir = tempfile::TempDir::new().unwrap();
         let storage = Arc::new(Storage::new(dir.path()).unwrap());

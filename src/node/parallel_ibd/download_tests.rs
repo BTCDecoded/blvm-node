@@ -48,7 +48,7 @@ fn w66_received_soft_cap_covers_tip_owner_pipe() {
 fn hard_trim_never_drops_tip_adjacent_need() {
     use blvm_protocol::{Block, BlockHeader, Transaction, TransactionOutput};
 
-    let dummy = || -> (SharedBlock, SharedWitnesses) {
+    let dummy = || -> SharedBlock {
         let block = Block {
             header: BlockHeader {
                 version: 1,
@@ -66,11 +66,11 @@ fn hard_trim_never_drops_tip_adjacent_need() {
             }]
             .into(),
         };
-        (Arc::new(block), Arc::new(vec![vec![]]))
+        crate::node::parallel_ibd::types::shared_block_from_owned(&block, &[]).expect("flat")
     };
 
     let need = 100u64;
-    let mut received: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let mut received: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     // Tip window + far ahead — hard=1 forces drops of farthest only.
     for h in [need, need + 1, need + 50, need + 200] {
         received_put(&mut received, h, dummy());
@@ -81,7 +81,7 @@ fn hard_trim_never_drops_tip_adjacent_need() {
     assert_eq!(received.len(), 1);
 
     // Over hard with only tip-adjacent / behind-tip heights: keep all (break on h<=need).
-    let mut tip_only: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let mut tip_only: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     for h in [need.saturating_sub(2), need.saturating_sub(1), need] {
         received_put(&mut tip_only, h, dummy());
     }
@@ -99,7 +99,7 @@ fn r99_hard_trim_skips_reserved_far() {
     use blvm_protocol::{Block, BlockHeader, Transaction, TransactionOutput};
 
     test_clear_lookahead_reserved();
-    let dummy = || -> (SharedBlock, SharedWitnesses) {
+    let dummy = || -> SharedBlock {
         let block = Block {
             header: BlockHeader {
                 version: 1,
@@ -117,12 +117,12 @@ fn r99_hard_trim_skips_reserved_far() {
             }]
             .into(),
         };
-        (Arc::new(block), Arc::new(vec![vec![]]))
+        crate::node::parallel_ibd::types::shared_block_from_owned(&block, &[]).expect("flat")
     };
 
     let need = 100u64;
     publish_lookahead_reserved(vec![(need + 50, need + 200)]);
-    let mut received: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let mut received: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     for h in [need, need + 1, need + 50, need + 200] {
         received_put(&mut received, h, dummy());
     }
@@ -1336,30 +1336,33 @@ fn land_e_rewind_dedup_over_unbuffered_hole() {
 #[serial_test::serial(ibd)]
 #[test]
 fn h5_received_clone_keeps_tip_keyed() {
-    use blvm_protocol::{BlockHeader, Transaction, TransactionOutput};
-    let block = Arc::new(Block {
-        header: BlockHeader {
-            version: 1,
-            timestamp: 1,
-            ..Default::default()
+    use blvm_protocol::{Block, BlockHeader, Transaction, TransactionOutput};
+    let block = crate::node::parallel_ibd::types::shared_block_from_owned(
+        &Block {
+            header: BlockHeader {
+                version: 1,
+                timestamp: 1,
+                ..Default::default()
+            },
+            transactions: vec![Transaction {
+                version: 1,
+                inputs: blvm_protocol::tx_inputs![],
+                outputs: blvm_protocol::tx_outputs![TransactionOutput {
+                    value: 50,
+                    script_pubkey: vec![0x51],
+                }],
+                lock_time: 0,
+            }]
+            .into(),
         },
-        transactions: vec![Transaction {
-            version: 1,
-            inputs: blvm_protocol::tx_inputs![],
-            outputs: blvm_protocol::tx_outputs![TransactionOutput {
-                value: 50,
-                script_pubkey: vec![0x51],
-            }],
-            lock_time: 0,
-        }]
-        .into(),
-    });
-    let w: SharedWitnesses = Arc::new(vec![]);
+        &[],
+    )
+    .expect("flat");
     let mut received = BTreeMap::new();
-    received_put(&mut received, 300_288, (Arc::clone(&block), Arc::clone(&w)));
+    received_put(&mut received, 300_288, Arc::clone(&block));
     let cloned = received_clone(&received, 300_288).expect("clone");
     assert!(received.contains_key(&300_288), "clone must not remove tip");
-    assert!(Arc::ptr_eq(&cloned.0, &block));
+    assert!(Arc::ptr_eq(&cloned, &block));
     let _taken = received_take(&mut received, 300_288).expect("take");
     assert!(received_clone(&received, 300_288).is_none());
 }

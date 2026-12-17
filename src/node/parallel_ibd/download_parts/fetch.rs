@@ -72,8 +72,8 @@ fn log_tip_hole_grow_info(
 
 /// Drop an ahead chunk so this peer's next `get_work` is an empty-pipe duplicate of the tip.
 async fn release_ahead_chunk_for_tip(
-    received: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
-    block_tx: Option<&tokio::sync::mpsc::Sender<(u64, SharedBlock, SharedWitnesses)>>,
+    received: &mut BTreeMap<u64, SharedBlock>,
+    block_tx: Option<&tokio::sync::mpsc::Sender<(u64, SharedBlock)>>,
     start_height: u64,
     end_height: u64,
     next_to_send: u64,
@@ -90,7 +90,7 @@ async fn release_ahead_chunk_for_tip(
     );
     for &h in in_flight_heights {
         if let Some(&h_hash) = block_hash_by_height.get(&h) {
-            network.cancel_block_request(peer_addr, h_hash);
+            network.cancel_flat_block_request(peer_addr, h_hash);
         }
     }
     flush_received_on_abort(
@@ -127,7 +127,7 @@ pub(crate) async fn download_chunk(
     blockstore: &BlockStore,
     config: &ParallelIBDConfig,
     peer_scorer: Arc<crate::network::peer_scoring::PeerScorer>,
-    block_tx: Option<tokio::sync::mpsc::Sender<(u64, SharedBlock, SharedWitnesses)>>,
+    block_tx: Option<tokio::sync::mpsc::Sender<(u64, SharedBlock)>>,
     blocks_sem: Option<Arc<Semaphore>>,
     mut stall_rx: Option<&mut broadcast::Receiver<u64>>,
     protocol_version: ProtocolVersion,
@@ -473,7 +473,7 @@ pub(crate) async fn download_chunk(
     // W85: last tip height whose CAP clock was rebased to tip-roll (not pre-roll GetData).
     let mut tip_cap_clock_h: Option<u64> = None;
     // Arc-wrap immediately so downstream pipeline stages never deep-copy block bytes.
-    let mut received: BTreeMap<u64, (SharedBlock, SharedWitnesses)> = BTreeMap::new();
+    let mut received: BTreeMap<u64, SharedBlock> = BTreeMap::new();
     let mut next_to_send = resume_from;
     // P4: soft gap timeouts re-request without aborting; hard deadline still aborts.
     // W10/W12: per-timeout budget from gap_soft_retry_budget (tip/far-ahead aware).
@@ -597,7 +597,7 @@ pub(crate) async fn download_chunk(
         next_to_send: u64,
         end_height: u64,
         pipeline_depth: usize,
-        received: &BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+        received: &BTreeMap<u64, SharedBlock>,
         in_flight: &mut FuturesUnordered<PendingBlockFuture>,
         in_flight_heights: &mut HashSet<u64>,
         inflight_deadlines: &mut HashMap<u64, Arc<AtomicU64>>,
@@ -773,8 +773,8 @@ pub(crate) async fn download_chunk(
                     "[IBD_LEFTOVER_TRACE] step=try_load_begin start={start_height} h={height} peer={peer_id}"
                 );
             }
-            if let Some((block, block_witnesses)) =
-                try_load_local_ibd_block(blockstore, height, block_hash, protocol_version)?
+            if let Some(flat) =
+                try_load_local_ibd_flat_block(blockstore, height, block_hash, protocol_version)?
             {
                 if leftover_trace {
                     tracing::warn!(
@@ -818,7 +818,7 @@ pub(crate) async fn download_chunk(
                 in_flight_heights.insert(height);
                 local_sourced_heights.insert(height);
                 in_flight.push(Box::pin(async move {
-                    let r = Ok(Ok((block, block_witnesses, None)));
+                    let r = Ok(Ok(flat));
                     (height, block_hash, request_start, r, permit)
                 }));
             } else if is_snapshot_sourced_peer(peer_id) {
@@ -1145,7 +1145,7 @@ pub(crate) async fn download_chunk(
                 peer_scorer.record_failure(peer_addr);
                 for &h in &in_flight_heights {
                     if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                        network.cancel_block_request(peer_addr, h_hash);
+                        network.cancel_flat_block_request(peer_addr, h_hash);
                     }
                 }
                 flush_received_on_abort(
@@ -1203,7 +1203,7 @@ pub(crate) async fn download_chunk(
                     peer_scorer.record_failure(peer_addr);
                     for &h in &in_flight_heights {
                         if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                            network.cancel_block_request(peer_addr, h_hash);
+                            network.cancel_flat_block_request(peer_addr, h_hash);
                         }
                     }
                     flush_received_on_abort(
@@ -1255,22 +1255,17 @@ pub(crate) async fn download_chunk(
                 {
                     drop(permit);
                     in_flight_heights.remove(&height);
-                    if let Ok(Ok((block, block_witnesses, _wire))) = block_result {
-                        let received_hash = blockstore.get_block_hash(&block);
+                    if let Ok(Ok(flat)) = block_result {
+                        let received_hash = blockstore.get_header_hash(flat.header());
                         if received_hash == block_hash {
-                            ARC_BLOCK_CREATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            received_put(
-                                &mut received,
-                                height,
-                                (Arc::new(block), Arc::new(block_witnesses)),
-                            );
+                            received_put(&mut received, height, flat);
                         }
                     }
                 }
                 // Cancel any still-pending network requests left unpolled.
                 for &h in &in_flight_heights {
                     if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                        network.cancel_block_request(peer_addr, h_hash);
+                        network.cancel_flat_block_request(peer_addr, h_hash);
                     }
                 }
                 in_flight_heights.clear();
@@ -1373,7 +1368,7 @@ pub(crate) async fn download_chunk(
                                 warn!("Coordinator stall at {}: aborting chunk {}-{} (no first block yet)", stall_h, start_height, end_height);
                                 for &h in &in_flight_heights {
                                     if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                                        network.cancel_block_request(peer_addr, h_hash);
+                                        network.cancel_flat_block_request(peer_addr, h_hash);
                                     }
                                 }
                                 return Err(anyhow::anyhow!(
@@ -1395,7 +1390,7 @@ pub(crate) async fn download_chunk(
                         .await;
                         for &h in &in_flight_heights {
                             if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                                network.cancel_block_request(peer_addr, h_hash);
+                                network.cancel_flat_block_request(peer_addr, h_hash);
                             }
                         }
                         return Err(anyhow::anyhow!(
@@ -1418,7 +1413,7 @@ pub(crate) async fn download_chunk(
                         .await;
                         for &h in &in_flight_heights {
                             if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                                network.cancel_block_request(peer_addr, h_hash);
+                                network.cancel_flat_block_request(peer_addr, h_hash);
                             }
                         }
                         return Err(anyhow::anyhow!(
@@ -1433,7 +1428,7 @@ pub(crate) async fn download_chunk(
                         );
                         for &h in &in_flight_heights {
                             if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                                network.cancel_block_request(peer_addr, h_hash);
+                                network.cancel_flat_block_request(peer_addr, h_hash);
                             }
                         }
                         return Err(anyhow::anyhow!(
@@ -1482,7 +1477,7 @@ pub(crate) async fn download_chunk(
                         );
                         for &h in &in_flight_heights {
                             if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                                network.cancel_block_request(peer_addr, h_hash);
+                                network.cancel_flat_block_request(peer_addr, h_hash);
                             }
                         }
                         return Err(anyhow::anyhow!(
@@ -1602,7 +1597,7 @@ pub(crate) async fn download_chunk(
                             // a stale tx, silently discard the block, and stall IBD.
                             for &h in &in_flight_heights {
                                 if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                                    network.cancel_block_request(peer_addr, h_hash);
+                                    network.cancel_flat_block_request(peer_addr, h_hash);
                                 }
                             }
                             return Err(anyhow::anyhow!(
@@ -1624,7 +1619,7 @@ pub(crate) async fn download_chunk(
                     .await;
                     for &h in &in_flight_heights {
                         if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                            network.cancel_block_request(peer_addr, h_hash);
+                            network.cancel_flat_block_request(peer_addr, h_hash);
                         }
                     }
                     return Err(anyhow::anyhow!(
@@ -1647,7 +1642,7 @@ pub(crate) async fn download_chunk(
                     .await;
                     for &h in &in_flight_heights {
                         if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                            network.cancel_block_request(peer_addr, h_hash);
+                            network.cancel_flat_block_request(peer_addr, h_hash);
                         }
                     }
                     return Err(anyhow::anyhow!(
@@ -1676,7 +1671,7 @@ pub(crate) async fn download_chunk(
                     .await;
                     for &h in &in_flight_heights {
                         if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                            network.cancel_block_request(peer_addr, h_hash);
+                            network.cancel_flat_block_request(peer_addr, h_hash);
                         }
                     }
                     return Err(anyhow::anyhow!(
@@ -1733,7 +1728,7 @@ pub(crate) async fn download_chunk(
                     .await;
                     for &h in &in_flight_heights {
                         if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                            network.cancel_block_request(peer_addr, h_hash);
+                            network.cancel_flat_block_request(peer_addr, h_hash);
                         }
                     }
                     return Err(anyhow::anyhow!(
@@ -1760,7 +1755,7 @@ pub(crate) async fn download_chunk(
                     .await;
                     for &h in &in_flight_heights {
                         if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                            network.cancel_block_request(peer_addr, h_hash);
+                            network.cancel_flat_block_request(peer_addr, h_hash);
                         }
                     }
                     return Err(anyhow::anyhow!(
@@ -1809,7 +1804,7 @@ pub(crate) async fn download_chunk(
         drop(permit);
         in_flight_heights.remove(&height);
         match block_result {
-            Ok(Ok((block, block_witnesses, wire_payload))) => {
+            Ok(Ok(flat_block)) => {
                 // P1a: local enqueue inserts height; network GetData does not.
                 let from_local = local_sourced_heights.remove(&height);
                 if !from_local {
@@ -1999,7 +1994,7 @@ pub(crate) async fn download_chunk(
                         }
                     }
                 }
-                let received_hash = blockstore.get_block_hash(&block);
+                let received_hash = blockstore.get_header_hash(flat_block.header());
                 if received_hash != block_hash {
                     // BUGFIX: Previously we continued without inserting; next_to_send stayed at this
                     // height while the pipeline requested later heights, so we could return Ok with a
@@ -2022,7 +2017,7 @@ pub(crate) async fn download_chunk(
                     .await;
                     for &h in &in_flight_heights {
                         if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                            network.cancel_block_request(peer_addr, h_hash);
+                            network.cancel_flat_block_request(peer_addr, h_hash);
                         }
                     }
                     return Err(anyhow::anyhow!(
@@ -2051,30 +2046,7 @@ pub(crate) async fn download_chunk(
                         );
                     }
                 }
-                // Wire size for W2 EMA + peer scorer + window tile sizing (not
-                // consensus-critical). R-346: use the actual P2P payload length when the
-                // frame is here; the field-count approximation below ignores scriptSig /
-                // scriptPubKey bytes and ran ~2.2× low (R-345 cum wire_B 30.6 GB vs rx_B
-                // 13.6 GB), so 1 MB "tiles" were 2–3 MB and `blk_kb` read 128 at 300k
-                // where frames average 273 KB.
-                let mut approx = 80u64;
-                for tx in &block.transactions {
-                    approx = approx
-                        .saturating_add(40)
-                        .saturating_add((tx.inputs.len() * 40 + tx.outputs.len() * 34) as u64);
-                }
-                for stack in block_witnesses.iter() {
-                    for wit in stack.iter() {
-                        for item in wit.iter() {
-                            approx = approx.saturating_add(item.len() as u64);
-                        }
-                    }
-                }
-                let block_size = wire_payload
-                    .as_ref()
-                    .map(|p| p.len() as u64)
-                    .filter(|&n| n > 0)
-                    .unwrap_or(approx);
+                let block_size = flat_block.raw_bytes().len() as u64;
                 if !from_local {
                     crate::node::parallel_ibd::body_dup::note_body_rx(height, block_size);
                     if received.contains_key(&height) {
@@ -2091,44 +2063,23 @@ pub(crate) async fn download_chunk(
                 // can otherwise serve a valid 80-byte header with corrupt transactions,
                 // poisoning local storage and aborting validation (live h=379921).
                 if !from_local {
-                    #[cfg(feature = "production")]
-                    let merkle_ok = match crate::node::parallel_ibd::flat_block_stage::parse_and_verify_flat_block(
-                        &block,
-                        wire_payload.as_deref(),
-                    ) {
-                        Some((Some(flat), verified_tx_ids)) => {
-                            crate::node::parallel_ibd::flat_block_stage::stash_flat_block(
-                                height,
-                                block.header.merkle_root,
-                                flat,
-                                verified_tx_ids,
-                            );
-                            true
+                    let merkle_ok = if flat_block.tx_count() == 0 {
+                        false
+                    } else {
+                        let verified_tx_ids = flat_block.compute_tx_ids();
+                        match blvm_protocol::mining::calculate_merkle_root_from_tx_ids(
+                            &verified_tx_ids,
+                        ) {
+                            Ok(root) if root == flat_block.header().merkle_root => {
+                                crate::node::parallel_ibd::wire_txids::stash_wire_tx_ids(
+                                    height,
+                                    flat_block.header().merkle_root,
+                                    verified_tx_ids,
+                                );
+                                true
+                            }
+                            _ => false,
                         }
-                        Some((None, verified_tx_ids)) => {
-                            crate::node::parallel_ibd::wire_txids::stash_wire_tx_ids(
-                                height,
-                                block.header.merkle_root,
-                                verified_tx_ids,
-                            );
-                            true
-                        }
-                        None => false,
-                    };
-                    #[cfg(not(feature = "production"))]
-                    let merkle_ok = match crate::node::parallel_ibd::wire_txids::verify_block_merkle_root_and_tx_ids(
-                        &block,
-                        wire_payload.as_deref(),
-                    ) {
-                        Some(verified_tx_ids) => {
-                            crate::node::parallel_ibd::wire_txids::stash_wire_tx_ids(
-                                height,
-                                block.header.merkle_root,
-                                verified_tx_ids,
-                            );
-                            true
-                        }
-                        None => false,
                     };
                     if !merkle_ok {
                         warn!(
@@ -2142,7 +2093,7 @@ pub(crate) async fn download_chunk(
                         tokio::task::spawn_blocking(move || net_evict.evict_ibd_peer(peer_addr));
                         for &h in &in_flight_heights {
                             if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                                network.cancel_block_request(peer_addr, h_hash);
+                                network.cancel_flat_block_request(peer_addr, h_hash);
                             }
                         }
                         flush_received_on_abort(
@@ -2161,14 +2112,17 @@ pub(crate) async fn download_chunk(
                 }
                 // Store hits carry no frame. Noting the approximation here widened
                 // the 1 MB tile (R-378: blk_kb 75, tile 13, wire still ~135 KB).
-                note_wire_frame_bytes(peer_id, wire_payload.as_deref());
+                note_wire_frame_bytes(peer_id, (!from_local).then_some(flat_block.raw_bytes()));
                 peer_scorer.record_block(peer_addr, block_size, latency_ms);
                 // W7: empty-witness MSG_BLOCK of a *commitment* block must not enter
                 // `received` (stripped payload). Blocks without BIP141 commitment may
                 // legitimately have empty stacks (live h=640022) — accept those.
-                let segwit_on =
-                    feature_registry.is_feature_active("segwit", height, block.header.timestamp);
-                if empty_witness_unacceptable(&block, &block_witnesses, segwit_on) {
+                let segwit_on = feature_registry.is_feature_active(
+                    "segwit",
+                    height,
+                    flat_block.header().timestamp,
+                );
+                if empty_witness_unacceptable_flat(flat_block.as_ref(), segwit_on) {
                     empty_witness_hits = empty_witness_hits.saturating_add(1);
                     // A6: demote peer after repeated empty-witness (likely MSG_BLOCK-only).
                     if empty_witness_hits >= 2 {
@@ -2183,7 +2137,7 @@ pub(crate) async fn download_chunk(
                         );
                         for &h in &in_flight_heights {
                             if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                                network.cancel_block_request(peer_addr, h_hash);
+                                network.cancel_flat_block_request(peer_addr, h_hash);
                             }
                         }
                         flush_received_on_abort(
@@ -2268,34 +2222,14 @@ pub(crate) async fn download_chunk(
                     continue;
                 }
                 // KEEP: repair + persist, then received_put (including from_local).
-                // Persist short-circuits when the body is already on disk (`gap_persist_gate`
-                // on `ibd-persist-lane` / inline fallback handles missing-witness repair off
-                // the Tokio hot path).
-                ARC_BLOCK_CREATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let block_arc = Arc::new(block);
-                let wit_arc = Arc::new(block_witnesses);
                 let sync_log = false;
                 let t_persist = Instant::now();
-                // R-348 / Wave 18: hand WAN bodies to the RAM-bounded persist lane.
-                // Under `SkippedBackpressure` (lane byte cap full or Critical/Emergency pressure),
-                // skip best-effort gap-persist instead of stalling the Tokio download worker on
-                // the checkpoint LMDB writer lock; `persisted_heights` omits skipped heights so
-                // deep-stage drop never discards an unpersisted block.
                 let submit_outcome = if !from_local {
                     crate::node::parallel_ibd::persist_lane::submit(
                         crate::node::parallel_ibd::persist_lane::PersistJob {
                             height,
                             hash: block_hash,
-                            block: Arc::clone(&block_arc),
-                            witnesses: Arc::clone(&wit_arc),
-                            // Payload copy only when the wire-blob store will use it.
-                            wire:
-                                if crate::node::parallel_ibd::local_block::wire_bytes_store_enabled(
-                                ) {
-                                    wire_payload.as_ref().map(|w| Arc::new(w.clone()))
-                                } else {
-                                    None
-                                },
+                            block: Arc::clone(&flat_block),
                             bytes: block_size,
                         },
                     )
@@ -2311,16 +2245,27 @@ pub(crate) async fn download_chunk(
                         // along the normal `received` → `block_tx` → `reorder` path.
                     }
                     crate::node::parallel_ibd::persist_lane::PersistSubmitOutcome::FallbackInline => {
-                        match try_persist_gap_block_for_local_inject_with_wire(
+                        let persisted = match gap_persist_gate_flat(
                             blockstore,
                             validation_height.as_ref(),
                             height,
                             block_hash,
-                            block_arc.as_ref(),
-                            wit_arc.as_ref(),
+                            flat_block.as_ref(),
                             protocol_version,
-                            wire_payload.as_deref(),
                         ) {
+                            Ok(super::local_block::GapPersistGate::Write) => {
+                                gap_persist_write_one_flat(
+                                    blockstore,
+                                    height,
+                                    block_hash,
+                                    flat_block.as_ref(),
+                                )
+                            }
+                            Ok(super::local_block::GapPersistGate::OnDisk(_)) => Ok(true),
+                            Ok(super::local_block::GapPersistGate::Skip) => Ok(false),
+                            Err(e) => Err(e),
+                        };
+                        match persisted {
                             Ok(true) => {
                                 persisted_heights.insert(height);
                             }
@@ -2347,11 +2292,7 @@ pub(crate) async fn download_chunk(
                         );
                     }
                 }
-                received_put(
-                    &mut received,
-                    height,
-                    (Arc::clone(&block_arc), Arc::clone(&wit_arc)),
-                );
+                received_put(&mut received, height, flat_block);
                 if !from_local
                     && let Some(ref a) = tip_enter
                     && a.peer_lookahead_covers(peer_id, height)
@@ -2493,7 +2434,7 @@ pub(crate) async fn download_chunk(
                 .await;
                 for &h in &in_flight_heights {
                     if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                        network.cancel_block_request(peer_addr, h_hash);
+                        network.cancel_flat_block_request(peer_addr, h_hash);
                     }
                 }
                 return Err(anyhow::anyhow!(
@@ -2524,7 +2465,7 @@ pub(crate) async fn download_chunk(
                         hot_tip_streamer,
                     );
                     gap_soft_retries = gap_soft_retries.saturating_add(1);
-                    network.cancel_block_request(peer_addr, block_hash);
+                    network.cancel_flat_block_request(peer_addr, block_hash);
                     if gap_soft_retries > max_soft {
                         warn!(
                             "Block timeout for gap height {} after {}s (soft retries exhausted {}/{}, tip={}, ahead_buf={}) — aborting chunk",
@@ -2538,7 +2479,7 @@ pub(crate) async fn download_chunk(
                         peer_scorer.record_failure(peer_addr);
                         for &h in &in_flight_heights {
                             if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                                network.cancel_block_request(peer_addr, h_hash);
+                                network.cancel_flat_block_request(peer_addr, h_hash);
                             }
                         }
                         flush_received_on_abort(
@@ -2668,11 +2609,11 @@ pub(crate) async fn download_chunk(
                 // must too, or the stripe sticks on a height that is already satisfied
                 // (R-330: busy 8 / ready 44, RESEND up, bands 57.7 / 55.0 vs 98.9 / 65.4).
                 if *rearms < ahead_rearm_max()
-                    && let Some((block, block_witnesses)) =
-                        try_load_local_ibd_block(blockstore, height, block_hash, protocol_version)?
+                    && let Some(flat) =
+                        try_load_local_ibd_flat_block(blockstore, height, block_hash, protocol_version)?
                 {
                     drop(timed_out_rx);
-                    network.cancel_block_request(peer_addr, block_hash);
+                    network.cancel_flat_block_request(peer_addr, block_hash);
                     warn!(
                         "[IBD_AHEAD_REARM_LOCAL] height {} ahead of gap {} waited {}s — satisfied from store, no re-arm (tip={})",
                         height,
@@ -2684,7 +2625,7 @@ pub(crate) async fn download_chunk(
                     in_flight_heights.insert(height);
                     local_sourced_heights.insert(height);
                     in_flight.push(Box::pin(async move {
-                        let r = Ok(Ok((block, block_witnesses, None)));
+                        let r = Ok(Ok(flat));
                         (height, block_hash, request_start, r, permit)
                     }));
                     continue;
@@ -2816,7 +2757,7 @@ pub(crate) async fn download_chunk(
                 // (live: sequential dump of 70657–70701 while next was ~70k).
                 break;
             }
-            let Some((block, block_witnesses)) = received_take(&mut received, next_to_send) else {
+            let Some(block) = received_take(&mut received, next_to_send) else {
                 break;
             };
             if let Some(ref tx) = block_tx {
@@ -2844,7 +2785,7 @@ pub(crate) async fn download_chunk(
                 }
                 let t0 = std::time::Instant::now();
                 let send_r = tokio::select! {
-                    r = tx.send((next_to_send, block, block_witnesses)) => r,
+                    r = tx.send((next_to_send, block)) => r,
                     _ = async {
                         loop {
                             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -2875,7 +2816,7 @@ pub(crate) async fn download_chunk(
                 if send_r.is_err() {
                     for &h in &in_flight_heights {
                         if let Some(&h_hash) = block_hash_by_height.get(&h) {
-                            network.cancel_block_request(peer_addr, h_hash);
+                            network.cancel_flat_block_request(peer_addr, h_hash);
                         }
                     }
                     return Err(anyhow::anyhow!(
@@ -2893,7 +2834,7 @@ pub(crate) async fn download_chunk(
                     }
                 }
             } else {
-                blocks.push((next_to_send, block, block_witnesses));
+                blocks.push((next_to_send, block));
             }
             next_to_send += 1;
             last_gap_at = std::time::Instant::now();
@@ -2934,7 +2875,7 @@ pub(crate) async fn download_chunk(
         a.note_tip_hole_depth(peer_id, tip_hole_grown);
     }
 
-    while let Some((block, block_witnesses)) = received_take(&mut received, next_to_send) {
+    while let Some(block) = received_take(&mut received, next_to_send) {
         if tip_enter.as_ref().is_some_and(|a| a.leftover_force_armed()) {
             let need = tip_need_from(validation_height.as_ref()).unwrap_or(0);
             if next_to_send != need {
@@ -2956,7 +2897,7 @@ pub(crate) async fn download_chunk(
                 && persisted_heights.contains(&next_to_send)
                 && next_to_send > need.saturating_add(super::wan_bulk_admit_window())
             {
-                drop((block, block_witnesses));
+                drop(block);
                 streamed_block_count += 1;
                 next_to_send += 1;
                 continue;
@@ -2971,7 +2912,7 @@ pub(crate) async fn download_chunk(
                 ));
             }
             let t0 = std::time::Instant::now();
-            let send_r = tx.send((next_to_send, block, block_witnesses)).await;
+            let send_r = tx.send((next_to_send, block)).await;
             let wait_ms = t0.elapsed().as_millis() as u64;
             if wait_ms >= 10 {
                 info!(
@@ -2990,7 +2931,7 @@ pub(crate) async fn download_chunk(
             }
             streamed_block_count += 1;
         } else {
-            blocks.push((next_to_send, block, block_witnesses));
+            blocks.push((next_to_send, block));
         }
         next_to_send += 1;
     }

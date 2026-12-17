@@ -18,7 +18,7 @@ fn block_tx_tip_reserve() -> usize {
 /// (burst path had first block ~1.0s and no TIP_RESERVE waits). A 1ms sleep yields the
 /// runtime properly so `recv_many` can drain tip.
 async fn await_block_tx_tip_reserve(
-    tx: &tokio::sync::mpsc::Sender<(u64, SharedBlock, SharedWitnesses)>,
+    tx: &tokio::sync::mpsc::Sender<(u64, SharedBlock)>,
     height: u64,
     tip_need: Option<u64>,
     leftover: Option<&std::sync::Arc<super::chunk_assigner::ChunkAssigner>>,
@@ -135,20 +135,13 @@ fn note_received_remove(n: u64) {
     );
 }
 
-fn received_put(
-    received: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
-    h: u64,
-    v: (SharedBlock, SharedWitnesses),
-) {
+fn received_put(received: &mut BTreeMap<u64, SharedBlock>, h: u64, v: SharedBlock) {
     if received.insert(h, v).is_none() {
         note_received_insert(1);
     }
 }
 
-fn received_take(
-    received: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
-    h: u64,
-) -> Option<(SharedBlock, SharedWitnesses)> {
+fn received_take(received: &mut BTreeMap<u64, SharedBlock>, h: u64) -> Option<SharedBlock> {
     received.remove(&h).inspect(|_| note_received_remove(1))
 }
 
@@ -157,16 +150,11 @@ fn received_take(
 /// H5/A1: tip STREAM must leave the body keyed until validation advances (`trim` drops
 /// `h < need`). Taking on STREAM forced LOCAL_GAP reinject + `GAP_STREAM_RESEND` when the
 /// coordinator lost the tip (synth cliff ~315→340k: RESEND≈6k, instant BPS 137→9).
-fn received_clone(
-    received: &BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
-    h: u64,
-) -> Option<(SharedBlock, SharedWitnesses)> {
-    received
-        .get(&h)
-        .map(|(b, w)| (Arc::clone(b), Arc::clone(w)))
+fn received_clone(received: &BTreeMap<u64, SharedBlock>, h: u64) -> Option<SharedBlock> {
+    received.get(&h).map(Arc::clone)
 }
 
-fn received_drain_all(received: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>) {
+fn received_drain_all(received: &mut BTreeMap<u64, SharedBlock>) {
     let n = received.len() as u64;
     received.clear();
     if n > 0 {
@@ -184,7 +172,7 @@ fn received_drain_all(received: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses
 /// LEAD is 8192, so persist-then-drop refuses and hard-trim used to delete the
 /// warehouse (R-98 `total_trimmed` 11k in 5s, CRAWL reorder=0, wait_feeder).
 fn hard_trim_download_received_far_ahead(
-    received: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    received: &mut BTreeMap<u64, SharedBlock>,
     need: u64,
     hard: usize,
 ) -> u64 {
@@ -220,7 +208,7 @@ fn hard_trim_download_received_far_ahead(
 /// 2. Soft-cap: persist-then-drop farthest ahead; **put back** if persist fails.
 /// 3. Hard-cap: drop farthest anyway (memory guard).
 fn trim_download_received(
-    received: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    received: &mut BTreeMap<u64, SharedBlock>,
     blockstore: &BlockStore,
     validation_height: Option<&Arc<AtomicU64>>,
     protocol_version: ProtocolVersion,
@@ -264,27 +252,32 @@ fn trim_download_received(
         else {
             break;
         };
-        let Some((block, witnesses)) = received_take(received, h) else {
+        let Some(block) = received_take(received, h) else {
             break;
         };
-        let hash = blockstore.get_block_hash(block.as_ref());
-        let persisted = try_persist_gap_block_for_local_inject(
+        let hash = blockstore.get_header_hash(block.header());
+        let persisted = match super::local_block::gap_persist_gate_flat(
             blockstore,
             validation_height,
             h,
             hash,
             block.as_ref(),
-            witnesses.as_ref(),
             protocol_version,
-        )
-        .unwrap_or(false);
+        ) {
+            Ok(super::local_block::GapPersistGate::Write) => {
+                super::local_block::gap_persist_write_one_flat(blockstore, h, hash, block.as_ref())
+                    .unwrap_or(false)
+            }
+            Ok(super::local_block::GapPersistGate::OnDisk(_)) => true,
+            _ => false,
+        };
         if persisted {
             trimmed = trimmed.saturating_add(1);
-            drop((block, witnesses));
+            drop(block);
             continue;
         }
         // Persist refused (outside lookahead / witness) — keep unless hard-capped.
-        received_put(received, h, (block, witnesses));
+        received_put(received, h, block);
         break;
     }
 
@@ -327,7 +320,7 @@ fn trim_download_received(
 /// `streamed_block_count` holds the number sent; otherwise `blocks` contains the full chunk.
 /// Blocks and witnesses are Arc-wrapped so they can be passed cheaply through further pipeline stages.
 pub(crate) struct DownloadChunkResult {
-    pub blocks: Vec<(u64, SharedBlock, SharedWitnesses)>,
+    pub blocks: Vec<(u64, SharedBlock)>,
     pub streamed_block_count: usize,
     /// Bodies that arrived over the wire (not `try_load_local_ibd_block`).
     ///
@@ -731,14 +724,14 @@ async fn register_and_request_block(
     block_hash: Hash,
     height: u64,
     blockstore: &BlockStore,
-) -> Result<tokio::sync::oneshot::Receiver<(Block, Vec<Vec<Witness>>, Option<Vec<u8>>)>> {
+) -> Result<tokio::sync::oneshot::Receiver<SharedBlock>> {
     if !network.is_peer_connected(peer_addr).await {
         return Err(anyhow::anyhow!(
             "Peer {peer_id} not connected — cannot request block at height {height}"
         ));
     }
     crate::node::parallel_ibd::wire_hash_gate::note_want(block_hash, height);
-    let block_rx = network.register_block_request(peer_addr, block_hash);
+    let block_rx = network.register_flat_block_request(peer_addr, block_hash);
     let inventory = vec![InventoryVector {
         inv_type: ibd_getdata_inv_type(blockstore, height, block_hash),
         hash: block_hash,
@@ -748,7 +741,7 @@ async fn register_and_request_block(
     if let Err(e) =
         send_block_getdata_with_retry(Arc::clone(&network), peer_addr, wire_msg, height).await
     {
-        network.cancel_block_request(peer_addr, block_hash);
+        network.cancel_flat_block_request(peer_addr, block_hash);
         crate::node::parallel_ibd::wire_hash_gate::forget_want(block_hash);
         return Err(e);
     }
@@ -763,8 +756,8 @@ type PendingBlockResult = (
     [u8; 32],
     std::time::Instant,
     Result<
-        Result<(Block, Vec<Vec<Witness>>, Option<Vec<u8>>), tokio::sync::oneshot::error::RecvError>,
-        tokio::sync::oneshot::Receiver<(Block, Vec<Vec<Witness>>, Option<Vec<u8>>)>,
+        Result<SharedBlock, tokio::sync::oneshot::error::RecvError>,
+        tokio::sync::oneshot::Receiver<SharedBlock>,
     >,
     Option<tokio::sync::OwnedSemaphorePermit>,
 );
@@ -812,7 +805,7 @@ async fn enqueue_network_block_batch(
     for &(height, hash) in &heights_and_hashes {
         crate::node::parallel_ibd::wire_hash_gate::note_want(hash, height);
     }
-    let mut rxs = network.register_block_requests_batch(peer_addr, &hashes);
+    let mut rxs = network.register_flat_block_requests_batch(peer_addr, &hashes);
 
     // Build a single GetData message for all blocks in the batch.
     let inventory: Vec<InventoryVector> = heights_and_hashes
@@ -831,7 +824,7 @@ async fn enqueue_network_block_batch(
     {
         // Cancel all registered receivers before propagating the error.
         for &hash in &hashes {
-            network.cancel_block_request(peer_addr, hash);
+            network.cancel_flat_block_request(peer_addr, hash);
             crate::node::parallel_ibd::wire_hash_gate::forget_want(hash);
         }
         return Err(e);
@@ -958,8 +951,8 @@ async fn enqueue_chunk_block(
         // Pipe full — leave height free for a later fill_pipeline after in_flight drains.
         return Ok(());
     };
-    if let Some((block, block_witnesses)) =
-        try_load_local_ibd_block(blockstore, height, block_hash, protocol_version)?
+    if let Some(flat) =
+        super::local_block::try_load_local_ibd_flat_block(blockstore, height, block_hash, protocol_version)?
     {
         if !*first_block_logged {
             info!(
@@ -976,7 +969,7 @@ async fn enqueue_chunk_block(
         in_flight_heights.insert(height);
         local_sourced_heights.insert(height);
         in_flight.push(Box::pin(async move {
-            let r = Ok(Ok((block, block_witnesses, None)));
+            let r = Ok(Ok(flat));
             (height, block_hash, request_start, r, permit)
         }));
     } else {

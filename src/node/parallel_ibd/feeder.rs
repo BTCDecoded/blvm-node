@@ -16,7 +16,7 @@ use parking_lot::{Condvar, Mutex};
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 
 // Static buffer limits passed at startup; no dynamic recalculation needed.
-use super::types::{FeederBufferValue, ReadyItem, estimate_block_bytes};
+use super::types::{FeederBufferValue, ReadyItem, estimate_flat_block_bytes};
 
 /// Height-partitioned pending blocks. With one shard this matches a single `BTreeMap`.
 ///
@@ -50,11 +50,11 @@ impl FeederBuffer {
         height: u64,
         value: FeederBufferValue,
     ) -> Option<FeederBufferValue> {
-        let add = value.4;
+        let add = value.3;
         let i = self.shard_idx(height);
         let old = self.shards[i].insert(height, value);
         if let Some(ref prev) = old {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.4);
+            self.total_bytes = self.total_bytes.saturating_sub(prev.3);
         }
         self.total_bytes = self.total_bytes.saturating_add(add);
         old
@@ -64,7 +64,7 @@ impl FeederBuffer {
         let i = self.shard_idx(height);
         let removed = self.shards[i].remove(&height);
         if let Some(ref v) = removed {
-            self.total_bytes = self.total_bytes.saturating_sub(v.4);
+            self.total_bytes = self.total_bytes.saturating_sub(v.3);
             self.max_removed_height = self.max_removed_height.max(height);
         }
         removed
@@ -117,7 +117,7 @@ impl FeederBuffer {
             let stale = std::mem::replace(shard, keep);
             n = n.saturating_add(stale.len());
             for v in stale.into_values() {
-                bytes = bytes.saturating_add(v.4);
+                bytes = bytes.saturating_add(v.3);
             }
         }
         self.total_bytes = self.total_bytes.saturating_sub(bytes);
@@ -171,12 +171,12 @@ pub(crate) fn run_feeder_thread(
             }
             // Bounded wait so the feeder periodically re-checks `shutdown` even when no items
             // arrive (channel still open because the coordinator holds sender clones).
-            let (h, b, w, keys, tx_ids) = match ready_rx.recv_timeout(Duration::from_millis(250)) {
+            let (h, b, keys, tx_ids) = match ready_rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(item) => item,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
-            let est_bytes = estimate_block_bytes(b.as_ref(), w.as_ref());
+            let est_bytes = estimate_flat_block_bytes(b.as_ref());
             let mut guard = feeder_state.0.lock();
             if h <= guard.0.max_removed_height() {
                 continue;
@@ -201,7 +201,7 @@ pub(crate) fn run_feeder_thread(
                 continue;
             }
             let buffer_was_empty = guard.0.is_empty();
-            guard.0.insert(h, (b, w, keys, tx_ids, est_bytes));
+            guard.0.insert(h, (b, keys, tx_ids, est_bytes));
             guard.2 = guard.0.total_bytes();
             // W26: keep TIP_CRAWL / gap_in_pipeline metrics honest — channel-path inserts
             // previously left IBD_FEEDER_BUFFER_BLOCKS stale at 0 while the buffer held tip.
@@ -380,14 +380,14 @@ pub(crate) fn run_store_ahead_feeder_thread(
                     let cur_wait_tip =
                         crate::node::parallel_ibd::IBD_FEEDER_WAIT_TIP.load(Ordering::Relaxed);
                     let cur_floor = cur_val_h.max(guard.0.max_removed_height());
-                    for (h, arc_b, arc_w) in loaded {
+                    for (h, arc_b) in loaded {
                         if h <= cur_floor || guard.0.get(h).is_some() {
                             continue;
                         }
                         if guard.0.len() >= cfg.feeder_buffer_limit {
                             break;
                         }
-                        let est_bytes = estimate_block_bytes(arc_b.as_ref(), arc_w.as_ref());
+                        let est_bytes = estimate_flat_block_bytes(arc_b.as_ref());
                         if !guard.0.is_empty()
                             && guard.0.total_bytes().saturating_add(est_bytes)
                                 > cfg.feeder_buffer_bytes_limit
@@ -396,7 +396,7 @@ pub(crate) fn run_store_ahead_feeder_thread(
                         }
                         guard
                             .0
-                            .insert(h, (arc_b, arc_w, Vec::new(), Vec::new(), est_bytes));
+                            .insert(h, (arc_b, Vec::new(), Vec::new(), est_bytes));
                         crate::node::parallel_ibd::tip_stage::mark_feeder(h);
                         inserted += 1;
                         last_inserted_h = h;
@@ -440,7 +440,7 @@ mod tests {
     use blvm_protocol::{Block, BlockHeader};
 
     fn dummy_feeder_value(height: u64) -> FeederBufferValue {
-        let block = Arc::new(Block {
+        let blk = Block {
             header: BlockHeader {
                 version: 1,
                 prev_block_hash: [0u8; 32],
@@ -450,8 +450,9 @@ mod tests {
                 nonce: 0,
             },
             transactions: vec![].into(),
-        });
-        (block, Arc::new(Vec::new()), Vec::new(), Vec::new(), 100)
+        };
+        let flat = super::super::types::test_shared_block(blk.header.clone());
+        (flat, Vec::new(), Vec::new(), 100)
     }
 
     #[test]
@@ -576,11 +577,11 @@ mod tests {
     fn feeder_buffer_overwrite_and_remove_keep_exact_total_bytes_and_watermark() {
         let mut buf = FeederBuffer::new(2);
         let mut v1 = dummy_feeder_value(10);
-        v1.4 = 1_000;
+        v1.3 = 1_000;
         let mut v2 = dummy_feeder_value(10);
-        v2.4 = 2_500;
+        v2.3 = 2_500;
         let mut v3 = dummy_feeder_value(11);
-        v3.4 = 400;
+        v3.3 = 400;
 
         assert!(buf.insert(10, v1).is_none());
         assert_eq!(buf.total_bytes(), 1_000);

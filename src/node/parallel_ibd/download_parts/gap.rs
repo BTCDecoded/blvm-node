@@ -55,7 +55,7 @@ pub(crate) fn rewind_gap_stream_dedup_over_missing_hole(
 /// Caller should flush and return Ok so the peer can take tip work.
 fn resync_next_to_send_with_validation_tip(
     validation_height: Option<&Arc<AtomicU64>>,
-    received: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    received: &mut BTreeMap<u64, SharedBlock>,
     next_to_send: &mut u64,
     end_height: u64,
     network: &Arc<NetworkManager>,
@@ -75,7 +75,7 @@ fn resync_next_to_send_with_validation_tip(
     if tip >= end_height || need > end_height {
         for &h in in_flight_heights.iter() {
             if let Some(&hash) = block_hash_by_height.get(&h) {
-                network.cancel_block_request(peer_addr, hash);
+                network.cancel_flat_block_request(peer_addr, hash);
             }
         }
         // W55: do NOT `received.clear()` here — caller `flush_received_on_abort` must drain
@@ -96,7 +96,7 @@ fn resync_next_to_send_with_validation_tip(
             if in_flight_heights.contains(&h)
                 && let Some(&hash) = block_hash_by_height.get(&h)
             {
-                network.cancel_block_request(peer_addr, hash);
+                network.cancel_flat_block_request(peer_addr, hash);
             }
             *next_to_send += 1;
             continue;
@@ -105,7 +105,7 @@ fn resync_next_to_send_with_validation_tip(
         if in_flight_heights.contains(&h)
             && let Some(&hash) = block_hash_by_height.get(&h)
         {
-            network.cancel_block_request(peer_addr, hash);
+            network.cancel_flat_block_request(peer_addr, hash);
         }
         *next_to_send += 1;
     }
@@ -132,8 +132,8 @@ fn resync_next_to_send_with_validation_tip(
 /// A6l drain for throughput.
 async fn try_stream_validation_gap(
     validation_height: Option<&Arc<AtomicU64>>,
-    received: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
-    block_tx: Option<&tokio::sync::mpsc::Sender<(u64, SharedBlock, SharedWitnesses)>>,
+    received: &mut BTreeMap<u64, SharedBlock>,
+    block_tx: Option<&tokio::sync::mpsc::Sender<(u64, SharedBlock)>>,
     start_height: u64,
     end_height: u64,
 ) -> Result<bool> {
@@ -162,7 +162,7 @@ async fn try_stream_validation_gap(
         {
             return Ok(false);
         }
-        let Some((block, block_witnesses)) = received_clone(received, gap) else {
+        let Some(block) = received_clone(received, gap) else {
             // W50: tip DEDUP'd but not buffered — wait for LOCAL_GAP/reload; do not drain ahead.
             return Ok(false);
         };
@@ -176,7 +176,7 @@ async fn try_stream_validation_gap(
         if gap == last_h && now_ms.saturating_sub(last_ms) < 750 {
             return Ok(false);
         }
-        let tip_on_channel = stream_tip_to_coordinator(tx, gap, block, block_witnesses).await?;
+        let tip_on_channel = stream_tip_to_coordinator(tx, gap, block).await?;
         super::memory::GAP_STREAM_LAST_RESEND_HEIGHT.store(gap, Ordering::Relaxed);
         super::memory::GAP_STREAM_LAST_RESEND_MS.store(now_ms, Ordering::Relaxed);
         tracing::warn!(
@@ -207,10 +207,10 @@ async fn try_stream_validation_gap(
     // H5/A1 first STREAM: clone to coordinator; leave tip keyed in `received` until
     // validation advances (trim evicts `h < need`). Removes the reinject/RESEND tax when
     // the tip is dropped from reorder/bridge before apply.
-    let Some((block, block_witnesses)) = received_clone(received, gap) else {
+    let Some(block) = received_clone(received, gap) else {
         return Ok(false);
     };
-    let tip_on_channel = stream_tip_to_coordinator(tx, gap, block, block_witnesses).await?;
+    let tip_on_channel = stream_tip_to_coordinator(tx, gap, block).await?;
     super::memory::bump_gap_stream_dedup(gap);
     // W6/W50: latched tip is not yet in block_tx — do not push tip+N ahead of it.
     if tip_on_channel {
@@ -235,23 +235,22 @@ async fn try_stream_validation_gap(
 /// Returns `true` when the tip is on `block_tx` (safe to consecutive-drain). Returns `false`
 /// when W6 latched the tip because the channel was full (release-side; never `send.await`).
 async fn stream_tip_to_coordinator(
-    tx: &tokio::sync::mpsc::Sender<(u64, SharedBlock, SharedWitnesses)>,
+    tx: &tokio::sync::mpsc::Sender<(u64, SharedBlock)>,
     gap: u64,
     block: SharedBlock,
-    witnesses: SharedWitnesses,
 ) -> Result<bool> {
     if !super::tip_release::release_side_drain_enabled() {
-        if tx.send((gap, block, witnesses)).await.is_err() {
+        if tx.send((gap, block)).await.is_err() {
             return Err(anyhow::anyhow!(
                 "block_tx closed during gap stream - chunk needs retry"
             ));
         }
         return Ok(true);
     }
-    match tx.try_send((gap, block, witnesses)) {
+    match tx.try_send((gap, block)) {
         Ok(()) => Ok(true),
-        Err(tokio::sync::mpsc::error::TrySendError::Full((h, b, w))) => {
-            let prev = super::tip_release::offer_tip_release(h, b, w);
+        Err(tokio::sync::mpsc::error::TrySendError::Full((h, b))) => {
+            let prev = super::tip_release::offer_tip_release(h, b);
             warn!(
                 "[IBD_TIP_RELEASE_LATCH] h={} channel_full capacity={} prev_latched={:?} — release-side (no send.await)",
                 h,
@@ -269,8 +268,8 @@ async fn stream_tip_to_coordinator(
 /// Push tip+1, tip+2, … already in `received` into the feeder (stops at first hole).
 /// Returns the number of consecutive heights drained.
 async fn drain_consecutive_received_after(
-    received: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
-    block_tx: Option<&tokio::sync::mpsc::Sender<(u64, SharedBlock, SharedWitnesses)>>,
+    received: &mut BTreeMap<u64, SharedBlock>,
+    block_tx: Option<&tokio::sync::mpsc::Sender<(u64, SharedBlock)>>,
     after_height: u64,
     end_height: u64,
 ) -> Result<u64> {
@@ -282,13 +281,13 @@ async fn drain_consecutive_received_after(
     // Prefer leaving headroom for tip; drain is tip+1… so always non-tip relative to
     // validation tip at stream time (after_height was just streamed as tip).
     while next <= end_height {
-        let Some((block, block_witnesses)) = received_take(received, next) else {
+        let Some(block) = received_take(received, next) else {
             break;
         };
         // after_height was just streamed as tip; validation tip_need is still that height
         // until applied — treat drain heights as non-tip for reserve.
         let _ = await_block_tx_tip_reserve(tx, next, Some(after_height), None).await;
-        if tx.send((next, block, block_witnesses)).await.is_err() {
+        if tx.send((next, block)).await.is_err() {
             return Err(anyhow::anyhow!(
                 "block_tx closed during consecutive gap drain - chunk needs retry"
             ));
@@ -341,8 +340,8 @@ pub(crate) fn abort_flush_heights(keys: &[u64], tip_needed: u64) -> Vec<u64> {
 
 /// Returns the number of blocks successfully flushed.
 async fn flush_received_on_abort(
-    received: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
-    block_tx: Option<&tokio::sync::mpsc::Sender<(u64, SharedBlock, SharedWitnesses)>>,
+    received: &mut BTreeMap<u64, SharedBlock>,
+    block_tx: Option<&tokio::sync::mpsc::Sender<(u64, SharedBlock)>>,
     start_height: u64,
     end_height: u64,
     next_to_send: u64,
@@ -377,10 +376,10 @@ async fn flush_received_on_abort(
             );
         } else {
             for h in send {
-                let Some((block, witnesses)) = received_take(received, h) else {
+                let Some(block) = received_take(received, h) else {
                     break;
                 };
-                if tx.send((h, block, witnesses)).await.is_err() {
+                if tx.send((h, block)).await.is_err() {
                     break;
                 }
                 flushed += 1;
@@ -397,10 +396,10 @@ async fn flush_received_on_abort(
     } else {
         // No validation cursor — legacy ascending drain.
         while let Some((&h, _)) = received.iter().next() {
-            let Some((block, witnesses)) = received_take(received, h) else {
+            let Some(block) = received_take(received, h) else {
                 break;
             };
-            if tx.send((h, block, witnesses)).await.is_err() {
+            if tx.send((h, block)).await.is_err() {
                 break;
             }
             flushed += 1;
@@ -419,8 +418,8 @@ async fn flush_received_on_abort(
 
 /// Cancel in-flight GETDATA, flush buffered blocks, return outer-deadline Err (S1).
 async fn abort_on_outer_deadline(
-    received: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
-    block_tx: Option<&tokio::sync::mpsc::Sender<(u64, SharedBlock, SharedWitnesses)>>,
+    received: &mut BTreeMap<u64, SharedBlock>,
+    block_tx: Option<&tokio::sync::mpsc::Sender<(u64, SharedBlock)>>,
     start_height: u64,
     end_height: u64,
     next_to_send: u64,
@@ -452,7 +451,7 @@ async fn abort_on_outer_deadline(
     received_drain_all(received);
     for &h in in_flight_heights {
         if let Some(&h_hash) = block_hash_by_height.get(&h) {
-            network.cancel_block_request(peer_addr, h_hash);
+            network.cancel_flat_block_request(peer_addr, h_hash);
         }
     }
     Err(anyhow::anyhow!(
@@ -1197,7 +1196,7 @@ pub(crate) fn gap_soft_retry_budget_for_chunk_ex(
 
 /// True when this download pipe has buffered any height strictly above the tip gap.
 pub(crate) fn tip_pipe_has_ahead_buffered(
-    received: &std::collections::BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    received: &std::collections::BTreeMap<u64, SharedBlock>,
     tip_needed: u64,
 ) -> bool {
     received.keys().any(|&h| h > tip_needed)
@@ -1792,11 +1791,11 @@ fn sync_inflight_started(
 /// first GetData a `RequeueLoser(drop)` while the same peer served the block twice
 /// (R-326: 64.7k drop losers; R-327 slowest 90s: 721 same-peer re-GetDatas).
 async fn await_block_with_deadline(
-    mut rx: tokio::sync::oneshot::Receiver<(Block, Vec<Vec<Witness>>, Option<Vec<u8>>)>,
+    mut rx: tokio::sync::oneshot::Receiver<SharedBlock>,
     deadline_ms: Arc<AtomicU64>,
 ) -> Result<
-    Result<(Block, Vec<Vec<Witness>>, Option<Vec<u8>>), tokio::sync::oneshot::error::RecvError>,
-    tokio::sync::oneshot::Receiver<(Block, Vec<Vec<Witness>>, Option<Vec<u8>>)>,
+    Result<SharedBlock, tokio::sync::oneshot::error::RecvError>,
+    tokio::sync::oneshot::Receiver<SharedBlock>,
 > {
     loop {
         let now = wall_ms_now();
@@ -1819,7 +1818,7 @@ fn push_network_inflight(
     inflight_deadlines: &mut HashMap<u64, Arc<AtomicU64>>,
     height: u64,
     block_hash: [u8; 32],
-    rx: tokio::sync::oneshot::Receiver<(Block, Vec<Vec<Witness>>, Option<Vec<u8>>)>,
+    rx: tokio::sync::oneshot::Receiver<SharedBlock>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
     timeout_secs: u64,
 ) {
@@ -1854,7 +1853,7 @@ fn rearm_network_inflight(
     inflight_deadlines: &mut HashMap<u64, Arc<AtomicU64>>,
     height: u64,
     block_hash: [u8; 32],
-    rx: tokio::sync::oneshot::Receiver<(Block, Vec<Vec<Witness>>, Option<Vec<u8>>)>,
+    rx: tokio::sync::oneshot::Receiver<SharedBlock>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
     request_start: Instant,
     timeout_secs: u64,

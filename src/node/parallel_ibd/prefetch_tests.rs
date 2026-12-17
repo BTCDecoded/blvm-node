@@ -3,24 +3,15 @@ use blvm_protocol::{Block, BlockHeader, Hash};
 use crossbeam_channel::unbounded;
 
 fn dummy_ready(height: u64) -> ReadyItem {
-    let block = Arc::new(Block {
-        header: BlockHeader {
-            version: 1,
-            prev_block_hash: [0u8; 32],
-            merkle_root: [height as u8; 32],
-            timestamp: 1,
-            bits: 0x0f00ffff,
-            nonce: 0,
-        },
-        transactions: vec![].into(),
+    let block = super::super::types::test_shared_block(BlockHeader {
+        version: 1,
+        prev_block_hash: [0u8; 32],
+        merkle_root: [height as u8; 32],
+        timestamp: 1,
+        bits: 0x0f00ffff,
+        nonce: 0,
     });
-    (
-        height,
-        block,
-        Arc::new(Vec::new()),
-        Vec::new(),
-        Vec::<Hash>::new(),
-    )
+    (height, block, Vec::new(), Vec::<Hash>::new())
 }
 
 #[serial_test::serial(ibd)]
@@ -532,11 +523,11 @@ fn bridge_direct_feeder_emit_does_not_leak_bytes_or_reinsert_consumed_heights() 
     {
         let mut fg = feeder.0.lock();
         let r50 = dummy_ready(50);
-        let e50 = super::super::types::estimate_block_bytes(r50.1.as_ref(), r50.2.as_ref());
-        fg.0.insert(50, (r50.1, r50.2, r50.3, r50.4, e50));
+        let e50 = super::super::types::estimate_flat_block_bytes(r50.1.as_ref());
+        fg.0.insert(50, (r50.1, r50.2, r50.3, e50));
         let r51 = dummy_ready(51);
-        let e51 = super::super::types::estimate_block_bytes(r51.1.as_ref(), r51.2.as_ref());
-        fg.0.insert(51, (r51.1, r51.2, r51.3, r51.4, e51));
+        let e51 = super::super::types::estimate_flat_block_bytes(r51.1.as_ref());
+        fg.0.insert(51, (r51.1, r51.2, r51.3, e51));
         let _ = fg.0.remove(50);
         fg.2 = fg.0.total_bytes();
     }

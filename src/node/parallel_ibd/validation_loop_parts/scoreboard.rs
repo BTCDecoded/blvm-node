@@ -540,6 +540,94 @@ pub(crate) fn verify_and_update_bip30_index_with_table(
     Ok(())
 }
 
+/// Zero-copy `FlatBlock` variant of [`verify_and_update_bip30_index_with_table`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_and_update_bip30_index_flat_with_table(
+    bip30_index: &mut Bip30Index,
+    activation: &blvm_consensus::activation::ForkActivationTable,
+    height: u64,
+    flat: &blvm_primitives::FlatBlock,
+    header_hash: Option<&Hash>,
+    delta: Option<&UtxoDelta>,
+    skip_bip30: bool,
+) -> Result<()> {
+    if skip_bip30 {
+        return Ok(());
+    }
+    if !blvm_consensus::activation::IsForkActive::is_fork_active(
+        activation,
+        blvm_protocol::types::ForkId::Bip30,
+        height,
+    ) {
+        return Ok(());
+    }
+    let tx_ids = flat.compute_tx_ids();
+    let computed_hash;
+    let hash_ref = match header_hash {
+        Some(h) => h,
+        None => {
+            computed_hash = crate::node::parallel_ibd::types::flat_block_hash(flat);
+            &computed_hash
+        }
+    };
+    let is_repeat = blvm_protocol::bip_validation::is_bip30_repeat_block(height, hash_ref);
+    if !is_repeat {
+        for txid in &tx_ids {
+            if bip30_index.get(txid).is_some_and(|&c| c > 0) {
+                return Err(anyhow::Error::new(
+                    crate::node::parallel_ibd::ConsensusBlockInvalid {
+                        height,
+                        reason: "BIP30: duplicate transaction id".to_string(),
+                    },
+                ));
+            }
+        }
+    }
+    if height == 0 {
+        return Ok(());
+    }
+    if is_repeat && let Some(cb_txid) = tx_ids.first() {
+        bip30_index.remove(cb_txid);
+    }
+    if let Some(d) = delta {
+        for del_key in &d.deletions {
+            let outpoint = blvm_protocol::utxo_overlay::utxo_deletion_key_to_outpoint(del_key);
+            if let std::collections::hash_map::Entry::Occupied(mut o) =
+                bip30_index.entry(outpoint.hash)
+            {
+                *o.get_mut() = o.get().saturating_sub(1);
+                if *o.get() == 0 {
+                    o.remove();
+                }
+            }
+        }
+        for (outpoint, _arc) in d.additions.iter() {
+            *bip30_index.entry(outpoint.hash).or_insert(0) += 1;
+        }
+    } else {
+        for (idx, tx) in flat.txs().enumerate() {
+            if idx > 0 {
+                for input in tx.inputs() {
+                    let prev = input.prevout();
+                    if let std::collections::hash_map::Entry::Occupied(mut o) =
+                        bip30_index.entry(prev.hash)
+                    {
+                        *o.get_mut() = o.get().saturating_sub(1);
+                        if *o.get() == 0 {
+                            o.remove();
+                        }
+                    }
+                }
+            }
+            let out_count = tx.output_count();
+            if out_count > 0 {
+                *bip30_index.entry(tx_ids[idx]).or_insert(0) += out_count;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Run the IBD validation loop. Called from std::thread::spawn.
 /// Skip-path undo rows queued per background LMDB batch.
 /// Must be well below the 1000-block `should_advance_tip_on_skip_path` cadence so

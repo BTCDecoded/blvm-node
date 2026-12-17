@@ -3,7 +3,7 @@
 //! Separated from [`super::download`] so diagnostics and coordinator injection share one path.
 
 use super::latch_env;
-use super::types::{SharedBlock, SharedWitnesses};
+use super::types::SharedBlock;
 use crate::storage::blockstore::BlockStore;
 use anyhow::Result;
 use blvm_protocol::features::FeatureRegistry;
@@ -14,6 +14,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tracing::{debug, info, warn};
+
+type LegacySharedBlock = Arc<Block>;
+type LegacySharedWitnesses = Arc<Vec<Vec<Witness>>>;
 
 /// Contiguous on-disk body tip advanced on the flush write path.
 /// Coordinator copies this into `live_body_tip`. Discovery walks are not
@@ -1111,6 +1114,119 @@ pub(crate) fn gap_persist_gate(
     Ok(GapPersistGate::Write)
 }
 
+/// Zero-copy BIP141 witness commitment check directly on a [`blvm_primitives::FlatBlock`].
+pub(crate) fn coinbase_has_witness_commitment_flat(flat: &blvm_primitives::FlatBlock) -> bool {
+    let Some(coinbase) = flat.tx(0) else {
+        return false;
+    };
+    for out in coinbase.outputs() {
+        let spk = out.script_pubkey();
+        if spk.len() >= 38
+            && spk[0] == 0x6a
+            && spk[1] == 0x24
+            && spk[2..6] == [0xaa, 0x21, 0xa9, 0xed]
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when a [`blvm_primitives::FlatBlock`] carries at least one non-empty witness stack item.
+#[inline]
+pub(crate) fn flat_has_real_witnesses(flat: &blvm_primitives::FlatBlock) -> bool {
+    flat.total_witness_items() > 0
+}
+
+/// True when a SegWit-era `FlatBlock` has a BIP141 witness commitment in coinbase but zero witness
+/// items (stripped `MSG_BLOCK`), which must not be persisted or injected into IBD.
+#[inline]
+pub(crate) fn empty_witness_unacceptable_flat(
+    flat: &blvm_primitives::FlatBlock,
+    segwit_on: bool,
+) -> bool {
+    segwit_on && !flat_has_real_witnesses(flat) && coinbase_has_witness_commitment_flat(flat)
+}
+
+/// Zero-copy `gap_persist_gate` for `Arc<FlatBlock>` (`ibd-persist-lane`).
+pub(crate) fn gap_persist_gate_flat(
+    blockstore: &BlockStore,
+    validation_height: Option<&std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    height: u64,
+    block_hash: Hash,
+    flat: &blvm_primitives::FlatBlock,
+    protocol_version: ProtocolVersion,
+) -> Result<GapPersistGate> {
+    let Some(vh) = validation_height else {
+        return Ok(GapPersistGate::Skip);
+    };
+    let val_h = vh.load(std::sync::atomic::Ordering::Relaxed);
+    let horizon = published_prune_horizon();
+    if height_below_prune_horizon(height, horizon) {
+        if !GAP_PERSIST_PRUNE_SKIP_LOGGED.swap(true, Ordering::Relaxed)
+            || height.is_multiple_of(10_000)
+        {
+            info!("[IBD_GAP_PERSIST_PRUNE_SKIP] h={height} horizon={horizon} val={val_h}");
+        }
+        return Ok(GapPersistGate::Skip);
+    }
+    let lookahead = gap_persist_lookahead();
+    if !should_persist_gap_height(blockstore, val_h, height) {
+        return Ok(GapPersistGate::Skip);
+    }
+    if height > val_h.saturating_add(lookahead) {
+        debug!(
+            "[IBD_GAP_PERSIST] height {} outside lookahead {} (val={}) — persist-ahead",
+            height, lookahead, val_h
+        );
+    }
+    let registry = cached_feature_registry(protocol_version);
+    let segwit_on = registry.is_feature_active("segwit", height, flat.header().timestamp);
+    if empty_witness_unacceptable_flat(flat, segwit_on) {
+        warn!(
+            "[IBD_GAP_PERSIST_SKIP] height {} (hash {}): empty witness with commitment — not persisting",
+            height,
+            hex::encode(block_hash)
+        );
+        return Ok(GapPersistGate::Skip);
+    }
+    if blockstore.has_block_body(&block_hash)? {
+        // Wire-format body already on disk. If it is missing witnesses for a segwit block,
+        // overwriting via `store_flat_block` replaces it cleanly with the witness-bearing wire blob.
+        if segwit_on
+            && flat_has_real_witnesses(flat)
+            && !blockstore.has_witness_blob(&block_hash)?
+        {
+            if let Ok(Some(existing)) = blockstore.get_flat_block_at_height(height, &block_hash)
+                && flat_has_real_witnesses(&existing)
+            {
+                return Ok(GapPersistGate::OnDisk(false));
+            }
+            blockstore.store_flat_block(flat, height)?;
+            return Ok(GapPersistGate::OnDisk(true));
+        }
+        return Ok(GapPersistGate::OnDisk(false));
+    }
+    Ok(GapPersistGate::Write)
+}
+
+/// Zero-copy single-block gap-persist write for `FlatBlock`.
+pub(crate) fn gap_persist_write_one_flat(
+    blockstore: &BlockStore,
+    height: u64,
+    block_hash: Hash,
+    flat: &blvm_primitives::FlatBlock,
+) -> Result<bool> {
+    blockstore.store_flat_block(flat, height)?;
+    note_block_persisted_by_lane(height, block_hash);
+    debug!(
+        "[IBD_GAP_PERSIST] stored flat wire gap block height {} ({} payload bytes)",
+        height,
+        flat.raw_bytes().len()
+    );
+    Ok(true)
+}
+
 /// R-348: the write half — wire blob when `BLVM_IBD_WIRE_BYTES_STORE=1` and the payload is
 /// here, else bincode via `store_block_with_witness` (one LMDB txn).
 pub(crate) fn gap_persist_write_one(
@@ -1299,7 +1415,7 @@ pub fn leftover_stall_try_load(
     blockstore: &BlockStore,
     height: u64,
     protocol_version: ProtocolVersion,
-) -> Result<Option<(SharedBlock, SharedWitnesses)>> {
+) -> Result<Option<(LegacySharedBlock, LegacySharedWitnesses)>> {
     let Some(expected_hash) = blockstore.get_hash_by_height(height)? else {
         return Ok(None);
     };
@@ -1413,6 +1529,342 @@ fn gap_inject_lookahead() -> u64 {
     128
 }
 
+fn accept_loaded_flat_block(
+    blockstore: &BlockStore,
+    height: u64,
+    expected_hash: Hash,
+    protocol_version: ProtocolVersion,
+    flat: SharedBlock,
+) -> Result<SharedBlock, LocalBlockMiss> {
+    let actual_hash = blockstore.get_header_hash(flat.header());
+    if actual_hash != expected_hash {
+        return Err(LocalBlockMiss::HashMismatch {
+            computed: actual_hash,
+        });
+    }
+    #[cfg(not(test))]
+    {
+        if flat.tx_count() == 0 {
+            return Err(LocalBlockMiss::MerkleMismatch);
+        }
+        let tx_ids = flat.compute_tx_ids();
+        match blvm_protocol::mining::calculate_merkle_root_from_tx_ids(&tx_ids) {
+            Ok(root) if root == flat.header().merkle_root => {
+                super::wire_txids::stash_wire_tx_ids(height, flat.header().merkle_root, tx_ids);
+            }
+            _ => return Err(LocalBlockMiss::MerkleMismatch),
+        }
+    }
+    blockstore.cache_canonical_header_at_height(height, expected_hash, flat.header());
+    let registry = cached_feature_registry(protocol_version);
+    let segwit_on = registry.is_feature_active("segwit", height, flat.header().timestamp);
+    if empty_witness_unacceptable_flat(&flat, segwit_on) {
+        return Err(LocalBlockMiss::WitnessEmptyStale);
+    }
+    Ok(flat)
+}
+
+pub(crate) fn try_load_local_ibd_flat_block_with_reason(
+    blockstore: &BlockStore,
+    height: u64,
+    expected_hash: Hash,
+    protocol_version: ProtocolVersion,
+) -> Result<Result<SharedBlock, LocalBlockMiss>> {
+    let Some(flat) = blockstore.get_flat_block_at_height(height, &expected_hash)? else {
+        return Ok(Err(LocalBlockMiss::NotInStore));
+    };
+    let accepted =
+        accept_loaded_flat_block(blockstore, height, expected_hash, protocol_version, flat);
+    finish_disk_load_flat(accepted, height)
+}
+
+fn finish_disk_load_flat(
+    accepted: Result<SharedBlock, LocalBlockMiss>,
+    height: u64,
+) -> Result<Result<SharedBlock, LocalBlockMiss>> {
+    if accepted.is_ok() {
+        note_block_read_from_disk(height);
+    }
+    Ok(accepted)
+}
+
+pub(crate) fn try_load_local_ibd_flat_block(
+    blockstore: &BlockStore,
+    height: u64,
+    expected_hash: Hash,
+    protocol_version: ProtocolVersion,
+) -> Result<Option<SharedBlock>> {
+    match try_load_local_ibd_flat_block_with_reason(
+        blockstore,
+        height,
+        expected_hash,
+        protocol_version,
+    )? {
+        Ok(flat) => Ok(Some(flat)),
+        Err(_) => Ok(None),
+    }
+}
+
+pub(crate) fn leftover_stall_try_load_flat(
+    blockstore: &BlockStore,
+    height: u64,
+    protocol_version: ProtocolVersion,
+) -> Result<Option<SharedBlock>> {
+    let Some(expected_hash) = blockstore.get_hash_by_height(height)? else {
+        return Ok(None);
+    };
+    if !blockstore.has_block_body(&expected_hash)? {
+        return Ok(None);
+    }
+    try_load_local_ibd_flat_block(blockstore, height, expected_hash, protocol_version)
+}
+
+fn decode_flat_from_gap_rows(
+    blockstore: &BlockStore,
+    rows: &crate::storage::blockstore::GapRows,
+    height: u64,
+    protocol_version: ProtocolVersion,
+) -> Result<Result<SharedBlock, LocalBlockMiss>> {
+    let Some(expected_hash) = rows.hashes.get(&height).copied() else {
+        return Ok(Err(LocalBlockMiss::HeightHashUnavailable));
+    };
+    let Some(body) = rows.bodies.get(&height) else {
+        return Ok(Err(LocalBlockMiss::NotInStore));
+    };
+    let witness_row = rows.witnesses.get(&height).map(Vec::as_slice);
+    let flat = if witness_row.is_none()
+        && crate::storage::blockstore::decode_wire_body_blob(body).is_none()
+    {
+        match blockstore.get_flat_block_at_height(height, &expected_hash)? {
+            Some(f) => f,
+            None => return Ok(Err(LocalBlockMiss::NotInStore)),
+        }
+    } else {
+        crate::storage::blockstore::BlockStore::flat_from_stored_rows(body, witness_row)?
+    };
+    Ok(accept_loaded_flat_block(
+        blockstore,
+        height,
+        expected_hash,
+        protocol_version,
+        flat,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn coordinator_inject_local_gap_one_flat(
+    blockstore: &BlockStore,
+    protocol_version: ProtocolVersion,
+    height: u64,
+    confirmed_body_height_at_start: u64,
+    reorder_buffer: &mut BTreeMap<u64, SharedBlock>,
+    already_dispatched: &rustc_hash::FxHashSet<u64>,
+    log_miss: &mut rustc_hash::FxHashSet<u64>,
+    reload_if_dispatched: bool,
+    rows: Option<&crate::storage::blockstore::GapRows>,
+) -> Result<bool> {
+    if reorder_buffer.contains_key(&height) {
+        log_miss.remove(&height);
+        return Ok(true);
+    }
+    if already_dispatched.contains(&height) && !reload_if_dispatched {
+        log_miss.remove(&height);
+        return Ok(true);
+    }
+    if !height_eligible_for_local_gap_fill(height, confirmed_body_height_at_start) {
+        return Ok(false);
+    }
+    let loaded = if let Some(rows) = rows {
+        let dec = decode_flat_from_gap_rows(blockstore, rows, height, protocol_version)?;
+        finish_disk_load_flat(dec, height)?
+    } else {
+        let Some(expected_hash) = blockstore.get_hash_by_height(height)? else {
+            if log_miss.insert(height) {
+                warn!(
+                    "[IBD_LOCAL_GAP] height {}: {}",
+                    height,
+                    LocalBlockMiss::HeightHashUnavailable
+                );
+            }
+            return Ok(false);
+        };
+        try_load_local_ibd_flat_block_with_reason(
+            blockstore,
+            height,
+            expected_hash,
+            protocol_version,
+        )?
+    };
+    match loaded {
+        Ok(flat) => {
+            reorder_buffer.insert(height, flat);
+            crate::node::parallel_ibd::tip_stage::mark_reorder(height);
+            log_miss.remove(&height);
+            debug!(
+                "[IBD_LOCAL_GAP] injected local flat block height {}",
+                height
+            );
+            Ok(true)
+        }
+        Err(miss) => {
+            if log_miss.insert(height) {
+                warn!("[IBD_LOCAL_GAP] height {}: {miss}", height);
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// Zero-copy `FlatBlock` variant of [`coordinator_inject_local_gap`] used by the IBD coordinator.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn coordinator_inject_local_gap_flat(
+    blockstore: &BlockStore,
+    protocol_version: ProtocolVersion,
+    height: u64,
+    confirmed_body_height_at_start: u64,
+    validation_height: u64,
+    reorder_buffer: &mut BTreeMap<u64, SharedBlock>,
+    already_dispatched: &rustc_hash::FxHashSet<u64>,
+    log_miss: &mut rustc_hash::FxHashSet<u64>,
+    tip_in_pipeline: bool,
+    reorder_limit: usize,
+) -> Result<bool> {
+    if height != validation_height.saturating_add(1) {
+        return Ok(false);
+    }
+    log_miss.retain(|h| *h >= height);
+    let lookahead = gap_inject_lookahead();
+    const NEW_LOADS_PER_CALL: u64 = 64;
+    let mut prefetch_heights: Vec<u64> = Vec::with_capacity(NEW_LOADS_PER_CALL as usize);
+    let mut prefetch_lo: Option<u64> = None;
+    let mut prefetch_hi = height;
+    let mut projected_len = reorder_buffer.len();
+    let mut evictable_far_ahead: usize = reorder_buffer
+        .range(height.saturating_add(NEW_LOADS_PER_CALL).saturating_add(1)..)
+        .count();
+    let mut scheduled_loads = 0u64;
+    for i in 0..lookahead {
+        let h = height + i;
+        if !reorder_buffer.contains_key(&h) && projected_len >= reorder_limit {
+            if i < NEW_LOADS_PER_CALL && evictable_far_ahead > 0 {
+                evictable_far_ahead -= 1;
+                projected_len = projected_len.saturating_sub(1);
+            } else {
+                break;
+            }
+        }
+        let reload_if_dispatched = i == 0 && !tip_in_pipeline;
+        if !reorder_buffer.contains_key(&h)
+            && (!already_dispatched.contains(&h) || reload_if_dispatched)
+            && height_eligible_for_local_gap_fill(h, confirmed_body_height_at_start)
+        {
+            if prefetch_lo.is_none() {
+                prefetch_lo = Some(h);
+            }
+            prefetch_hi = h + 1;
+            prefetch_heights.push(h);
+            projected_len += 1;
+            scheduled_loads += 1;
+            if scheduled_loads >= NEW_LOADS_PER_CALL {
+                break;
+            }
+        }
+    }
+    let rows = match prefetch_lo {
+        Some(lo) => blockstore.read_gap_rows(lo, prefetch_hi)?,
+        None => None,
+    };
+    let mut predecoded: std::collections::HashMap<u64, Result<SharedBlock, LocalBlockMiss>> =
+        if let Some(ref gap_rows) = rows
+            && prefetch_heights.len() >= 4
+        {
+            use rayon::prelude::*;
+            let decoded: Result<Vec<(u64, Result<SharedBlock, LocalBlockMiss>)>> = prefetch_heights
+                .par_iter()
+                .map(|&h| {
+                    let res = decode_flat_from_gap_rows(blockstore, gap_rows, h, protocol_version)?;
+                    Ok((h, res))
+                })
+                .collect();
+            decoded?.into_iter().collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+    let mut any_success = false;
+    let mut newly_injected = 0u64;
+    let mut last_new_h = height;
+    for i in 0..lookahead {
+        let h = height + i;
+        let had_in_reorder = reorder_buffer.contains_key(&h);
+        if !had_in_reorder && reorder_buffer.len() >= reorder_limit {
+            if i < NEW_LOADS_PER_CALL
+                && reorder_buffer
+                    .last_key_value()
+                    .is_some_and(|(&hi, _)| hi > h.saturating_add(NEW_LOADS_PER_CALL))
+            {
+                reorder_buffer.pop_last();
+            } else {
+                break;
+            }
+        }
+        let reload_if_dispatched = i == 0 && !tip_in_pipeline;
+        let step_ok = if let Some(accepted) = predecoded.remove(&h) {
+            if reorder_buffer.contains_key(&h)
+                || (already_dispatched.contains(&h) && !reload_if_dispatched)
+            {
+                log_miss.remove(&h);
+                true
+            } else {
+                match finish_disk_load_flat(accepted, h)? {
+                    Ok(flat) => {
+                        reorder_buffer.insert(h, flat);
+                        crate::node::parallel_ibd::tip_stage::mark_reorder(h);
+                        log_miss.remove(&h);
+                        debug!("[IBD_LOCAL_GAP] injected local flat block height {}", h);
+                        true
+                    }
+                    Err(miss) => {
+                        if log_miss.insert(h) {
+                            warn!("[IBD_LOCAL_GAP] height {}: {miss}", h);
+                        }
+                        false
+                    }
+                }
+            }
+        } else {
+            coordinator_inject_local_gap_one_flat(
+                blockstore,
+                protocol_version,
+                h,
+                confirmed_body_height_at_start,
+                reorder_buffer,
+                already_dispatched,
+                log_miss,
+                reload_if_dispatched,
+                rows.as_ref(),
+            )?
+        };
+        if !step_ok {
+            break;
+        }
+        any_success = true;
+        if !had_in_reorder && reorder_buffer.contains_key(&h) {
+            newly_injected += 1;
+            last_new_h = h;
+            if newly_injected >= NEW_LOADS_PER_CALL {
+                break;
+            }
+        }
+    }
+    if newly_injected > 1 {
+        info!(
+            "[IBD_INJECT_CHAIN] injected {} consecutive on-disk flat blocks ({}..={})",
+            newly_injected, height, last_new_h
+        );
+    }
+    Ok(any_success)
+}
+
 /// Decode and validate a height from `GapRows` without mutating disk-loaded watermarks.
 /// Safe to invoke concurrently across heights via `rayon::par_iter`.
 fn decode_from_gap_rows(
@@ -1480,7 +1932,7 @@ fn coordinator_inject_one(
     protocol_version: ProtocolVersion,
     height: u64,
     confirmed_body_height_at_start: u64,
-    reorder_buffer: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    reorder_buffer: &mut BTreeMap<u64, (LegacySharedBlock, LegacySharedWitnesses)>,
     already_dispatched: &rustc_hash::FxHashSet<u64>,
     log_miss: &mut rustc_hash::FxHashSet<u64>,
     // When true, ignore `already_dispatched` and attempt a disk load (W24 tip recovery).
@@ -1562,7 +2014,7 @@ pub fn coordinator_inject_local_gap(
     height: u64,
     confirmed_body_height_at_start: u64,
     validation_height: u64,
-    reorder_buffer: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    reorder_buffer: &mut BTreeMap<u64, (LegacySharedBlock, LegacySharedWitnesses)>,
     already_dispatched: &rustc_hash::FxHashSet<u64>,
     log_miss: &mut rustc_hash::FxHashSet<u64>,
     tip_in_pipeline: bool,
@@ -1758,7 +2210,7 @@ pub(crate) fn load_contiguous_store_batch<F>(
     confirmed_body_height_at_start: u64,
     protocol_version: ProtocolVersion,
     mut already_have: F,
-) -> Result<Vec<(u64, SharedBlock, SharedWitnesses)>>
+) -> Result<Vec<(u64, SharedBlock)>>
 where
     F: FnMut(u64) -> bool,
 {
@@ -1811,34 +2263,32 @@ where
         return Ok(Vec::new());
     }
 
-    let decoded: Vec<(u64, Result<(Block, Vec<Vec<Witness>>), LocalBlockMiss>)> =
-        if present.len() >= 4 {
-            use rayon::prelude::*;
-            let res: Result<Vec<_>> = present
-                .par_iter()
-                .map(|&mh| {
-                    let dec = decode_from_gap_rows(blockstore, &gap_rows, mh, protocol_version)?;
-                    Ok((mh, dec))
-                })
-                .collect();
-            res?
-        } else {
-            let mut out = Vec::with_capacity(present.len());
-            for &mh in &present {
-                let dec = decode_from_gap_rows(blockstore, &gap_rows, mh, protocol_version)?;
-                out.push((mh, dec));
-            }
-            out
-        };
+    let decoded: Vec<(u64, Result<SharedBlock, LocalBlockMiss>)> = if present.len() >= 4 {
+        use rayon::prelude::*;
+        let res: Result<Vec<_>> = present
+            .par_iter()
+            .map(|&mh| {
+                let dec = decode_flat_from_gap_rows(blockstore, &gap_rows, mh, protocol_version)?;
+                Ok((mh, dec))
+            })
+            .collect();
+        res?
+    } else {
+        let mut out = Vec::with_capacity(present.len());
+        for &mh in &present {
+            let dec = decode_flat_from_gap_rows(blockstore, &gap_rows, mh, protocol_version)?;
+            out.push((mh, dec));
+        }
+        out
+    };
 
     let mut out = Vec::with_capacity(decoded.len());
     for (mh, accepted) in decoded {
-        match finish_disk_load(accepted, mh)? {
-            Ok((block, witnesses)) => {
-                ARC_BLOCK_CREATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match finish_disk_load_flat(accepted, mh)? {
+            Ok(flat) => {
                 #[cfg(not(test))]
                 note_disk_loaded_height(mh);
-                out.push((mh, Arc::new(block), Arc::new(witnesses)));
+                out.push((mh, flat));
             }
             Err(_) => break,
         }

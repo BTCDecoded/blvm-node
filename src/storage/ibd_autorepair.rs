@@ -286,6 +286,27 @@ pub fn earlier_input_spends_prevout(
     false
 }
 
+/// Zero-copy `FlatBlock` variant of [`earlier_input_spends_prevout`].
+pub fn earlier_input_spends_prevout_flat(
+    flat: &blvm_primitives::FlatBlock,
+    txid: &[u8; 32],
+    vout: u32,
+) -> bool {
+    let mut seen = false;
+    for tx in flat.txs() {
+        for inp in tx.inputs() {
+            let prev = inp.prevout();
+            if prev.hash == *txid && prev.index == vout {
+                if seen {
+                    return true;
+                }
+                seen = true;
+            }
+        }
+    }
+    false
+}
+
 /// `UTXO not found for input N (prevout HEX:VOUT tx_idx=M)` — HEX is internal byte order.
 pub fn utxo_miss_prevout(err: &anyhow::Error) -> Option<(blvm_protocol::Hash, u32)> {
     let chain = format!("{err:#}");

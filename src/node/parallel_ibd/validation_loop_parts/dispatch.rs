@@ -8,8 +8,7 @@ enum EmptyPipelineAction {
 
 type PulledBlock = (
     u64,
-    Arc<Block>,
-    Arc<Vec<Vec<Witness>>>,
+    super::types::SharedBlock,
     Vec<[u8; 40]>,
     Vec<[u8; 32]>,
     usize,
@@ -23,7 +22,7 @@ fn pull_next_block_blocking(
         Duration::from_secs(state.parallel_ibd.config.download_timeout_secs.max(5));
     loop {
         let mut guard = state.feeder_state.0.lock();
-        if let Some((arc_b, w, input_keys, tx_ids, est_bytes)) =
+        if let Some((flat, input_keys, tx_ids, est_bytes)) =
             guard.0.remove(state.next_validation_height)
         {
             super::tip_stage::mark_taken_from_feeder(state.next_validation_height);
@@ -34,8 +33,7 @@ fn pull_next_block_blocking(
             state.feeder_state.1.notify_one();
             return Ok(Some((
                 state.next_validation_height,
-                arc_b,
-                w,
+                flat,
                 input_keys,
                 tx_ids,
                 est_bytes,
@@ -64,19 +62,18 @@ fn pull_next_block_blocking(
 
         if state.utxo_engine.is_some()
             && super::local_block::store_apply_enabled()
-            && let Ok(Some((arc_b, w))) = super::local_block::leftover_stall_try_load(
+            && let Ok(Some(flat)) = super::local_block::leftover_stall_try_load_flat(
                 state.blockstore.as_ref(),
                 state.next_validation_height,
                 state.protocol.get_protocol_version(),
             )
         {
-            let est = super::types::estimate_block_bytes(arc_b.as_ref(), w.as_ref());
+            let est = super::types::estimate_flat_block_bytes(flat.as_ref());
             super::local_block::note_store_apply(state.next_validation_height);
             super::tip_stage::mark_taken_from_feeder(state.next_validation_height);
             return Ok(Some((
                 state.next_validation_height,
-                arc_b,
-                w,
+                flat,
                 Vec::new(),
                 Vec::new(),
                 est,
@@ -84,7 +81,7 @@ fn pull_next_block_blocking(
         }
 
         let mut guard = state.feeder_state.0.lock();
-        if let Some((arc_b, w, input_keys, tx_ids, est_bytes)) =
+        if let Some((flat, input_keys, tx_ids, est_bytes)) =
             guard.0.remove(state.next_validation_height)
         {
             super::tip_stage::mark_taken_from_feeder(state.next_validation_height);
@@ -95,8 +92,7 @@ fn pull_next_block_blocking(
             state.feeder_state.1.notify_one();
             return Ok(Some((
                 state.next_validation_height,
-                arc_b,
-                w,
+                flat,
                 input_keys,
                 tx_ids,
                 est_bytes,
@@ -244,28 +240,28 @@ fn pull_next_block_nonblocking(state: &ValidationLoopState) -> Option<PulledBloc
         guard
             .0
             .remove(next_h)
-            .map(|(arc_b, w, ik, tx_ids, est_bytes)| {
+            .map(|(flat, ik, tx_ids, est_bytes)| {
                 super::tip_stage::mark_taken_from_feeder(next_h);
                 guard.2 = guard.2.saturating_sub(est_bytes);
                 state.feeder_state.1.notify_one();
                 super::IBD_FEEDER_BUFFER_BLOCKS.store(guard.0.len(), Ordering::Relaxed);
-                (next_h, arc_b, w, ik, tx_ids, est_bytes)
+                (next_h, flat, ik, tx_ids, est_bytes)
             })
     };
     from_feeder.or_else(|| {
         if state.utxo_engine.is_some() && super::local_block::store_apply_enabled() {
-            super::local_block::leftover_stall_try_load(
+            super::local_block::leftover_stall_try_load_flat(
                 state.blockstore.as_ref(),
                 next_h,
                 state.protocol.get_protocol_version(),
             )
             .ok()
             .flatten()
-            .map(|(arc_b, w)| {
-                let est = super::types::estimate_block_bytes(arc_b.as_ref(), w.as_ref());
+            .map(|flat| {
+                let est = super::types::estimate_flat_block_bytes(flat.as_ref());
                 super::local_block::note_store_apply(next_h);
                 super::tip_stage::mark_taken_from_feeder(next_h);
-                (next_h, arc_b, w, Vec::new(), Vec::new(), est)
+                (next_h, flat, Vec::new(), Vec::new(), est)
             })
         } else {
             None
@@ -282,28 +278,23 @@ fn dispatch_single_block(
 
     let (
         h,
-        block_arc_d,
-        witnesses_d,
+        flat_block_d,
         input_keys_from_feeder,
         mut tx_ids_precomputed_d,
         feeder_est_bytes_d,
     ) = pulled;
 
+    let header_d = flat_block_d.header();
     super::ms_breakdown::wall_enter(super::ms_breakdown::WallState::Dispatch);
     let prep_deferred = workers.engine_append.prep_deferred;
     let t_disp_txid = Instant::now();
     if tx_ids_precomputed_d.is_empty() && !prep_deferred {
-        if let Some(precomputed) = super::wire_txids::take_wire_tx_ids(
-            h,
-            block_arc_d.header.merkle_root,
-            block_arc_d.transactions.len(),
-        ) {
+        if let Some(precomputed) =
+            super::wire_txids::take_wire_tx_ids(h, header_d.merkle_root, flat_block_d.tx_count())
+        {
             tx_ids_precomputed_d = precomputed;
         } else {
-            crate::storage::disk_utxo::compute_tx_ids_only(
-                block_arc_d.as_ref(),
-                &mut tx_ids_precomputed_d,
-            );
+            tx_ids_precomputed_d.extend(flat_block_d.compute_tx_ids());
         }
     }
     let disp_txid_us = t_disp_txid.elapsed().as_micros() as u64;
@@ -314,33 +305,6 @@ fn dispatch_single_block(
     state.feeder_stall_count = 0;
     state.feeder_stall_started = None;
 
-    let witnesses_storage_d: Arc<Vec<Vec<Witness>>> = if witnesses_d.is_empty() {
-        let registry =
-            super::local_block::cached_feature_registry(state.protocol.get_protocol_version());
-        let segwit_on = registry.is_feature_active("segwit", h, block_arc_d.header.timestamp);
-        if segwit_on {
-            return match retire_thread_shutdown(&mut workers.retire_dispatcher, &state.retire_err) {
-                Ok(()) => Err(anyhow::anyhow!(
-                    "missing witness data for block at height {h} (SegWit active)"
-                )),
-                Err(e) => Err(e),
-            };
-        }
-        shared_empty_witness_stacks(block_arc_d.as_ref())
-    } else if witnesses_d.len() != block_arc_d.transactions.len() {
-        return match retire_thread_shutdown(&mut workers.retire_dispatcher, &state.retire_err) {
-            Ok(()) => Err(anyhow::anyhow!(
-                "Witness count mismatch at height {}: {} witnesses for {} transactions",
-                h,
-                witnesses_d.len(),
-                block_arc_d.transactions.len()
-            )),
-            Err(e) => Err(e),
-        };
-    } else {
-        witnesses_d
-    };
-
     let _ = input_keys_from_feeder;
     if h <= 200 {
         debug!("[IBD_V2] height={} keys_needed={}", h, state.keys_v2_buf.len());
@@ -350,15 +314,14 @@ fn dispatch_single_block(
         const SNAPSHOT_HEIGHTS: &[u64] = &[
             50_000, 90_000, 125_000, 133_000, 145_000, 175_000, 181_000, 190_000, 200_000,
         ];
-        if SNAPSHOT_HEIGHTS.contains(&h) {
+        if SNAPSHOT_HEIGHTS.contains(&h)
+            && let Ok((block, witnesses)) =
+                blvm_protocol::serialization::block::deserialize_block_with_witnesses(
+                    flat_block_d.raw_bytes(),
+                )
+        {
             let utxo_set = UtxoSet::default();
-            ParallelIBD::dump_ibd_snapshot(
-                h,
-                block_arc_d.as_ref(),
-                witnesses_storage_d.as_slice(),
-                &utxo_set,
-                base,
-            );
+            ParallelIBD::dump_ibd_snapshot(h, &block, witnesses.as_slice(), &utxo_set, base);
         }
     }
 
@@ -371,13 +334,10 @@ fn dispatch_single_block(
         Vec::with_capacity(12),
     ));
     blvm_protocol::types::ARC_BLOCKHEADER_CREATED.fetch_add(1, Ordering::Relaxed);
-    push_dispatched_header(
-        &mut state.recent_headers_buf,
-        Arc::new(block_arc_d.header.clone()),
-    );
+    push_dispatched_header(&mut state.recent_headers_buf, Arc::new(header_d.clone()));
 
     let cached_network_time = current_timestamp();
-    let block_work = get_block_proof(block_arc_d.header.bits).unwrap_or(U256::zero());
+    let block_work = get_block_proof(header_d.bits).unwrap_or(U256::zero());
     state.running_header_chainwork = state.running_header_chainwork.saturating_add(block_work);
     let header_chainwork_for_job = state.running_header_chainwork;
 
@@ -392,7 +352,6 @@ fn dispatch_single_block(
         ));
     }
     let bip30_for_job: Bip30Index = Bip30Index::default();
-    let ibd_block_outputs = None;
     super::ms_breakdown::note_dispatch_split_us(disp_txid_us, 0);
 
     let job_send = if let Some(ref db) = state.utxo_engine {
@@ -401,48 +360,26 @@ fn dispatch_single_block(
                 .send(EngineAppendJob {
                     height: h,
                     db: Arc::clone(db),
-                    block_arc: Arc::clone(&block_arc_d),
-                    witnesses_storage: Arc::clone(&witnesses_storage_d),
+                    flat_block: Arc::clone(&flat_block_d),
                     bip30_index: bip30_for_job,
                     recent_headers: recent_snap,
                     tx_ids: tx_ids_precomputed_d,
                     best_header_chainwork: header_chainwork_for_job,
                     cached_network_time,
-                    ibd_block_outputs: ibd_block_outputs.clone(),
                     prep_deferred,
                     prepared_append: None,
-                    flat_block: None,
                 })
                 .map_err(|_| ())
         } else {
             let t_append = Instant::now();
             super::ms_breakdown::wall_enter(super::ms_breakdown::WallState::EngineAppend);
-            let mut tx_ids_sync = tx_ids_precomputed_d;
-            let flat_block_sync = crate::node::parallel_ibd::flat_block_stage::take_flat_block(
-                h,
-                block_arc_d.header.merkle_root,
-                block_arc_d.transactions.len(),
-            )
-            .map(|(flat, stashed_ids)| {
-                if tx_ids_sync.is_empty() {
-                    tx_ids_sync = stashed_ids;
-                }
-                flat
-            });
-            let partial = match match flat_block_sync.as_ref() {
-                Some(flat) => SpendSession::append_flat(
-                    Arc::clone(db),
-                    flat,
-                    tx_ids_sync.as_slice(),
-                    h as i32,
-                ),
-                None => SpendSession::append(
-                    Arc::clone(db),
-                    block_arc_d.as_ref(),
-                    tx_ids_sync.as_slice(),
-                    h as i32,
-                ),
-            } {
+            let tx_ids_sync = tx_ids_precomputed_d;
+            let partial = match SpendSession::append_flat(
+                Arc::clone(db),
+                flat_block_d.as_ref(),
+                tx_ids_sync.as_slice(),
+                h as i32,
+            ) {
                 Ok(p) => p,
                 Err(e) => {
                     return match retire_thread_shutdown(&mut workers.retire_dispatcher, &state.retire_err)
@@ -462,8 +399,7 @@ fn dispatch_single_block(
                 .ok_or_else(|| anyhow::anyhow!("IBD validate worker channel closed"))?
                 .send(EngineValidateJob {
                     height: h,
-                    block_arc: Arc::clone(&block_arc_d),
-                    witnesses_storage: Arc::clone(&witnesses_storage_d),
+                    flat_block: Arc::clone(&flat_block_d),
                     bip30_index: bip30_for_job,
                     recent_headers: recent_snap,
                     tx_ids: tx_ids_sync,
@@ -471,8 +407,6 @@ fn dispatch_single_block(
                     cached_network_time,
                     partial_session: partial,
                     engine_append_ms,
-                    ibd_block_outputs: ibd_block_outputs.clone(),
-                    flat_block: flat_block_sync,
                 })
                 .map_err(|_| ())
         }
@@ -496,8 +430,7 @@ fn dispatch_single_block(
 
     state.in_flight.push_back(InFlightEntry {
         height: h,
-        block_arc: block_arc_d,
-        witnesses_storage: witnesses_storage_d,
+        flat_block: flat_block_d,
         feeder_est_bytes: feeder_est_bytes_d,
         utxo_base_ms: 0,
         utxo_base_tune_ms: 0,

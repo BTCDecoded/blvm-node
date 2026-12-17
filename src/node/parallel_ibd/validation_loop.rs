@@ -33,18 +33,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
-/// Reuse `Arc<Vec<Vec<Witness>>>` of empty stacks for pre-segwit blocks (same `n` as tx count).
-/// Validation runs on one thread — `thread_local` avoids a global mutex on this hot path.
-thread_local! {
-    static EMPTY_WITNESS_STACKS: RefCell<FxHashMap<usize, Arc<Vec<Vec<Witness>>>>> =
-        RefCell::new(FxHashMap::default());
-}
-
-/// Weak reference to a sample Arc<Block> captured at h=SAMPLE_HEIGHT.
+/// Weak reference to a sample `Arc<FlatBlock>` captured at h=SAMPLE_HEIGHT.
 /// Checked in MEM_REPORT to see if that block has been freed (weak upgrade fails)
 /// or is still alive (upgrade succeeds = memory leak).
-static SAMPLE_BLOCK_WEAK: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::Weak<Block>>>> =
-    std::sync::OnceLock::new();
+static SAMPLE_BLOCK_WEAK: std::sync::OnceLock<
+    std::sync::Mutex<Option<std::sync::Weak<blvm_primitives::FlatBlock>>>,
+> = std::sync::OnceLock::new();
 const BLOCK_SAMPLE_HEIGHT: u64 = 150_000;
 
 include!("validation_loop_parts/binder.rs");
