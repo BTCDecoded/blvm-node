@@ -134,7 +134,14 @@ impl RamIndexConfig {
         max_mb_override: Option<u64>,
         shadow_verify: bool,
     ) -> Self {
-        let mode_str = spec.map(|s| s.trim().to_ascii_lowercase());
+        // SHADOW alone used to leave the index disabled, so the check never ran.
+        // An unset index with SHADOW selects the auto tier. An explicit off stays off.
+        let implied = if shadow_verify && spec.unwrap_or("").trim().is_empty() {
+            Some("auto")
+        } else {
+            spec
+        };
+        let mode_str = implied.map(|s| s.trim().to_ascii_lowercase());
         let effective_mb = if avail_mb > 0 {
             avail_mb
         } else {
@@ -182,6 +189,11 @@ impl RamIndexConfig {
                 RamIndexMode::Disabled
             }
         };
+        if shadow_verify && matches!(mode, RamIndexMode::Disabled) {
+            tracing::warn!(
+                "BLVM_IBD_RAM_INDEX_SHADOW is set but the RAM index is off; the shadow check does not run"
+            );
+        }
 
         Self {
             mode,
@@ -1081,6 +1093,15 @@ mod tests {
         // Default off regardless of RAM.
         assert_eq!(
             RamIndexConfig::from_spec(None, 65_536, None, false).mode,
+            RamIndexMode::Disabled
+        );
+        // SHADOW with no RAM_INDEX selects the auto tier.
+        assert!(matches!(
+            RamIndexConfig::from_spec(None, 65_536, None, true).mode,
+            RamIndexMode::FullResident { .. }
+        ));
+        assert_eq!(
+            RamIndexConfig::from_spec(Some("0"), 65_536, None, true).mode,
             RamIndexMode::Disabled
         );
         assert_eq!(

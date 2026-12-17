@@ -229,6 +229,34 @@ impl std::fmt::Debug for MemoryAge {
 }
 
 impl MemoryAge {
+    /// Remove live Adds for `key`. Leaves any Delete tombstone in place.
+    #[cfg(test)]
+    pub(super) fn forget_add(&self, key: &[u8; 36]) -> bool {
+        let mut guard = self.runs.write();
+        let old = Arc::clone(&*guard);
+        let mut changed = false;
+        let new_runs: Vec<Arc<MemoryRun>> = old
+            .iter()
+            .map(|run| {
+                if !run.entries.iter().any(|e| e.key == *key && e.is_add()) {
+                    return Arc::clone(run);
+                }
+                changed = true;
+                let kept: Vec<OutputKV> = run
+                    .entries
+                    .iter()
+                    .copied()
+                    .filter(|e| !(e.key == *key && e.is_add()))
+                    .collect();
+                Arc::new(MemoryRun::build(kept))
+            })
+            .collect();
+        if changed {
+            *guard = Arc::new(new_runs);
+        }
+        changed
+    }
+
     pub fn new(is_mutable: bool, merge_fan_in: usize) -> Self {
         Self::new_with_enqueue(is_mutable, merge_fan_in, None)
     }

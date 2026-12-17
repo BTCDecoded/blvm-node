@@ -4543,6 +4543,128 @@ mod intra_block_spend_c1_tests {
             "local_spends must retain valid intra-block spend for MuHash cancellation"
         );
     }
+
+    #[test]
+    fn deleted_live_entry_sets_repair_and_does_not_mark_invalid() {
+        use crate::node::parallel_ibd::should_mark_block_invalid;
+        use crate::storage::ibd_autorepair::{
+            apply_missing_input_policy, ibd_utxo_repair_flag_present,
+            validation_error_suggests_utxo_repair,
+        };
+        use crate::storage::ibd_engine::outpoint_to_output_key;
+
+        let h = C1Harness::new();
+        let key = outpoint_to_output_key(&OutPoint {
+            hash: h.mature_coinbase_txid,
+            index: 0,
+        });
+        let before = h.db.live_set_muhash_bytes().expect("muhash before punch");
+        assert!(
+            h.db.test_forget_live_add(&key),
+            "the live coinbase Add must be removed"
+        );
+        assert!(
+            !h.db.has_live_add_before(&key, 101),
+            "punched coin must not resolve"
+        );
+        let integrity_ok = h.db.sealed_commit_matches_files() && h.db.live_muhash_matches(&before);
+        assert!(
+            !integrity_ok,
+            "deleting a live entry must fail the MuHash integrity check"
+        );
+
+        let cb = make_coinbase(101, 50_000, vec![0x51]);
+        let spend = make_spend(h.mature_coinbase_txid, 0, 9_000, 0);
+        let tx_ids = vec![calculate_tx_id(&cb), calculate_tx_id(&spend)];
+        let block = mine_regtest_block(h.parent_hash, h.network_time - 300, vec![cb, spend], None);
+        let (res_lookup, _, _) = h.validate_both_paths(&block, &tx_ids);
+        let err = res_lookup.expect_err("a valid spend of a punched coin must miss");
+        assert!(
+            err.to_string().contains("UTXO not found for input"),
+            "unexpected error: {err:#}"
+        );
+
+        let hash = block_header_hash(&block.header);
+        let data_dir = h.storage.data_dir();
+        let decided = apply_missing_input_policy(
+            err,
+            &hash,
+            data_dir.as_deref(),
+            crate::storage::ibd_autorepair::MissingInputFacts {
+                live_add: Some(false),
+                bypass_found: false,
+                same_block_prior_spend: false,
+                integrity_ok,
+                muhash_corroborated: false,
+            },
+        );
+        assert!(
+            validation_error_suggests_utxo_repair(&decided),
+            "torn engine must still request repair"
+        );
+        assert!(
+            !should_mark_block_invalid(&decided),
+            "torn engine must not mark the block invalid"
+        );
+        crate::storage::ibd_autorepair::set_ibd_utxo_repair_flag(data_dir.as_deref().unwrap())
+            .unwrap();
+        assert!(ibd_utxo_repair_flag_present(data_dir.as_deref().unwrap()));
+        assert!(
+            !h.storage.chain().is_invalid(&hash).unwrap(),
+            "block must stay unmarked"
+        );
+    }
+
+    #[test]
+    fn second_missing_input_after_clean_repair_is_invalid() {
+        use crate::node::parallel_ibd::{ConsensusBlockInvalid, should_mark_block_invalid};
+        use crate::storage::ibd_autorepair::{
+            apply_missing_input_policy, clear_ibd_utxo_repair_flag, set_ibd_utxo_repair_flag,
+            validation_error_suggests_utxo_repair,
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let hash = [0x42u8; 32];
+        let miss = || {
+            anyhow::Error::new(ConsensusBlockInvalid {
+                height: 101,
+                reason: "UTXO not found for input 0 (prevout 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff:0 tx_idx=1)".into(),
+            })
+        };
+        let facts = crate::storage::ibd_autorepair::MissingInputFacts {
+            live_add: Some(false),
+            bypass_found: false,
+            same_block_prior_spend: false,
+            integrity_ok: false,
+            muhash_corroborated: false,
+        };
+        let first = apply_missing_input_policy(miss(), &hash, Some(dir.path()), facts);
+        assert!(validation_error_suggests_utxo_repair(&first));
+        assert!(!should_mark_block_invalid(&first));
+        set_ibd_utxo_repair_flag(dir.path()).unwrap();
+        clear_ibd_utxo_repair_flag(dir.path()).unwrap();
+
+        let second = apply_missing_input_policy(
+            miss(),
+            &hash,
+            Some(dir.path()),
+            crate::storage::ibd_autorepair::MissingInputFacts {
+                live_add: Some(false),
+                bypass_found: false,
+                same_block_prior_spend: false,
+                integrity_ok: false,
+                muhash_corroborated: false,
+            },
+        );
+        assert!(
+            !validation_error_suggests_utxo_repair(&second),
+            "a second miss after a clean repair must not repair again"
+        );
+        assert!(
+            should_mark_block_invalid(&second),
+            "a second miss after a clean repair must mark the block invalid"
+        );
+    }
 }
 
 #[cfg(feature = "production")]
@@ -4692,6 +4814,7 @@ mod invalid_block_marking_c2_tests {
         start_height: u64,
         end_height: u64,
         blocks_to_feed: &[(u64, Block)],
+        fresh_commit: bool,
     ) -> anyhow::Result<()> {
         let blockstore = storage.blocks();
         let protocol = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::Regtest)?);
@@ -4731,7 +4854,11 @@ mod invalid_block_marking_c2_tests {
             start_height.saturating_sub(1),
             storage.utxo_value_codec(),
         ));
-        let utxo_engine = Some(Arc::new(UtxoDatabase::open(engine_path, 4096)?));
+        let utxo_engine = Some(Arc::new(if fresh_commit {
+            UtxoDatabase::open_with_commit_mode(engine_path, 4096, true)?
+        } else {
+            UtxoDatabase::open(engine_path, 4096)?
+        }));
         let validation_height = Arc::new(AtomicU64::new(start_height.saturating_sub(1)));
         let assigner = Arc::new(ChunkAssigner::new(
             vec![(start_height, end_height)],
@@ -4809,7 +4936,7 @@ mod invalid_block_marking_c2_tests {
         let engine_path = dir.path().join("ibd_engine").join("utxo.db");
         std::fs::create_dir_all(engine_path.parent().unwrap()).unwrap();
 
-        let err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 102, &feed)
+        let err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 102, &feed, false)
             .expect_err("script-invalid block at height 101 must fail IBD validation");
         assert!(
             err.to_string().contains("height 101"),
@@ -4890,7 +5017,7 @@ mod invalid_block_marking_c2_tests {
         let engine_path = dir.path().join("ibd_engine").join("utxo.db");
         std::fs::create_dir_all(engine_path.parent().unwrap()).unwrap();
 
-        let _err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 102, &feed)
+        let _err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 102, &feed, false)
             .expect_err("script-invalid block at height 101 must fail");
 
         assert_eq!(storage.chain().get_height().unwrap(), Some(100));
@@ -4916,6 +5043,7 @@ mod invalid_block_marking_c2_tests {
             101,
             101,
             &[(101, good_101.clone())],
+            false,
         )
         .expect("alternate valid chain at height 101 must validate cleanly");
         assert_eq!(storage.chain().get_height().unwrap(), Some(101));
@@ -5126,5 +5254,622 @@ mod invalid_block_marking_c2_tests {
             storage.blocks().get_hash_by_height(1).unwrap(),
             Some(alt_short_1_hash)
         );
+    }
+
+    fn spend_of(prev: Hash, vout: u32, value: i64) -> Transaction {
+        Transaction {
+            version: 1,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: prev,
+                    index: vout,
+                },
+                script_sig: vec![],
+                sequence: SEQUENCE_FINAL as u64,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        }
+    }
+
+    fn store_regtest_chain(
+        storage: &Storage,
+        genesis: &Block,
+        genesis_hash: Hash,
+        blocks: &[(u64, Block, Hash)],
+    ) -> Vec<(u64, Block)> {
+        storage.chain().initialize(&genesis.header).unwrap();
+        storage
+            .blocks()
+            .store_header(&genesis_hash, &genesis.header)
+            .unwrap();
+        storage.blocks().store_height(0, &genesis_hash).unwrap();
+        let mut feed = Vec::new();
+        for (h, blk, hash) in blocks {
+            storage.blocks().store_header(hash, &blk.header).unwrap();
+            storage.blocks().store_height(*h, hash).unwrap();
+            feed.push((*h, blk.clone()));
+        }
+        feed
+    }
+
+    fn coinbase_chain(
+        n: u64,
+        height1_spk: Vec<u8>,
+    ) -> (Block, Hash, Vec<(u64, Block, Hash)>, Hash) {
+        let genesis = blvm_protocol::genesis::regtest_genesis();
+        let genesis_hash = blvm_consensus::block::block_header_hash(&genesis.header);
+        let base_ts = genesis.header.timestamp + 60;
+        let mut blocks = Vec::new();
+        let mut prev = genesis_hash;
+        let mut height1_txid = [0u8; 32];
+        for h in 1..=n {
+            let spk = if h == 1 {
+                height1_spk.clone()
+            } else {
+                vec![0x51]
+            };
+            let cb = regtest_coinbase(h, h as u8, spk);
+            if h == 1 {
+                height1_txid = blvm_consensus::block::calculate_tx_id(&cb);
+            }
+            let (blk, hash) = mine_regtest_block(prev, base_ts + h * 10, vec![cb]);
+            prev = hash;
+            blocks.push((h, blk, hash));
+        }
+        (genesis, genesis_hash, blocks, height1_txid)
+    }
+
+    #[test]
+    fn missing_input_of_unknown_txid_repairs_when_no_muhash_ran() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(dir.path()).unwrap());
+        let (genesis, genesis_hash, valid, _) = coinbase_chain(100, vec![0x51]);
+        let prev = valid[99].2;
+        let base_ts = genesis.header.timestamp + 60;
+        let never = [0x11u8; 32];
+        let bad_cb = regtest_coinbase(101, 0xab, vec![0x51]);
+        let bad_spend = spend_of(never, 0, 4_999_999_000);
+        let (bad_101, bad_101_hash) =
+            mine_regtest_block(prev, base_ts + 1010, vec![bad_cb, bad_spend]);
+        let (bad_102, bad_102_hash) = mine_regtest_block(
+            bad_101_hash,
+            base_ts + 1020,
+            vec![regtest_coinbase(102, 0xac, vec![0x51])],
+        );
+        let (good_101, good_101_hash) = mine_regtest_block(
+            prev,
+            base_ts + 1011,
+            vec![regtest_coinbase(101, 0x01, vec![0x51])],
+        );
+
+        let mut feed = store_regtest_chain(&storage, &genesis, genesis_hash, &valid);
+        storage
+            .blocks()
+            .store_header(&bad_101_hash, &bad_101.header)
+            .unwrap();
+        storage.blocks().store_height(101, &bad_101_hash).unwrap();
+        storage
+            .blocks()
+            .store_header(&bad_102_hash, &bad_102.header)
+            .unwrap();
+        storage.blocks().store_height(102, &bad_102_hash).unwrap();
+        storage
+            .blocks()
+            .store_header(&good_101_hash, &good_101.header)
+            .unwrap();
+        storage
+            .blocks()
+            .store_hash_height(101, &good_101_hash)
+            .unwrap();
+        feed.push((101, bad_101));
+        feed.push((102, bad_102));
+
+        let engine_path = dir.path().join("ibd_engine").join("utxo.db");
+        std::fs::create_dir_all(engine_path.parent().unwrap()).unwrap();
+        let err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 102, &feed, true)
+            .expect_err("spend of a txid that never existed must fail");
+        assert!(
+            !format!("{err:#}").contains("consensus-invalid missing input"),
+            "the fold is off, so the first miss repairs: {err:#}"
+        );
+        assert!(
+            !storage.chain().is_invalid(&bad_101_hash).unwrap(),
+            "a first miss without a MuHash check must not mark the block"
+        );
+        assert!(
+            crate::storage::ibd_autorepair::ibd_utxo_repair_flag_present(dir.path()),
+            "an unknown prevout without a MuHash check requests repair"
+        );
+    }
+
+    #[test]
+    fn forward_spend_block_repairs_when_no_muhash_ran() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(dir.path()).unwrap());
+        let (genesis, genesis_hash, valid, height1_txid) = coinbase_chain(100, vec![0x51]);
+        let prev = valid[99].2;
+        let base_ts = genesis.header.timestamp + 60;
+        let cb = regtest_coinbase(101, 0x11, vec![0x51]);
+        let tx2 = spend_of(height1_txid, 0, 4_999_999_000);
+        let tx2_id = blvm_consensus::block::calculate_tx_id(&tx2);
+        let tx1 = spend_of(tx2_id, 0, 4_999_998_000);
+        let (bad_101, bad_101_hash) = mine_regtest_block(prev, base_ts + 1010, vec![cb, tx1, tx2]);
+        let (good_101, good_101_hash) = mine_regtest_block(
+            prev,
+            base_ts + 1011,
+            vec![regtest_coinbase(101, 0x01, vec![0x51])],
+        );
+        let mut feed = store_regtest_chain(&storage, &genesis, genesis_hash, &valid);
+        storage
+            .blocks()
+            .store_header(&bad_101_hash, &bad_101.header)
+            .unwrap();
+        storage.blocks().store_height(101, &bad_101_hash).unwrap();
+        storage
+            .blocks()
+            .store_header(&good_101_hash, &good_101.header)
+            .unwrap();
+        storage
+            .blocks()
+            .store_hash_height(101, &good_101_hash)
+            .unwrap();
+        feed.push((101, bad_101));
+
+        let engine_path = dir.path().join("ibd_engine").join("utxo.db");
+        std::fs::create_dir_all(engine_path.parent().unwrap()).unwrap();
+        let err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 101, &feed, true)
+            .expect_err("forward intra-block spend must fail");
+        assert!(
+            !format!("{err:#}").contains("consensus-invalid missing input"),
+            "the fold is off, so the first miss repairs: {err:#}"
+        );
+        assert!(
+            err.to_string().contains("tx_idx=1") || format!("{err:#}").contains("tx_idx=1"),
+            "C1 forward spend must be the failing input: {err:#}"
+        );
+        assert!(!storage.chain().is_invalid(&bad_101_hash).unwrap());
+        assert!(crate::storage::ibd_autorepair::ibd_utxo_repair_flag_present(dir.path()));
+    }
+
+    #[test]
+    fn spend_of_coin_already_spent_by_parent_stays_invalid() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(dir.path()).unwrap());
+        let (genesis, genesis_hash, valid, height1_txid) = coinbase_chain(100, vec![0x51]);
+        let prev = valid[99].2;
+        let base_ts = genesis.header.timestamp + 60;
+        let (blk_101, hash_101) = mine_regtest_block(
+            prev,
+            base_ts + 1010,
+            vec![
+                regtest_coinbase(101, 0x21, vec![0x51]),
+                spend_of(height1_txid, 0, 4_999_999_000),
+            ],
+        );
+        let (blk_102, hash_102) = mine_regtest_block(
+            hash_101,
+            base_ts + 1020,
+            vec![
+                regtest_coinbase(102, 0x22, vec![0x51]),
+                spend_of(height1_txid, 0, 4_999_998_000),
+            ],
+        );
+        let mut feed = store_regtest_chain(&storage, &genesis, genesis_hash, &valid);
+        storage
+            .blocks()
+            .store_header(&hash_101, &blk_101.header)
+            .unwrap();
+        storage.blocks().store_height(101, &hash_101).unwrap();
+        storage
+            .blocks()
+            .store_header(&hash_102, &blk_102.header)
+            .unwrap();
+        storage.blocks().store_height(102, &hash_102).unwrap();
+        feed.push((101, blk_101));
+        feed.push((102, blk_102));
+
+        let engine_path = dir.path().join("ibd_engine").join("utxo.db");
+        std::fs::create_dir_all(engine_path.parent().unwrap()).unwrap();
+        let err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 102, &feed, false)
+            .expect_err("second spend of a connected coin must fail");
+        assert!(
+            format!("{err:#}")
+                .contains(crate::storage::ibd_autorepair::DOUBLE_SPEND_OF_CONNECTED_BLOCK),
+            "existing connected-block double-spend path must still fire: {err:#}"
+        );
+        assert!(storage.chain().is_invalid(&hash_102).unwrap());
+        assert!(!crate::storage::ibd_autorepair::ibd_utxo_repair_flag_present(dir.path()));
+        assert_eq!(storage.chain().get_height().unwrap(), Some(101));
+    }
+
+    #[test]
+    fn old_coin_intra_block_double_spend_marks_invalid_without_repair() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(dir.path()).unwrap());
+        let (genesis, genesis_hash, valid, height1_txid) = coinbase_chain(100, vec![0x51]);
+        let prev = valid[99].2;
+        let base_ts = genesis.header.timestamp + 60;
+        let (bad_101, bad_101_hash) = mine_regtest_block(
+            prev,
+            base_ts + 1010,
+            vec![
+                regtest_coinbase(101, 0x31, vec![0x51]),
+                spend_of(height1_txid, 0, 4_999_999_000),
+                spend_of(height1_txid, 0, 4_999_998_000),
+            ],
+        );
+        let mut feed = store_regtest_chain(&storage, &genesis, genesis_hash, &valid);
+        storage
+            .blocks()
+            .store_header(&bad_101_hash, &bad_101.header)
+            .unwrap();
+        storage.blocks().store_height(101, &bad_101_hash).unwrap();
+        feed.push((101, bad_101));
+
+        let engine_path = dir.path().join("ibd_engine").join("utxo.db");
+        std::fs::create_dir_all(engine_path.parent().unwrap()).unwrap();
+        let err = run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 101, &feed, false)
+            .expect_err("two spends of one old coin in one block must fail");
+        assert!(
+            storage.chain().is_invalid(&bad_101_hash).unwrap(),
+            "the block must be marked invalid, not retried: {err:#}"
+        );
+        assert!(
+            !crate::storage::ibd_autorepair::ibd_utxo_repair_flag_present(dir.path()),
+            "an intra-block double spend must not request repair: {err:#}"
+        );
+        assert!(
+            format!("{err:#}")
+                .contains(crate::storage::ibd_autorepair::INTRA_BLOCK_DOUBLE_SPEND_OLD_OUTPUT),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    fn one_coin_engine(dir: &std::path::Path) -> (UtxoDatabase, [u8; 32]) {
+        let path = dir.join("utxo_table.bin");
+        let db = UtxoDatabase::open_with_commit_mode(&path, 64, true).unwrap();
+        let genesis = blvm_protocol::genesis::regtest_genesis();
+        let genesis_hash = blvm_consensus::block::block_header_hash(&genesis.header);
+        let cb = regtest_coinbase(1, 1, vec![0x51]);
+        let txid = blvm_consensus::block::calculate_tx_id(&cb);
+        let (block, _) = mine_regtest_block(genesis_hash, genesis.header.timestamp + 60, vec![cb]);
+        db.append(&block, &[txid], 1).unwrap();
+        (db, txid)
+    }
+
+    #[test]
+    fn fast_path_miss_of_a_held_coin_requests_repair() {
+        use crate::node::parallel_ibd::{ConsensusBlockInvalid, should_mark_block_invalid};
+        use crate::storage::ibd_autorepair::{
+            MissingInputFacts, apply_missing_input_policy, set_ibd_utxo_repair_flag,
+            validation_error_suggests_utxo_repair,
+        };
+        use crate::storage::ibd_engine::outpoint_to_output_key;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (db, txid) = one_coin_engine(dir.path());
+        let key = outpoint_to_output_key(&OutPoint {
+            hash: txid,
+            index: 0,
+        });
+        assert!(db.has_live_add_before(&key, 2));
+        db.test_force_fast_path_miss();
+        assert!(!db.has_live_add_before(&key, 2));
+        assert!(db.has_live_add_bypass(&key, 2));
+        assert_eq!(db.missing_input_lookup_path(), "ram_index");
+        let err = anyhow::Error::new(ConsensusBlockInvalid {
+            height: 2,
+            reason: format!(
+                "UTXO not found for input 0 (prevout {}:0 tx_idx=1)",
+                hex::encode(txid)
+            ),
+        });
+        let decided = apply_missing_input_policy(
+            err,
+            &[9u8; 32],
+            Some(dir.path()),
+            MissingInputFacts {
+                live_add: Some(false),
+                bypass_found: true,
+                same_block_prior_spend: false,
+                integrity_ok: db.missing_input_engine_intact(None),
+                muhash_corroborated: false,
+            },
+        );
+        assert!(
+            validation_error_suggests_utxo_repair(&decided),
+            "a lookup miss must request repair: {decided:#}"
+        );
+        assert!(!should_mark_block_invalid(&decided));
+        set_ibd_utxo_repair_flag(dir.path()).unwrap();
+        assert!(crate::storage::ibd_autorepair::ibd_utxo_repair_flag_present(dir.path()));
+    }
+
+    #[test]
+    fn spill_after_seal_marks_unknown_spend_invalid() {
+        use crate::node::parallel_ibd::{ConsensusBlockInvalid, should_mark_block_invalid};
+        use crate::storage::ibd_autorepair::{
+            MissingInputFacts, apply_missing_input_policy, validation_error_suggests_utxo_repair,
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let (db, _) = one_coin_engine(dir.path());
+        let sealed = db.live_set_muhash_bytes().unwrap();
+        db.note_seal_muhash(&sealed);
+        db.seal_commit(1, [0u8; 32], b"undo").unwrap();
+        let spilled = db.test_flush_memory_to_disk().unwrap();
+        assert!(
+            spilled > 0,
+            "the spill must write the memory age to a new segment"
+        );
+        assert!(
+            db.sealed_commit_matches_files(),
+            "a segment written after the seal is not corruption"
+        );
+        assert!(
+            db.missing_input_muhash_corroborated(None),
+            "the sealed MuHash still matches after the coins spill to a new segment"
+        );
+        let err = anyhow::Error::new(ConsensusBlockInvalid {
+            height: 2,
+            reason: "UTXO not found for input 0 (prevout 1111111111111111111111111111111111111111111111111111111111111111:0 tx_idx=1)".into(),
+        });
+        let integrity_ok = db.missing_input_engine_intact(None);
+        assert!(integrity_ok);
+        let decided = apply_missing_input_policy(
+            err,
+            &[3u8; 32],
+            Some(dir.path()),
+            MissingInputFacts {
+                live_add: Some(false),
+                bypass_found: false,
+                same_block_prior_spend: false,
+                integrity_ok,
+                muhash_corroborated: true,
+            },
+        );
+        assert!(should_mark_block_invalid(&decided), "{decided:#}");
+        assert!(!validation_error_suggests_utxo_repair(&decided));
+    }
+
+    #[test]
+    fn dropped_memory_add_is_not_marked_invalid() {
+        use crate::node::parallel_ibd::{ConsensusBlockInvalid, should_mark_block_invalid};
+        use crate::storage::ibd_autorepair::{
+            MissingInputFacts, apply_missing_input_policy, validation_error_suggests_utxo_repair,
+        };
+        use crate::storage::ibd_engine::outpoint_to_output_key;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (db, txid) = one_coin_engine(dir.path());
+        let path = dir.path().join("utxo_table.bin");
+        let key = outpoint_to_output_key(&OutPoint {
+            hash: txid,
+            index: 0,
+        });
+        let before = db.live_set_muhash_bytes().unwrap();
+        db.note_seal_muhash(&before);
+        db.seal_commit(db.contiguous_length(), [1u8; 32], b"undo")
+            .unwrap();
+        match crate::storage::ibd_engine::commit::load_slot(&path).unwrap() {
+            crate::storage::ibd_engine::commit::SlotLoad::Record(rec) => {
+                assert_eq!(rec.height, db.contiguous_length());
+                assert!(rec.muhash.is_some(), "the seal worker stores the fold");
+            }
+            crate::storage::ibd_engine::commit::SlotLoad::Absent => {
+                panic!("seal_commit did not publish")
+            }
+        }
+        assert!(db.missing_input_engine_intact(None));
+        assert!(db.missing_input_muhash_corroborated(None));
+        assert!(db.test_forget_live_add(&key));
+        assert!(!db.has_live_add_bypass(&key, db.contiguous_length() + 1));
+        assert!(
+            db.sealed_commit_matches_files(),
+            "forgetting an index entry must not change the sealed files"
+        );
+        assert!(
+            !db.missing_input_engine_intact(None),
+            "the sealed MuHash must see the lost Add"
+        );
+        assert!(!db.missing_input_muhash_corroborated(None));
+        let err = anyhow::Error::new(ConsensusBlockInvalid {
+            height: 2,
+            reason: format!(
+                "UTXO not found for input 0 (prevout {}:0 tx_idx=1)",
+                hex::encode(txid)
+            ),
+        });
+        let decided = apply_missing_input_policy(
+            err,
+            &[4u8; 32],
+            Some(dir.path()),
+            MissingInputFacts {
+                live_add: Some(false),
+                bypass_found: false,
+                same_block_prior_spend: false,
+                integrity_ok: false,
+                muhash_corroborated: false,
+            },
+        );
+        assert!(validation_error_suggests_utxo_repair(&decided));
+        assert!(!should_mark_block_invalid(&decided));
+    }
+
+    #[test]
+    fn fold_off_past_seal_dropped_add_repairs_then_backstop_marks() {
+        use crate::node::parallel_ibd::{ConsensusBlockInvalid, should_mark_block_invalid};
+        use crate::storage::ibd_autorepair::{
+            MissingInputFacts, apply_missing_input_policy, clear_ibd_utxo_repair_flag,
+            set_ibd_utxo_repair_flag, validation_error_suggests_utxo_repair,
+        };
+        use crate::storage::ibd_engine::outpoint_to_output_key;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (db, txid) = one_coin_engine(dir.path());
+        db.seal_commit(1, [9u8; 32], b"").unwrap();
+        let cb = regtest_coinbase(2, 2, vec![0x51]);
+        let txid2 = blvm_consensus::block::calculate_tx_id(&cb);
+        let (block2, _) = mine_regtest_block([9u8; 32], 1_700_000_000, vec![cb]);
+        db.append(&block2, &[txid2], 2).unwrap();
+        assert!(
+            db.contiguous_length() > 1,
+            "the engine must move past the seal"
+        );
+        let key = outpoint_to_output_key(&OutPoint {
+            hash: txid,
+            index: 0,
+        });
+        assert!(db.test_forget_live_add(&key));
+        assert!(!db.has_live_add_bypass(&key, db.contiguous_length() + 1));
+        assert!(db.sealed_commit_matches_files());
+        let integrity_ok = db.missing_input_engine_intact(None);
+        assert!(
+            integrity_ok,
+            "file integrity passes when the fold is off and the Add lived only in memory"
+        );
+        assert!(
+            !db.missing_input_muhash_corroborated(None),
+            "no MuHash check ran"
+        );
+        let hash = [0xABu8; 32];
+        let miss = || {
+            anyhow::Error::new(ConsensusBlockInvalid {
+                height: 3,
+                reason: format!(
+                    "UTXO not found for input 0 (prevout {}:0 tx_idx=1)",
+                    hex::encode(txid)
+                ),
+            })
+        };
+        let facts = MissingInputFacts {
+            live_add: Some(false),
+            bypass_found: false,
+            same_block_prior_spend: false,
+            integrity_ok,
+            muhash_corroborated: false,
+        };
+        let first = apply_missing_input_policy(miss(), &hash, Some(dir.path()), facts);
+        assert!(
+            validation_error_suggests_utxo_repair(&first),
+            "without a MuHash check the first miss must repair, not mark: {first:#}"
+        );
+        assert!(!should_mark_block_invalid(&first));
+        set_ibd_utxo_repair_flag(dir.path()).unwrap();
+        clear_ibd_utxo_repair_flag(dir.path()).unwrap();
+        let second = apply_missing_input_policy(
+            miss(),
+            &hash,
+            Some(dir.path()),
+            MissingInputFacts {
+                live_add: Some(false),
+                bypass_found: false,
+                same_block_prior_spend: false,
+                integrity_ok,
+                muhash_corroborated: false,
+            },
+        );
+        assert!(
+            should_mark_block_invalid(&second),
+            "the same hash after a clean repair is invalid: {second:#}"
+        );
+        assert!(!validation_error_suggests_utxo_repair(&second));
+    }
+
+    #[test]
+    fn truncated_sealed_segment_fails_the_file_check() {
+        use crate::storage::ibd_engine::commit::{self, SlotLoad};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (db, _) = one_coin_engine(dir.path());
+        db.test_spill_new_segment().unwrap();
+        db.seal_commit(1, [2u8; 32], b"undo").unwrap();
+        let path = dir.path().join("utxo_table.bin");
+        let rec = match commit::load_slot(&path).unwrap() {
+            SlotLoad::Record(rec) => rec,
+            SlotLoad::Absent => panic!("seal did not publish"),
+        };
+        assert_eq!(rec.segments.len(), rec.segment_lens.len());
+        assert!(!rec.segments.is_empty());
+        assert!(db.sealed_commit_matches_files());
+        let seg_path = {
+            let mut seg = path.into_os_string();
+            seg.push(".segs");
+            std::path::PathBuf::from(seg).join(&rec.segments[0])
+        };
+        let recorded = rec.segment_lens[0];
+        assert!(recorded > 0);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&seg_path)
+            .unwrap();
+        file.set_len(recorded - 1).unwrap();
+        assert!(
+            !db.sealed_commit_matches_files(),
+            "a truncated sealed segment is not intact"
+        );
+    }
+
+    #[test]
+    fn unreadable_segment_metadata_fails_the_seal_and_keeps_the_previous_slot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::storage::ibd_engine::commit::{self, SlotLoad};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (db, _) = one_coin_engine(dir.path());
+        db.test_spill_new_segment().unwrap();
+        db.seal_commit(1, [1u8; 32], b"undo").unwrap();
+        let path = dir.path().join("utxo_table.bin");
+        let first = match commit::load_slot(&path).unwrap() {
+            SlotLoad::Record(rec) => rec,
+            SlotLoad::Absent => panic!("first seal did not publish"),
+        };
+        assert_eq!(first.height, 1);
+        assert!(!first.segments.is_empty());
+
+        let genesis = blvm_protocol::genesis::regtest_genesis();
+        let genesis_hash = blvm_consensus::block::block_header_hash(&genesis.header);
+        let cb = regtest_coinbase(2, 1, vec![0x51]);
+        let txid = blvm_consensus::block::calculate_tx_id(&cb);
+        let (block, _) = mine_regtest_block(genesis_hash, genesis.header.timestamp + 120, vec![cb]);
+        db.append(&block, &[txid], 2).unwrap();
+
+        let seg_dir = {
+            let mut seg = path.clone().into_os_string();
+            seg.push(".segs");
+            std::path::PathBuf::from(seg)
+        };
+        let previous_mode = std::fs::metadata(&seg_dir).unwrap().permissions();
+        struct RestoreMode<'a>(&'a std::path::Path, std::fs::Permissions);
+        impl Drop for RestoreMode<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, self.1.clone());
+            }
+        }
+        std::fs::set_permissions(&seg_dir, std::fs::Permissions::from_mode(0)).unwrap();
+        let _restore = RestoreMode(&seg_dir, previous_mode);
+
+        let err = db
+            .seal_commit(2, [3u8; 32], b"undo-2")
+            .expect_err("a failed segment stat must fail the seal");
+        assert!(
+            format!("{err:#}").contains("seal segment"),
+            "unexpected seal error: {err:#}"
+        );
+        drop(_restore);
+        match commit::load_slot(&path).unwrap() {
+            SlotLoad::Record(rec) => {
+                assert_eq!(rec.generation, first.generation);
+                assert_eq!(rec.height, first.height);
+                assert_eq!(rec.segments, first.segments);
+            }
+            SlotLoad::Absent => panic!("failed seal dropped the earlier commit record"),
+        }
     }
 }
