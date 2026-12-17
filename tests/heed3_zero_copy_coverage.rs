@@ -194,11 +194,6 @@ fn outpoint_to_deletion_key(op: &OutPoint) -> [u8; 36] {
 fn ibd_flush_delete_with_muhash_decodes_heed3_disk() {
     use blvm_muhash::MuHash3072;
 
-    // Must be set before the first `ibd_per_op_muhash_enabled()` call in this process.
-    unsafe {
-        std::env::set_var("BLVM_IBD_ENABLE_PER_OP_MUHASH", "1");
-    }
-
     let (_dir, disk, _keys, outpoints) = seed_heed3_disk_tree(1);
     let op = outpoints[0];
 
