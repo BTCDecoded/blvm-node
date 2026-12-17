@@ -565,6 +565,10 @@ pub struct DiskSegment {
     /// `Vec<OutputKV>` (`HotBody::Heap`) when `BLVM_IBD_HOT_BODY_MMAP=0`.
     /// Interior mutability so `DiskIndex` can clear under memory pressure.
     hot_body: parking_lot::RwLock<Option<HotBody>>,
+    /// Whether this segment file has been durably `fdatasync`ed (`sync_data`) on disk.
+    /// Segments opened from disk start `true`; newly written segments start `false` and
+    /// are synced lazily by `ensure_synced()` before any commit slot references them.
+    synced: std::sync::atomic::AtomicBool,
 }
 
 impl DiskSegment {
@@ -672,7 +676,23 @@ impl DiskSegment {
             mmap,
             warm_mmap: parking_lot::Mutex::new(None),
             hot_body: parking_lot::RwLock::new(hot_body),
+            synced: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Ensure this segment's bytes are durable on disk (`sync_data`) before a commit slot
+    /// names it. Idempotent: at most one `fdatasync` per segment file over its lifetime.
+    pub fn ensure_synced(&self) -> anyhow::Result<u64> {
+        let len = self.file.metadata()?.len();
+        if !self.synced.load(std::sync::atomic::Ordering::Acquire) {
+            if !super::power_loss::should_skip_segment_sync(&self.path) {
+                self.file.sync_data()?;
+                super::power_loss::record_sync(&self.path, len);
+            }
+            self.synced
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(len)
     }
 
     pub(super) fn clear_hot_body(&self) {
@@ -831,6 +851,7 @@ impl DiskSegment {
             mmap,
             warm_mmap: parking_lot::Mutex::new(None),
             hot_body: parking_lot::RwLock::new(None),
+            synced: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -904,6 +925,7 @@ impl DiskSegment {
             mmap,
             warm_mmap: parking_lot::Mutex::new(None),
             hot_body: parking_lot::RwLock::new(None),
+            synced: std::sync::atomic::AtomicBool::new(true),
         })
     }
 
@@ -1267,6 +1289,7 @@ impl DiskSegment {
             mmap,
             warm_mmap: parking_lot::Mutex::new(warm_mmap),
             hot_body: parking_lot::RwLock::new(None),
+            synced: std::sync::atomic::AtomicBool::new(false),
         })
     }
 

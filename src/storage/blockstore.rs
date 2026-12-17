@@ -1079,6 +1079,64 @@ impl BlockStore {
         self.flat_files.as_ref()
     }
 
+    /// Test helper (Item 7 power-loss harness): attach flat block files with a custom
+    /// segment size cap to exercise frequent rollovers in integration tests.
+    #[doc(hidden)]
+    pub fn with_flat_block_dir_capped(
+        self,
+        dir: impl AsRef<std::path::Path>,
+        max_file_bytes: u64,
+    ) -> Result<Self> {
+        let flat = crate::storage::flat_block_files::FlatBlockFiles::open_with_max_file_bytes(
+            dir,
+            max_file_bytes,
+        )?;
+        self.attach_opened_flat_files(flat)
+    }
+
+    /// Test helper (Item 7 power-loss harness): simulate OS crash / power loss on flat
+    /// `blkNNNNN.dat` and `revNNNNN.dat` files by truncating every segment to its last
+    /// `fdatasync`ed length (reusing Item 1's hook).
+    #[doc(hidden)]
+    pub fn simulate_flat_files_power_loss(&self) -> Result<usize> {
+        if let Some(ref flat) = self.flat_files {
+            flat.simulate_os_crash_truncate_unsynced()
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Test helper (Item 7 power-loss harness): toggle flat-file `fdatasync` omission
+    /// for negative/fault-injection crash tests.
+    #[doc(hidden)]
+    pub fn set_flat_skip_sync_for_power_loss_test(&self, skip: bool) {
+        if let Some(ref flat) = self.flat_files {
+            flat.set_skip_sync_for_test(skip);
+        }
+    }
+
+    /// Test helper (Item 7 power-loss harness): append raw body bytes to the active
+    /// `blkNNNNN.dat` segment *without* syncing or committing an LMDB locator.
+    #[doc(hidden)]
+    pub fn append_unsynced_flat_block_for_power_loss_test(&self, payload: &[u8]) -> Result<()> {
+        if let Some(ref flat) = self.flat_files {
+            let _ = flat.append_block_blob(payload)?;
+        }
+        Ok(())
+    }
+
+    /// Test helper (Item 7 power-loss harness): returns `(bodies_removed, undos_removed, min_bad_undo_height)`
+    /// from the open-time flat-file locator verification pass.
+    #[doc(hidden)]
+    pub fn last_flat_repair_summary(&self) -> (usize, usize, Option<u64>) {
+        let r = self.last_flat_repair();
+        (
+            r.repaired_body_heights.len(),
+            r.repaired_undo_heights.len(),
+            r.lowest_bad_undo_height,
+        )
+    }
+
     /// Store a block
     pub fn store_block(&self, block: &Block) -> Result<()> {
         let block_hash = self.block_hash(block);

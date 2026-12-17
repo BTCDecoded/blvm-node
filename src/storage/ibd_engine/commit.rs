@@ -313,6 +313,7 @@ pub fn demote_winner(table: &Path) -> anyhow::Result<i32> {
     };
     std::fs::remove_file(&winner)?;
     let _ = fsync_dir(parent_dir(table));
+    super::power_loss::record_durable_unlink(&winner);
     Ok(kept_height)
 }
 
@@ -348,6 +349,20 @@ pub(crate) fn publish_slot(dir: &Path, mut rec: CommitSlot) -> anyhow::Result<Co
     };
     let bytes = encode(&rec);
     let tmp = inactive.with_extension("tmp");
+    if super::power_loss::is_crash_armed(dir, super::power_loss::CrashPoint::MidSlotWriteTorn) {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        // Write only a torn prefix of the commit slot without fsyncing or renaming.
+        let half = (bytes.len() / 2).max(1);
+        f.write_all(&bytes[..half])?;
+        super::power_loss::maybe_inject_crash(
+            dir,
+            super::power_loss::CrashPoint::MidSlotWriteTorn,
+        )?;
+    }
     {
         let mut f = OpenOptions::new()
             .write(true)
@@ -356,9 +371,15 @@ pub(crate) fn publish_slot(dir: &Path, mut rec: CommitSlot) -> anyhow::Result<Co
             .open(&tmp)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
+        super::power_loss::record_sync(&tmp, bytes.len() as u64);
     }
     std::fs::rename(&tmp, &inactive)?;
+    super::power_loss::maybe_inject_crash(
+        dir,
+        super::power_loss::CrashPoint::AfterSlotRenameBeforeDirSync,
+    )?;
     fsync_dir(parent_dir(dir))?;
+    super::power_loss::record_durable_rename(&tmp, &inactive, bytes.len() as u64);
     Ok(rec)
 }
 
@@ -459,6 +480,7 @@ impl CommitWalWriter {
         let path = wal_path(table_path);
         std::fs::create_dir_all(parent_dir(table_path))?;
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let wal_file_path = path.clone();
         let (tx, rx) = mpsc::sync_channel::<WalCmd>(256);
         let handle = thread::Builder::new()
             .name("ibd-commit-wal".to_string())
@@ -482,7 +504,14 @@ impl CommitWalWriter {
                             } else {
                                 writer
                                     .flush()
-                                    .and_then(|()| writer.get_ref().sync_all())
+                                    .and_then(|()| {
+                                        let f = writer.get_ref();
+                                        f.sync_all()?;
+                                        if let Ok(m) = f.metadata() {
+                                            super::power_loss::record_sync(&wal_file_path, m.len());
+                                        }
+                                        Ok(())
+                                    })
                                     .map_err(|e| {
                                         let msg = format!("commit_wal sync failed: {e}");
                                         sticky_err = Some(msg.clone());
@@ -651,25 +680,26 @@ pub fn truncate_file(path: &Path, len: u64) -> std::io::Result<()> {
     let f = OpenOptions::new().write(true).open(path)?;
     f.set_len(len)?;
     f.sync_all()?;
+    super::power_loss::record_sync(path, len);
     Ok(())
 }
 
 pub fn sync_undo(dir: &Path) -> std::io::Result<()> {
-    if undo_path(dir).exists() {
-        OpenOptions::new()
-            .write(true)
-            .open(undo_path(dir))?
-            .sync_all()?;
+    let p = undo_path(dir);
+    if p.exists() {
+        let f = OpenOptions::new().write(true).open(&p)?;
+        f.sync_all()?;
+        super::power_loss::record_sync(&p, f.metadata()?.len());
     }
     Ok(())
 }
 
 pub fn sync_wal_and_undo(dir: &Path) -> std::io::Result<()> {
-    if wal_path(dir).exists() {
-        OpenOptions::new()
-            .write(true)
-            .open(wal_path(dir))?
-            .sync_all()?;
+    let wp = wal_path(dir);
+    if wp.exists() {
+        let f = OpenOptions::new().write(true).open(&wp)?;
+        f.sync_all()?;
+        super::power_loss::record_sync(&wp, f.metadata()?.len());
     }
     sync_undo(dir)
 }

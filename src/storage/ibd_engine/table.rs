@@ -315,6 +315,8 @@ enum FlushMsg {
 }
 
 pub struct UtxoTable {
+    /// On-disk path of `utxo_table.bin` (used for durability tracking in power-loss tests).
+    path: std::path::PathBuf,
     /// Read handle: lock-free `pread64` / io_uring reads.
     read_file: File,
     /// Write handle: only the flusher thread writes.
@@ -393,6 +395,7 @@ impl UtxoTable {
         let (tx, rx) = crossbeam_channel::bounded::<FlushMsg>(4);
 
         let table = Arc::new(Self {
+            path: path.as_ref().to_path_buf(),
             read_file,
             write_file: Arc::new(parking_lot::Mutex::new(write_file)),
             next_offset: AtomicU64::new(existing_len),
@@ -573,7 +576,11 @@ impl UtxoTable {
     /// Flush every tail block below `limit`, then `fsync` the file.
     pub fn sync_through(&self, limit: i32) -> anyhow::Result<u64> {
         self.flush_before(limit)?;
-        self.write_file.lock().sync_all()?;
+        let f = self.write_file.lock();
+        f.sync_all()?;
+        let disk_len = f.metadata()?.len();
+        drop(f);
+        super::power_loss::record_sync(&self.path, disk_len);
         Ok(self
             .committed_fence
             .load(std::sync::atomic::Ordering::Acquire))
@@ -586,6 +593,7 @@ impl UtxoTable {
         f.set_len(len)?;
         f.seek(SeekFrom::Start(len))?;
         f.sync_all()?;
+        super::power_loss::record_sync(&self.path, len);
         self.next_offset.store(len, Ordering::Release);
         self.committed_fence.store(len, Ordering::Release);
         {

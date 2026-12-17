@@ -693,7 +693,9 @@ impl UtxoIndex {
 
         let ages = Arc::new(ages_raw);
         // A commit file is the fence. Set it before any compacter thread runs.
-        if let Some(h) = commit_height {
+        if let Some(h) = commit_height
+            && h >= 0
+        {
             super::set_gc_fence(h);
         }
         let compacter = Compacter::start(
@@ -1309,6 +1311,7 @@ impl UtxoIndex {
         let count = merged.len();
         if !merged.is_empty() {
             self.disk_index.push_run_no_compact(merged)?;
+            self.disk_index.wait_pending_spills();
         }
         for age in self.ages.iter() {
             let mut w = age.runs.write();

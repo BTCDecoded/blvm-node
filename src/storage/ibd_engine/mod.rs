@@ -46,6 +46,7 @@ pub mod index;
 pub mod memory_age;
 pub mod memory_run;
 pub mod meta;
+pub mod power_loss;
 pub mod ram_index;
 pub mod spend_session;
 pub mod table;
