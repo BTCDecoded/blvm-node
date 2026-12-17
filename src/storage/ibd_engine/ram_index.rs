@@ -310,6 +310,43 @@ fn group_match_empty_or_deleted(group: &[u8]) -> u16 {
     }
 }
 
+/// Best-effort transparent hugepage hint for large (>= 2 MiB) hash-table shard buffers.
+///
+/// Reduces 4 KiB dTLB misses on random outpoint probes under `transparent_hugepage=madvise`
+/// (the default on Debian/Ubuntu/RHEL servers). Only advises page-aligned subranges strictly
+/// contained inside `slice`.
+#[cfg(target_os = "linux")]
+fn hint_hugepage_slice<T>(slice: &[T]) {
+    const HUGE_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
+    let byte_len = std::mem::size_of_val(slice);
+    if byte_len < HUGE_THRESHOLD_BYTES {
+        return;
+    }
+    let page = {
+        let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if p > 0 { p as usize } else { 4096 }
+    };
+    let start = slice.as_ptr() as usize;
+    let end = start.saturating_add(byte_len);
+    let aligned_start = (start.saturating_add(page - 1)) & !(page - 1);
+    let aligned_end = end & !(page - 1);
+    if aligned_end > aligned_start {
+        // SAFETY: `[aligned_start, aligned_end)` is page-aligned and strictly contained inside
+        // the live allocation `slice`; `MADV_HUGEPAGE` is a kernel backing-page hint only.
+        unsafe {
+            let _ = libc::madvise(
+                aligned_start as *mut libc::c_void,
+                aligned_end - aligned_start,
+                libc::MADV_HUGEPAGE,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[inline]
+fn hint_hugepage_slice<T>(_slice: &[T]) {}
+
 /// Single open-addressed SwissTable shard (`45 B/slot`).
 struct RamShard {
     /// Control tags: length `cap + GROUP_WIDTH` when `cap > 0` (trailing 16 bytes
@@ -368,6 +405,8 @@ impl RamShard {
         debug_assert!(cap >= GROUP_WIDTH && cap.is_power_of_two());
         let ctrl = vec![CTRL_EMPTY; cap + GROUP_WIDTH];
         let entries = vec![RamSlot::empty(); cap];
+        hint_hugepage_slice(&ctrl);
+        hint_hugepage_slice(&entries);
         (ctrl, entries)
     }
 
