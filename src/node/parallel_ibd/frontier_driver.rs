@@ -59,12 +59,28 @@ const PEER_REFRESH_INTERVAL_MS: u64 = 1_000;
 const TELEMETRY_INTERVAL_MS: u64 = 10_000;
 const LOCAL_SCAN_BATCH_MAX: usize = 64;
 
-/// True when the operator opted into the per-height frontier IBD scheduler via
-/// `BLVM_IBD_SCHEDULER=frontier`. Default is `false` (`ChunkAssigner`).
+/// True when the per-height frontier IBD scheduler is active.
+///
+/// Default is `true` (unset or empty `BLVM_IBD_SCHEDULER`). Operators can opt out back
+/// to the legacy `ChunkAssigner` with `BLVM_IBD_SCHEDULER=chunk` (also accepts
+/// `chunk_assigner`, `legacy`, `0`, `false`, `off`).
+pub(crate) fn frontier_scheduler_enabled_from_spec(spec: Option<&str>) -> bool {
+    match spec.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => {
+            !(v.eq_ignore_ascii_case("chunk")
+                || v.eq_ignore_ascii_case("chunk_assigner")
+                || v.eq_ignore_ascii_case("legacy")
+                || v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off"))
+        }
+    }
+}
+
+/// True when the per-height frontier IBD scheduler is selected (`BLVM_IBD_SCHEDULER`, default on).
 pub(crate) fn frontier_scheduler_enabled() -> bool {
-    std::env::var("BLVM_IBD_SCHEDULER")
-        .ok()
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("frontier"))
+    frontier_scheduler_enabled_from_spec(std::env::var("BLVM_IBD_SCHEDULER").ok().as_deref())
 }
 
 /// Cap on temporary `BlockRelayOnly` helper peers during frontier IBD.
@@ -676,6 +692,11 @@ async fn sync_peers_from_network(
     now_ms: u64,
 ) {
     let snapshot = net.get_ibd_peers_with_roles().await;
+    let persistent_peers = net.get_persistent_peers().await;
+    let manual_peers = net.get_manual_peer_addrs().await;
+    let mut effective_pinned = pinned_set.clone();
+    effective_pinned.extend(persistent_peers);
+    effective_pinned.extend(manual_peers);
     let live_ready: HashMap<SocketAddr, Option<OutboundRole>> = snapshot
         .into_iter()
         .filter(|(_, _, ready)| *ready)
@@ -720,7 +741,7 @@ async fn sync_peers_from_network(
         let role = classify_peer_role(
             addr,
             outbound_role,
-            pinned_set,
+            &effective_pinned,
             steady_block_relay_assigned,
             helper_count,
             helper_cap,
@@ -857,14 +878,19 @@ async fn dispatch_actions(
                 sched.on_peer_disconnected(peer, now_ms);
                 net.disconnect_ibd_helper_peer(ep.addr);
 
-                // Spawn non-blocking helper replacement dial (4-at-a-time concurrency in peer_connections).
-                let net_clone = Arc::clone(net);
-                let target = frontier_outbound_target();
-                tokio::spawn(async move {
-                    if let Err(e) = net_clone.connect_peers_from_database(target).await {
-                        debug!("[IBD_FRONTIER] helper replacement dial failed: {e}");
-                    }
-                });
+                // Spawn non-blocking helper replacement dial only when automatic outbound is enabled.
+                if !crate::network::ibd_peers_pinned()
+                    && net.network_timing().effective_target_outbound_peers() > 0
+                    && net.is_network_active_async().await
+                {
+                    let net_clone = Arc::clone(net);
+                    let target = frontier_outbound_target();
+                    tokio::spawn(async move {
+                        if let Err(e) = net_clone.connect_peers_from_database(target).await {
+                            debug!("[IBD_FRONTIER] helper replacement dial failed: {e}");
+                        }
+                    });
+                }
             }
         }
     }
@@ -1054,5 +1080,23 @@ mod tests {
 
         driver.await.unwrap().unwrap();
         assert_eq!(received_heights, (1..=32u64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn frontier_scheduler_default_is_on_with_chunk_opt_out() {
+        // Unset / empty selects frontier by default.
+        assert!(frontier_scheduler_enabled_from_spec(None));
+        assert!(frontier_scheduler_enabled_from_spec(Some("")));
+        assert!(frontier_scheduler_enabled_from_spec(Some("  ")));
+        assert!(frontier_scheduler_enabled_from_spec(Some("frontier")));
+        assert!(frontier_scheduler_enabled_from_spec(Some("FRONTIER")));
+
+        // Explicit opt-outs select ChunkAssigner.
+        for opt_out in ["chunk", "CHUNK", "chunk_assigner", "legacy", "0", "false", "off"] {
+            assert!(
+                !frontier_scheduler_enabled_from_spec(Some(opt_out)),
+                "{opt_out} must opt out to ChunkAssigner"
+            );
+        }
     }
 }
