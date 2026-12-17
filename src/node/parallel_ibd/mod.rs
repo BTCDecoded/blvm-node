@@ -10719,6 +10719,7 @@ impl ParallelIBD {
                 max_ahead_live: Arc::clone(&max_ahead_live),
                 protocol_version: ibd_protocol_version,
                 confirmed_body_height: confirmed_body_height_at_start,
+                rss_budget_mb: memory::footprint_limit_mb(mem_guard.rss_budget_mb),
             };
             let handle = tokio::spawn(async move {
                 if let Err(e) = frontier_driver::run_frontier_download_driver(frontier_ctx).await {
