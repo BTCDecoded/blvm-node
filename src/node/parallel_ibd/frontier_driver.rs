@@ -42,8 +42,8 @@ use super::IBD_SHUTDOWN_REQUESTED;
 use super::body_dup::{DiscardReason, note_body_rx, note_discard};
 use super::download::is_local_disk_peer;
 use super::frontier_scheduler::{
-    BlockReceiptOutcome, DEFAULT_AHEAD_BYTES_CAP, DEFAULT_GLOBAL_INFLIGHT_CAP, FrontierConfig,
-    FrontierScheduler, PeerId, PeerRole, RING_CAP, SchedulerAction, SlotState,
+    BlockReceiptOutcome, DEFAULT_AHEAD_BYTES_CAP, FrontierConfig, FrontierScheduler,
+    MIN_GLOBAL_INFLIGHT_FLOOR, PeerId, PeerRole, RING_CAP, SchedulerAction, SlotState,
 };
 use super::local_block::{
     cached_feature_registry, empty_witness_unacceptable, try_load_local_ibd_block,
@@ -83,20 +83,56 @@ pub(crate) fn frontier_outbound_target() -> usize {
     FULL_RELAY_OUTBOUND + BLOCK_RELAY_ONLY_OUTBOUND + frontier_helper_cap()
 }
 
+/// Minimum/maximum base ahead-byte ceiling when scaling from `rss_budget_mb`.
+const MIN_SCALED_AHEAD_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_SCALED_AHEAD_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Scale the baseline frontier ahead-byte ceiling from the process `rss_budget_mb`
+/// (`rss_budget / 32`, clamped to `[128 MiB, 1024 MiB]`).
+///
+/// Mirrors Bitcoin Core's 1/32 RAM scaling so 4-8 GiB hosts keep tighter download queues
+/// than the old fixed 256 MiB while 18-64+ GiB hosts scale up to 512 MiB global in-flight
+/// and 1 GiB ahead without adding a new operator knob.
+pub(crate) fn base_ahead_bytes_for_rss_budget_mb(rss_budget_mb: u64) -> u64 {
+    if rss_budget_mb == 0 {
+        return DEFAULT_AHEAD_BYTES_CAP;
+    }
+    let scaled = rss_budget_mb.saturating_mul(1024 * 1024) / 32;
+    scaled.clamp(MIN_SCALED_AHEAD_BYTES, MAX_SCALED_AHEAD_BYTES)
+}
+
+/// Translate `MemoryGuard` pressure level, `base_ahead_bytes`, and `max_ahead_live` into
+/// `(ahead_bytes_cap, global_inflight_cap, active_window)` for
+/// [`FrontierScheduler::set_memory_budgets`].
+pub(crate) fn memory_caps_for_pressure_with_base(
+    base_ahead_bytes: u64,
+    pressure: PressureLevel,
+    max_ahead_live: u64,
+) -> (u64, u64, usize) {
+    let base = base_ahead_bytes.max(MIN_GLOBAL_INFLIGHT_FLOOR);
+    let (bytes_cap, pressure_window) = match pressure {
+        PressureLevel::None => (base, RING_CAP),
+        PressureLevel::Elevated => ((base / 2).max(MIN_GLOBAL_INFLIGHT_FLOOR), RING_CAP / 2),
+        PressureLevel::Critical => ((base / 4).max(MIN_GLOBAL_INFLIGHT_FLOOR), RING_CAP / 4),
+        PressureLevel::Emergency => (MIN_GLOBAL_INFLIGHT_FLOOR, 128),
+    };
+    let global_inflight_cap = (bytes_cap / 2)
+        .max(MIN_GLOBAL_INFLIGHT_FLOOR)
+        .min(bytes_cap);
+    let live_w = (max_ahead_live as usize).clamp(64, RING_CAP);
+    (bytes_cap, global_inflight_cap, pressure_window.min(live_w))
+}
+
 /// Translate `MemoryGuard` pressure level and `max_ahead_live` into `(ahead_bytes_cap, active_window)`
-/// for [`FrontierScheduler::set_memory_caps`].
+/// using the default 256 MiB ahead baseline.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn memory_caps_for_pressure(
     pressure: PressureLevel,
     max_ahead_live: u64,
 ) -> (u64, usize) {
-    let (bytes_cap, pressure_window) = match pressure {
-        PressureLevel::None => (DEFAULT_AHEAD_BYTES_CAP, RING_CAP),
-        PressureLevel::Elevated => (DEFAULT_AHEAD_BYTES_CAP / 2, RING_CAP / 2),
-        PressureLevel::Critical => (DEFAULT_AHEAD_BYTES_CAP / 4, RING_CAP / 4),
-        PressureLevel::Emergency => (32 * 1024 * 1024, 128),
-    };
-    let live_w = (max_ahead_live as usize).clamp(64, RING_CAP);
-    (bytes_cap, pressure_window.min(live_w))
+    let (bytes_cap, _global, window) =
+        memory_caps_for_pressure_with_base(DEFAULT_AHEAD_BYTES_CAP, pressure, max_ahead_live);
+    (bytes_cap, window)
 }
 
 /// Classify a connected peer into [`PeerRole::Permanent`] vs [`PeerRole::TemporaryHelper`].
@@ -147,6 +183,7 @@ pub(crate) struct FrontierDriverCtx {
     pub max_ahead_live: Arc<AtomicU64>,
     pub protocol_version: ProtocolVersion,
     pub confirmed_body_height: u64,
+    pub rss_budget_mb: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -248,7 +285,13 @@ pub(crate) async fn run_frontier_download_driver(ctx: FrontierDriverCtx) -> Resu
     let now_ms = || start_instant.elapsed().as_millis() as u64;
 
     let helper_cap = frontier_helper_cap();
+    let base_ahead_bytes = base_ahead_bytes_for_rss_budget_mb(ctx.rss_budget_mb);
+    let initial_global_inflight_cap = (base_ahead_bytes / 2)
+        .max(MIN_GLOBAL_INFLIGHT_FLOOR)
+        .min(base_ahead_bytes);
     let config = FrontierConfig {
+        ahead_bytes_cap: base_ahead_bytes,
+        global_inflight_cap: initial_global_inflight_cap,
         max_temporary_helpers: helper_cap,
         ..Default::default()
     };
@@ -484,9 +527,8 @@ pub(crate) async fn run_frontier_download_driver(ctx: FrontierDriverCtx) -> Resu
                 }
                 let pressure = ibd_pressure_level_snapshot();
                 let max_ahead_live = ctx.max_ahead_live.load(Ordering::Relaxed);
-                let (ahead_bytes_cap, active_window) =
-                    memory_caps_for_pressure(pressure, max_ahead_live);
-                let global_inflight_cap = DEFAULT_GLOBAL_INFLIGHT_CAP.min(ahead_bytes_cap);
+                let (ahead_bytes_cap, global_inflight_cap, active_window) =
+                    memory_caps_for_pressure_with_base(base_ahead_bytes, pressure, max_ahead_live);
                 sched.set_memory_budgets(active_window, ahead_bytes_cap, global_inflight_cap);
 
                 // 3. Serve any local-disk / resume blocks already present in BlockStore.
@@ -933,6 +975,33 @@ mod tests {
         assert_eq!(w_clamped, 256);
     }
 
+    #[test]
+    fn base_ahead_bytes_scales_with_rss_budget_across_host_envelopes() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(
+            base_ahead_bytes_for_rss_budget_mb(0),
+            DEFAULT_AHEAD_BYTES_CAP
+        );
+        // 4 GiB host stays clamped at 128 MiB floor (tighter than old fixed 256 MiB).
+        assert_eq!(base_ahead_bytes_for_rss_budget_mb(2_662), 128 * MIB);
+        // 94 GiB Shared host (rss_budget = 18,918 MiB) scales to ~591 MiB ahead / ~295 MiB global.
+        let shared_94g = base_ahead_bytes_for_rss_budget_mb(18_918);
+        assert_eq!(shared_94g, (18_918 * MIB) / 32);
+        let (ahead_s, global_s, _) =
+            memory_caps_for_pressure_with_base(shared_94g, PressureLevel::None, 1024);
+        assert_eq!(ahead_s, shared_94g);
+        assert_eq!(global_s, shared_94g / 2);
+        // 64 GiB Dedicated host (rss_budget = 32,768 MiB) hits the 1 GiB ahead / 512 MiB global cap.
+        assert_eq!(base_ahead_bytes_for_rss_budget_mb(32_768), 1024 * MIB);
+        assert_eq!(base_ahead_bytes_for_rss_budget_mb(65_536), 1024 * MIB);
+        // Emergency pressure always collapses to the 32 MiB floor regardless of host RAM.
+        let (ahead_e, global_e, win_e) =
+            memory_caps_for_pressure_with_base(1024 * MIB, PressureLevel::Emergency, 1024);
+        assert_eq!(ahead_e, 32 * MIB);
+        assert_eq!(global_e, 32 * MIB);
+        assert_eq!(win_e, 128);
+    }
+
     #[tokio::test]
     async fn frontier_driver_replays_local_disk_blocks_in_order_and_exits_cleanly() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -974,6 +1043,7 @@ mod tests {
             max_ahead_live,
             protocol_version: ProtocolVersion::Regtest,
             confirmed_body_height: 32,
+            rss_budget_mb: 0,
         };
 
         let driver = tokio::spawn(run_frontier_download_driver(ctx));

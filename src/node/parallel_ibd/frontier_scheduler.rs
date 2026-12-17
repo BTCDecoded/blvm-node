@@ -280,21 +280,34 @@ impl PeerModel {
     /// Target wire pipeline byte depth (2 s of modeled throughput, clamped to peer ceiling).
     #[inline]
     pub fn target_pipeline_bytes(&self, min_block_bytes: u32) -> u64 {
+        self.target_pipeline_bytes_capped(min_block_bytes, MAX_PEER_INFLIGHT_BYTES)
+    }
+
+    #[inline]
+    fn target_pipeline_bytes_capped(&self, min_block_bytes: u32, peer_byte_cap: u64) -> u64 {
+        let floor = u64::from(min_block_bytes).max(1);
+        let cap = peer_byte_cap.max(floor);
         let raw = (self.rate_bps * WIRE_PIPELINE_SECS) as u64;
-        raw.clamp(u64::from(min_block_bytes).max(1), MAX_PEER_INFLIGHT_BYTES)
+        raw.clamp(floor, cap)
     }
 
     #[inline]
-    fn has_hard_headroom(&self, est_bytes: u32) -> bool {
-        self.inflight_blocks < MAX_PEER_INFLIGHT_BLOCKS
-            && self.inflight_bytes.saturating_add(u64::from(est_bytes)) <= MAX_PEER_INFLIGHT_BYTES
+    fn has_hard_headroom(&self, est_bytes: u32, peer_byte_cap: u64, peer_block_cap: u32) -> bool {
+        self.inflight_blocks < peer_block_cap
+            && self.inflight_bytes.saturating_add(u64::from(est_bytes)) <= peer_byte_cap
     }
 
     #[inline]
-    fn has_pipeline_headroom(&self, est_bytes: u32) -> bool {
-        self.has_hard_headroom(est_bytes)
+    fn has_pipeline_headroom(
+        &self,
+        est_bytes: u32,
+        peer_byte_cap: u64,
+        peer_block_cap: u32,
+    ) -> bool {
+        self.has_hard_headroom(est_bytes, peer_byte_cap, peer_block_cap)
             && (self.inflight_blocks == 0
-                || self.inflight_bytes < self.target_pipeline_bytes(est_bytes))
+                || self.inflight_bytes
+                    < self.target_pipeline_bytes_capped(est_bytes, peer_byte_cap))
     }
 
     #[inline]
@@ -511,6 +524,37 @@ impl FrontierScheduler {
             }
         }
         None
+    }
+
+    /// Effective per-peer in-flight byte ceiling derived from `global_inflight_cap` and peer count.
+    ///
+    /// Mirrors Bitcoin Core's `BlockDownloadScheduler::ComputePeerByteBudget`:
+    /// - A lone active download peer (e.g., fast LAN/pinned sync) can use the full
+    ///   `global_inflight_cap` rather than sitting at half capacity.
+    /// - Multi-peer pools cap each peer at half of `global_inflight_cap` (with a 32 MiB floor)
+    ///   so no single peer monopolizes the global budget while high-RAM hosts scale beyond 64 MiB.
+    #[inline]
+    pub fn effective_peer_inflight_cap(&self) -> u64 {
+        if self.peers.len() <= 1 {
+            self.global_inflight_cap
+        } else {
+            (self.global_inflight_cap / 2)
+                .max(MIN_GLOBAL_INFLIGHT_FLOOR)
+                .min(self.global_inflight_cap)
+        }
+    }
+
+    /// Effective per-peer in-flight block ceiling derived from active window and peer count.
+    ///
+    /// Allows a lone peer up to 256 blocks (bounded by `active_window / 4`, floor 128) so small
+    /// early-IBD blocks (~50-200 KiB) do not starve the wire before the byte cap is reached.
+    #[inline]
+    pub fn effective_peer_block_cap(&self) -> u32 {
+        if self.peers.len() <= 1 {
+            ((self.active_window / 4) as u32).clamp(MAX_PEER_INFLIGHT_BLOCKS, 256)
+        } else {
+            MAX_PEER_INFLIGHT_BLOCKS
+        }
     }
 
     /// Update dynamic `MemoryGuard` budgets without dropping already-valid or in-flight state.
@@ -878,7 +922,13 @@ impl FrontierScheduler {
                 // No peer has pipeline headroom or fits the horizon at this height;
                 // a farther height has a larger horizon, so keep scanning only if some
                 // peer still has pipeline headroom!
-                if !self.peers.values().any(|p| p.has_pipeline_headroom(sz)) {
+                let peer_byte_cap = self.effective_peer_inflight_cap();
+                let peer_block_cap = self.effective_peer_block_cap();
+                if !self
+                    .peers
+                    .values()
+                    .any(|p| p.has_pipeline_headroom(sz, peer_byte_cap, peer_block_cap))
+                {
                     break;
                 }
             }
@@ -979,6 +1029,11 @@ impl FrontierScheduler {
             self.received_ahead_bytes, sum_received_ahead,
             "ByteAccounting violated: received_ahead_bytes drift"
         );
+        let invariant_byte_cap = self
+            .global_inflight_cap
+            .max(self.config.global_inflight_cap)
+            .max(MAX_PEER_INFLIGHT_BYTES);
+        let invariant_block_cap = MAX_PEER_INFLIGHT_BLOCKS.max(256);
         for (&pid, pm) in &self.peers {
             let expected_b = peer_bytes.get(&pid).copied().unwrap_or(0);
             let expected_n = peer_blocks.get(&pid).copied().unwrap_or(0);
@@ -991,13 +1046,13 @@ impl FrontierScheduler {
                 "BlockAccounting violated for peer {pid:?}"
             );
             assert!(
-                pm.inflight_bytes <= MAX_PEER_INFLIGHT_BYTES,
-                "Per-peer byte cap exceeded for {pid:?}: {}",
+                pm.inflight_bytes <= invariant_byte_cap,
+                "Per-peer byte cap exceeded for {pid:?}: {} > {invariant_byte_cap}",
                 pm.inflight_bytes
             );
             assert!(
-                pm.inflight_blocks <= MAX_PEER_INFLIGHT_BLOCKS,
-                "Per-peer block cap exceeded for {pid:?}: {}",
+                pm.inflight_blocks <= invariant_block_cap,
+                "Per-peer block cap exceeded for {pid:?}: {} > {invariant_block_cap}",
                 pm.inflight_blocks
             );
         }
@@ -1132,9 +1187,14 @@ impl FrontierScheduler {
     }
 
     fn best_peer_for_frontier(&self, est_bytes: u32, exclude: Option<PeerId>) -> Option<PeerId> {
+        let peer_byte_cap = self.effective_peer_inflight_cap();
+        let peer_block_cap = self.effective_peer_block_cap();
         self.peers
             .values()
-            .filter(|p| Some(p.id) != exclude && p.has_hard_headroom(est_bytes))
+            .filter(|p| {
+                Some(p.id) != exclude
+                    && p.has_hard_headroom(est_bytes, peer_byte_cap, peer_block_cap)
+            })
             .min_by(|a, b| {
                 a.eta_ms(est_bytes)
                     .total_cmp(&b.eta_ms(est_bytes))
@@ -1208,11 +1268,13 @@ impl FrontierScheduler {
     /// peers with spare headroom) may exceed `horizon_ms` when validation temporarily outruns
     /// every peer's modeled rate.
     fn pick_peer_for_ahead(&self, est_bytes: u32, horizon_ms: f64) -> Option<PeerId> {
+        let peer_byte_cap = self.effective_peer_inflight_cap();
+        let peer_block_cap = self.effective_peer_block_cap();
         let mut best_fit: Option<(PeerId, f64)> = None;
         let mut fastest_with_headroom: Option<(PeerId, f64)> = None;
 
         for p in self.peers.values() {
-            if !p.has_pipeline_headroom(est_bytes) {
+            if !p.has_pipeline_headroom(est_bytes, peer_byte_cap, peer_block_cap) {
                 continue;
             }
             let eta = p.eta_ms(est_bytes);
@@ -2218,6 +2280,37 @@ mod tests {
                 break;
             }
         }
+        sched.check_invariants();
+    }
+
+    #[test]
+    fn peer_inflight_cap_scales_with_global_budget_and_grants_lone_peer_full_budget() {
+        let cfg = FrontierConfig {
+            ahead_bytes_cap: 1024 * 1024 * 1024,
+            global_inflight_cap: 512 * 1024 * 1024,
+            ..Default::default()
+        };
+        let mut sched = FrontierScheduler::new(700_000, 701_000, cfg, 0);
+        // Lone fast peer gets full global in-flight budget (512 MiB) and 256-block cap.
+        sched.on_peer_connected(PeerId(1), PeerRole::Permanent, Some(20.0), 0);
+        assert_eq!(sched.effective_peer_inflight_cap(), 512 * 1024 * 1024);
+        assert_eq!(sched.effective_peer_block_cap(), 256);
+
+        // Give peer 1 a fast rate (~200 MB/s → 2 s wire pipeline = 400 MB > old 64 MiB ceiling).
+        sched.peers.get_mut(&PeerId(1)).unwrap().rate_bps = 200.0 * 1024.0 * 1024.0;
+        let _ = sched.on_tick(10);
+        assert!(
+            sched.peers[&PeerId(1)].inflight_bytes > MAX_PEER_INFLIGHT_BYTES,
+            "lone fast peer should exceed old 64 MiB cap: got {}",
+            sched.peers[&PeerId(1)].inflight_bytes
+        );
+        sched.check_invariants();
+
+        // Adding a second peer shifts the per-peer dispatch ceiling to half of global (256 MiB)
+        // and 128 blocks while preserving invariants for bytes already in flight.
+        sched.on_peer_connected(PeerId(2), PeerRole::Permanent, Some(20.0), 20);
+        assert_eq!(sched.effective_peer_inflight_cap(), 256 * 1024 * 1024);
+        assert_eq!(sched.effective_peer_block_cap(), MAX_PEER_INFLIGHT_BLOCKS);
         sched.check_invariants();
     }
 }
