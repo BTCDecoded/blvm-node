@@ -48,6 +48,15 @@ static SAMPLE_BLOCK_WEAK: std::sync::OnceLock<std::sync::Mutex<Option<std::sync:
 const BLOCK_SAMPLE_HEIGHT: u64 = 150_000;
 
 include!("validation_loop_parts/binder.rs");
+include!("validation_loop_parts/state.rs");
+include!("validation_loop_parts/watchdog.rs");
+include!("validation_loop_parts/workers.rs");
+include!("validation_loop_parts/backpressure.rs");
+include!("validation_loop_parts/dispatch.rs");
+include!("validation_loop_parts/collect.rs");
+include!("validation_loop_parts/drain.rs");
+include!("validation_loop_parts/housekeeping.rs");
+include!("validation_loop_parts/shutdown.rs");
 include!("validation_loop_parts/scoreboard.rs");
 include!("validation_loop_parts/apply.rs");
 
