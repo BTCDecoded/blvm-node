@@ -1,5 +1,8 @@
 //! Pure, per-height frontier block download scheduler for parallel IBD (P8).
 //!
+//! Formal specification & exhaustive BFS model check: `docs/models/FRONTIER_SCHEDULER_PROTOCOL.md`
+//! (`tests/formal_models.rs`).
+//!
 //! Modeled after Bitcoin Core's `node/block_download.h` and `tla/BlockDownloadScheduler.tla`:
 //! - A fixed ring buffer over `[tip, tip + window)` (`window <= 1024`) with one state per height:
 //!   `Empty`, `Needed`, `InFlight` (1 or 2 distinct peer owners), `Received`, or `Stored`.

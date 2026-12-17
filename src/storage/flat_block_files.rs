@@ -1,5 +1,8 @@
 //! Append-only flat-file storage for raw block bodies (`blkNNNNN.dat`) and undo logs (`revNNNNN.dat`).
 //!
+//! Formal durability-ordering model: `docs/models/COMMIT_SLOT_PROTOCOL.md`
+//! (`tests/formal_models.rs`).
+//!
 //! Moving multi-megabyte immutable block bodies and undo records out of LMDB (`heed3/data.mdb`)
 //! into sequential 128 MiB segment files keeps LMDB compact (~24-byte locator per block instead of
 //! 1–4 MiB copy-on-write B+tree values), eliminates LMDB 70% map-size stalls, and lets Linux

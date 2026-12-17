@@ -1,5 +1,8 @@
 //! Commit slots for the UTXO engine.
 //!
+//! Formal specification & exhaustive BFS model check: `docs/models/COMMIT_SLOT_PROTOCOL.md`
+//! (`tests/formal_models.rs`).
+//!
 //! A directory with a readable commit file is the coin tip. The sidecar, the
 //! heed watermark, and the export height are not. A directory with no commit
 //! file keeps the old resume path.
