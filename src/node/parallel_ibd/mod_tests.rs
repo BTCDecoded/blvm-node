@@ -348,6 +348,7 @@ fn all_local_retake_backs_off_only_off_tip() {
     );
 }
 
+#[serial_test::serial(ibd)]
 #[test]
 fn tip_stale_cover_rerace_fires_only_on_a_quiet_seated_cover() {
     let th = 300;

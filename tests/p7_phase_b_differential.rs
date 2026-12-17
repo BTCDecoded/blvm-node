@@ -646,38 +646,30 @@ fn parse_core_block_undo_to_utxos(flat: &FlatBlock, undo_bytes: &[u8]) -> anyhow
 
 /// Find the exact Core `CBlockUndo` payload for a block by matching Core's trailing 32-byte
 /// `SHA256d(prev_block_hash || undo_payload)` checksum inside `rev{file_num:05}.dat`.
-fn find_rev_undo_for_block(
-    blocks_dir: &Path,
-    file_num: u32,
+fn find_rev_undo_in_bytes(
+    data: &[u8],
     prev_block_hash: &[u8; 32],
     xor_key: &[u8; 8],
 ) -> Option<Vec<u8>> {
     const MAINNET_MAGIC: [u8; 4] = [0xf9, 0xbe, 0xb4, 0xd9];
-    let path = blocks_dir.join(format!("rev{file_num:05}.dat"));
-    let mut f = File::open(&path).ok()?;
-    let file_len = f.metadata().ok()?.len();
-    let mut pos = 0u64;
+    let file_len = data.len();
+    let mut pos = 0usize;
     let mut hasher_buf = Vec::new();
     while pos + 8 <= file_len {
         let mut hdr = [0u8; 8];
-        if f.read_exact(&mut hdr).is_err() {
-            break;
-        }
-        xor_deobfuscate(&mut hdr, pos, xor_key);
+        hdr.copy_from_slice(&data[pos..pos + 8]);
+        xor_deobfuscate(&mut hdr, pos as u64, xor_key);
         pos += 8;
         if hdr[0..4] != MAINNET_MAGIC {
             break;
         }
         let size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-        if pos + size as u64 + 32 > file_len {
+        if pos + size + 32 > file_len {
             break;
         }
-        let mut payload = vec![0u8; size + 32];
-        if f.read_exact(&mut payload).is_err() {
-            break;
-        }
-        xor_deobfuscate(&mut payload, pos, xor_key);
-        pos += (size + 32) as u64;
+        let mut payload = data[pos..pos + size + 32].to_vec();
+        xor_deobfuscate(&mut payload, pos as u64, xor_key);
+        pos += size + 32;
 
         let (undo_body, checksum) = payload.split_at(size);
         hasher_buf.clear();
@@ -685,6 +677,78 @@ fn find_rev_undo_for_block(
         hasher_buf.extend_from_slice(undo_body);
         if double_sha256(&hasher_buf) == checksum {
             return Some(undo_body.to_vec());
+        }
+    }
+    None
+}
+
+fn read_first_blk_timestamp(blocks_dir: &Path, file_num: u32, xor_key: &[u8; 8]) -> Option<u32> {
+    const MAINNET_MAGIC: [u8; 4] = [0xf9, 0xbe, 0xb4, 0xd9];
+    let path = blocks_dir.join(format!("blk{file_num:05}.dat"));
+    let mut f = File::open(&path).ok()?;
+    let mut buf = [0u8; 88];
+    f.read_exact(&mut buf).ok()?;
+    xor_deobfuscate(&mut buf, 0, xor_key);
+    if buf[0..4] != MAINNET_MAGIC {
+        return None;
+    }
+    // Header starts at byte 8; timestamp is at header offset 68..72 -> buf[76..80].
+    Some(u32::from_le_bytes([buf[76], buf[77], buf[78], buf[79]]))
+}
+
+fn find_rev_undo_near_timestamp(
+    blocks_dir: &Path,
+    target_ts: u32,
+    prev_block_hash: &[u8; 32],
+    xor_key: &[u8; 8],
+    ts_samples: &[(u32, u32)],
+    max_file: u32,
+    rev_cache: &mut std::collections::VecDeque<(u32, Vec<u8>)>,
+) -> Option<Vec<u8>> {
+    // Estimate starting file_num from the monotonic (timestamp, file_num) sample table.
+    let idx = ts_samples.partition_point(|&(ts, _)| ts <= target_ts);
+    let est = if idx == 0 {
+        0
+    } else if idx >= ts_samples.len() {
+        max_file
+    } else {
+        ts_samples[idx - 1].1
+    };
+
+    // Probe expanding spiral around est: est, est+1, est-1, est+2, ... up to ±40 files.
+    let mut candidates = Vec::with_capacity(82);
+    candidates.push(est);
+    for d in 1u32..=40 {
+        if est + d <= max_file {
+            candidates.push(est + d);
+        }
+        if let Some(sub) = est.checked_sub(d) {
+            candidates.push(sub);
+        }
+    }
+
+    for fnum in candidates {
+        // Check small in-memory cache of recently read rev files first.
+        if let Some(pos) = rev_cache.iter().position(|(k, _)| *k == fnum) {
+            let entry = rev_cache.remove(pos).unwrap();
+            let found = find_rev_undo_in_bytes(&entry.1, prev_block_hash, xor_key);
+            rev_cache.push_front(entry);
+            if found.is_some() {
+                return found;
+            }
+            continue;
+        }
+        let path = blocks_dir.join(format!("rev{fnum:05}.dat"));
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let found = find_rev_undo_in_bytes(&bytes, prev_block_hash, xor_key);
+        rev_cache.push_front((fnum, bytes));
+        if rev_cache.len() > 8 {
+            rev_cache.pop_back();
+        }
+        if found.is_some() {
+            return found;
         }
     }
     None
@@ -737,52 +801,36 @@ fn mainnet_every_1000th_and_bip30_exception_blocks_owned_vs_flat() {
     target_heights.sort_unstable();
     target_heights.dedup();
 
-    // Map target block hashes → height so we can find their Core blk/rev file index in a single pass.
-    let mut wanted_by_hash: HashMap<Hash, u64> = HashMap::with_capacity(target_heights.len());
-    for &h in &target_heights {
-        if let Ok(Some(hash)) = bs.get_hash_by_height(h) {
-            wanted_by_hash.insert(hash, h);
-        }
-    }
-
-    // Scan Core blk*.dat headers (80 bytes per record) to locate each target block's file_num so we
-    // can load its exact rev{file_num:05}.dat CBlockUndo!
-    let mut file_for_height: HashMap<u64, u32> = HashMap::new();
-    const MAINNET_MAGIC: [u8; 4] = [0xf9, 0xbe, 0xb4, 0xd9];
-    for file_num in 0u32..10_000u32 {
-        if file_for_height.len() == wanted_by_hash.len() {
+    // 3. Build a lightweight monotonic (timestamp, file_num) sample table by reading ONLY the
+    //    first 88 bytes of every 16th Core blk*.dat file (~350 tiny reads, <2s even on HDD).
+    let mut max_file = 0u32;
+    for fnum in 0u32..10_000u32 {
+        if core_dir.join(format!("blk{fnum:05}.dat")).exists() {
+            max_file = fnum;
+        } else {
             break;
         }
-        let path = core_dir.join(format!("blk{file_num:05}.dat"));
-        let Ok(mut f) = File::open(&path) else {
-            break;
-        };
-        let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut pos = 0u64;
-        while pos + 88 <= file_len {
-            let mut buf = [0u8; 88];
-            if f.read_exact(&mut buf).is_err() {
-                break;
-            }
-            xor_deobfuscate(&mut buf, pos, &xor_key);
-            if buf[0..4] != MAINNET_MAGIC {
-                break;
-            }
-            let size = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as u64;
-            if size < 80 || pos + 8 + size > file_len {
-                break;
-            }
-            let bhash = double_sha256(&buf[8..88]);
-            if let Some(&h) = wanted_by_hash.get(&bhash) {
-                file_for_height.insert(h, file_num);
-            }
-            pos += 8 + size;
-            if std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(pos)).is_err() {
-                break;
-            }
-        }
     }
+    let mut ts_samples: Vec<(u32, u32)> = Vec::new();
+    let mut fnum = 0u32;
+    while fnum <= max_file {
+        if let Some(ts) = read_first_blk_timestamp(core_dir, fnum, &xor_key) {
+            ts_samples.push((ts, fnum));
+        }
+        fnum += 16;
+    }
+    if let Some(ts) = read_first_blk_timestamp(core_dir, max_file, &xor_key) {
+        ts_samples.push((ts, max_file));
+    }
+    ts_samples.sort_by_key(|&(ts, f)| (ts, f));
+    eprintln!(
+        "[P7_DIFF] Indexed {} timestamp samples across blk00000..blk{:05}.dat",
+        ts_samples.len(),
+        max_file
+    );
 
+    let mut rev_cache: std::collections::VecDeque<(u32, Vec<u8>)> =
+        std::collections::VecDeque::with_capacity(9);
     let mut checked_valid = 0usize;
     let mut checked_invalid = 0usize;
     for &h in &target_heights {
@@ -795,18 +843,25 @@ fn mainnet_every_1000th_and_bip30_exception_blocks_owned_vs_flat() {
         let wire = flat.raw_bytes().to_vec();
         let utxos = if h == 0 {
             UtxoSet::default()
-        } else if let Some(&file_num) = file_for_height.get(&h) {
-            if let Some(undo_bytes) = find_rev_undo_for_block(
-                core_dir,
-                file_num,
-                &flat.header().prev_block_hash,
-                &xor_key,
-            ) {
-                parse_core_block_undo_to_utxos(&flat, &undo_bytes)
-                    .unwrap_or_else(|e| panic!("height {h}: undo parse failed: {e}"))
-            } else {
-                continue;
+        } else if let Ok(Some(blvm_undo)) = bs.get_undo_log(&hash) {
+            let mut map = UtxoSet::default();
+            for entry in blvm_undo.entries {
+                if let Some(prev) = entry.previous_utxo {
+                    map.insert(entry.outpoint, prev);
+                }
             }
+            map
+        } else if let Some(undo_bytes) = find_rev_undo_near_timestamp(
+            core_dir,
+            flat.header().timestamp as u32,
+            &flat.header().prev_block_hash,
+            &xor_key,
+            &ts_samples,
+            max_file,
+            &mut rev_cache,
+        ) {
+            parse_core_block_undo_to_utxos(&flat, &undo_bytes)
+                .unwrap_or_else(|e| panic!("height {h}: undo parse failed: {e}"))
         } else {
             continue;
         };
