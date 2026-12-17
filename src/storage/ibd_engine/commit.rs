@@ -439,6 +439,7 @@ pub fn punch_wal_file_prefix(_file: &File, _safe_wal_start: u64) -> u64 {
 enum WalCmd {
     Append(Vec<u8>),
     FlushAndSync(mpsc::SyncSender<anyhow::Result<()>>),
+    Truncate(u64, mpsc::SyncSender<anyhow::Result<()>>),
     PunchPrefix(u64),
 }
 
@@ -490,6 +491,25 @@ impl CommitWalWriter {
                             };
                             let _ = reply.send(res);
                         }
+                        WalCmd::Truncate(new_len, reply) => {
+                            let res = if let Some(ref msg) = sticky_err {
+                                Err(anyhow::anyhow!("{msg}"))
+                            } else {
+                                writer
+                                    .flush()
+                                    .and_then(|()| writer.get_ref().set_len(new_len))
+                                    .and_then(|()| writer.get_ref().sync_all())
+                                    .map(|()| {
+                                        punched_through = punched_through.min(new_len);
+                                    })
+                                    .map_err(|e| {
+                                        let msg = format!("commit_wal truncate failed: {e}");
+                                        sticky_err = Some(msg.clone());
+                                        anyhow::anyhow!(msg)
+                                    })
+                            };
+                            let _ = reply.send(res);
+                        }
                         WalCmd::PunchPrefix(safe_wal_start) => {
                             if sticky_err.is_some() || safe_wal_start <= punched_through {
                                 continue;
@@ -535,6 +555,21 @@ impl CommitWalWriter {
         reply_rx
             .recv()
             .map_err(|_| anyhow::anyhow!("commit_wal writer thread exited during flush"))?
+    }
+
+    /// Flush buffered writes and truncate `.commit_wal` back to `new_len` (used on
+    /// `erase_since` / block rejection so rejected heights never replay on restart).
+    pub fn truncate_to(&self, new_len: u64) -> anyhow::Result<()> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("commit_wal writer closed"))?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(WalCmd::Truncate(new_len, reply_tx))
+            .map_err(|_| anyhow::anyhow!("commit_wal writer thread exited"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("commit_wal writer thread exited during truncate"))?
     }
 
     pub fn punch_prefix(&self, safe_wal_start: u64) {

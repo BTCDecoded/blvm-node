@@ -7,7 +7,9 @@ target/
 fuzz/target/
 fuzz/Cargo.lock
 fuzz/artifacts/
-fuzz/corpus/
+fuzz/corpus/*
+!fuzz/corpus/ibd_engine_model/
+!fuzz/corpus/ibd_engine_model/*
 examples/**/target/
 modules/**/target/
 

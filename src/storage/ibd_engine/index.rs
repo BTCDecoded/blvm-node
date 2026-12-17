@@ -1292,8 +1292,7 @@ impl UtxoIndex {
 
     /// Test helper: drain all currently resident memory-age runs into a single
     /// `DiskSegment` using the exact same push-then-remove ordering as `Compacter`.
-    #[cfg(test)]
-    pub(super) fn flush_ages_to_disk_for_test(&self) -> anyhow::Result<usize> {
+    pub(super) fn flush_ages_to_disk(&self) -> anyhow::Result<usize> {
         let mut all_runs: Vec<Arc<MemoryRun>> = Vec::new();
         for age in self.ages.iter() {
             let guard = age.runs.read();
@@ -1323,6 +1322,11 @@ impl UtxoIndex {
             *w = Arc::new(remaining);
         }
         Ok(count)
+    }
+
+    #[cfg(test)]
+    pub(super) fn flush_ages_to_disk_for_test(&self) -> anyhow::Result<usize> {
+        self.flush_ages_to_disk()
     }
 
     /// Query all ages for `key`. Returns `Some(id)` from the newest age that has it.

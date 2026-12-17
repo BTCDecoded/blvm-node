@@ -1009,6 +1009,28 @@ impl UtxoTable {
     pub fn commit_before(&self, limit: i32) -> anyhow::Result<()> {
         self.flush_before(limit)
     }
+
+    /// Flush blocks `< since_height`, discard unflushed tail blocks `>= since_height`,
+    /// and truncate the table file back to `offset`. Used by `UtxoDatabase::erase_since`
+    /// in commit mode so rejected heights do not leave orphaned tail/table bytes ahead of
+    /// the next accepted block at `since_height`.
+    pub fn rollback_since(&self, offset: u64, since_height: i32) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        self.flush_before(since_height)?;
+        {
+            let mut w = self.tail.write();
+            let kept: Vec<Arc<BlockOutputs>> = w
+                .iter()
+                .filter(|b| b.height < since_height && b.begin_offset < offset)
+                .cloned()
+                .collect();
+            *w = Arc::new(kept);
+        }
+        self.truncate_to(offset)?;
+        self.max_height_seen
+            .fetch_min(since_height.saturating_sub(1), Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 impl Drop for UtxoTable {

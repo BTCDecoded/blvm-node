@@ -1148,10 +1148,15 @@ impl UtxoDatabase {
         Arc::clone(&self.index.disk_index).push_run(run)
     }
 
+    /// Spill all current memory ages to a new `DiskSegment`. The live coin set does not change.
+    pub fn spill_memory_to_disk(&self) -> anyhow::Result<usize> {
+        self.index.flush_ages_to_disk()
+    }
+
     /// Spill memory ages to disk segments. The live coin set does not change. Test-only.
     #[cfg(test)]
     pub fn test_flush_memory_to_disk(&self) -> anyhow::Result<usize> {
-        self.index.flush_ages_to_disk_for_test()
+        self.spill_memory_to_disk()
     }
 
     /// Fetch `OutputDetail` for resolved IDs. IDs are sorted by offset internally for read locality.
@@ -1369,10 +1374,51 @@ impl UtxoDatabase {
         self.index.disk_index.deferred_unlink_len()
     }
 
-    /// Reorg: remove all data at `height >= since` from mutable ages.
+    /// Reorg / rejection rollback: remove all data at `height >= since` from mutable ages,
+    /// intra-block stash, commit WAL, pending commit metadata, and table tail.
     pub fn erase_since(&self, since: i32) {
         self.index.erase_since(since);
-        let _ = self.table.commit_before(since); // flush tail before erase
+        {
+            let mut intra = self
+                .intra_block_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            intra.retain(|&h, _| h < since);
+        }
+        if self.commit_mode.load(Ordering::Acquire) {
+            let rollback = {
+                let mut pending = self.pending.lock().expect("commit pending");
+                let earliest = pending
+                    .iter()
+                    .filter(|p| p.height >= since)
+                    .min_by_key(|p| (p.height, p.wal_before))
+                    .map(|p| (p.wal_before, p.table_before));
+                if earliest.is_some() {
+                    pending.retain(|p| p.height < since);
+                }
+                earliest
+            };
+            if let Some((wal_before, table_before)) = rollback {
+                {
+                    let writer_slot = self.wal_writer.lock().expect("commit wal writer");
+                    if let Some(writer) = writer_slot.as_ref() {
+                        let _ = writer.truncate_to(wal_before);
+                    } else if let Ok(f) = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(super::commit::wal_path(&self.table_path))
+                    {
+                        let _ = f.set_len(wal_before);
+                        let _ = f.sync_all();
+                    }
+                }
+                self.wal_logical_len.store(wal_before, Ordering::Release);
+                let _ = self.table.rollback_since(table_before, since);
+            } else {
+                let _ = self.table.commit_before(since);
+            }
+        } else {
+            let _ = self.table.commit_before(since); // flush tail before erase
+        }
         self.persist_contiguous_length();
     }
 

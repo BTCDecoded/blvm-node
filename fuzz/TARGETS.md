@@ -10,3 +10,4 @@ node_rpc_surface
 node_miniscript
 node_p2p_allowed_frames
 node_payment
+ibd_engine_model
