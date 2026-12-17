@@ -328,8 +328,8 @@ mod tests {
         assert_eq!(streak, 3);
         assert_eq!(action, ExportRetry::Stop);
         let src = super::super::parallel_ibd::PARALLEL_IBD_MOD_SRC;
-        assert!(src.contains("checkpoint_export_error("));
-        assert!(src.contains("ExportRetry::Stop"));
+        assert!(src.contains("db.seal_opened_seed("));
+        assert!(!src.contains("ibd-checkpoint-export"));
     }
 
     fn assert_arm_joins_downloads(src: &str, arm: &str) {
