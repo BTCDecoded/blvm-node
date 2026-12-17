@@ -560,6 +560,8 @@ pub struct BlockStore {
     /// Optional block file reader for fallback reading
     #[cfg(feature = "rocksdb")]
     bitcoin_core_reader: Option<Arc<crate::storage::bitcoin_core_blocks::BitcoinCoreBlockReader>>,
+    /// Optional append-only flat files (`blkNNNNN.dat` / `revNNNNN.dat`) for block bodies and undo logs.
+    flat_files: Option<Arc<crate::storage::flat_block_files::FlatBlockFiles>>,
 }
 
 impl Clone for BlockStore {
@@ -588,6 +590,7 @@ impl Clone for BlockStore {
             witness_compression_level: self.witness_compression_level,
             #[cfg(feature = "rocksdb")]
             bitcoin_core_reader: self.bitcoin_core_reader.clone(),
+            flat_files: self.flat_files.clone(),
         }
     }
 }
@@ -735,7 +738,62 @@ impl BlockStore {
             witness_compression_level,
             #[cfg(feature = "rocksdb")]
             bitcoin_core_reader,
+            flat_files: None,
         })
+    }
+
+    /// Attach append-only flat-file storage (`blkNNNNN.dat` / `revNNNNN.dat`) under `dir`.
+    ///
+    /// Newly written block bodies and undo logs stream into `dir` while LMDB stores only
+    /// 24-byte locators. Pre-existing inline LMDB rows remain transparently readable.
+    pub fn with_flat_block_dir(mut self, dir: impl AsRef<std::path::Path>) -> Result<Self> {
+        let flat = crate::storage::flat_block_files::FlatBlockFiles::open(dir)?;
+        self.flat_files = Some(Arc::new(flat));
+        Ok(self)
+    }
+
+    pub(crate) fn maybe_offload_block_blob(&self, blob: Vec<u8>) -> Result<Vec<u8>> {
+        if let Some(ref flat) = self.flat_files {
+            return flat.append_block_blob(&blob);
+        }
+        Ok(blob)
+    }
+
+    fn resolve_block_blob(&self, raw: Vec<u8>) -> Result<Vec<u8>> {
+        if crate::storage::flat_block_files::is_flat_block_locator(&raw) {
+            let flat = self.flat_files.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "block body is a flat-file locator (BLVF) but no flat block directory is attached"
+                )
+            })?;
+            if let Some(payload) = flat.read_block_blob(&raw)? {
+                return Ok(payload);
+            }
+        }
+        Ok(raw)
+    }
+
+    #[cfg(feature = "production")]
+    fn maybe_offload_undo_blob(&self, blob: Vec<u8>) -> Result<Vec<u8>> {
+        if let Some(ref flat) = self.flat_files {
+            return flat.append_undo_blob(&blob);
+        }
+        Ok(blob)
+    }
+
+    #[cfg(feature = "production")]
+    fn resolve_undo_blob(&self, raw: Vec<u8>) -> Result<Vec<u8>> {
+        if crate::storage::flat_block_files::is_flat_undo_locator(&raw) {
+            let flat = self.flat_files.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "undo record is a flat-file locator (BLVR) but no flat block directory is attached"
+                )
+            })?;
+            if let Some(payload) = flat.read_undo_blob(&raw)? {
+                return Ok(payload);
+            }
+        }
+        Ok(raw)
     }
 
     /// Store a block
@@ -754,6 +812,7 @@ impl BlockStore {
 
         #[cfg(not(feature = "block-compression"))]
         let data_to_store = block_data;
+        let data_to_store = self.maybe_offload_block_blob(data_to_store)?;
 
         let header_data = bincode::serialize(&block.header)?;
         let metadata = BlockMetadata {
@@ -797,7 +856,7 @@ impl BlockStore {
     ) -> Result<()> {
         let block_hash = self.block_hash(block);
         let row_key = block_height_row_key(height, &block_hash);
-        let data_to_store = encode_wire_body_blob(wire_payload);
+        let data_to_store = self.maybe_offload_block_blob(encode_wire_body_blob(wire_payload))?;
         let header_data = bincode::serialize(&block.header)?;
         let metadata = BlockMetadata {
             n_tx: block.transactions.len() as u32,
@@ -909,7 +968,8 @@ impl BlockStore {
             }
         }
 
-        self.blocks.insert(row_key.as_slice(), &data_to_store)?;
+        let stored_block_data = self.maybe_offload_block_blob(data_to_store)?;
+        self.blocks.insert(row_key.as_slice(), &stored_block_data)?;
         self.headers.insert(row_key.as_slice(), &header_data)?;
         self.block_metadata
             .insert(row_key.as_slice(), &metadata_data)?;
@@ -1126,13 +1186,14 @@ impl BlockStore {
                 return Ok(Some(Self::decode_witness_blob(&data)?));
             }
             // W5 wire body embeds witnesses — no separate tree row.
-            if let Some(body) = self.blocks.get(&k)?
-                && let Some(payload) = decode_wire_body_blob(&body)
-            {
-                let (_, witnesses) =
-                    blvm_protocol::serialization::deserialize_block_with_witnesses(payload)
-                        .map_err(|e| anyhow::anyhow!("wire witness deserialize: {e}"))?;
-                return Ok(Some(witnesses));
+            if let Some(body) = self.blocks.get(&k)? {
+                let body = self.resolve_block_blob(body)?;
+                if let Some(payload) = decode_wire_body_blob(&body) {
+                    let (_, witnesses) =
+                        blvm_protocol::serialization::deserialize_block_with_witnesses(payload)
+                            .map_err(|e| anyhow::anyhow!("wire witness deserialize: {e}"))?;
+                    return Ok(Some(witnesses));
+                }
             }
         }
         if let Some(data) = self.witnesses.get(block_hash.as_slice())? {
@@ -1235,7 +1296,11 @@ impl BlockStore {
             }
             let generation = self.header_cache_gen();
             let height_rows = heights.copy_key_range(&start_b, &end_b)?;
-            let body_rows = blocks.copy_key_range(&start_b, &end_b)?;
+            let raw_body_rows = blocks.copy_key_range(&start_b, &end_b)?;
+            let mut body_rows = Vec::with_capacity(raw_body_rows.len());
+            for (k, v) in raw_body_rows {
+                body_rows.push((k, self.resolve_block_blob(v)?));
+            }
             // Wire bodies (`BLVW`) embed witnesses directly; skip the `witnesses` B-tree
             // range transaction when every fetched body in the batch is a wire blob.
             let all_wire_bodies = !body_rows.is_empty()
@@ -1430,11 +1495,26 @@ impl BlockStore {
         let Some(heed) = self.db.as_ref().as_any().downcast_ref::<Heed3Database>() else {
             return Ok(false);
         };
+        let offloaded_bodies = if let Some(ref flat) = self.flat_files {
+            let ordered_refs: Vec<&[u8]> = flush_order
+                .iter()
+                .map(|&i| block_data[i].as_slice())
+                .collect();
+            let locs = flat.append_block_blobs_batch(&ordered_refs)?;
+            let mut by_idx = vec![Vec::new(); block_data.len()];
+            for (&i, loc) in flush_order.iter().zip(locs.into_iter()) {
+                by_idx[i] = loc;
+            }
+            Some(by_idx)
+        } else {
+            None
+        };
+        let bodies_to_store = offloaded_bodies.as_deref().unwrap_or(block_data);
         heed.write_ibd_blockstore_flush_no_wal(
             flush_order,
             heights,
             block_hashes,
-            block_data,
+            bodies_to_store,
             header_data,
             witness_blobs,
             metadata_blobs,
@@ -1713,10 +1793,13 @@ impl BlockStore {
         if let Some(h) = self.get_height_by_hash(hash)? {
             let k = block_height_row_key(h, hash);
             if let Some(data) = self.blocks.get(&k)? {
-                return Ok(Some(data));
+                return Ok(Some(self.resolve_block_blob(data)?));
             }
         }
-        self.blocks.get(hash.as_slice())
+        match self.blocks.get(hash.as_slice())? {
+            Some(data) => Ok(Some(self.resolve_block_blob(data)?)),
+            None => Ok(None),
+        }
     }
 
     /// W5: one wire deser when body is a wire blob; else bincode body + witness tree.
@@ -2303,6 +2386,37 @@ impl BlockStore {
         if entries.is_empty() {
             return Ok(0);
         }
+        if let Some(ref flat) = self.flat_files {
+            // Avoid appending duplicate bytes to revNNNNN.dat for hashes already present.
+            let mut missing_hashes = Vec::with_capacity(entries.len());
+            let mut missing_serialized = Vec::with_capacity(entries.len());
+            for (hash, undo) in entries {
+                if !self.has_undo_log(hash)? {
+                    missing_hashes.push(*hash);
+                    missing_serialized.push(bincode::serialize(undo)?);
+                }
+            }
+            if missing_hashes.is_empty() {
+                return Ok(0);
+            }
+            let refs: Vec<&[u8]> = missing_serialized.iter().map(Vec::as_slice).collect();
+            let locators = flat.append_undo_blobs_batch(&refs)?;
+            #[cfg(feature = "heed3")]
+            if let Some(tree) = self.block_undo.as_heed3_tree() {
+                return tree.put_if_absent(
+                    missing_hashes
+                        .iter()
+                        .zip(locators.iter())
+                        .map(|(h, loc)| (h.as_slice(), loc.as_slice())),
+                );
+            }
+            let mut batch = self.block_undo.batch()?;
+            for (hash, loc) in missing_hashes.iter().zip(locators.iter()) {
+                batch.put(hash.as_slice(), loc.as_slice());
+            }
+            batch.commit_no_wal()?;
+            return Ok(missing_hashes.len());
+        }
         #[cfg(feature = "heed3")]
         if let Some(tree) = self.block_undo.as_heed3_tree() {
             let mut encoded = Vec::with_capacity(entries.len());
@@ -2336,7 +2450,7 @@ impl BlockStore {
         hash: &Hash,
         undo: &blvm_consensus::reorganization::BlockUndoLog,
     ) -> Result<()> {
-        let data = bincode::serialize(undo)?;
+        let data = self.maybe_offload_undo_blob(bincode::serialize(undo)?)?;
         self.block_undo.insert(hash.as_slice(), &data)?;
         Ok(())
     }
@@ -2356,6 +2470,20 @@ impl BlockStore {
         entries: &[(&Hash, &blvm_consensus::reorganization::BlockUndoLog)],
     ) -> Result<()> {
         if entries.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref flat) = self.flat_files {
+            let mut serialized = Vec::with_capacity(entries.len());
+            for (_, undo) in entries {
+                serialized.push(bincode::serialize(undo)?);
+            }
+            let refs: Vec<&[u8]> = serialized.iter().map(Vec::as_slice).collect();
+            let locators = flat.append_undo_blobs_batch(&refs)?;
+            let mut batch = self.block_undo.batch()?;
+            for ((hash, _), loc) in entries.iter().zip(locators.iter()) {
+                batch.put(hash.as_slice(), loc.as_slice());
+            }
+            batch.commit_no_wal()?;
             return Ok(());
         }
         let mut batch = self.block_undo.batch()?;
@@ -2397,7 +2525,7 @@ impl BlockStore {
     #[cfg(feature = "production")]
     pub(crate) fn spent_script_spans(&self, hash: &Hash) -> Result<ScriptSpans> {
         match self.block_undo.get(hash.as_slice())? {
-            Some(data) => spent_spans(data),
+            Some(data) => spent_spans(self.resolve_undo_blob(data)?),
             None => Ok(ScriptSpans::default()),
         }
     }
@@ -2409,7 +2537,10 @@ impl BlockStore {
         hash: &Hash,
     ) -> Result<Option<blvm_consensus::reorganization::BlockUndoLog>> {
         match self.block_undo.get(hash.as_slice())? {
-            Some(data) => Ok(Some(bincode::deserialize(&data)?)),
+            Some(data) => {
+                let data = self.resolve_undo_blob(data)?;
+                Ok(Some(bincode::deserialize(&data)?))
+            }
             None => Ok(None),
         }
     }
@@ -2897,5 +3028,165 @@ mod header_height_tests {
         );
         // Dropping `store` must join the background `blvm-gap-ra` thread cleanly without hanging.
         drop(store);
+    }
+
+    #[cfg(all(feature = "heed3", feature = "production"))]
+    #[test]
+    fn flat_block_files_store_24b_locators_and_preserve_legacy_mixed_reads() {
+        use crate::storage::database::{DatabaseBackend, create_database};
+        use crate::storage::flat_block_files::{
+            FLAT_LOCATOR_LEN, is_flat_block_locator, is_flat_undo_locator,
+        };
+        use blvm_consensus::reorganization::{BlockUndoLog, UndoEntry};
+        use blvm_protocol::{
+            BlockHeader, OutPoint, Transaction, TransactionInput, TransactionOutput, UTXO,
+        };
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let db: Arc<dyn Database> =
+            Arc::from(create_database(temp_dir.path(), DatabaseBackend::Heed3, None).unwrap());
+
+        let make_block = |nonce: u64, script_byte: u8| Block {
+            header: BlockHeader {
+                version: 1,
+                prev_block_hash: [0u8; 32],
+                merkle_root: [script_byte; 32],
+                timestamp: 1_700_000_000 + nonce,
+                bits: 0x1d00_ffff,
+                nonce,
+            },
+            transactions: vec![Transaction {
+                version: 1,
+                inputs: blvm_protocol::tx_inputs![TransactionInput {
+                    prevout: OutPoint {
+                        hash: [0u8; 32],
+                        index: u32::MAX,
+                    },
+                    script_sig: vec![0x01, script_byte],
+                    sequence: 0xFFFF_FFFF,
+                }],
+                outputs: blvm_protocol::tx_outputs![TransactionOutput {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51, script_byte, 0xAC],
+                }],
+                lock_time: 0,
+            }]
+            .into_boxed_slice(),
+        };
+
+        let make_undo = |script_byte: u8| BlockUndoLog {
+            entries: vec![UndoEntry {
+                outpoint: OutPoint {
+                    hash: [script_byte; 32],
+                    index: 0,
+                },
+                previous_utxo: Some(Arc::new(UTXO {
+                    value: 1_000_000,
+                    script_pubkey: vec![0x76, 0xA9, script_byte].into(),
+                    height: 1,
+                    is_coinbase: false,
+                })),
+                new_utxo: None,
+            }],
+        };
+
+        // 1. Write legacy inline block + undo BEFORE flat files are attached.
+        let legacy_store = BlockStore::new(Arc::clone(&db)).unwrap();
+        let legacy_blk = make_block(1, 0xAA);
+        let legacy_hash = legacy_store.get_block_hash(&legacy_blk);
+        let legacy_wire = blvm_protocol::serialization::block::serialize_block_with_witnesses(
+            &legacy_blk,
+            &[vec![]],
+            false,
+        );
+        legacy_store
+            .store_block_wire_bytes(&legacy_blk, 1, &legacy_wire)
+            .unwrap();
+        let legacy_undo = make_undo(0xAA);
+        legacy_store
+            .store_undo_log(&legacy_hash, &legacy_undo)
+            .unwrap();
+        drop(legacy_store);
+
+        // 2. Attach flat files and write wire batch + undo batch.
+        let flat_dir = temp_dir.path().join("blocks");
+        let store = BlockStore::new(Arc::clone(&db))
+            .unwrap()
+            .with_flat_block_dir(&flat_dir)
+            .unwrap();
+
+        let blk2 = make_block(2, 0xBB);
+        let blk3 = make_block(3, 0xCC);
+        let h2 = store.get_block_hash(&blk2);
+        let h3 = store.get_block_hash(&blk3);
+        let w2 = blvm_protocol::serialization::block::serialize_block_with_witnesses(
+            &blk2,
+            &[vec![]],
+            false,
+        );
+        let w3 = blvm_protocol::serialization::block::serialize_block_with_witnesses(
+            &blk3,
+            &[vec![]],
+            false,
+        );
+        store
+            .store_blocks_wire_bytes_batch(&[(&blk2, 2, &w2), (&blk3, 3, &w3)])
+            .unwrap();
+
+        let u2 = make_undo(0xBB);
+        let u3 = make_undo(0xCC);
+        assert_eq!(
+            store
+                .store_undo_logs_batch_if_absent(&[(&h2, &u2), (&h3, &u3)])
+                .unwrap(),
+            2
+        );
+        // Second call is a no-op (existing rows untouched).
+        assert_eq!(
+            store
+                .store_undo_logs_batch_if_absent(&[(&h2, &u2), (&h3, &u3)])
+                .unwrap(),
+            0
+        );
+
+        // 3. Verify LMDB holds 24-byte BLVF/BLVR locators for blocks 2 & 3.
+        let raw_b2 = store
+            .blocks
+            .get(&block_height_row_key(2, &h2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(raw_b2.len(), FLAT_LOCATOR_LEN);
+        assert!(is_flat_block_locator(&raw_b2));
+        let raw_u2 = store.block_undo.get(h2.as_slice()).unwrap().unwrap();
+        assert_eq!(raw_u2.len(), FLAT_LOCATOR_LEN);
+        assert!(is_flat_undo_locator(&raw_u2));
+
+        // 4. Verify transparent reads across BOTH legacy inline (h=1) and flat-file (h=2,3).
+        assert_eq!(store.get_block(&legacy_hash).unwrap().unwrap(), legacy_blk);
+        assert_eq!(store.get_block(&h2).unwrap().unwrap(), blk2);
+        assert_eq!(store.get_block(&h3).unwrap().unwrap(), blk3);
+        assert!(store.has_wire_block_body(&h2).unwrap());
+        assert_eq!(store.get_block_and_witnesses(&h3).unwrap().unwrap().0, blk3);
+        assert_eq!(
+            store
+                .get_undo_log(&legacy_hash)
+                .unwrap()
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
+        assert_eq!(store.get_undo_log(&h2).unwrap().unwrap().entries.len(), 1);
+        assert_eq!(store.spent_script_spans(&h3).unwrap().slices().len(), 1);
+
+        // 5. Verify read_gap_rows resolves mixed inline + flat-file rows cleanly.
+        let gap = store.read_gap_rows(1, 4).unwrap().unwrap();
+        assert_eq!(gap.bodies.len(), 3);
+        assert!(is_wire_body_blob(&gap.bodies[&1]));
+        assert!(is_wire_body_blob(&gap.bodies[&2]));
+        assert!(is_wire_body_blob(&gap.bodies[&3]));
+        assert!(flat_dir.join("blk00000.dat").exists());
+        assert!(flat_dir.join("rev00000.dat").exists());
     }
 }
