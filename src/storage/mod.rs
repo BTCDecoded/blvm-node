@@ -24,6 +24,7 @@ mod core_reuse_tests;
 pub mod database;
 pub mod disk_utxo;
 mod engine_fence;
+pub(crate) mod flat_block_files;
 pub mod hashing;
 pub mod ibd_autorepair;
 /// Age-tiered IBD UTXO engine for high-throughput Initial Block Download validation.
@@ -562,6 +563,17 @@ impl Storage {
         }
     }
 
+    fn attach_flat_block_files(
+        store: blockstore::BlockStore,
+        blvm_store: &Path,
+    ) -> Result<blockstore::BlockStore> {
+        if flat_block_files::flat_block_files_enabled() {
+            store.with_flat_block_dir(blvm_store.join("blocks"))
+        } else {
+            Ok(store)
+        }
+    }
+
     fn open_blockstore(
         db: Arc<dyn database::Database>,
         blvm_store: &Path,
@@ -580,12 +592,12 @@ impl Storage {
                 node_network,
             );
             if let Some(reader) = reader {
-                return Ok(Arc::new(
-                    blockstore::BlockStore::new_with_bitcoin_core_reader(db, Some(reader))?,
-                ));
+                let store = blockstore::BlockStore::new_with_bitcoin_core_reader(db, Some(reader))?;
+                return Ok(Arc::new(Self::attach_flat_block_files(store, blvm_store)?));
             }
         }
-        Ok(Arc::new(blockstore::BlockStore::new(db)?))
+        let store = blockstore::BlockStore::new(db)?;
+        Ok(Arc::new(Self::attach_flat_block_files(store, blvm_store)?))
     }
 
     /// Create a new storage instance with specified backend
@@ -774,26 +786,26 @@ impl Storage {
                     storage_config,
                     consensus_network,
                 );
-                Arc::new(
-                    blockstore::BlockStore::new_with_compression_and_bitcoin_core_reader(
-                        Arc::clone(&db),
-                        block_compression_enabled,
-                        block_compression_level,
-                        witness_compression_enabled,
-                        witness_compression_level,
-                        reader,
-                    )?,
-                )
-            }
-            #[cfg(not(feature = "rocksdb"))]
-            {
-                Arc::new(blockstore::BlockStore::new_with_compression(
+                let store = blockstore::BlockStore::new_with_compression_and_bitcoin_core_reader(
                     Arc::clone(&db),
                     block_compression_enabled,
                     block_compression_level,
                     witness_compression_enabled,
                     witness_compression_level,
-                )?)
+                    reader,
+                )?;
+                Arc::new(Self::attach_flat_block_files(store, store_path)?)
+            }
+            #[cfg(not(feature = "rocksdb"))]
+            {
+                let store = blockstore::BlockStore::new_with_compression(
+                    Arc::clone(&db),
+                    block_compression_enabled,
+                    block_compression_level,
+                    witness_compression_enabled,
+                    witness_compression_level,
+                )?;
+                Arc::new(Self::attach_flat_block_files(store, store_path)?)
             }
         };
 

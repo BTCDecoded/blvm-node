@@ -11956,7 +11956,8 @@ impl ParallelIBD {
                     for &i in &flush_order {
                         let height = chunk[i].2;
                         let key = block_height_row_key(height, &block_hashes[i]);
-                        batch.put(&key, &block_data[i]);
+                        let stored = blockstore.maybe_offload_block_blob(block_data[i].clone())?;
+                        batch.put(&key, &stored);
                     }
                     batch.commit_no_wal()?;
                 }
