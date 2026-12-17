@@ -111,10 +111,12 @@ pub struct RamIndexConfig {
 }
 
 impl RamIndexConfig {
-    /// Parse opt-in configuration from `BLVM_IBD_RAM_INDEX` / `BLVM_IBD_RAM_INDEX_MAX_MB`
+    /// Parse configuration from `BLVM_IBD_RAM_INDEX` / `BLVM_IBD_RAM_INDEX_MAX_MB`
     /// / `BLVM_IBD_RAM_INDEX_SHADOW` and available host RAM (`avail_mb`).
     ///
-    /// Default is **Disabled** unless `BLVM_IBD_RAM_INDEX` is explicitly enabled.
+    /// Default (unset or empty `BLVM_IBD_RAM_INDEX`) behaves as `"auto"` (selects
+    /// `Disabled` below 16 GiB, `BoundedCache` at 16–32 GiB, `FullResident` at >= 32 GiB).
+    /// Set `BLVM_IBD_RAM_INDEX=0` (or `false`/`off`) to opt out explicitly.
     pub fn from_env(avail_mb: u64) -> Self {
         let raw = std::env::var("BLVM_IBD_RAM_INDEX").ok();
         let max_mb_override = std::env::var("BLVM_IBD_RAM_INDEX_MAX_MB")
@@ -134,14 +136,7 @@ impl RamIndexConfig {
         max_mb_override: Option<u64>,
         shadow_verify: bool,
     ) -> Self {
-        // SHADOW alone used to leave the index disabled, so the check never ran.
-        // An unset index with SHADOW selects the auto tier. An explicit off stays off.
-        let implied = if shadow_verify && spec.unwrap_or("").trim().is_empty() {
-            Some("auto")
-        } else {
-            spec
-        };
-        let mode_str = implied.map(|s| s.trim().to_ascii_lowercase());
+        let mode_str = spec.map(|s| s.trim().to_ascii_lowercase());
         let effective_mb = if avail_mb > 0 {
             avail_mb
         } else {
@@ -150,7 +145,7 @@ impl RamIndexConfig {
         let mb_to_bytes = |mb: u64| (mb as usize).saturating_mul(1024 * 1024);
 
         let mode = match mode_str.as_deref() {
-            None | Some("") | Some("0") | Some("false") | Some("off") => RamIndexMode::Disabled,
+            Some("0") | Some("false") | Some("off") => RamIndexMode::Disabled,
             Some("full") => {
                 let default_mb = (effective_mb / 2).clamp(512, 16_384);
                 let mb = max_mb_override.unwrap_or(default_mb);
@@ -165,7 +160,7 @@ impl RamIndexConfig {
                     max_bytes: mb_to_bytes(mb),
                 }
             }
-            Some("1") | Some("true") | Some("on") | Some("auto") => {
+            None | Some("") | Some("1") | Some("true") | Some("on") | Some("auto") => {
                 if effective_mb < 16_384 {
                     RamIndexMode::Disabled
                 } else if effective_mb < 32_768 {
@@ -1129,9 +1124,19 @@ mod tests {
 
     #[test]
     fn config_tier_selection_matches_design() {
-        // Default off regardless of RAM.
+        // Unset / empty behaves as "auto": FullResident >= 32 GiB, BoundedCache 16–32 GiB, Disabled < 16 GiB.
         assert_eq!(
             RamIndexConfig::from_spec(None, 65_536, None, false).mode,
+            RamIndexMode::FullResident {
+                max_bytes: 16 * 1024 * 1024 * 1024,
+            }
+        );
+        assert!(matches!(
+            RamIndexConfig::from_spec(Some(""), 24_576, None, false).mode,
+            RamIndexMode::BoundedCache { .. }
+        ));
+        assert_eq!(
+            RamIndexConfig::from_spec(None, 12_000, None, false).mode,
             RamIndexMode::Disabled
         );
         // SHADOW with no RAM_INDEX selects the auto tier.
@@ -1139,12 +1144,21 @@ mod tests {
             RamIndexConfig::from_spec(None, 65_536, None, true).mode,
             RamIndexMode::FullResident { .. }
         ));
+        // Explicit "0" / "false" / "off" stay Disabled (opt-out), even with SHADOW.
         assert_eq!(
             RamIndexConfig::from_spec(Some("0"), 65_536, None, true).mode,
             RamIndexMode::Disabled
         );
         assert_eq!(
             RamIndexConfig::from_spec(Some("0"), 65_536, None, false).mode,
+            RamIndexMode::Disabled
+        );
+        assert_eq!(
+            RamIndexConfig::from_spec(Some("false"), 65_536, None, false).mode,
+            RamIndexMode::Disabled
+        );
+        assert_eq!(
+            RamIndexConfig::from_spec(Some("off"), 65_536, None, false).mode,
             RamIndexMode::Disabled
         );
 
