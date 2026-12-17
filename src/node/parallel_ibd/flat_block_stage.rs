@@ -45,22 +45,7 @@ pub(crate) fn parse_and_verify_flat_block(
         .map(Arc::new);
 
     let tx_ids = match flat_opt.as_ref() {
-        Some(flat) => {
-            let ids = flat.compute_tx_ids();
-            // blvm-primitives 0.1.45 hashes the full extended wire span when a
-            // SegWit transaction has zero inputs. Canonical serialization uses
-            // that framing only when inputs are empty and outputs are not, so a
-            // zero-input, zero-output transaction in extended framing gets a
-            // different txid. Use the canonical block txids for that case.
-            if flat
-                .txs()
-                .any(|tx| tx.is_segwit() && tx.input_count() == 0 && tx.output_count() == 0)
-            {
-                blvm_protocol::block::compute_block_tx_ids(block)
-            } else {
-                ids
-            }
-        }
+        Some(flat) => flat.compute_tx_ids(),
         None => blvm_protocol::block::compute_block_tx_ids(block),
     };
 
@@ -361,9 +346,9 @@ mod tests {
 
         let flat = FlatBlock::parse(Arc::from(wire.as_slice())).expect("extended framing parses");
         let flat_ids = flat.compute_tx_ids();
-        assert_ne!(
+        assert_eq!(
             flat_ids[1], ids[1],
-            "precondition: primitives 0.1.45 hashes the extended span for this transaction"
+            "blvm-primitives >= 0.1.46 hashes canonical non-witness bytes for zero-input zero-output extended framing"
         );
 
         let (flat_opt, verified) = parse_and_verify_flat_block(&b, Some(&wire))
