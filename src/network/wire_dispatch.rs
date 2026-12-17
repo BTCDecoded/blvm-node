@@ -152,6 +152,16 @@ impl NetworkManager {
             );
             return Ok(());
         };
+        self.enqueue_unsolicited_block_payload(peer_addr, block_hash, payload)
+            .await
+    }
+
+    pub(crate) async fn enqueue_unsolicited_block_payload(
+        &self,
+        peer_addr: SocketAddr,
+        block_hash: blvm_protocol::Hash,
+        payload: Vec<u8>,
+    ) -> Result<()> {
         let payload_bytes = payload.len();
         if self.pending_block_queue_len() >= UNSOLICITED_BLOCK_QUEUE_CAP {
             debug!(

@@ -46,12 +46,12 @@ use super::frontier_scheduler::{
     MIN_GLOBAL_INFLIGHT_FLOOR, PeerId, PeerRole, RING_CAP, SchedulerAction, SlotState,
 };
 use super::local_block::{
-    cached_feature_registry, empty_witness_unacceptable, try_load_local_ibd_block,
-    try_persist_gap_block_for_local_inject_with_wire, wire_bytes_store_enabled,
+    cached_feature_registry, empty_witness_unacceptable_flat, gap_persist_write_one_flat,
+    try_load_local_ibd_flat_block,
 };
 use super::memory::{PressureLevel, ibd_pressure_level_snapshot};
 use super::persist_lane::{PersistJob, PersistSubmitOutcome};
-use super::types::{SharedBlock, SharedWitnesses, estimate_block_bytes};
+use super::types::{SharedBlock, estimate_flat_block_bytes};
 use super::wire_hash_gate;
 
 const TICK_INTERVAL_MS: u64 = 50;
@@ -177,7 +177,7 @@ pub(crate) struct FrontierDriverCtx {
     pub blockstore: Arc<BlockStore>,
     pub network: Option<Arc<NetworkManager>>,
     pub peer_scorer: Arc<PeerScorer>,
-    pub block_tx: tokio::sync::mpsc::Sender<(u64, SharedBlock, SharedWitnesses)>,
+    pub block_tx: tokio::sync::mpsc::Sender<(u64, SharedBlock)>,
     pub validation_height: Arc<AtomicU64>,
     pub effective_end_live: Arc<AtomicU64>,
     pub max_ahead_live: Arc<AtomicU64>,
@@ -260,7 +260,7 @@ type PendingReceipt = (
     SocketAddr,
     u64,
     Hash,
-    Result<(Block, Vec<Vec<Witness>>, Option<Vec<u8>>), oneshot::error::RecvError>,
+    Result<SharedBlock, oneshot::error::RecvError>,
 );
 
 type PendingReceiptFuture = Pin<Box<dyn std::future::Future<Output = PendingReceipt> + Send>>;
@@ -378,18 +378,19 @@ pub(crate) async fn run_frontier_download_driver(ctx: FrontierDriverCtx) -> Resu
             Some((peer_id, peer_addr, height, block_hash, recv_res)) = in_flight.next(), if !in_flight.is_empty() => {
                 let t_now = now_ms();
                 match recv_res {
-                    Ok((block, witnesses, wire_payload)) => {
+                    Ok(flat_block) => {
                         let segwit_on = feature_registry.is_feature_active(
                             "segwit",
                             height,
-                            block.header.timestamp,
+                            flat_block.header().timestamp,
                         );
-                        if empty_witness_unacceptable(&block, &witnesses, segwit_on) {
-                            let sz = wire_payload
-                                .as_ref()
-                                .map(|w| w.len() as u64)
-                                .unwrap_or_else(|| estimate_block_bytes(&block, &witnesses) as u64);
-                            note_discard(DiscardReason::EmptyWitness, Some(height), sz);
+                        let block_size = flat_block.raw_bytes().len();
+                        if empty_witness_unacceptable_flat(flat_block.as_ref(), segwit_on) {
+                            note_discard(
+                                DiscardReason::EmptyWitness,
+                                Some(height),
+                                block_size as u64,
+                            );
                             warn!(
                                 "[IBD_FRONTIER] height={} peer={}: rejecting empty-witness payload, rescheduling",
                                 height, peer_addr
@@ -397,12 +398,29 @@ pub(crate) async fn run_frontier_download_driver(ctx: FrontierDriverCtx) -> Resu
                             sched.on_request_cancelled(peer_id, height);
                             continue;
                         }
+                        if flat_block.tx_count() == 0 {
+                            sched.on_request_cancelled(peer_id, height);
+                            continue;
+                        }
+                        let tx_ids = flat_block.compute_tx_ids();
+                        let merkle_ok = matches!(
+                            blvm_protocol::mining::calculate_merkle_root_from_tx_ids(&tx_ids),
+                            Ok(root) if root == flat_block.header().merkle_root
+                        );
+                        if !merkle_ok {
+                            warn!(
+                                "[IBD_FRONTIER] height={} peer={}: merkle root mismatch, rescheduling",
+                                height, peer_addr
+                            );
+                            sched.on_request_cancelled(peer_id, height);
+                            continue;
+                        }
+                        super::wire_txids::stash_wire_tx_ids(
+                            height,
+                            flat_block.header().merkle_root,
+                            tx_ids,
+                        );
 
-                        let block_size = wire_payload
-                            .as_ref()
-                            .map(|w| w.len())
-                            .filter(|&n| n > 0)
-                            .unwrap_or_else(|| estimate_block_bytes(&block, &witnesses));
                         let actual_bytes = block_size.clamp(1, u32::MAX as usize) as u32;
                         note_body_rx(height, block_size as u64);
 
@@ -419,42 +437,28 @@ pub(crate) async fn run_frontier_download_driver(ctx: FrontierDriverCtx) -> Resu
                                     && let Some(loser_ep) = registry.get(loser_id)
                                     && let Some(ref net) = ctx.network
                                 {
-                                    net.cancel_block_request(loser_ep.addr, block_hash);
+                                    net.cancel_flat_block_request(loser_ep.addr, block_hash);
                                 }
-
-                                ARC_BLOCK_CREATED.fetch_add(1, Ordering::Relaxed);
-                                let block_arc = Arc::new(block);
-                                let wit_arc = Arc::new(witnesses);
 
                                 // Submit WAN block to RAM-bounded persist lane (same durability path as ChunkAssigner).
                                 let submit_outcome = super::persist_lane::submit(PersistJob {
                                     height: h,
                                     hash: block_hash,
-                                    block: Arc::clone(&block_arc),
-                                    witnesses: Arc::clone(&wit_arc),
-                                    wire: if wire_bytes_store_enabled() {
-                                        wire_payload.as_ref().map(|w| Arc::new(w.clone()))
-                                    } else {
-                                        None
-                                    },
+                                    block: Arc::clone(&flat_block),
                                     bytes: block_size as u64,
                                 });
                                 if matches!(submit_outcome, PersistSubmitOutcome::FallbackInline)
-                                    && let Err(e) = try_persist_gap_block_for_local_inject_with_wire(
+                                    && let Err(e) = gap_persist_write_one_flat(
                                         &ctx.blockstore,
-                                        Some(&ctx.validation_height),
                                         h,
                                         block_hash,
-                                        block_arc.as_ref(),
-                                        wit_arc.as_ref(),
-                                        ctx.protocol_version,
-                                        wire_payload.as_deref(),
+                                        flat_block.as_ref(),
                                     )
                                 {
                                     warn!("[IBD_FRONTIER] height={} inline persist failed: {e}", h);
                                 }
 
-                                if ctx.block_tx.send((h, block_arc, wit_arc)).await.is_err() {
+                                if ctx.block_tx.send((h, flat_block)).await.is_err() {
                                     info!("[IBD_FRONTIER] block_tx closed while sending height={h}");
                                     break;
                                 }
@@ -547,23 +551,17 @@ pub(crate) async fn run_frontier_download_driver(ctx: FrontierDriverCtx) -> Resu
                         let Some(expected_hash) = hash_opt else {
                             break;
                         };
-                        match try_load_local_ibd_block(
+                        match try_load_local_ibd_flat_block(
                             &ctx.blockstore,
                             h,
                             expected_hash,
                             ctx.protocol_version,
                         ) {
-                            Ok(Some((block, witnesses))) => {
-                                let est = estimate_block_bytes(&block, &witnesses)
+                            Ok(Some(flat)) => {
+                                let est = estimate_flat_block_bytes(flat.as_ref())
                                     .clamp(1, u32::MAX as usize) as u32;
                                 sched.mark_stored(h, est);
-                                ARC_BLOCK_CREATED.fetch_add(1, Ordering::Relaxed);
-                                if ctx
-                                    .block_tx
-                                    .send((h, Arc::new(block), Arc::new(witnesses)))
-                                    .await
-                                    .is_err()
-                                {
+                                if ctx.block_tx.send((h, flat)).await.is_err() {
                                     return Ok(());
                                 }
                                 local_probe_cursor += 1;
@@ -785,7 +783,7 @@ async fn dispatch_actions(
                 for &(h, hash) in &pairs {
                     wire_hash_gate::note_want(hash, h);
                 }
-                let rxs = net.register_block_requests_batch(ep.addr, &hashes);
+                let rxs = net.register_flat_block_requests_batch(ep.addr, &hashes);
                 let inventory: Vec<InventoryVector> = pairs
                     .iter()
                     .map(|&(h, hash)| InventoryVector {
@@ -801,7 +799,7 @@ async fn dispatch_actions(
                     Err(e) => {
                         warn!("[IBD_FRONTIER] failed to serialize GetData: {e}");
                         for &(h, hash) in &pairs {
-                            net.cancel_block_request(ep.addr, hash);
+                            net.cancel_flat_block_request(ep.addr, hash);
                             wire_hash_gate::forget_want(hash);
                             sched.on_request_cancelled(peer, h);
                         }
@@ -817,7 +815,7 @@ async fn dispatch_actions(
                         is_hedge
                     );
                     for &(_, hash) in &pairs {
-                        net.cancel_block_request(ep.addr, hash);
+                        net.cancel_flat_block_request(ep.addr, hash);
                         wire_hash_gate::forget_want(hash);
                     }
                     registry.remove_by_id(peer);
@@ -1049,7 +1047,7 @@ mod tests {
         let driver = tokio::spawn(run_frontier_download_driver(ctx));
 
         let mut received_heights = Vec::new();
-        while let Some((h, _blk, _wit)) = block_rx.recv().await {
+        while let Some((h, _blk)) = block_rx.recv().await {
             received_heights.push(h);
             validation_height.store(h, Ordering::Relaxed);
         }

@@ -7,8 +7,7 @@
 //! validates block content.
 
 use super::insert_reorder_gap_aware;
-use super::latch_env;
-use super::types::{SharedBlock, SharedWitnesses, estimate_block_bytes};
+use super::types::{SharedBlock, estimate_flat_block_bytes, shared_block_from_owned};
 use super::wire_hash_gate;
 use blvm_protocol::segwit::Witness;
 use blvm_protocol::{Block, Hash};
@@ -21,7 +20,6 @@ use tracing::info;
 struct QueuedLateBody {
     height: u64,
     block: SharedBlock,
-    witnesses: SharedWitnesses,
     est_bytes: u64,
 }
 
@@ -106,15 +104,24 @@ fn log_admit(h: u64, peer: SocketAddr, next_needed: u64) {
     info!("[IBD_LATE_BODY_ADMIT] h={h} peer={peer} next_needed={next_needed} (late arrival used)");
 }
 
-/// Admit a late body. `true` means it is queued for the same
+/// Fast check used by the P2P wire layer to decide whether an unsolicited `"block"` frame
+/// belongs to the active IBD window and should be parsed zero-copy into `Arc<FlatBlock>`.
+pub(crate) fn wants_hash(block_hash: Hash) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let Some(h) = wire_hash_gate::lookup_want(block_hash) else {
+        return false;
+    };
+    let Some(next_needed) = wire_hash_gate::current_next_needed() else {
+        return false;
+    };
+    h >= next_needed && h <= next_needed.saturating_add(max_ahead())
+}
+
+/// Admit a late zero-copy `FlatBlock`. `true` means it is queued for the same
 /// `insert_reorder_gap_aware` path a normal receive uses.
-pub(crate) fn try_admit(
-    peer_addr: SocketAddr,
-    block_hash: Hash,
-    block: Block,
-    witnesses: Vec<Vec<Witness>>,
-    _wire_payload: Option<Vec<u8>>,
-) -> bool {
+pub(crate) fn try_admit(peer_addr: SocketAddr, block_hash: Hash, block: SharedBlock) -> bool {
     if !enabled() {
         return false;
     }
@@ -137,7 +144,7 @@ pub(crate) fn try_admit(
         return false;
     }
     let (max_blocks, max_bytes) = late_body_caps_for_ram(super::memory::ibd_host_total_ram_mb());
-    let est_bytes = (estimate_block_bytes(&block, &witnesses) as u64).max(4 * 1024);
+    let est_bytes = (estimate_flat_block_bytes(block.as_ref()) as u64).max(4 * 1024);
     let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if !is_exact_tip
         && (q.len() >= max_blocks
@@ -151,8 +158,7 @@ pub(crate) fn try_admit(
     }
     q.push_back(QueuedLateBody {
         height: h,
-        block: Arc::new(block),
-        witnesses: Arc::new(witnesses),
+        block,
         est_bytes,
     });
     QUEUED_COUNT.store(q.len(), Ordering::Relaxed);
@@ -162,9 +168,33 @@ pub(crate) fn try_admit(
     true
 }
 
+/// Legacy owned-block adapter used only by non-IBD `complete_block_request_with_wire` callers.
+pub(crate) fn try_admit_owned(
+    peer_addr: SocketAddr,
+    block_hash: Hash,
+    block: Block,
+    witnesses: Vec<Vec<Witness>>,
+    wire_payload: Option<Vec<u8>>,
+) -> bool {
+    if !wants_hash(block_hash) {
+        return false;
+    }
+    let flat = match wire_payload
+        .and_then(|bytes| blvm_primitives::FlatBlock::parse(Arc::from(bytes)).ok())
+        .map(Arc::new)
+    {
+        Some(f) => f,
+        None => match shared_block_from_owned(&block, &witnesses) {
+            Ok(f) => f,
+            Err(_) => return false,
+        },
+    };
+    try_admit(peer_addr, block_hash, flat)
+}
+
 /// Coordinator drain. Present/evict accounting stays in `insert_reorder_gap_aware`.
 pub(crate) fn drain_late_admits(
-    reorder_buffer: &mut std::collections::BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    reorder_buffer: &mut std::collections::BTreeMap<u64, SharedBlock>,
     next_needed: u64,
     buffer_limit: usize,
     window: u64,
@@ -182,7 +212,6 @@ pub(crate) fn drain_late_admits(
             reorder_buffer,
             item.height,
             item.block,
-            item.witnesses,
             next_needed,
             buffer_limit,
             window,
@@ -216,8 +245,8 @@ mod tests {
 
     static TEST_LOCK: StdMutex<()> = StdMutex::new(());
 
-    fn dummy_block() -> Block {
-        Block {
+    fn dummy_block() -> SharedBlock {
+        let blk = Block {
             header: BlockHeader {
                 version: 1,
                 timestamp: 1,
@@ -233,7 +262,8 @@ mod tests {
                 lock_time: 0,
             }]
             .into(),
-        }
+        };
+        crate::node::parallel_ibd::types::test_shared_block(blk.header.clone())
     }
 
     fn peer() -> SocketAddr {
@@ -252,7 +282,7 @@ mod tests {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let hash = [0xA1u8; 32];
         arm(hash, 110, 99, 64);
-        assert!(try_admit(peer(), hash, dummy_block(), vec![], None));
+        assert!(try_admit(peer(), hash, dummy_block()));
         let mut reorder = BTreeMap::new();
         drain_late_admits(&mut reorder, 100, 4096, 64, 0);
         assert!(reorder.contains_key(&110), "reorder has h");
@@ -265,7 +295,7 @@ mod tests {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let hash = [0xA2u8; 32];
         arm(hash, 50, 99, 64);
-        assert!(!try_admit(peer(), hash, dummy_block(), vec![], None));
+        assert!(!try_admit(peer(), hash, dummy_block()));
         wire_hash_gate::forget_want(hash);
     }
 
@@ -277,7 +307,7 @@ mod tests {
         set_max_ahead_for_test(64);
         let hash = [0xA3u8; 32];
         wire_hash_gate::forget_want(hash);
-        assert!(!try_admit(peer(), hash, dummy_block(), vec![], None));
+        assert!(!try_admit(peer(), hash, dummy_block()));
     }
 
     #[test]
@@ -298,11 +328,11 @@ mod tests {
         wire_hash_gate::note_want(h_tip, 100);
         super::super::memory::publish_ibd_pressure(super::super::memory::PressureLevel::Critical);
         assert!(
-            !try_admit(peer(), h_ahead, dummy_block(), vec![], None),
+            !try_admit(peer(), h_ahead, dummy_block()),
             "ahead late body must be rejected under Critical pressure"
         );
         assert!(
-            try_admit(peer(), h_tip, dummy_block(), vec![], None),
+            try_admit(peer(), h_tip, dummy_block()),
             "exact tip h == next_needed must still be admitted under Critical pressure"
         );
         assert_eq!(queued_count(), 1);

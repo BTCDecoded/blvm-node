@@ -327,6 +327,38 @@ pub fn block_input_keys_and_tx_ids_filtered(
     block_input_keys_into_filtered_with_tx_ids(block, tx_ids_buf, keys_out)
 }
 
+/// Zero-copy `FlatBlock` variant of [`block_input_keys_and_tx_ids_filtered`].
+pub fn flat_block_input_keys_and_tx_ids_filtered(
+    flat: &blvm_primitives::FlatBlock,
+    tx_ids_buf: &mut Vec<Hash>,
+    keys_out: &mut Vec<OutPointKey>,
+) -> usize {
+    tx_ids_buf.clear();
+    tx_ids_buf.extend(flat.compute_tx_ids());
+    keys_out.clear();
+    let tx_count = flat.tx_count();
+    if tx_count <= 1 {
+        return 0;
+    }
+    let mut prior_non_cb_txids: rustc_hash::FxHashSet<Hash> =
+        rustc_hash::FxHashSet::with_capacity_and_hasher(tx_count, Default::default());
+    let mut filtered = 0usize;
+    for (idx, tx) in flat.txs().enumerate().skip(1) {
+        for input in tx.inputs() {
+            let prev = input.prevout();
+            if prior_non_cb_txids.contains(&prev.hash) {
+                filtered += 1;
+            } else {
+                keys_out.push(outpoint_to_key(&prev));
+            }
+        }
+        if idx < tx_ids_buf.len() {
+            prior_non_cb_txids.insert(tx_ids_buf[idx]);
+        }
+    }
+    filtered
+}
+
 /// Engine-mode variant: only compute tx_ids (keys are not needed when the age-tiered engine
 /// owns UTXO resolution). Avoids iterating all inputs a second time for key extraction.
 pub fn compute_tx_ids_only(block: &Block, tx_ids_buf: &mut Vec<Hash>) {

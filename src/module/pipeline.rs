@@ -170,6 +170,12 @@ fn route_bytes(method: &str, params: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 /// Apply `filter_block_before_store` when a module registers it. Fail-open on errors/timeouts.
+/// Returns `true` when at least one external block-filter module is attached.
+#[inline]
+pub fn has_block_filter_pipeline() -> bool {
+    pipeline_handles().is_some()
+}
+
 pub fn try_filter_block_before_store(
     height: u64,
     block: Block,

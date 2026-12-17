@@ -216,11 +216,19 @@ pub(crate) fn reject_if_bad_prev_hash(
     block: &Block,
     height: u64,
 ) -> Result<Option<ValidationResult>> {
+    reject_if_bad_prev_hash_header(blockstore, &block.header, height)
+}
+
+pub(crate) fn reject_if_bad_prev_hash_header(
+    blockstore: &BlockStore,
+    header: &blvm_protocol::BlockHeader,
+    height: u64,
+) -> Result<Option<ValidationResult>> {
     if height == 0 {
         return Ok(None);
     }
     if let Some(parent) = blockstore.get_header_at_height(height - 1)?
-        && !blvm_consensus::block::validate_prev_block_hash(&block.header, &parent)
+        && !blvm_consensus::block::validate_prev_block_hash(header, &parent)
     {
         return Ok(Some(ValidationResult::Invalid(
             "Block prev_block_hash does not match parent header hash".to_string(),

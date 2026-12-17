@@ -932,13 +932,7 @@ static LAST_JEMALLOC_RETAINED_PURGE_MS: AtomicU64 = AtomicU64::new(0);
 const JEMALLOC_RETAINED_PURGE_MIN_INTERVAL_MS: u64 = 60_000;
 
 /// Snapshot download→coordinator channel occupancy for [MEM_REPORT] `block_tx_len=`.
-pub(crate) fn note_block_tx_len(
-    tx: &tokio::sync::mpsc::Sender<(
-        u64,
-        super::types::SharedBlock,
-        super::types::SharedWitnesses,
-    )>,
-) {
+pub(crate) fn note_block_tx_len(tx: &tokio::sync::mpsc::Sender<(u64, super::types::SharedBlock)>) {
     let len = tx.max_capacity().saturating_sub(tx.capacity()) as u64;
     BLOCK_TX_LEN.store(len, Ordering::Relaxed);
 }
@@ -946,15 +940,12 @@ pub(crate) fn note_block_tx_len(
 /// Update shared reorder-buffer counters for [MEM_REPORT] attribution.
 #[cfg(feature = "production")]
 pub(crate) fn sync_reorder_buffer_stats(
-    reorder_buffer: &std::collections::BTreeMap<
-        u64,
-        (super::types::SharedBlock, super::types::SharedWitnesses),
-    >,
+    reorder_buffer: &std::collections::BTreeMap<u64, super::types::SharedBlock>,
 ) {
-    use super::types::estimate_block_bytes;
+    use super::types::estimate_flat_block_bytes;
     let mut bytes = 0u64;
-    for (block, witnesses) in reorder_buffer.values() {
-        bytes += estimate_block_bytes(block.as_ref(), witnesses.as_ref()) as u64;
+    for block in reorder_buffer.values() {
+        bytes += estimate_flat_block_bytes(block.as_ref()) as u64;
     }
     BLOCK_BUFFER_COUNT.store(reorder_buffer.len() as u64, Ordering::Relaxed);
     BLOCK_BUFFER_BYTES.store(bytes, Ordering::Relaxed);
@@ -962,10 +953,7 @@ pub(crate) fn sync_reorder_buffer_stats(
 
 #[cfg(not(feature = "production"))]
 pub(crate) fn sync_reorder_buffer_stats(
-    _reorder_buffer: &std::collections::BTreeMap<
-        u64,
-        (super::types::SharedBlock, super::types::SharedWitnesses),
-    >,
+    _reorder_buffer: &std::collections::BTreeMap<u64, super::types::SharedBlock>,
 ) {
 }
 

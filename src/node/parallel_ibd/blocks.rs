@@ -42,6 +42,32 @@ pub(crate) fn index_ibd_flushed_blocks(
     storage.chain().index_connected_blocks_batch(&entries)
 }
 
+/// Zero-copy `FlatBlock` variant of [`index_ibd_flushed_blocks`].
+pub(crate) fn index_ibd_flushed_flat_blocks(
+    storage: &Storage,
+    block_hashes: &[Hash],
+    chunk: &[(
+        crate::node::parallel_ibd::types::SharedBlock,
+        u64,
+        blvm_consensus::reorganization::BlockUndoLog,
+    )],
+    heights: &[u64],
+) -> Result<()> {
+    debug_assert_eq!(block_hashes.len(), chunk.len());
+    debug_assert_eq!(block_hashes.len(), heights.len());
+    let headers: Vec<BlockHeader> = chunk
+        .iter()
+        .map(|(flat, _, _)| flat.header().clone())
+        .collect();
+    let entries: Vec<(&Hash, &BlockHeader, u64)> = (0..block_hashes.len())
+        .map(|i| (&block_hashes[i], &headers[i], heights[i]))
+        .collect();
+    if let Some((_, header, height)) = entries.first() {
+        storage.ensure_parent_chainwork(header, *height)?;
+    }
+    storage.chain().index_connected_blocks_batch(&entries)
+}
+
 /// Validate and store a block.
 ///
 /// Prepares validation context, validates the block, and stores it if valid.

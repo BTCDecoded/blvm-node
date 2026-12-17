@@ -1409,6 +1409,173 @@ impl BlockStore {
         Ok(())
     }
 
+    /// Store a wire-backed [`blvm_primitives::FlatBlock`] directly into blockstore / flat files
+    /// without constructing an owned `Block` or running bincode serialization on the body.
+    pub fn store_flat_block(&self, flat: &blvm_primitives::FlatBlock, height: u64) -> Result<()> {
+        let block_hash = self.get_header_hash(flat.header());
+        let row_key = block_height_row_key(height, &block_hash);
+        let data_to_store = self.maybe_offload_block_blob_and_sync(
+            Some(row_key.as_slice()),
+            &block_hash,
+            encode_wire_body_blob(flat.raw_bytes()),
+        )?;
+        let header_data = bincode::serialize(flat.header())?;
+        let metadata = BlockMetadata {
+            n_tx: flat.tx_count() as u32,
+        };
+        let metadata_data = bincode::serialize(&metadata)?;
+        let height_bytes = height.to_be_bytes();
+        let mut ops = vec![
+            (
+                self.blocks.as_ref(),
+                row_key.as_slice(),
+                Some(data_to_store.as_slice()),
+            ),
+            (
+                self.headers.as_ref(),
+                row_key.as_slice(),
+                Some(header_data.as_slice()),
+            ),
+            (
+                self.block_metadata.as_ref(),
+                row_key.as_slice(),
+                Some(metadata_data.as_slice()),
+            ),
+            (
+                self.hash_to_height.as_ref(),
+                block_hash.as_slice(),
+                Some(height_bytes.as_slice()),
+            ),
+            (
+                self.height_index.as_ref(),
+                height_bytes.as_slice(),
+                Some(block_hash.as_slice()),
+            ),
+            (
+                self.recent_headers.as_ref(),
+                height_bytes.as_slice(),
+                Some(header_data.as_slice()),
+            ),
+        ];
+        let remove_bytes = height.saturating_sub(12).to_be_bytes();
+        if height > 11 {
+            ops.push((self.recent_headers.as_ref(), remove_bytes.as_slice(), None));
+        }
+        crate::storage::database::commit_keyed(&ops)
+    }
+
+    /// Batched wire-bytes store for [`blvm_primitives::FlatBlock`] (`P7` Phase B).
+    ///
+    /// Writes `BLVW` raw wire blobs plus header/height/metadata/recent indexes in a single heed3
+    /// write transaction with zero owned `Block` construction or body bincode serialization.
+    pub fn store_flat_blocks_batch(
+        &self,
+        items: &[(&blvm_primitives::FlatBlock, u64)],
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        #[cfg(feature = "heed3")]
+        {
+            let n = items.len();
+            let mut flush_order = Vec::with_capacity(n);
+            let mut heights = Vec::with_capacity(n);
+            let mut hashes = Vec::with_capacity(n);
+            let mut bodies = Vec::with_capacity(n);
+            let mut headers = Vec::with_capacity(n);
+            let mut witness_blobs: Vec<Option<Vec<u8>>> = Vec::with_capacity(n);
+            let mut metas = Vec::with_capacity(n);
+            let mut recent = Vec::with_capacity(n);
+            for (i, (flat, height)) in items.iter().enumerate() {
+                let block_hash = self.get_header_hash(flat.header());
+                let block_data = encode_wire_body_blob(flat.raw_bytes());
+                let header_data = bincode::serialize(flat.header())?;
+                let metadata_data = bincode::serialize(&BlockMetadata {
+                    n_tx: flat.tx_count() as u32,
+                })?;
+                flush_order.push(i);
+                heights.push(*height);
+                hashes.push(block_hash);
+                bodies.push(block_data);
+                headers.push(Arc::new(header_data.clone()));
+                witness_blobs.push(None);
+                metas.push(metadata_data);
+                recent.push((*height, header_data));
+            }
+            if self.try_ibd_flush_heed3_unified(
+                &flush_order,
+                &heights,
+                &hashes,
+                &bodies,
+                &headers,
+                &witness_blobs,
+                &metas,
+                &recent,
+            )? {
+                return Ok(());
+            }
+        }
+        for (flat, height) in items {
+            self.store_flat_block(flat, *height)?;
+        }
+        Ok(())
+    }
+
+    /// Parse a stored block row directly into `Arc<FlatBlock>` without owned `Block` construction
+    /// when the row holds a `BLVW` wire payload. Legacy bincode rows fall back to re-encoding once.
+    pub(crate) fn flat_from_stored_rows(
+        body: &[u8],
+        witness_row: Option<&[u8]>,
+    ) -> Result<Arc<blvm_primitives::FlatBlock>> {
+        if let Some(payload) = decode_wire_body_blob(body) {
+            let flat = blvm_primitives::FlatBlock::parse(Arc::from(payload))
+                .map_err(|e| anyhow::anyhow!("wire body FlatBlock::parse: {e}"))?;
+            return Ok(Arc::new(flat));
+        }
+        let block = Self::decode_block_blob(body)?;
+        let witnesses = match witness_row {
+            Some(row) => Self::decode_witness_blob(row)?,
+            None => Vec::new(),
+        };
+        let has_wit = witnesses
+            .iter()
+            .any(|txw| txw.iter().any(|stack| !stack.is_empty()));
+        let wire = blvm_protocol::serialization::block::serialize_block_with_witnesses(
+            &block, &witnesses, has_wit,
+        );
+        let flat = blvm_primitives::FlatBlock::parse(Arc::from(wire))
+            .map_err(|e| anyhow::anyhow!("legacy block FlatBlock::parse: {e}"))?;
+        Ok(Arc::new(flat))
+    }
+
+    /// Load a stored block at `(height, block_hash)` directly as `Arc<FlatBlock>`.
+    pub fn get_flat_block_at_height(
+        &self,
+        height: u64,
+        block_hash: &Hash,
+    ) -> Result<Option<Arc<blvm_primitives::FlatBlock>>> {
+        let row_key = block_height_row_key(height, block_hash);
+        let raw_body = match self.blocks.get(&row_key)? {
+            Some(b) => Some(b),
+            None => self.blocks.get(block_hash.as_slice())?,
+        };
+        let Some(raw_body) = raw_body else {
+            return Ok(None);
+        };
+        let body = self.resolve_block_blob(raw_body)?;
+        if decode_wire_body_blob(&body).is_some() {
+            return Ok(Some(Self::flat_from_stored_rows(&body, None)?));
+        }
+        let wit_row = match self.witnesses.get(&row_key)? {
+            Some(w) => Some(w),
+            None => self.witnesses.get(block_hash.as_slice())?,
+        };
+        Ok(Some(Self::flat_from_stored_rows(
+            &body,
+            wit_row.as_deref(),
+        )?))
+    }
+
     /// Batched wire-bytes store for `BLVM_IBD_WIRE_BYTES_STORE=1` (`ibd-persist-lane`).
     ///
     /// Writes `BLVW` raw wire blobs (which embed witnesses) plus header/height/metadata/recent
@@ -2603,6 +2770,12 @@ impl BlockStore {
     /// Get the hash of a block
     pub fn get_block_hash(&self, block: &Block) -> Hash {
         self.block_hash(block)
+    }
+
+    /// Calculate block hash directly from a [`BlockHeader`] without requiring an owned [`Block`].
+    #[inline]
+    pub fn get_header_hash(&self, header: &BlockHeader) -> Hash {
+        crate::storage::hashing::header_double_sha256(header)
     }
 
     #[inline]

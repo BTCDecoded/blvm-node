@@ -19,8 +19,6 @@ pub(crate) use env_latch::latch_env;
 pub(crate) mod body_dup;
 mod feeder;
 mod feeder_miss;
-#[cfg(feature = "production")]
-pub(crate) mod flat_block_stage;
 pub(crate) mod frontier_driver;
 pub(crate) mod frontier_scheduler;
 pub(crate) mod headers;
@@ -69,23 +67,21 @@ pub use chunk_assigner::BlockChunk;
 use download::{download_chunk, is_snapshot_sourced_peer, local_disk_peer_ids};
 use feeder::{new_feeder_state, run_feeder_thread};
 use local_block::{
-    body_warehouse_enabled, coordinator_inject_local_gap, flush_path_body_tip,
+    body_warehouse_enabled, coordinator_inject_local_gap_flat, flush_path_body_tip,
     ibd_local_gap_fill_enabled, ibd_local_gap_fill_max_height, probe_confirmed_body_height,
     probe_highest_stored_body_height, seed_wan_body_tip_at_ibd_start,
 };
 use memory::{IbdTuningContext, MemoryGuard};
 #[cfg(feature = "production")]
 use types::PrefetchWorkItemV2;
-use types::{ReadyItem, SharedBlock, SharedWitnesses};
+use types::{ReadyItem, SharedBlock};
 
 use crate::network::NetworkManager;
 use crate::network::peer_scoring::is_lan_peer;
 use crate::storage::Storage;
 use crate::storage::blockstore::{BlockMetadata, BlockStore, block_height_row_key};
 use crate::storage::database::IBD_UTXO_STORE_SUBDIR;
-use crate::storage::disk_utxo::{
-    OutPointKey, block_input_keys_and_tx_ids_filtered, compute_tx_ids_only,
-};
+use crate::storage::disk_utxo::{OutPointKey, flat_block_input_keys_and_tx_ids_filtered};
 use crate::utils::{IBD_YIELD_SLEEP, MESSAGE_PROCESSOR_POLL_SLEEP};
 use anyhow::{Context, Result};
 use blvm_protocol::bip_validation::Bip30Index;
@@ -264,7 +260,7 @@ const W34_FEEDER_PREFETCH_TARGET: usize = 16;
 
 /// W34h: true when reorder has any height in `[next_needed, next_needed + target)`.
 fn reorder_has_feeder_prefetch_band(
-    reorder_buffer: &BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    reorder_buffer: &BTreeMap<u64, SharedBlock>,
     next_needed: u64,
     target: usize,
 ) -> bool {
@@ -297,7 +293,7 @@ pub(crate) fn tip_gap_body_in_pipeline(
 
 /// Contiguous bodies in `reorder` starting at `next_needed` (0 ⇒ tip hole).
 pub(crate) fn reorder_contig_runway(
-    reorder: &std::collections::BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    reorder: &std::collections::BTreeMap<u64, SharedBlock>,
     next_needed: u64,
 ) -> u64 {
     have_contig_runway(reorder, |_| false, next_needed)
@@ -308,7 +304,7 @@ pub(crate) fn reorder_contig_runway(
 /// alone left `FIRST_HOLE` at H+1 and the hero GetData'd the sprint (R-102 max skip
 /// **128**, desert 13–20k **151** after a 34k in-stripe burst).
 pub(crate) fn have_contig_runway(
-    reorder: &std::collections::BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    reorder: &std::collections::BTreeMap<u64, SharedBlock>,
     feeder_has: impl Fn(u64) -> bool,
     next_needed: u64,
 ) -> u64 {
@@ -326,7 +322,7 @@ pub(crate) fn have_contig_runway(
 
 /// Heights in reorder strictly above `next_needed` (ahead of tip cursor).
 pub(crate) fn reorder_ahead_buffered(
-    reorder: &std::collections::BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    reorder: &std::collections::BTreeMap<u64, SharedBlock>,
     next_needed: u64,
 ) -> usize {
     reorder.range((next_needed.saturating_add(1))..).count()
@@ -334,7 +330,7 @@ pub(crate) fn reorder_ahead_buffered(
 
 /// Lowest ahead height in reorder, if any.
 pub(crate) fn reorder_first_ahead(
-    reorder: &std::collections::BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    reorder: &std::collections::BTreeMap<u64, SharedBlock>,
     next_needed: u64,
 ) -> Option<u64> {
     reorder
@@ -1415,8 +1411,6 @@ impl Drop for ParallelIbdSessionGuard {
         PARALLEL_IBD_SESSION_ACTIVE.store(false, Ordering::Release);
         memory::reset_ibd_pressure_on_session_end();
         wire_txids::clear_wire_tx_ids();
-        #[cfg(feature = "production")]
-        flat_block_stage::clear_flat_block_stash();
         if let Some(network) = self.network.take() {
             network.set_ibd_tx_relay_suppressed(false);
             network.clear_ibd_evicted_ips();
@@ -1444,7 +1438,7 @@ impl Drop for ParallelIbdSessionGuard {
 /// extracts keys+txids here for prefetch workers.
 fn prepare_coord_dispatch_bufs(
     engine_mode: bool,
-    block: &Block,
+    block: &blvm_primitives::FlatBlock,
     tx_ids_buf: &mut Vec<Hash>,
     keys_buf: &mut Vec<crate::storage::disk_utxo::OutPointKey>,
 ) {
@@ -1453,7 +1447,7 @@ fn prepare_coord_dispatch_bufs(
     if engine_mode {
         return;
     }
-    block_input_keys_and_tx_ids_filtered(block, tx_ids_buf, keys_buf);
+    flat_block_input_keys_and_tx_ids_filtered(block, tx_ids_buf, keys_buf);
 }
 
 /// Under Emergency, try to pull `next_needed` from `block_rx` into `reorder_buffer` without
@@ -1463,8 +1457,8 @@ fn prepare_coord_dispatch_bufs(
 /// [`gap_admit_window`] (256) caused live GAP_ADMIT_DROP storms during bulk catch-up while
 /// the main loop already admitted with `wan_bulk_admit_window` (1024).
 pub(crate) fn emergency_drain_block_rx_for_gap(
-    block_rx: &mut tokio::sync::mpsc::Receiver<(u64, SharedBlock, SharedWitnesses)>,
-    reorder_buffer: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    block_rx: &mut tokio::sync::mpsc::Receiver<(u64, SharedBlock)>,
+    reorder_buffer: &mut BTreeMap<u64, SharedBlock>,
     next_needed: u64,
     max_reorder_len: usize,
     admit_limit: usize,
@@ -1477,13 +1471,12 @@ pub(crate) fn emergency_drain_block_rx_for_gap(
     }
     // S2a: always use coordinator-scale `admit_limit` for half-cap throttle — never
     // `reorder.len()+1`, which weakens S2 as the buffer bloats past the nominal cap.
-    while let Ok((h, block, witnesses)) = block_rx.try_recv() {
+    while let Ok((h, block)) = block_rx.try_recv() {
         *total_received += 1;
         if !insert_reorder_gap_aware(
             reorder_buffer,
             h,
             block,
-            witnesses,
             next_needed,
             admit_limit,
             admit_window,
@@ -1507,8 +1500,8 @@ pub(crate) fn emergency_drain_block_rx_for_gap(
 /// `block_tx closed` storms on synth — kept single-batch tip-sort. Channel cap this
 /// harness is 1056 with `BATCH_DRAIN_LIMIT=2000`, so one batch already covers the FIFO.
 pub(crate) fn drain_block_rx_tip_first(
-    block_rx: &mut tokio::sync::mpsc::Receiver<(u64, SharedBlock, SharedWitnesses)>,
-    reorder_buffer: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    block_rx: &mut tokio::sync::mpsc::Receiver<(u64, SharedBlock)>,
+    reorder_buffer: &mut BTreeMap<u64, SharedBlock>,
     dispatched: &mut rustc_hash::FxHashSet<u64>,
     next_needed: u64,
     admit_limit: usize,
@@ -1527,13 +1520,13 @@ pub(crate) fn drain_block_rx_tip_first(
     if batch.is_empty() {
         return 0;
     }
-    batch.sort_by(|(a, _, _), (b, _, _)| {
+    batch.sort_by(|(a, _), (b, _)| {
         let a_tip = *a == next_needed;
         let b_tip = *b == next_needed;
         b_tip.cmp(&a_tip).then_with(|| a.cmp(b))
     });
     let mut admitted = 0usize;
-    for (h, block, witnesses) in batch {
+    for (h, block) in batch {
         *total_received += 1;
         if dispatched.contains(&h) {
             dispatched.remove(&h);
@@ -1542,7 +1535,6 @@ pub(crate) fn drain_block_rx_tip_first(
             reorder_buffer,
             h,
             block,
-            witnesses,
             next_needed,
             admit_limit,
             admit_window,
@@ -1557,7 +1549,7 @@ pub(crate) fn drain_block_rx_tip_first(
 /// True when the reorder buffer has headroom for bulk `recv_many` under Emergency.
 #[inline]
 pub(crate) fn emergency_may_bulk_recv(
-    reorder_buffer: &BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    reorder_buffer: &BTreeMap<u64, SharedBlock>,
     pipeline_quarter: usize,
 ) -> bool {
     reorder_buffer.len() < pipeline_quarter
@@ -2042,10 +2034,9 @@ fn defer_bridge_ahead_dispatch(
 /// `bridge_pending_max == 0` disables the S2b bridge check (tests / no-bridge paths).
 #[inline]
 pub(crate) fn insert_reorder_gap_aware(
-    reorder_buffer: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    reorder_buffer: &mut BTreeMap<u64, SharedBlock>,
     h: u64,
     block: SharedBlock,
-    witnesses: SharedWitnesses,
     next_needed: u64,
     buffer_limit: usize,
     window: u64,
@@ -2081,7 +2072,7 @@ pub(crate) fn insert_reorder_gap_aware(
         }
         return false;
     }
-    reorder_buffer.insert(h, (block, witnesses));
+    reorder_buffer.insert(h, block);
     tip_stage::mark_reorder(h);
     true
 }
@@ -2090,12 +2081,12 @@ pub(crate) fn insert_reorder_gap_aware(
 ///
 /// Prunes heights `< next_needed` (stale undispatched entries) and evicts the highest keys
 /// `> next_needed + window` until `len < half` or only the near-gap window remains.
-/// Complements S2/S2b drop-on-admit, which cannot free already-buffered `Arc<Block>` bodies.
+/// Complements S2/S2b drop-on-admit, which cannot free already-buffered `Arc<FlatBlock>` bodies.
 ///
 /// **S2e:** When the bridge is full, target deeper than `half−64` (live: reorder stuck at 936
 /// with bridge_pending=512, 1–2 evicts/tick, anon→14 GB). Aim for `max(window, half/4)`.
 pub(crate) fn evict_reorder_gap_pressure(
-    reorder_buffer: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    reorder_buffer: &mut BTreeMap<u64, SharedBlock>,
     next_needed: u64,
     buffer_limit: usize,
     window: u64,
@@ -2180,7 +2171,7 @@ pub(crate) fn evict_reorder_gap_pressure(
 /// stays inside its RAM-tier byte budget (`effective_reorder_block_cap`). Always protects the
 /// immediate tip runway `[next_needed, next_needed + 32]` so validation never starves.
 pub(crate) fn evict_reorder_memory_pressure(
-    reorder_buffer: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    reorder_buffer: &mut BTreeMap<u64, SharedBlock>,
     next_needed: u64,
     dynamic_buffer_limit: usize,
 ) -> usize {
@@ -2251,14 +2242,14 @@ fn prepare_coordinator_tip_handoff(
     gap_missing: bool,
     feeder_len: usize,
     peel_bridge: bool,
-    reorder_buffer: &mut BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    reorder_buffer: &mut BTreeMap<u64, SharedBlock>,
     dispatched: &mut rustc_hash::FxHashSet<u64>,
     ready_bridge: Option<&prefetch::OrderedReadyBridge>,
     admit_window: u64,
     bridge_pending_max: usize,
     wan_tip_crawl: bool,
     tip_in_feeder: bool,
-) -> Option<(SharedBlock, SharedWitnesses, usize, bool)> {
+) -> Option<(SharedBlock, usize, bool)> {
     if gap_missing || tip_in_feeder {
         return None;
     }
@@ -2286,14 +2277,14 @@ fn prepare_coordinator_tip_handoff(
         }
     }
     let was_dispatched = dispatched.remove(&next_needed);
-    let (block, witnesses) = reorder_buffer.remove(&next_needed)?;
+    let block = reorder_buffer.remove(&next_needed)?;
     dispatched.insert(next_needed);
-    Some((block, witnesses, peeled, was_dispatched))
+    Some((block, peeled, was_dispatched))
 }
 
 #[inline]
 pub(crate) fn emergency_has_gap_block(
-    reorder_buffer: &BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    reorder_buffer: &BTreeMap<u64, SharedBlock>,
     next_needed: u64,
 ) -> bool {
     reorder_buffer.contains_key(&next_needed)
@@ -2302,7 +2293,7 @@ pub(crate) fn emergency_has_gap_block(
 /// Legacy helper kept for unit tests — bulk recv is allowed when buffer has headroom.
 #[inline]
 pub(crate) fn emergency_gap_admission_unblocked(
-    reorder_buffer: &BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    reorder_buffer: &BTreeMap<u64, SharedBlock>,
     next_needed: u64,
     pipeline_quarter: usize,
 ) -> bool {
@@ -3290,7 +3281,7 @@ struct IbdWorkerCtx {
     config: ParallelIBDConfig,
     blockstore: Arc<crate::storage::blockstore::BlockStore>,
     network: Option<Arc<NetworkManager>>,
-    tx: tokio::sync::mpsc::Sender<(u64, SharedBlock, SharedWitnesses)>,
+    tx: tokio::sync::mpsc::Sender<(u64, SharedBlock)>,
     peer_scorer: Arc<crate::network::peer_scoring::PeerScorer>,
     assigner: Arc<ChunkAssigner>,
     workers_current_chunks: Arc<tokio::sync::Mutex<Vec<(String, u64, u64)>>>,
@@ -4081,7 +4072,7 @@ pub struct ParallelIBD {
 
 struct IbdCoordinatorCtx {
     assigner_for_coord: Arc<ChunkAssigner>,
-    block_rx: tokio::sync::mpsc::Receiver<(u64, SharedBlock, SharedWitnesses)>,
+    block_rx: tokio::sync::mpsc::Receiver<(u64, SharedBlock)>,
     blockstore_for_coord: Arc<BlockStore>,
     bootstrap_end: u64,
     bridge_pending_max: usize,
@@ -4115,7 +4106,7 @@ struct IbdCoordinatorCtx {
 struct ProactiveGapUnblock<'a, Inject, Dispatch> {
     admit_window: u64,
     assigner_for_coord: &'a Arc<ChunkAssigner>,
-    block_rx: &'a mut tokio::sync::mpsc::Receiver<(u64, SharedBlock, SharedWitnesses)>,
+    block_rx: &'a mut tokio::sync::mpsc::Receiver<(u64, SharedBlock)>,
     blockstore_for_coord: &'a Arc<BlockStore>,
     bridge_ahead_since: &'a mut Option<(u64, std::time::Instant)>,
     bridge_pending_max: usize,
@@ -4131,7 +4122,7 @@ struct ProactiveGapUnblock<'a, Inject, Dispatch> {
     live_body_tip_for_coord: u64,
     next_prefetch_height: &'a mut u64,
     ready_bridge_for_coord: &'a Option<Arc<prefetch::OrderedReadyBridge>>,
-    reorder_buffer: &'a mut std::collections::BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+    reorder_buffer: &'a mut std::collections::BTreeMap<u64, SharedBlock>,
     tip_inflight_grace: Duration,
     tip_inflight_since: &'a mut Option<(u64, std::time::Instant)>,
     total_received: &'a mut u64,
@@ -4142,20 +4133,12 @@ struct ProactiveGapUnblock<'a, Inject, Dispatch> {
 fn proactive_gap_unblock<Inject, Dispatch>(ctx: ProactiveGapUnblock<'_, Inject, Dispatch>)
 where
     Inject: FnMut(
-        &mut std::collections::BTreeMap<u64, (SharedBlock, SharedWitnesses)>,
+        &mut std::collections::BTreeMap<u64, SharedBlock>,
         u64,
         &rustc_hash::FxHashSet<u64>,
         bool,
     ) -> bool,
-    Dispatch: Fn(
-        (
-            Vec<OutPointKey>,
-            Vec<Hash>,
-            u64,
-            SharedBlock,
-            SharedWitnesses,
-        ),
-    ) -> Option<(u64, SharedBlock, SharedWitnesses)>,
+    Dispatch: Fn((Vec<OutPointKey>, Vec<Hash>, u64, SharedBlock)) -> Option<(u64, SharedBlock)>,
 {
     let ProactiveGapUnblock {
         admit_window,
@@ -4462,7 +4445,7 @@ where
             flight_tip_leftover,
             stalled_ms,
             next_needed,
-        ) && let Some((block, witnesses)) = reorder_buffer.remove(&next_needed)
+        ) && let Some(block) = reorder_buffer.remove(&next_needed)
         {
             prepare_coord_dispatch_bufs(
                 coord_engine_mode,
@@ -4472,7 +4455,7 @@ where
             );
             let keys_owned = std::mem::take(coord_keys_buf);
             let tx_ids_owned = std::mem::take(coord_tx_ids_buf);
-            let ready: ReadyItem = (next_needed, block, witnesses, keys_owned, tx_ids_owned);
+            let ready: ReadyItem = (next_needed, block, keys_owned, tx_ids_owned);
             if let Some(bridge) = ready_bridge_for_coord {
                 bridge.force_emit_tip_to_feeder(ready, feeder_state_for_coord);
                 static LEFTOVER_FEEDER_LOG_MS: std::sync::atomic::AtomicU64 =
@@ -4490,7 +4473,7 @@ where
                     );
                 }
             } else {
-                reorder_buffer.insert(next_needed, (ready.1, ready.2));
+                reorder_buffer.insert(next_needed, ready.1);
             }
         }
 
@@ -4506,7 +4489,7 @@ where
             && !in_bridge_pending;
         if case_b_ok {
             let case_b_t0 = std::time::Instant::now();
-            if let Some((block, witnesses, _, was_dispatched)) = prepare_coordinator_tip_handoff(
+            if let Some((block, _, was_dispatched)) = prepare_coordinator_tip_handoff(
                 next_needed,
                 false,
                 feeder_len_case_b,
@@ -4531,11 +4514,11 @@ where
                 );
                 let keys_owned = std::mem::take(coord_keys_buf);
                 let tx_ids_owned = std::mem::take(coord_tx_ids_buf);
-                if let Some((h, block, witnesses)) =
-                    dispatch_to_prefetch((keys_owned, tx_ids_owned, next_needed, block, witnesses))
+                if let Some((h, block)) =
+                    dispatch_to_prefetch((keys_owned, tx_ids_owned, next_needed, block))
                 {
                     dispatched.remove(&h);
-                    reorder_buffer.insert(h, (block, witnesses));
+                    reorder_buffer.insert(h, block);
                 }
                 if synthetic_wan::bulk_local_disk_stream()
                     && case_b_t0.elapsed() >= Duration::from_millis(500)
@@ -5862,7 +5845,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
         validation_height_for_coord,
         wan_multi_peer,
     } = ctx;
-    let mut reorder_buffer: std::collections::BTreeMap<u64, (SharedBlock, SharedWitnesses)> =
+    let mut reorder_buffer: std::collections::BTreeMap<u64, SharedBlock> =
         std::collections::BTreeMap::new();
     // `next_prefetch_height`: tracks the watermark for stale-duplicate detection and
     // stall logging. With out-of-order dispatch (below) this is the *max* height + 1
@@ -5874,7 +5857,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
     let mut total_received = 0u64;
     let mut coord_stall_count = 0u64;
     const BATCH_DRAIN_LIMIT: usize = 2000; // 10K BPS: larger batches reduce recv overhead
-    let mut batch: Vec<(u64, SharedBlock, SharedWitnesses)> = Vec::with_capacity(BATCH_DRAIN_LIMIT);
+    let mut batch: Vec<(u64, SharedBlock)> = Vec::with_capacity(BATCH_DRAIN_LIMIT);
     // S2: Reuse buffer for block_input_keys (avoids alloc per block)
     let mut coord_keys_buf: Vec<OutPointKey> = Vec::new();
     let mut coord_tx_ids_buf: Vec<Hash> = Vec::new();
@@ -5885,14 +5868,14 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
     let mut local_gap_miss_logged: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
     let mut try_inject_local_gap = |reorder_buffer: &mut std::collections::BTreeMap<
         u64,
-        (SharedBlock, SharedWitnesses),
+        SharedBlock,
     >,
                                     validation_height: u64,
                                     already_dispatched: &rustc_hash::FxHashSet<u64>,
                                     tip_in_pipeline: bool|
      -> bool {
         let inject = tokio::task::block_in_place(|| {
-            coordinator_inject_local_gap(
+            coordinator_inject_local_gap_flat(
                 blockstore_for_coord.as_ref(),
                 ibd_pv_for_coord,
                 validation_height.saturating_add(1),
@@ -5962,49 +5945,37 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
     // `Some` = both prefetch queues full — caller must put the body back in
     // reorder. Live genesis-b 91698: unbounded `.send` after CHEESE dump
     // froze the coordinator (CRAWL silent, SLA/C1T never ran).
-    let dispatch_to_prefetch = |item: (
-        Vec<OutPointKey>,
-        Vec<Hash>,
-        u64,
-        SharedBlock,
-        SharedWitnesses,
-    )|
-     -> Option<(u64, SharedBlock, SharedWitnesses)> {
-        let (keys, tx_ids, h, block, witnesses) = item;
-        if coord_engine_mode {
-            let bridge = ready_bridge_for_coord
+    let dispatch_to_prefetch =
+        |item: (Vec<OutPointKey>, Vec<Hash>, u64, SharedBlock)| -> Option<(u64, SharedBlock)> {
+            let (keys, tx_ids, h, block) = item;
+            if coord_engine_mode {
+                let bridge = ready_bridge_for_coord
+                    .as_ref()
+                    .expect("engine coordinator bridge");
+                let ready: ReadyItem = (h, block, keys, tx_ids);
+                // W23: in-order tip → feeder directly (skip bounded ready channel).
+                tokio::task::block_in_place(|| {
+                    let vh = validation_height_for_coord.load(Ordering::Relaxed);
+                    if let Some(ready) =
+                        bridge.try_emit_in_order_to_feeder(h, ready, &feeder_state_for_coord, vh)
+                    {
+                        bridge.worker_complete(h, ready, vh);
+                    }
+                });
+                return None;
+            }
+            let tip_priority = ready_bridge_for_coord
                 .as_ref()
-                .expect("engine coordinator bridge");
-            let ready: ReadyItem = (h, block, witnesses, keys, tx_ids);
-            // W23: in-order tip → feeder directly (skip bounded ready channel).
+                .and_then(|b| b.next_expected())
+                == Some(h)
+                || validation_height_for_coord
+                    .load(Ordering::Relaxed)
+                    .saturating_add(1)
+                    == h;
             tokio::task::block_in_place(|| {
-                let vh = validation_height_for_coord.load(Ordering::Relaxed);
-                if let Some(ready) =
-                    bridge.try_emit_in_order_to_feeder(h, ready, &feeder_state_for_coord, vh)
-                {
-                    bridge.worker_complete(h, ready, vh);
-                }
-            });
-            return None;
-        }
-        let tip_priority = ready_bridge_for_coord
-            .as_ref()
-            .and_then(|b| b.next_expected())
-            == Some(h)
-            || validation_height_for_coord
-                .load(Ordering::Relaxed)
-                .saturating_add(1)
-                == h;
-        tokio::task::block_in_place(|| {
-            let item = (keys, tx_ids, h, block, witnesses);
-            let reject_full = |it: (
-                Vec<OutPointKey>,
-                Vec<Hash>,
-                u64,
-                SharedBlock,
-                SharedWitnesses,
-            )|
-             -> Option<(u64, SharedBlock, SharedWitnesses)> {
+                let item = (keys, tx_ids, h, block);
+                let reject_full = |it: (Vec<OutPointKey>, Vec<Hash>, u64, SharedBlock)|
+             -> Option<(u64, SharedBlock)> {
                 static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -6018,32 +5989,32 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                         it.2
                     );
                 }
-                Some((it.2, it.3, it.4))
+                Some((it.2, it.3))
             };
-            if tip_priority {
-                let item = match gap_fill_tx_v2_for_coord.try_send(item) {
+                if tip_priority {
+                    let item = match gap_fill_tx_v2_for_coord.try_send(item) {
+                        Ok(()) => return None,
+                        Err(crossbeam_channel::TrySendError::Full(it)) => it,
+                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => return None,
+                    };
+                    return match prefetch_input_tx_v2_for_coord.try_send(item) {
+                        Ok(()) => None,
+                        Err(crossbeam_channel::TrySendError::Full(it)) => reject_full(it),
+                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => None,
+                    };
+                }
+                let item = match prefetch_input_tx_v2_for_coord.try_send(item) {
                     Ok(()) => return None,
                     Err(crossbeam_channel::TrySendError::Full(it)) => it,
                     Err(crossbeam_channel::TrySendError::Disconnected(_)) => return None,
                 };
-                return match prefetch_input_tx_v2_for_coord.try_send(item) {
+                match gap_fill_tx_v2_for_coord.try_send(item) {
                     Ok(()) => None,
                     Err(crossbeam_channel::TrySendError::Full(it)) => reject_full(it),
                     Err(crossbeam_channel::TrySendError::Disconnected(_)) => None,
-                };
-            }
-            let item = match prefetch_input_tx_v2_for_coord.try_send(item) {
-                Ok(()) => return None,
-                Err(crossbeam_channel::TrySendError::Full(it)) => it,
-                Err(crossbeam_channel::TrySendError::Disconnected(_)) => return None,
-            };
-            match gap_fill_tx_v2_for_coord.try_send(item) {
-                Ok(()) => None,
-                Err(crossbeam_channel::TrySendError::Full(it)) => reject_full(it),
-                Err(crossbeam_channel::TrySendError::Disconnected(_)) => None,
-            }
-        })
-    };
+                }
+            })
+        };
     info!("Coordinator: started, awaiting blocks from download workers");
     // Stall timeout: 90s for LAN (Bitcoin Core needs 40-80s for dense Satoshi Dice era
     // chunks at h=285k-310k). WAN: must clear tip soft-retry budget (25s×3≈75) and
@@ -6155,7 +6126,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
             };
             let early_drain_t0 = std::time::Instant::now();
             // W6/N14: release-side tip latch before channel drain / bulk admit.
-            if let Some((h, block, witnesses)) = tip_release::take_tip_release() {
+            if let Some((h, block)) = tip_release::take_tip_release() {
                 total_received += 1;
                 if dispatched.contains(&h) {
                     dispatched.remove(&h);
@@ -6164,7 +6135,6 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     &mut reorder_buffer,
                     h,
                     block,
-                    witnesses,
                     next_needed,
                     coord_buffer_limit,
                     admit_win,
@@ -6703,7 +6673,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 g.0.get(next_needed).is_some()
             };
             let w34_t0 = std::time::Instant::now();
-            if let Some((block, witnesses, _, was_dispatched)) = prepare_coordinator_tip_handoff(
+            if let Some((block, _, was_dispatched)) = prepare_coordinator_tip_handoff(
                 next_needed,
                 gap_missing_coord,
                 feeder_len_early,
@@ -6728,11 +6698,11 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 );
                 let keys_owned = std::mem::take(&mut coord_keys_buf);
                 let tx_ids_owned = std::mem::take(&mut coord_tx_ids_buf);
-                if let Some((h, block, witnesses)) =
-                    dispatch_to_prefetch((keys_owned, tx_ids_owned, next_needed, block, witnesses))
+                if let Some((h, block)) =
+                    dispatch_to_prefetch((keys_owned, tx_ids_owned, next_needed, block))
                 {
                     dispatched.remove(&h);
-                    reorder_buffer.insert(h, (block, witnesses));
+                    reorder_buffer.insert(h, block);
                 }
                 if synthetic_wan::bulk_local_disk_stream()
                     && w34_t0.elapsed() >= Duration::from_millis(500)
@@ -7000,7 +6970,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 // Blocking recv: try_recv alone spins while download holds the gap block
                 // behind earlier heights in the same chunk (in-order stream_to block_rx).
                 match timeout(Duration::from_millis(500), block_rx.recv()).await {
-                    Ok(Some((h, block, witnesses))) => {
+                    Ok(Some((h, block))) => {
                         total_received += 1;
                         let next_needed = validation_height_for_coord.load(Ordering::Relaxed) + 1;
                         if dispatched.contains(&h) {
@@ -7010,7 +6980,6 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                             &mut reorder_buffer,
                             h,
                             block,
-                            witnesses,
                             next_needed,
                             dynamic_buffer_limit,
                             admit_window,
@@ -7124,7 +7093,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
         if reorder_buffer.len() >= dynamic_buffer_limit && !undispatched_in_buffer {
             // Buffer full, nothing new to dispatch. Try to receive more blocks.
             let mut gap_drained = 0usize;
-            while let Ok((h, block, witnesses)) = block_rx.try_recv() {
+            while let Ok((h, block)) = block_rx.try_recv() {
                 total_received += 1;
                 let next_needed = validation_height_for_coord.load(Ordering::Relaxed) + 1;
                 if dispatched.contains(&h) {
@@ -7135,7 +7104,6 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     &mut reorder_buffer,
                     h,
                     block,
-                    witnesses,
                     next_needed,
                     dynamic_buffer_limit,
                     admit_window,
@@ -7358,7 +7326,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     bridge_capped = true;
                     continue;
                 }
-                let Some((block, witnesses)) = reorder_buffer.remove(&h) else {
+                let Some(block) = reorder_buffer.remove(&h) else {
                     continue;
                 };
                 dispatched.insert(h);
@@ -7382,10 +7350,10 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 );
                 let keys_owned = std::mem::take(&mut coord_keys_buf);
                 let tx_ids_owned = std::mem::take(&mut coord_tx_ids_buf);
-                let item = (keys_owned, tx_ids_owned, h, block, witnesses);
-                if let Some((h, block, witnesses)) = dispatch_to_prefetch(item) {
+                let item = (keys_owned, tx_ids_owned, h, block);
+                if let Some((h, block)) = dispatch_to_prefetch(item) {
                     dispatched.remove(&h);
-                    reorder_buffer.insert(h, (block, witnesses));
+                    reorder_buffer.insert(h, block);
                     break;
                 }
                 reorder_emitted += 1;
@@ -7626,7 +7594,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 if !dispatched.contains(&next_needed)
                     && let Some(ref bridge) = ready_bridge_for_coord
                     && bridge.may_accept_height(next_needed, bridge_pending_max)
-                    && let Some((block, witnesses)) = reorder_buffer.remove(&next_needed)
+                    && let Some(block) = reorder_buffer.remove(&next_needed)
                 {
                     dispatched.insert(next_needed);
                     if next_needed >= next_prefetch_height {
@@ -7640,15 +7608,11 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     );
                     let keys_owned = std::mem::take(&mut coord_keys_buf);
                     let tx_ids_owned = std::mem::take(&mut coord_tx_ids_buf);
-                    if let Some((h, block, witnesses)) = dispatch_to_prefetch((
-                        keys_owned,
-                        tx_ids_owned,
-                        next_needed,
-                        block,
-                        witnesses,
-                    )) {
+                    if let Some((h, block)) =
+                        dispatch_to_prefetch((keys_owned, tx_ids_owned, next_needed, block))
+                    {
                         dispatched.remove(&h);
-                        reorder_buffer.insert(h, (block, witnesses));
+                        reorder_buffer.insert(h, block);
                     } else {
                         coord_buffer_full_since = None;
                     }
@@ -7796,7 +7760,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 tip_in_feeder_poll,
             ) && reorder_buffer.len() > before_reorder
             {
-                while let Ok((h, block, witnesses)) = block_rx.try_recv() {
+                while let Ok((h, block)) = block_rx.try_recv() {
                     total_received += 1;
                     let nn = validation_height_for_coord.load(Ordering::Relaxed) + 1;
                     if dispatched.contains(&h) {
@@ -7806,7 +7770,6 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                         &mut reorder_buffer,
                         h,
                         block,
-                        witnesses,
                         nn,
                         dynamic_buffer_limit,
                         admit_window,
@@ -7877,7 +7840,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
         // If tip is stranded in bridge pending behind a hole, do NOT take this path
         // (gap_in_pipeline is false above) — fall through to repair/Case C.
         if gap_in_pipeline {
-            while let Ok((h, block, witnesses)) = block_rx.try_recv() {
+            while let Ok((h, block)) = block_rx.try_recv() {
                 total_received += 1;
                 let next_needed = validation_height_for_coord.load(Ordering::Relaxed) + 1;
                 if dispatched.contains(&h) {
@@ -7887,7 +7850,6 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     &mut reorder_buffer,
                     h,
                     block,
-                    witnesses,
                     next_needed,
                     dynamic_buffer_limit,
                     admit_window,
@@ -8009,7 +7971,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 }
                 // Short gap/handoff poll timed out — loop back to proactive inject/flush.
                 // Do NOT run full stall recovery (that would spam requeue every 250ms).
-                while let Ok((h, block, witnesses)) = block_rx.try_recv() {
+                while let Ok((h, block)) = block_rx.try_recv() {
                     total_received += 1;
                     let next_needed = validation_height_for_coord.load(Ordering::Relaxed) + 1;
                     if dispatched.contains(&h) {
@@ -8019,7 +7981,6 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                         &mut reorder_buffer,
                         h,
                         block,
-                        witnesses,
                         next_needed,
                         dynamic_buffer_limit,
                         admit_window,
@@ -8038,7 +7999,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 // Skipping drain while !bootstrap_complete dropped tip that was
                 // already STREAM'd into a full channel (synth ~10s ignition stall).
                 let mut stall_drained = 0usize;
-                while let Ok((h, block, witnesses)) = block_rx.try_recv() {
+                while let Ok((h, block)) = block_rx.try_recv() {
                     total_received += 1;
                     if dispatched.contains(&h) {
                         dispatched.remove(&h);
@@ -8047,7 +8008,6 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                         &mut reorder_buffer,
                         h,
                         block,
-                        witnesses,
                         next_needed,
                         dynamic_buffer_limit,
                         admit_window,
@@ -8212,7 +8172,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     .copied(),
             );
             for h in dispatch_heights_buf.drain(..) {
-                let Some((block, witnesses)) = reorder_buffer.remove(&h) else {
+                let Some(block) = reorder_buffer.remove(&h) else {
                     continue;
                 };
                 dispatched.insert(h);
@@ -8233,10 +8193,10 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 );
                 let keys_owned = std::mem::take(&mut coord_keys_buf);
                 let tx_ids_owned = std::mem::take(&mut coord_tx_ids_buf);
-                let item = (keys_owned, tx_ids_owned, h, block, witnesses);
-                if let Some((h, block, witnesses)) = dispatch_to_prefetch(item) {
+                let item = (keys_owned, tx_ids_owned, h, block);
+                if let Some((h, block)) = dispatch_to_prefetch(item) {
                     dispatched.remove(&h);
-                    reorder_buffer.insert(h, (block, witnesses));
+                    reorder_buffer.insert(h, block);
                 }
             }
             info!("Coordinator: done, sent {} blocks", total_received);
@@ -8249,7 +8209,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
             // tip-crawled from ignition — park when tip missing; otherwise emit a
             // small contiguous band and park the rest for later loops.
             let seq_batch_t0 = std::time::Instant::now();
-            batch.sort_by_key(|(h, _, _)| *h);
+            batch.sort_by_key(|(h, _)| *h);
             let tip_need = validation_height_for_coord
                 .load(Ordering::Relaxed)
                 .saturating_add(1);
@@ -8261,13 +8221,13 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     let g = feeder_state_for_coord.0.lock();
                     g.0.get(tip_need).is_some()
                 }
-                || batch.iter().any(|(h, _, _)| *h == tip_need);
+                || batch.iter().any(|(h, _)| *h == tip_need);
             // Match mid-loop sequential band (keep coordinator loops short).
             const SEQ_EMIT_BAND: u64 = 32;
             let batch_n = batch.len();
             let mut seq_parked = 0usize;
             let mut seq_emitted = 0usize;
-            for (h, block, witnesses) in batch.drain(..) {
+            for (h, block) in batch.drain(..) {
                 total_received += 1;
                 if total_received == 1 {
                     info!("Coordinator: first block received, height {}", h);
@@ -8298,7 +8258,6 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                         &mut reorder_buffer,
                         h,
                         block,
-                        witnesses,
                         tip_need,
                         dynamic_buffer_limit,
                         admit_window,
@@ -8322,13 +8281,12 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 );
                 let keys_owned = std::mem::take(&mut coord_keys_buf);
                 let tx_ids_owned = std::mem::take(&mut coord_tx_ids_buf);
-                let item = (keys_owned, tx_ids_owned, h, block, witnesses);
-                if let Some((h, block, witnesses)) = dispatch_to_prefetch(item) {
+                let item = (keys_owned, tx_ids_owned, h, block);
+                if let Some((h, block)) = dispatch_to_prefetch(item) {
                     let _ = insert_reorder_gap_aware(
                         &mut reorder_buffer,
                         h,
                         block,
-                        witnesses,
                         tip_need,
                         dynamic_buffer_limit,
                         admit_window,
@@ -8357,7 +8315,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
             // Parallel: drain batch into reorder_buffer, then dispatch ALL available
             // heights (out-of-order) to prefetch. The OrderedReadyBridge reorders them
             // before the feeder sees them, eliminating HOL blocking at the coordinator.
-            for (height, block, witnesses) in batch.drain(..) {
+            for (height, block) in batch.drain(..) {
                 if total_received == 0 {
                     info!("Coordinator: first block received, height {}", height);
                 }
@@ -8392,7 +8350,6 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     &mut reorder_buffer,
                     height,
                     block,
-                    witnesses,
                     next_needed,
                     dynamic_buffer_limit,
                     admit_window,
@@ -8488,7 +8445,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                     // lower refused keys while bridge_pending was at cap.
                     continue;
                 }
-                let Some((block, witnesses)) = reorder_buffer.remove(&h) else {
+                let Some(block) = reorder_buffer.remove(&h) else {
                     continue;
                 };
                 dispatched.insert(h);
@@ -8512,10 +8469,10 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 );
                 let keys_owned = std::mem::take(&mut coord_keys_buf);
                 let tx_ids_owned = std::mem::take(&mut coord_tx_ids_buf);
-                let item = (keys_owned, tx_ids_owned, h, block, witnesses);
-                if let Some((h, block, witnesses)) = dispatch_to_prefetch(item) {
+                let item = (keys_owned, tx_ids_owned, h, block);
+                if let Some((h, block)) = dispatch_to_prefetch(item) {
                     dispatched.remove(&h);
-                    reorder_buffer.insert(h, (block, witnesses));
+                    reorder_buffer.insert(h, block);
                     break;
                 }
             }
@@ -9237,9 +9194,7 @@ impl ParallelIBD {
             capped.max(floor)
         };
         let (block_tx, mut block_rx) =
-            tokio::sync::mpsc::channel::<(u64, SharedBlock, SharedWitnesses)>(
-                download_block_queue_cap,
-            );
+            tokio::sync::mpsc::channel::<(u64, SharedBlock)>(download_block_queue_cap);
         info!(
             "IBD: download→coordinator channel capacity={} blocks (buffer_limit={}, workers={}, bounded + RAM/env valve)",
             download_block_queue_cap,
@@ -10412,6 +10367,175 @@ impl ParallelIBD {
         }
     }
 
+    /// Zero-copy `FlatBlock` IBD validation path (P7 Phase B).
+    ///
+    /// Connects a wire-backed `Arc<FlatBlock>` directly via
+    /// `blvm_consensus::block::connect_block_ibd_flat_with_undo` with zero owned `Block`
+    /// allocation, zero owned `Vec<Vec<Witness>>` allocation, and zero script-byte cloning.
+    #[inline]
+    pub(crate) fn validate_block_flat_only<'a>(
+        &self,
+        blockstore: &BlockStore,
+        _protocol: &BitcoinProtocolEngine,
+        utxo_set: &mut UtxoSet,
+        bip30_index: Option<&mut Bip30Index>,
+        flat_block: &SharedBlock,
+        height: u64,
+        recent_headers: Option<&[Arc<BlockHeader>]>,
+        network_time: u64,
+        precomputed_tx_ids: Option<&'a [Hash]>,
+        best_header_chainwork: Option<blvm_consensus::pow::U256>,
+        ibd_utxo_lookup: Option<&dyn blvm_consensus::utxo_overlay::UtxoLookup>,
+    ) -> Result<(
+        std::borrow::Cow<'a, [Hash]>,
+        Option<blvm_protocol::block::UtxoDelta>,
+        blvm_consensus::reorganization::BlockUndoLog,
+    )> {
+        let header = flat_block.header();
+        if let Some(blvm_protocol::ValidationResult::Invalid(reason)) =
+            crate::node::block_processor::reject_if_bad_prev_hash_header(
+                blockstore, header, height,
+            )?
+        {
+            return Err(anyhow::anyhow!(
+                "Block validation failed at height {height}: {reason}"
+            ));
+        }
+
+        let candidate = recent_headers.and_then(|hdr| {
+            if hdr.len() >= blvm_protocol::version_bits::LOCK_IN_PERIOD as usize {
+                blvm_protocol::version_bits::activation_height_from_headers(
+                    hdr,
+                    height,
+                    network_time,
+                    &blvm_protocol::version_bits::bip54_deployment_for_network(
+                        &self.config.network,
+                    ),
+                )
+            } else {
+                None
+            }
+        });
+        let bip54_activation_override = {
+            use std::sync::atomic::Ordering;
+            if let Some(c) = candidate {
+                self.bip54_activation_from_version_bits
+                    .fetch_min(c, Ordering::AcqRel);
+            }
+            let cur = self
+                .bip54_activation_from_version_bits
+                .load(Ordering::Acquire);
+            if cur == u64::MAX { None } else { Some(cur) }
+        };
+
+        let bip54_active = blvm_protocol::bip_validation::is_bip54_active_at(
+            height,
+            self.config.network,
+            bip54_activation_override,
+        );
+        let bip54_boundary = if bip54_active {
+            let rem = height % 2016;
+            if rem == 0 || rem == 2015 {
+                let ts_n_minus_1 = blockstore
+                    .get_hash_by_height(height.saturating_sub(1))
+                    .ok()
+                    .flatten()
+                    .and_then(|h| blockstore.get_header(&h).ok().flatten())
+                    .map(|h| h.timestamp);
+                let ts_n_minus_2015 = if height >= 2015 {
+                    blockstore
+                        .get_hash_by_height(height - 2015)
+                        .ok()
+                        .flatten()
+                        .and_then(|h| blockstore.get_header(&h).ok().flatten())
+                        .map(|h| h.timestamp)
+                } else {
+                    None
+                };
+                match (ts_n_minus_1, ts_n_minus_2015) {
+                    (Some(a), Some(b)) => Some(blvm_protocol::types::Bip54BoundaryTimestamps {
+                        timestamp_n_minus_1: a,
+                        timestamp_n_minus_2015: b,
+                    }),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut context =
+            blvm_protocol::block::BlockValidationContext::from_connect_block_ibd_args(
+                recent_headers,
+                network_time,
+                self.config.network,
+                bip54_activation_override,
+                bip54_boundary,
+            )
+            .with_hashcover_activation(self.hashcover_activation_height);
+        context.sequence_prev_mtp = Some(blockstore.sequence_prev_mtp_lookup());
+        context.difficulty_ancestor = Some(blockstore.difficulty_ancestor_lookup());
+        let owned_utxo = std::mem::take(utxo_set);
+        let pin_height = blvm_consensus::block::get_assume_valid_height();
+        let hash_at_pin = blockstore.get_hash_by_height(pin_height).ok().flatten();
+        let assume_valid_pin_connected = crate::config::assume_valid_pin_connected(hash_at_pin);
+        let assume_valid_buried = false;
+        let (result, new_utxo_set, tx_ids, utxo_delta, undo_log) =
+            blvm_consensus::block::connect_block_ibd_flat_with_undo(
+                flat_block,
+                owned_utxo,
+                height,
+                &context,
+                bip30_index,
+                precomputed_tx_ids,
+                best_header_chainwork,
+                ibd_utxo_lookup,
+                assume_valid_pin_connected,
+                assume_valid_buried,
+            )?;
+
+        *utxo_set = new_utxo_set;
+        match result {
+            ValidationResult::Valid => {
+                let hash = types::flat_block_hash(flat_block);
+                blockstore.cache_canonical_header_at_height(height, hash, header);
+                let mtp = recent_headers
+                    .filter(|headers| !headers.is_empty())
+                    .map(blvm_protocol::bip113::get_median_time_past)
+                    .unwrap_or(header.timestamp);
+                crate::module::timers::dispatch_chain(
+                    crate::module::timers::ChainEvent::Connected { height, hash, mtp },
+                );
+                Ok((tx_ids, utxo_delta, undo_log))
+            }
+            ValidationResult::Invalid(reason) => {
+                Err(anyhow::Error::new(ConsensusBlockInvalid { height, reason }))
+            }
+        }
+    }
+
+    /// Cold failure-dump helper for the zero-copy `FlatBlock` IBD validation path.
+    pub(crate) fn dump_failed_flat_block(
+        dump_dir: Option<&str>,
+        height: u64,
+        flat_block: &blvm_primitives::FlatBlock,
+        utxo_set: &UtxoSet,
+        err: &anyhow::Error,
+    ) {
+        let Some(base) = dump_dir.map(str::trim).filter(|base| !base.is_empty()) else {
+            return;
+        };
+        if let Ok((block, witnesses)) =
+            blvm_protocol::serialization::block::deserialize_block_with_witnesses(
+                flat_block.raw_bytes(),
+            )
+        {
+            Self::dump_failed_block(Some(base), height, &block, &witnesses, utxo_set, err);
+        }
+    }
+
     /// When block validation fails, dump block, witnesses, and UTXO set to disk so a test case can be built.
     /// `dump_dir` is `ParallelIBDConfig.dump_dir` (the environment wins when that field is built).
     /// Directory: `{dump_dir}/height_{height}/`. No-op when the directory is unset.
@@ -10632,8 +10756,7 @@ impl ParallelIBD {
         blockstore: &BlockStore,
         _storage: Option<&Arc<Storage>>,
         pending: &mut Vec<(
-            Arc<Block>,
-            Arc<Vec<Vec<Witness>>>,
+            SharedBlock,
             u64,
             blvm_consensus::reorganization::BlockUndoLog,
         )>,
@@ -10651,8 +10774,7 @@ impl ParallelIBD {
         blockstore: &BlockStore,
         _storage: Option<&Arc<Storage>>,
         pending: &mut Vec<(
-            Arc<Block>,
-            Arc<Vec<Vec<Witness>>>,
+            SharedBlock,
             u64,
             blvm_consensus::reorganization::BlockUndoLog,
         )>,
@@ -10662,14 +10784,16 @@ impl ParallelIBD {
         Self::do_flush_to_storage(blockstore, _storage, to_flush, opts)
     }
 
-    /// Core flush logic. Takes ownership of pending. Used by sync flush and async spawn.
-    /// Blocks are Arc<Block>; we try_unwrap to get owned Block for serialization (sync has completed).
+    /// Core flush logic. Takes ownership of pending `Arc<FlatBlock>` entries.
+    ///
+    /// Persists the canonical wire-format body blob (`0xFF || raw_wire_bytes`) directly
+    /// from each `FlatBlock` — eliminating owned `Block`/`Witness` bincode serialization
+    /// on the IBD flush path.
     pub(crate) fn do_flush_to_storage(
         blockstore: &BlockStore,
         _storage: Option<&Arc<Storage>>,
-        pending: Vec<(
-            Arc<Block>,
-            Arc<Vec<Vec<Witness>>>,
+        mut pending: Vec<(
+            SharedBlock,
             u64,
             blvm_consensus::reorganization::BlockUndoLog,
         )>,
@@ -10682,51 +10806,43 @@ impl ParallelIBD {
         let count = pending.len();
         let start = std::time::Instant::now();
 
-        // Unwrap Arcs to get owned Block (sync has completed; refcount should be 1 when validation
-        // holds the only Arc after dequeue). Witness Arc is cloned only when try_unwrap fails.
-        let mut pending: Vec<(
-            Block,
-            Arc<Vec<Vec<Witness>>>,
-            u64,
-            blvm_consensus::reorganization::BlockUndoLog,
-        )> = pending
-            .into_iter()
-            .map(|(arc_block, w, h, undo)| {
-                let block = Arc::try_unwrap(arc_block).unwrap_or_else(|a| (*a).clone());
-                (block, w, h, undo)
-            })
-            .collect();
-
-        let flush_max_height = pending.iter().map(|(_, _, h, _)| *h).max().unwrap_or(0);
+        let flush_max_height = pending.iter().map(|(_, h, _)| *h).max().unwrap_or(0);
 
         // Sort by height once so each chunk is already in LSM-friendly order and we
         // can treat chunk indices as the flush_order directly (no secondary sort needed).
-        pending.sort_by_key(|(_, _, h, _)| *h);
+        pending.sort_by_key(|(_, h, _)| *h);
 
-        pending = pending
-            .into_iter()
-            .map(|(block, witnesses, height, undo)| {
-                let (block, witnesses) = crate::module::pipeline::try_filter_block_before_store(
-                    height, block, witnesses,
-                );
-                (block, witnesses, height, undo)
-            })
-            .collect();
-
-        // Returns true only if there is actual witness data (non-empty stack items).
-        // An all-empty Vec<Vec<Witness>> (pre-SegWit blocks) does NOT count as having witnesses
-        // and should not be stored, to avoid blocking re-download of SegWit blocks later.
-        let block_has_witness_data = |w: &[Vec<Witness>]| {
-            w.iter()
-                .any(|tx_w| tx_w.iter().any(|stack| !stack.is_empty()))
-        };
+        // Optional external block-filter module pipeline (cold path: skipped with zero work
+        // when no filter module is attached).
+        if crate::module::pipeline::has_block_filter_pipeline() {
+            pending = pending
+                .into_iter()
+                .map(|(flat, height, undo)| {
+                    if let Ok((block, witnesses)) =
+                        blvm_protocol::serialization::block::deserialize_block_with_witnesses(
+                            flat.raw_bytes(),
+                        )
+                    {
+                        let (filtered_block, filtered_witnesses) =
+                            crate::module::pipeline::try_filter_block_before_store(
+                                height,
+                                block,
+                                Arc::new(witnesses),
+                            );
+                        let new_flat = types::shared_block_from_owned(
+                            &filtered_block,
+                            filtered_witnesses.as_slice(),
+                        )
+                        .unwrap_or(flat);
+                        (new_flat, height, undo)
+                    } else {
+                        (flat, height, undo)
+                    }
+                })
+                .collect();
+        }
 
         let n = pending.len();
-        // Serialise and flush in fixed-size chunks to bound peak RSS.
-        // At h=700k each block averages ~1.5 MB serialised; flushing 300 blocks at once
-        // previously allocated ~450 MB for `block_data` and then duplicated those bytes
-        // inside the RocksDB WriteBatch (~900 MB transient spike). A chunk of 50 keeps
-        // the spike at ~75 MB + ~75 MB = ~150 MB per iteration.
         const FLUSH_BLOCK_CHUNK_SIZE: usize = 50;
 
         #[cfg(feature = "rayon")]
@@ -10738,7 +10854,7 @@ impl ParallelIBD {
             info!(
                 "IBD block flush: storing {} blocks (heights {}-{})",
                 n,
-                pending.first().map(|(_, _, h, _)| *h).unwrap_or(0),
+                pending.first().map(|(_, h, _)| *h).unwrap_or(0),
                 flush_max_height,
             );
         }
@@ -10752,8 +10868,8 @@ impl ParallelIBD {
             let chunk = &pending[chunk_start..chunk_end];
             let chunk_t0 = std::time::Instant::now();
             if opts.log_progress {
-                let lo = chunk.first().map(|(_, _, h, _)| *h).unwrap_or(0);
-                let hi = chunk.last().map(|(_, _, h, _)| *h).unwrap_or(lo);
+                let lo = chunk.first().map(|(_, h, _)| *h).unwrap_or(0);
+                let hi = chunk.last().map(|(_, h, _)| *h).unwrap_or(lo);
                 info!(
                     "IBD block flush: chunk {}-{}/{} (heights {}-{})",
                     chunk_start + 1,
@@ -10764,8 +10880,7 @@ impl ParallelIBD {
                 );
             }
 
-            // ── Serialise this chunk ──────────────────────────────────────────────
-            // header_data uses Arc to avoid cloning Vec on cache hit.
+            // ── Encode this chunk directly from FlatBlock raw wire bytes ──────────
             let (block_hashes, block_data, header_data): (
                 Vec<Hash>,
                 Vec<Vec<u8>>,
@@ -10784,26 +10899,25 @@ impl ParallelIBD {
                         use blvm_protocol::rayon::prelude::*;
                         let block_hashes: Vec<Hash> = chunk
                             .par_iter()
-                            .map(|(block, _, _, _)| blockstore.get_block_hash(block))
+                            .map(|(flat, _, _)| types::flat_block_hash(flat))
                             .collect();
 
                         let block_data: Vec<Vec<u8>> = chunk
                             .par_iter()
-                            .map(|(block, _, _, _)| {
-                                bincode::serialize(block)
-                                    .map_err(|e| anyhow::anyhow!("Block serialization failed: {e}"))
+                            .map(|(flat, _, _)| {
+                                crate::storage::blockstore::encode_wire_body_blob(flat.raw_bytes())
                             })
-                            .collect::<Result<Vec<_>>>()?;
+                            .collect();
 
                         let header_data: Vec<Arc<Vec<u8>>> = chunk
                             .par_iter()
                             .zip(block_hashes.par_iter())
-                            .map(|((block, _, _, _), block_hash)| {
+                            .map(|((flat, _, _), block_hash)| {
                                 if let Some(cached) = get_cached_serialized_header(block_hash) {
                                     return Ok(cached);
                                 }
                                 let serialized =
-                                    bincode::serialize(&block.header).map_err(|e| {
+                                    bincode::serialize(&flat.header()).map_err(|e| {
                                         anyhow::anyhow!("Header serialization failed: {e}")
                                     })?;
                                 cache_serialized_header(*block_hash, serialized.clone());
@@ -10820,25 +10934,24 @@ impl ParallelIBD {
                 } else {
                     let block_hashes: Vec<Hash> = chunk
                         .iter()
-                        .map(|(block, _, _, _)| blockstore.get_block_hash(block))
+                        .map(|(flat, _, _)| types::flat_block_hash(flat))
                         .collect();
 
                     let block_data: Vec<Vec<u8>> = chunk
                         .iter()
-                        .map(|(block, _, _, _)| {
-                            bincode::serialize(block)
-                                .map_err(|e| anyhow::anyhow!("Block serialization failed: {e}"))
+                        .map(|(flat, _, _)| {
+                            crate::storage::blockstore::encode_wire_body_blob(flat.raw_bytes())
                         })
-                        .collect::<Result<Vec<_>>>()?;
+                        .collect();
 
                     let header_data: Vec<Arc<Vec<u8>>> = chunk
                         .iter()
                         .zip(block_hashes.iter())
-                        .map(|((block, _, _, _), block_hash)| {
+                        .map(|((flat, _, _), block_hash)| {
                             if let Some(cached) = get_cached_serialized_header(block_hash) {
                                 return Ok(cached);
                             }
-                            let serialized = bincode::serialize(&block.header)
+                            let serialized = bincode::serialize(&flat.header())
                                 .map_err(|e| anyhow::anyhow!("Header serialization failed: {e}"))?;
                             cache_serialized_header(*block_hash, serialized.clone());
                             Ok(Arc::new(serialized))
@@ -10849,70 +10962,13 @@ impl ParallelIBD {
                 }
             };
 
-            let witness_blobs: Vec<Option<Vec<u8>>> =
-                if chunk.iter().any(|(_, w, _, _)| block_has_witness_data(w)) {
-                    if parallel_serialize {
-                        #[cfg(feature = "rayon")]
-                        {
-                            use blvm_protocol::rayon::iter::IntoParallelRefIterator;
-                            use blvm_protocol::rayon::prelude::*;
-                            let witness_data_vec: Vec<(usize, Vec<u8>)> = chunk
-                                .par_iter()
-                                .enumerate()
-                                .filter_map(|(i, (_, witnesses, _, _))| {
-                                    if block_has_witness_data(witnesses) {
-                                        match bincode::serialize(witnesses.as_ref()) {
-                                            Ok(data) => Some(Ok((i, data))),
-                                            Err(e) => Some(Err(anyhow::anyhow!(
-                                            "Failed to serialize witnesses at chunk index {i}: {e}"
-                                        ))),
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect::<Result<Vec<_>>>()?;
-
-                            let mut v = vec![None; chunk.len()];
-                            for (i, data) in witness_data_vec {
-                                v[i] = Some(data);
-                            }
-                            v
-                        }
-                        #[cfg(not(feature = "rayon"))]
-                        {
-                            unreachable!("parallel_serialize requires rayon feature")
-                        }
-                    } else {
-                        let mut v = vec![None; chunk.len()];
-                        for i in 0..chunk.len() {
-                            let witnesses = &chunk[i].1;
-                            if block_has_witness_data(witnesses) {
-                                v[i] =
-                                    Some(bincode::serialize(witnesses.as_ref()).map_err(|e| {
-                                        anyhow::anyhow!("Failed to serialize witnesses: {e}")
-                                    })?);
-                            }
-                        }
-                        v
-                    }
-                } else {
-                    vec![None; chunk.len()]
-                };
-
-            for i in 0..chunk.len() {
-                let (_, witnesses, height, _) = &chunk[i];
-                if block_has_witness_data(witnesses) && witness_blobs[i].is_none() {
-                    return Err(anyhow::anyhow!(
-                        "IBD flush: witness data present in memory but not serialized for height {height}"
-                    ));
-                }
-            }
+            // Wire-format body blobs already carry the full SegWit witness data.
+            let witness_blobs: Vec<Option<Vec<u8>>> = vec![None; chunk.len()];
 
             let metadata_blobs: Vec<Vec<u8>> = (0..chunk.len())
                 .map(|i| {
                     let metadata = BlockMetadata {
-                        n_tx: chunk[i].0.transactions.len() as u32,
+                        n_tx: chunk[i].0.tx_count() as u32,
                     };
                     bincode::serialize(&metadata)
                         .map_err(|e| anyhow::anyhow!("Block metadata serialization failed: {e}"))
@@ -10922,7 +10978,7 @@ impl ParallelIBD {
             // flush_order is 0..chunk.len() — pending was sorted by height above, so each
             // chunk is already in ascending height order; no secondary sort needed.
             let flush_order: Vec<usize> = (0..chunk.len()).collect();
-            let chunk_heights: Vec<u64> = chunk.iter().map(|(_, _, h, _)| *h).collect();
+            let chunk_heights: Vec<u64> = chunk.iter().map(|(_, h, _)| *h).collect();
 
             // RECENT_HEADERS_TABLE is a sliding window of the last ~11 blocks. Only the
             // final chunk's entries matter for the end state; passing empty for earlier
@@ -10934,7 +10990,7 @@ impl ParallelIBD {
                     .rev()
                     .take(11)
                     .map(|&idx| {
-                        let h = chunk[idx].2;
+                        let h = chunk[idx].1;
                         let data = header_data[idx].as_slice().to_vec();
                         Ok((h, data))
                     })
@@ -11006,7 +11062,7 @@ impl ParallelIBD {
                     let blocks_tree = blockstore.blocks_tree()?;
                     let mut batch = blocks_tree.batch()?;
                     for &i in &flush_order {
-                        let height = chunk[i].2;
+                        let height = chunk[i].1;
                         let key = block_height_row_key(height, &block_hashes[i]);
                         let stored = blockstore.maybe_offload_block_blob_unsynced_if_absent(
                             Some(key.as_slice()),
@@ -11023,32 +11079,17 @@ impl ParallelIBD {
                     let headers_tree = blockstore.headers_tree()?;
                     let mut batch = headers_tree.batch()?;
                     for &i in &flush_order {
-                        let height = chunk[i].2;
+                        let height = chunk[i].1;
                         let key = block_height_row_key(height, &block_hashes[i]);
                         batch.put(&key, header_data[i].as_slice());
                     }
                     batch.commit_no_wal()?;
                 }
                 {
-                    let has_witnesses = witness_blobs.iter().any(|b| b.is_some());
-                    if has_witnesses {
-                        let witnesses_tree = blockstore.witnesses_tree()?;
-                        let mut batch = witnesses_tree.batch()?;
-                        for &i in &flush_order {
-                            if let Some(ref data) = witness_blobs[i] {
-                                let height = chunk[i].2;
-                                let key = block_height_row_key(height, &block_hashes[i]);
-                                batch.put(&key, data);
-                            }
-                        }
-                        batch.commit_no_wal()?;
-                    }
-                }
-                {
                     let height_tree = blockstore.height_tree()?;
                     let mut batch = height_tree.batch()?;
                     for &i in &flush_order {
-                        let height = chunk[i].2;
+                        let height = chunk[i].1;
                         let height_key = height.to_be_bytes();
                         batch.put(&height_key, &block_hashes[i]);
                     }
@@ -11058,7 +11099,7 @@ impl ParallelIBD {
                     let ht_tree = blockstore.hash_to_height_tree()?;
                     let mut batch = ht_tree.batch()?;
                     for &i in &flush_order {
-                        let height_bytes = chunk[i].2.to_be_bytes();
+                        let height_bytes = chunk[i].1.to_be_bytes();
                         batch.put(&block_hashes[i], &height_bytes);
                     }
                     batch.commit_no_wal()?;
@@ -11067,32 +11108,37 @@ impl ParallelIBD {
                     let meta_tree = blockstore.metadata_tree()?;
                     let mut batch = meta_tree.batch()?;
                     for &i in &flush_order {
-                        let key = block_height_row_key(chunk[i].2, &block_hashes[i]);
+                        let key = block_height_row_key(chunk[i].1, &block_hashes[i]);
                         batch.put(&key, &metadata_blobs[i]);
                     }
                     batch.commit_no_wal()?;
                 }
                 // Recent headers only needed for the last chunk (same rationale as above).
                 if is_last_chunk {
-                    let recent_batch: Vec<(u64, &BlockHeader)> = chunk
+                    let recent_headers_owned: Vec<(u64, BlockHeader)> = chunk
                         .iter()
                         .rev()
                         .take(11)
-                        .map(|(block, _, height, _)| (*height, &block.header))
+                        .map(|(flat, height, _)| (*height, flat.header().clone()))
+                        .collect();
+                    let recent_batch: Vec<(u64, &BlockHeader)> = recent_headers_owned
+                        .iter()
+                        .map(|(h, hdr)| (*h, hdr))
                         .collect();
                     blockstore.store_recent_headers_ibd_batch(&recent_batch)?;
                 }
             }
 
             if let Some(storage) = _storage {
-                blocks::index_ibd_flushed_blocks(storage, &block_hashes, chunk, &chunk_heights)?;
+                blocks::index_ibd_flushed_flat_blocks(
+                    storage,
+                    &block_hashes,
+                    chunk,
+                    &chunk_heights,
+                )?;
             }
 
             // Batch all undo logs for this chunk into a single write transaction.
-            // The old per-block loop called Tree::insert once per block, each of which opened
-            // its own LMDB write transaction and called fdatasync on commit — 50 fsyncs per
-            // 50-block chunk. Over 8 chunks × 2 serial flush threads that is ~800 fsyncs per
-            // IBD flush cycle, causing 30–90 s stalls on single-writer LMDB backends.
             // Heights below `published_undo_floor()` skip historical undo writes during IBD.
             let undo_floor = local_block::published_undo_floor();
             #[cfg(feature = "production")]
@@ -11101,8 +11147,8 @@ impl ParallelIBD {
                     &blvm_protocol::types::Hash,
                     &blvm_consensus::reorganization::BlockUndoLog,
                 )> = (0..block_hashes.len())
-                    .filter(|&i| local_block::should_persist_ibd_undo(chunk[i].2, undo_floor))
-                    .map(|i| (&block_hashes[i], &chunk[i].3))
+                    .filter(|&i| local_block::should_persist_ibd_undo(chunk[i].1, undo_floor))
+                    .map(|i| (&block_hashes[i], &chunk[i].2))
                     .collect();
                 if !undo_entries.is_empty() {
                     blockstore.store_undo_logs_batch(&undo_entries)?;
@@ -11110,8 +11156,8 @@ impl ParallelIBD {
             }
             #[cfg(not(feature = "production"))]
             for i in 0..block_hashes.len() {
-                if local_block::should_persist_ibd_undo(chunk[i].2, undo_floor) {
-                    blockstore.store_undo_log(&block_hashes[i], &chunk[i].3)?;
+                if local_block::should_persist_ibd_undo(chunk[i].1, undo_floor) {
+                    blockstore.store_undo_log(&block_hashes[i], &chunk[i].2)?;
                 }
             }
 
@@ -11150,13 +11196,12 @@ impl ParallelIBD {
         if let Some(storage) = _storage {
             let current_tip = storage.chain().get_height().ok().flatten().unwrap_or(0);
             if let Some(tip_hash) = tip_hash_for_update
-                && let Some((block, _, tip_height, _)) = pending.last()
+                && let Some((flat, tip_height, _)) = pending.last()
                 && should_advance_tip_on_flush(current_tip, *tip_height)
             {
-                storage.ensure_parent_chainwork(&block.header, *tip_height)?;
-                storage
-                    .chain()
-                    .update_tip(&tip_hash, &block.header, *tip_height)?;
+                let header = flat.header();
+                storage.ensure_parent_chainwork(header, *tip_height)?;
+                storage.chain().update_tip(&tip_hash, header, *tip_height)?;
             }
             // Force durable commit under MDB_NOSYNC so chain_tip / height index survive
             // SIGTERM before the next watermark export can race ahead of block bodies.

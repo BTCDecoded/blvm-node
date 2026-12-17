@@ -112,7 +112,7 @@ impl OrderedReadyBridge {
     /// `validation_height` is the last applied height (`next_needed - 1`). Pass `0` in tests
     /// when the bridge cursor is already primed via [`Self::coordinator_will_send_height`].
     pub(crate) fn worker_complete(&self, h: u64, item: ReadyItem, validation_height: u64) {
-        let est = super::types::estimate_block_bytes(item.1.as_ref(), item.2.as_ref());
+        let est = super::types::estimate_flat_block_bytes(item.1.as_ref());
         let mut g = self
             .inner
             .lock()
@@ -345,7 +345,7 @@ impl OrderedReadyBridge {
         feeder: &super::feeder::FeederState,
         validation_height: u64,
     ) -> Option<ReadyItem> {
-        let est = super::types::estimate_block_bytes(item.1.as_ref(), item.2.as_ref());
+        let est = super::types::estimate_flat_block_bytes(item.1.as_ref());
         let mut g = self
             .inner
             .lock()
@@ -405,7 +405,7 @@ impl OrderedReadyBridge {
         feeder: &super::feeder::FeederState,
     ) {
         let h = item.0;
-        let est = super::types::estimate_block_bytes(item.1.as_ref(), item.2.as_ref());
+        let est = super::types::estimate_flat_block_bytes(item.1.as_ref());
         let mut g = self
             .inner
             .lock()
@@ -425,7 +425,7 @@ impl OrderedReadyBridge {
     }
 
     fn insert_ready_into_feeder(feeder: &super::feeder::FeederState, item: ReadyItem, est: usize) {
-        let (hh, b, w, keys, tx_ids) = item;
+        let (hh, b, keys, tx_ids) = item;
         let wait_tip = super::IBD_FEEDER_WAIT_TIP.load(Ordering::Relaxed);
         let should_wake = {
             let mut fg = feeder.0.lock();
@@ -441,7 +441,7 @@ impl OrderedReadyBridge {
             // In-order tip always bypasses feeder backpressure (same rule as feeder thread
             // when `h < min_buffered_height` or buffer empty).
             let was_empty = fg.0.is_empty();
-            fg.0.insert(hh, (b, w, keys, tx_ids, est));
+            fg.0.insert(hh, (b, keys, tx_ids, est));
             fg.2 = fg.0.total_bytes();
             super::IBD_FEEDER_BUFFER_BLOCKS.store(fg.0.len(), Ordering::Relaxed);
             super::tip_stage::mark_feeder(hh);
@@ -474,9 +474,10 @@ impl OrderedReadyBridge {
                 break;
             };
             debug_assert_eq!(item.0, n_scan);
-            let est = g.estimates.remove(&n_scan).unwrap_or_else(|| {
-                super::types::estimate_block_bytes(item.1.as_ref(), item.2.as_ref())
-            });
+            let est = g
+                .estimates
+                .remove(&n_scan)
+                .unwrap_or_else(|| super::types::estimate_flat_block_bytes(item.1.as_ref()));
             prepared.push((item, est));
             n_scan += 1;
         }
@@ -487,14 +488,14 @@ impl OrderedReadyBridge {
             let was_empty = fg.0.is_empty();
             let mut inserted_any = false;
             for (item, est) in prepared {
-                let (hh, b, w, keys, tx_ids) = item;
+                let (hh, b, keys, tx_ids) = item;
                 if hh <= fg.0.max_removed_height() {
                     continue;
                 }
                 if fg.0.get(hh).is_some() {
                     continue;
                 }
-                fg.0.insert(hh, (b, w, keys, tx_ids, est));
+                fg.0.insert(hh, (b, keys, tx_ids, est));
                 super::tip_stage::mark_feeder(hh);
                 super::feeder_miss::note_feeder_insert(hh);
                 inserted_any = true;
@@ -948,9 +949,9 @@ pub(crate) fn run_prefetch_worker(
     rx: Receiver<PrefetchWorkItemV2>,
     bridge: Arc<OrderedReadyBridge>,
 ) {
-    // `block: SharedBlock` and `witnesses: SharedWitnesses` are Arc — no deep copy.
-    while let Ok((keys, tx_ids, h, block, witnesses)) = rx.recv() {
-        let item: ReadyItem = (h, block, witnesses, keys, tx_ids);
+    // `block: SharedBlock` (`Arc<FlatBlock>`) — zero deep copies.
+    while let Ok((keys, tx_ids, h, block)) = rx.recv() {
+        let item: ReadyItem = (h, block, keys, tx_ids);
         let vh = super::tip_stage::tracked_tip_height().saturating_sub(1);
         bridge.worker_complete(h, item, vh);
     }

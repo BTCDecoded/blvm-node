@@ -278,41 +278,18 @@ fn spawn_engine_append_pipeline(
                     });
                     break 'recv;
                 }
-                while let Some(mut job) = queue.pop_ready() {
+                while let Some(job) = queue.pop_ready() {
                     let t_append = Instant::now();
                     let append_res = match job.prepared_append {
                         Some(prepared) => {
                             SpendSession::append_prepared(Arc::clone(&job.db), prepared)
                         }
-                        None => {
-                            if job.flat_block.is_none()
-                                && let Some((flat, stashed_tx_ids)) =
-                                    crate::node::parallel_ibd::flat_block_stage::take_flat_block(
-                                        job.height,
-                                        job.block_arc.header.merkle_root,
-                                        job.block_arc.transactions.len(),
-                                    )
-                            {
-                                if job.tx_ids.is_empty() {
-                                    job.tx_ids = stashed_tx_ids;
-                                }
-                                job.flat_block = Some(flat);
-                            }
-                            match job.flat_block.as_ref() {
-                                Some(flat) => SpendSession::append_flat(
-                                    Arc::clone(&job.db),
-                                    flat,
-                                    job.tx_ids.as_slice(),
-                                    job.height as i32,
-                                ),
-                                None => SpendSession::append(
-                                    Arc::clone(&job.db),
-                                    job.block_arc.as_ref(),
-                                    job.tx_ids.as_slice(),
-                                    job.height as i32,
-                                ),
-                            }
-                        }
+                        None => SpendSession::append_flat(
+                            Arc::clone(&job.db),
+                            job.flat_block.as_ref(),
+                            job.tx_ids.as_slice(),
+                            job.height as i32,
+                        ),
                     };
                     match append_res {
                         Ok(partial) => {
@@ -320,8 +297,7 @@ fn spawn_engine_append_pipeline(
                             if vjob_tx
                                 .send(EngineValidateJob {
                                     height: job.height,
-                                    block_arc: job.block_arc,
-                                    witnesses_storage: job.witnesses_storage,
+                                    flat_block: job.flat_block,
                                     bip30_index: job.bip30_index,
                                     recent_headers: job.recent_headers,
                                     tx_ids: job.tx_ids,
@@ -329,8 +305,6 @@ fn spawn_engine_append_pipeline(
                                     cached_network_time: job.cached_network_time,
                                     partial_session: partial,
                                     engine_append_ms,
-                                    ibd_block_outputs: job.ibd_block_outputs,
-                                    flat_block: job.flat_block,
                                 })
                                 .is_err()
                             {
@@ -379,43 +353,21 @@ fn spawn_engine_append_pipeline(
                     .spawn(move || {
                         while let Ok(mut job) = rx.recv() {
                             let t_prep = Instant::now();
-                            if let Some((flat, stashed_tx_ids)) =
-                                crate::node::parallel_ibd::flat_block_stage::take_flat_block(
-                                    job.height,
-                                    job.block_arc.header.merkle_root,
-                                    job.block_arc.transactions.len(),
-                                )
-                            {
-                                if job.tx_ids.is_empty() {
-                                    job.tx_ids = stashed_tx_ids;
-                                }
-                                job.flat_block = Some(flat);
-                            }
                             if job.prep_deferred {
-                                job.ibd_block_outputs = engine_prep_deferred(
-                                    job.block_arc.as_ref(),
+                                engine_prep_deferred_flat(
+                                    job.flat_block.as_ref(),
                                     job.height,
-                                    blvm_consensus::block::get_assume_valid_height(),
                                     &mut job.tx_ids,
                                 );
                             }
-                            if job.tx_ids.len() == job.block_arc.transactions.len() {
-                                job.prepared_append = Some(match job.flat_block.as_ref() {
-                                    Some(flat) => {
-                                        crate::storage::ibd_engine::database::UtxoDatabase::prepare_append_flat(
-                                            flat,
-                                            job.tx_ids.as_slice(),
-                                            job.height as i32,
-                                        )
-                                    }
-                                    None => {
-                                        crate::storage::ibd_engine::database::UtxoDatabase::prepare_append(
-                                            job.block_arc.as_ref(),
-                                            job.tx_ids.as_slice(),
-                                            job.height as i32,
-                                        )
-                                    }
-                                });
+                            if job.tx_ids.len() == job.flat_block.tx_count() {
+                                job.prepared_append = Some(
+                                    crate::storage::ibd_engine::database::UtxoDatabase::prepare_append_flat(
+                                        job.flat_block.as_ref(),
+                                        job.tx_ids.as_slice(),
+                                        job.height as i32,
+                                    ),
+                                );
                             }
                             crate::node::parallel_ibd::ms_breakdown::note_engine_prep_us(
                                 t_prep.elapsed().as_micros() as u64,

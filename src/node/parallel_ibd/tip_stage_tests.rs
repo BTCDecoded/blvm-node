@@ -246,6 +246,7 @@ fn w68_missing_getdata_still_late_body_after_freeze_secs() {
     reset_tracker();
 }
 
+#[serial_test::serial(ibd)]
 #[test]
 fn w77_download_mark_body_does_not_clear_late_freeze_while_gap_missing() {
     let _lock = test_lock();
@@ -275,6 +276,7 @@ fn w77_download_mark_body_does_not_clear_late_freeze_while_gap_missing() {
     reset_tracker();
 }
 
+#[serial_test::serial(ibd)]
 #[test]
 fn w81_pre_roll_getdata_does_not_instant_freeze_under_gap_missing() {
     let _lock = test_lock();
@@ -365,6 +367,7 @@ fn w170_floor_sla_covers_mid_band_sticky() {
     reset_tracker();
 }
 
+#[serial_test::serial(ibd)]
 #[test]
 fn rearm_tip_sla_preserves_needed_await_clock() {
     // Live EMPTY_TIP @384999: rearm rewrote NEEDED_MS every floor SLA → mute treadmill.

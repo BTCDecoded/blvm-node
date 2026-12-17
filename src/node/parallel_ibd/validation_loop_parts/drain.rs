@@ -13,8 +13,7 @@ fn drain_and_retire_collected(
         deferred_commit_persist_tip,
     } = collected;
 
-    let block_arc = entry.block_arc.clone();
-    let witnesses_storage = entry.witnesses_storage.clone();
+    let flat_block = entry.flat_block.clone();
     let block_est_bytes = entry.feeder_est_bytes as u64;
     let validation_time = vres.elapsed;
     let utxo_base_ms = vres.view_build_ms;
@@ -98,19 +97,14 @@ fn drain_and_retire_collected(
     match validation_result {
         Ok(()) => {
             state.blocks_synced += 1;
-            let n_txs = block_arc.transactions.len();
-            let n_inputs: usize = block_arc
-                .transactions
-                .iter()
-                .map(|tx| tx.inputs.len())
-                .sum();
+            let n_txs = flat_block.tx_count();
+            let n_inputs = flat_block.total_inputs();
             let (_drain_skipchk_us, flush_ms) = persist_and_flush_validated_block(
                 state,
                 workers,
                 next_height,
                 block_hash,
-                block_arc,
-                witnesses_storage,
+                flat_block,
                 entry,
                 block_est_bytes,
                 &mut undo_log_opt,
@@ -140,14 +134,7 @@ fn drain_and_retire_collected(
         }
         Err(e) => {
             drop(entry);
-            handle_validation_error(
-                state,
-                workers,
-                next_height,
-                block_arc,
-                &witnesses_storage,
-                e,
-            )?;
+            handle_validation_error(state, workers, next_height, flat_block, e)?;
             Ok(next_height)
         }
     }
@@ -254,8 +241,7 @@ fn persist_and_flush_validated_block(
     workers: &mut ValidationWorkers,
     next_height: u64,
     block_hash: Hash,
-    block_arc: Arc<Block>,
-    witnesses_storage: Arc<Vec<Vec<Witness>>>,
+    flat_block: super::types::SharedBlock,
     entry: InFlightEntry,
     block_est_bytes: u64,
     undo_log_opt: &mut Option<blvm_consensus::reorganization::BlockUndoLog>,
@@ -315,7 +301,7 @@ fn persist_and_flush_validated_block(
         );
     }
     if next_height.is_multiple_of(5000) {
-        let sc = Arc::strong_count(&block_arc);
+        let sc = Arc::strong_count(&flat_block);
         info!(
             "[ARC_BLOCK_SC] h={next_height} strong_count={sc} skip={} already_persisted={already_persisted}",
             state.skip_storage
@@ -336,12 +322,9 @@ fn persist_and_flush_validated_block(
         } else {
             blvm_consensus::reorganization::BlockUndoLog::new()
         };
-        state.pending_blocks.push((
-            block_arc,
-            Arc::clone(&witnesses_storage),
-            next_height,
-            undo_for_flush,
-        ));
+        state
+            .pending_blocks
+            .push((flat_block, next_height, undo_for_flush));
         state
             .pending_blocks_count_atomic
             .store(state.pending_blocks.len(), Ordering::Relaxed);
@@ -354,7 +337,7 @@ fn persist_and_flush_validated_block(
             workers,
             next_height,
             block_hash,
-            block_arc,
+            flat_block,
             &entry,
             undo_log_opt,
             already_persisted,
@@ -365,11 +348,9 @@ fn persist_and_flush_validated_block(
     }
     {
         let item = DeferredDrop {
-            block: Arc::clone(&entry.block_arc),
-            witnesses: Arc::clone(&entry.witnesses_storage),
+            flat_block: Arc::clone(&entry.flat_block),
             undo_log: undo_log_opt.take(),
         };
-        drop(witnesses_storage);
         drop(entry);
         let _ = state.deferred_dropper.send(item);
     }
@@ -410,7 +391,7 @@ fn handle_skipped_storage_block(
     workers: &mut ValidationWorkers,
     next_height: u64,
     block_hash: Hash,
-    block_arc: Arc<Block>,
+    flat_block: super::types::SharedBlock,
     entry: &InFlightEntry,
     undo_log_opt: &mut Option<blvm_consensus::reorganization::BlockUndoLog>,
     already_persisted: bool,
@@ -457,7 +438,7 @@ fn handle_skipped_storage_block(
     {
         #[cfg(feature = "production")]
         state.skip_undo_flusher.sync(&mut state.pending_skip_undos)?;
-        let tip_hash = state.blockstore.get_block_hash(block_arc.as_ref());
+        let tip_hash = crate::node::parallel_ibd::types::flat_block_hash(&flat_block);
         worker.record_already_durable(CommitSealJob {
             height: next_height,
             tip_hash,
@@ -486,13 +467,14 @@ fn handle_skipped_storage_block(
         if next_height > durable {
             #[cfg(feature = "production")]
             state.skip_undo_flusher.sync(&mut state.pending_skip_undos)?;
+            let header = flat_block.header();
             state
                 .storage
-                .ensure_parent_chainwork(&block_arc.header, next_height)?;
+                .ensure_parent_chainwork(header, next_height)?;
             if let Err(e) = state
                 .storage
                 .chain()
-                .update_tip(&block_hash, &block_arc.header, next_height)
+                .update_tip(&block_hash, header, next_height)
             {
                 warn!(
                     "[IBD_TIP_SKIP] failed to advance chain_info tip {} → {}: {e:#}",
@@ -528,13 +510,13 @@ fn handle_skipped_storage_block(
 
     if next_height.is_multiple_of(5000) {
         info!(
-            "[ARC_BLOCK_SKIP] h={next_height} block_arc dropped (already_persisted={already_persisted} skip={})",
+            "[ARC_BLOCK_SKIP] h={next_height} flat_block dropped (already_persisted={already_persisted} skip={})",
             state.skip_storage
         );
     }
-    drop(block_arc);
+    drop(flat_block);
     if next_height.is_multiple_of(5000) {
-        let sc_after = Arc::strong_count(&entry.block_arc);
+        let sc_after = Arc::strong_count(&entry.flat_block);
         info!("[ARC_BLOCK_ENTRY_SC] h={next_height} sc_after_block_arc_drop={sc_after}");
     }
     Ok(())
@@ -553,12 +535,12 @@ fn spawn_async_block_flush_batch(
     let to_flush_count = to_flush.len();
     let seal_after_flush = workers.commit_seal_worker.as_ref().and_then(|w| {
         let hook = w.flush_hook()?;
-        let (blk, _, h, undo) = to_flush.last()?;
+        let (flat, h, undo) = to_flush.last()?;
         Some((
             hook,
             CommitSealJob {
                 height: *h,
-                tip_hash: state.blockstore.get_block_hash(blk.as_ref()),
+                tip_hash: crate::node::parallel_ibd::types::flat_block_hash(flat),
                 undo_log: undo.clone(),
                 persist_tip: true,
                 muhash: seal_muhash_snapshot(
@@ -730,8 +712,7 @@ fn handle_validation_error(
     state: &mut ValidationLoopState,
     workers: &mut ValidationWorkers,
     next_height: u64,
-    block_arc: Arc<Block>,
-    witnesses_to_use: &[Vec<Witness>],
+    flat_block: super::types::SharedBlock,
     e: anyhow::Error,
 ) -> Result<()> {
     #[cfg(feature = "production")]
@@ -797,7 +778,7 @@ fn handle_validation_error(
         e
     };
 
-    let failed_hash = state.blockstore.get_block_hash(block_arc.as_ref());
+    let failed_hash = crate::node::parallel_ibd::types::flat_block_hash(&flat_block);
     let e = {
         let data_dir = state.storage.data_dir();
         let facts = if let Some(db) = state.utxo_engine.as_deref() {
@@ -816,8 +797,8 @@ fn handle_validation_error(
                     } else {
                         db.has_live_add_bypass(&key, before)
                     };
-                    let prior = crate::storage::ibd_autorepair::earlier_input_spends_prevout(
-                        block_arc.as_ref(),
+                    let prior = crate::storage::ibd_autorepair::earlier_input_spends_prevout_flat(
+                        flat_block.as_ref(),
                         &txid,
                         vout,
                     );
@@ -921,7 +902,12 @@ fn handle_validation_error(
     {
         warn!("Could not write IBD UTXO repair marker: {flag_e}");
     }
-    block_input_keys_into_filtered(block_arc.as_ref(), &mut state.keys_v2_buf);
+    let mut tmp_tx_ids = Vec::new();
+    crate::storage::disk_utxo::flat_block_input_keys_and_tx_ids_filtered(
+        flat_block.as_ref(),
+        &mut tmp_tx_ids,
+        &mut state.keys_v2_buf,
+    );
     if let Some(db) = state.utxo_engine.as_deref() {
         let before = i32::try_from(next_height).unwrap_or(i32::MAX);
         for k in state.keys_v2_buf.iter() {
@@ -936,11 +922,10 @@ fn handle_validation_error(
         }
     }
     let utxo_for_dump = UtxoSet::default();
-    ParallelIBD::dump_failed_block(
+    ParallelIBD::dump_failed_flat_block(
         state.parallel_ibd.config.dump_dir.as_deref(),
         next_height,
-        block_arc.as_ref(),
-        witnesses_to_use,
+        flat_block.as_ref(),
         &utxo_for_dump,
         &e,
     );

@@ -3,11 +3,67 @@
 use blvm_protocol::{Block, Hash, segwit::Witness};
 use std::sync::Arc;
 
-/// Shared block + witnesses used throughout the IBD download→coordinator→prefetch→feeder pipeline.
-/// Wrapping at the download layer (before the mpsc send) means all pipeline stages hold a
-/// single heap allocation; earlier stages moved Block by value producing per-stage copies.
-pub type SharedBlock = Arc<Block>;
-pub type SharedWitnesses = Arc<Vec<Vec<Witness>>>;
+/// Single zero-copy block representation throughout the IBD download→coordinator→prefetch→feeder→validation
+/// pipeline (`P7` Phase B). Backed by one `Arc<[u8]>` wire buffer (5 heap allocations total) — no owned
+/// `Block` or `Vec<Vec<Witness>>` is ever constructed on the IBD hot path.
+pub type SharedBlock = Arc<blvm_primitives::FlatBlock>;
+
+/// Compute the canonical Bitcoin block hash (double-SHA256 of the 80-byte header) for a `FlatBlock`.
+#[inline]
+pub fn flat_block_hash(flat: &blvm_primitives::FlatBlock) -> Hash {
+    crate::storage::hashing::header_double_sha256(flat.header())
+}
+
+/// O(1) in-memory byte estimate for a wire-backed `FlatBlock` in reorder / feeder buffers.
+#[inline]
+pub fn estimate_flat_block_bytes(flat: &blvm_primitives::FlatBlock) -> usize {
+    flat.estimated_heap_bytes().max(200)
+}
+
+/// Test-only helper: wrap an arbitrary `BlockHeader` with a minimal valid 1-tx coinbase so
+/// `FlatBlock::parse` succeeds for reorder/feeder/bridge/dropper unit tests.
+#[cfg(test)]
+pub fn test_shared_block(header: blvm_protocol::BlockHeader) -> SharedBlock {
+    let cb = blvm_protocol::Transaction {
+        version: 1,
+        inputs: blvm_protocol::tx_inputs![blvm_protocol::TransactionInput {
+            prevout: blvm_protocol::OutPoint {
+                hash: [0u8; 32],
+                index: 0xffff_ffff,
+            },
+            script_sig: vec![0x01, 0x01],
+            sequence: 0xffff_ffff,
+        }],
+        outputs: blvm_protocol::tx_outputs![blvm_protocol::TransactionOutput {
+            value: 50_0000_0000,
+            script_pubkey: vec![0x51],
+        }],
+        lock_time: 0,
+    };
+    let block = Block {
+        header,
+        transactions: vec![cb].into(),
+    };
+    shared_block_from_owned(&block, &[]).expect("valid minimal test FlatBlock")
+}
+
+/// Convert an owned `(Block, &[Vec<Witness>])` into a `SharedBlock` (`Arc<FlatBlock>`).
+/// Used only by tests, snapshot/replay tools, and legacy pre-flat-file LMDB row fallback —
+/// never on the WAN IBD hot path.
+pub fn shared_block_from_owned(
+    block: &Block,
+    witnesses: &[Vec<Witness>],
+) -> anyhow::Result<SharedBlock> {
+    let has_wit = witnesses
+        .iter()
+        .any(|txw| txw.iter().any(|stack| !stack.is_empty()));
+    let bytes = blvm_protocol::serialization::block::serialize_block_with_witnesses(
+        block, witnesses, has_wit,
+    );
+    let flat = blvm_primitives::FlatBlock::parse(Arc::from(bytes))
+        .map_err(|e| anyhow::anyhow!("FlatBlock::parse failed on serialized block: {e}"))?;
+    Ok(Arc::new(flat))
+}
 
 use crate::storage::disk_utxo::OutPointKey;
 
@@ -109,40 +165,18 @@ pub fn estimate_block_bytes(block: &Block, witnesses: &[Vec<Witness>]) -> usize 
     (base + tx_bytes + wit_bytes).max(200)
 }
 
-/// Ready-queue item: block + witnesses + optional precomputed input keys and txids.
-/// Block and witnesses are `Arc`-wrapped so this item (and all earlier pipeline stages)
-/// share a single heap allocation rather than duplicating block bytes at every stage.
-pub type ReadyItem = (
-    u64,
-    SharedBlock,
-    SharedWitnesses,
-    Vec<OutPointKey>,
-    Vec<Hash>,
-);
+/// Ready-queue item: zero-copy `SharedBlock` (`Arc<FlatBlock>`) + optional precomputed keys/txids.
+pub type ReadyItem = (u64, SharedBlock, Vec<OutPointKey>, Vec<Hash>);
 
 /// Block feeder buffer: shared between feeder thread (drains ready_rx) and validation thread.
 /// Feeder inserts; validation removes next block.
 /// Precomputed tx_ids: may be empty in engine mode (validation fills before append).
 /// Last field: estimated bytes for this entry (used by feeder byte cap tracking).
-/// Both block and witnesses are Arc-shared with earlier pipeline stages — no deep copy here.
-pub type FeederBufferValue = (
-    SharedBlock,
-    SharedWitnesses,
-    Vec<OutPointKey>,
-    Vec<Hash>,
-    usize,
-);
+pub type FeederBufferValue = (SharedBlock, Vec<OutPointKey>, Vec<Hash>, usize);
 
-/// IBD v2 prefetch work item: (keys_raw, tx_ids, height, block, witnesses).
-/// Block and witnesses are Arc-shared from the download layer — no per-stage deep copies.
+/// IBD v2 prefetch work item: `(keys_raw, tx_ids, height, flat_block)`.
 #[cfg(feature = "production")]
-pub type PrefetchWorkItemV2 = (
-    Vec<OutPointKey>,
-    Vec<Hash>,
-    u64,
-    SharedBlock,
-    SharedWitnesses,
-);
+pub type PrefetchWorkItemV2 = (Vec<OutPointKey>, Vec<Hash>, u64, SharedBlock);
 
 /// Chunk work item for re-queue on drop. Live log 2026-02-21: workers_in_flight=[], chunks lost every 100 blocks.
 pub type ChunkWorkItem = (u64, u64, Option<String>);

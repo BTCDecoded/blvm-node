@@ -7,18 +7,17 @@
 //! configurable (default 128).
 
 use super::local_block::{
-    cached_feature_registry, empty_witness_unacceptable, ibd_stall_aborts_inflight_gap_fetch,
-    is_local_witness_hole, try_load_local_ibd_block, try_persist_gap_block_for_local_inject,
-    try_persist_gap_block_for_local_inject_with_wire,
+    cached_feature_registry, empty_witness_unacceptable_flat, gap_persist_gate_flat,
+    gap_persist_write_one_flat, ibd_stall_aborts_inflight_gap_fetch, is_local_witness_hole,
+    try_load_local_ibd_flat_block,
 };
-use super::types::{SharedBlock, SharedWitnesses};
+use super::types::SharedBlock;
 use crate::network::NetworkManager;
 use crate::network::inventory::{MSG_BLOCK, MSG_WITNESS_BLOCK};
 use crate::network::protocol::{GetDataMessage, InventoryVector, ProtocolMessage, ProtocolParser};
 use crate::storage::blockstore::BlockStore;
 use anyhow::{Context, Result};
-use blvm_protocol::types::ARC_BLOCK_CREATED;
-use blvm_protocol::{Block, Hash, ProtocolVersion, segwit::Witness};
+use blvm_protocol::{Hash, ProtocolVersion};
 use futures::stream::{FuturesUnordered, StreamExt};
 use hex;
 use std::collections::{BTreeMap, HashMap, HashSet};

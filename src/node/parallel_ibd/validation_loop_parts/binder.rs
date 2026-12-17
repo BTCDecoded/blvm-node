@@ -12,14 +12,6 @@ fn mtp_parent_headers<H>(height: u64, headers: &[H]) -> Result<&[H]> {
     Ok(headers)
 }
 
-fn shared_empty_witness_stacks(block: &Block) -> Arc<Vec<Vec<Witness>>> {
-    // The thread-local map is keyed only by transaction count. Two blocks with
-    // the same count can have different input counts, and a zero-length row
-    // fails the weight check. Build one empty stack per input instead.
-    EMPTY_WITNESS_STACKS.with(|_| {});
-    Arc::new(super::local_block::empty_witness_stacks_for_block(block))
-}
-
 /// Phase 1 `SpendSession::append` runs on a dedicated serial thread so the orchestrator
 /// can keep taking from the feeder / waiting on validate results while append proceeds.
 #[inline]
@@ -424,8 +416,7 @@ fn retire_thread_shutdown(
 /// parallel across the N-thread worker pool.
 struct EngineValidateJob {
     height: u64,
-    block_arc: Arc<Block>,
-    witnesses_storage: Arc<Vec<Vec<Witness>>>,
+    flat_block: super::types::SharedBlock,
     bip30_index: Bip30Index,
     recent_headers: Arc<Vec<Arc<BlockHeader>>>,
     tx_ids: Vec<Hash>,
@@ -433,45 +424,30 @@ struct EngineValidateJob {
     cached_network_time: u64,
     partial_session: PartialSpendSession,
     engine_append_ms: u64,
-    /// I2: pre-built block output Arc map (built once on dispatch; reused in connect overlay apply).
-    ibd_block_outputs:
-        Option<Arc<rustc_hash::FxHashMap<blvm_consensus::OutPoint, Arc<blvm_consensus::UTXO>>>>,
-    /// `P7` Phase A: wire-backed `FlatBlock` carried through to off-worker MuHash folding.
-    flat_block: Option<Arc<blvm_primitives::FlatBlock>>,
 }
 
 /// Pre-append payload for the serial engine-append thread (`BLVM_IBD_ASYNC_ENGINE_APPEND`).
 struct EngineAppendJob {
     height: u64,
     db: Arc<UtxoDatabase>,
-    block_arc: Arc<Block>,
-    witnesses_storage: Arc<Vec<Vec<Witness>>>,
+    flat_block: super::types::SharedBlock,
     bip30_index: Bip30Index,
     recent_headers: Arc<Vec<Arc<BlockHeader>>>,
     tx_ids: Vec<Hash>,
     best_header_chainwork: blvm_consensus::pow::U256,
     cached_network_time: u64,
-    ibd_block_outputs:
-        Option<Arc<rustc_hash::FxHashMap<blvm_consensus::OutPoint, Arc<blvm_consensus::UTXO>>>>,
-    /// R-360: when true the orchestrator skipped txid SHA and the output cache; the append
-    /// thread computes both (`tx_ids` arrives empty, `ibd_block_outputs` arrives `None`).
+    /// R-360: when true the orchestrator skipped txid SHA; the prep thread computes `tx_ids`.
     prep_deferred: bool,
     /// Pre-encoded outputs and sorted/classified input keys prepared in parallel on
     /// `ibd-engine-prep` threads so the serial `ibd-engine-append` thread only assigns
     /// offsets and appends to `UtxoTable` / `MemoryAge[0]`.
     prepared_append: Option<crate::storage::ibd_engine::database::PreparedAppend>,
-    /// `P7` Phase A: wire-backed `FlatBlock` taken from `flat_block_stage` on `ibd-engine-prep`.
-    flat_block: Option<Arc<blvm_primitives::FlatBlock>>,
 }
 
-/// R-361: the orchestrator held the **last** reference to every validated block (`[ARC_BLOCK_ENTRY_SC]
-/// sc_after_block_arc_drop=1` on the skip path) and paid its deallocation — ~10–20k small frees
-/// for a 2015 block — inside `drain` (0.40 / 0.60 ms/block at 300k+, the whole "drain residual"
-/// after the R-360 timers found `skipchk` 0.01 and `flush` 0.00). Hand the last refs to one
-/// `ibd-drop` thread instead. `BLVM_IBD_DEFERRED_DROP=0` restores the inline drop.
+/// Offloads dropping the last `Arc<FlatBlock>` and `BlockUndoLog` reference off the
+/// orchestrator thread.
 struct DeferredDrop {
-    block: Arc<Block>,
-    witnesses: Arc<Vec<Vec<Witness>>>,
+    flat_block: super::types::SharedBlock,
     undo_log: Option<blvm_consensus::reorganization::BlockUndoLog>,
 }
 
@@ -829,6 +805,25 @@ impl<T> InOrderJobs<T> {
 /// R-360: the per-block prep the orchestrator used to do at dispatch — serial txid SHA256d
 /// and (below assume-valid) the block output cache — now run on the append thread.
 /// Fills `tx_ids` when empty; returns the output cache exactly as dispatch built it.
+fn engine_prep_deferred_flat(
+    flat: &blvm_primitives::FlatBlock,
+    height: u64,
+    tx_ids: &mut Vec<Hash>,
+) {
+    if tx_ids.is_empty() {
+        let header = flat.header();
+        if let Some(precomputed) =
+            super::wire_txids::take_wire_tx_ids(height, header.merkle_root, flat.tx_count())
+        {
+            *tx_ids = precomputed;
+        } else {
+            tx_ids.clear();
+            tx_ids.extend(flat.compute_tx_ids());
+        }
+    }
+}
+
+#[allow(dead_code)]
 fn engine_prep_deferred(
     block: &blvm_consensus::Block,
     height: u64,
@@ -892,8 +887,7 @@ struct ValidateResult {
 /// Per-block data carried from dispatch through result processing.
 struct InFlightEntry {
     height: u64,
-    block_arc: Arc<Block>,
-    witnesses_storage: Arc<Vec<Vec<Witness>>>,
+    flat_block: super::types::SharedBlock,
     feeder_est_bytes: usize,
     utxo_base_ms: u64,
     utxo_base_tune_ms: u64,
@@ -934,8 +928,7 @@ struct InFlightEntry {
 /// dedicated MuHash worker pool keeps validation workers on script/UTXO verification
 /// without delaying engine compaction.
 struct EngineMuHashJob {
-    block_arc: Arc<Block>,
-    flat_block: Option<Arc<blvm_primitives::FlatBlock>>,
+    flat_block: super::types::SharedBlock,
     tx_ids: Vec<Hash>,
     height: u64,
     session: SortedSpendSession,
@@ -948,23 +941,13 @@ fn run_engine_muhash_worker(
     while let Ok(job) = rx.recv() {
         let t_mh = std::time::Instant::now();
         let mut sub = blvm_muhash::MuHash3072::new();
-        if let Some(flat) = job.flat_block.as_ref() {
-            crate::storage::ibd_utxo_muhash::fold_block_engine_muhash_flat_sorted(
-                flat,
-                &job.tx_ids,
-                job.height,
-                &job.session,
-                &mut sub,
-            );
-        } else {
-            crate::storage::ibd_utxo_muhash::fold_block_engine_muhash_sorted(
-                job.block_arc.as_ref(),
-                &job.tx_ids,
-                job.height,
-                &job.session,
-                &mut sub,
-            );
-        }
+        crate::storage::ibd_utxo_muhash::fold_block_engine_muhash_flat_sorted(
+            job.flat_block.as_ref(),
+            &job.tx_ids,
+            job.height,
+            &job.session,
+            &mut sub,
+        );
         let _ = mh_tx.send(super::muhash_fold::MuHashSub {
             height: job.height,
             sub,
@@ -1125,22 +1108,18 @@ fn run_validation_worker_shared(
                     Err(e) => Err(e),
                     Ok(headers) => {
                         session.fill_coinbase_utxos(&mut utxo_base);
-                        parallel_ibd.validate_block_only(
+                        parallel_ibd.validate_block_flat_only(
                             &blockstore,
                             protocol.as_ref(),
                             &mut utxo_base,
                             Some(&mut ej.bip30_index),
-                            ej.block_arc.as_ref(),
-                            Some(Arc::clone(&ej.block_arc)),
-                            ej.witnesses_storage.as_slice(),
-                            Some(&ej.witnesses_storage),
+                            &ej.flat_block,
                             ej.height,
                             Some(headers),
                             ej.cached_network_time,
                             Some(&ej.tx_ids),
                             Some(ej.best_header_chainwork),
                             Some(&lookup),
-                            ej.ibd_block_outputs.clone(),
                         )
                     }
                 };
@@ -1190,7 +1169,6 @@ fn run_validation_worker_shared(
                 }
                 if fold_muhash && let Some(ref job_tx) = mh_job_tx {
                     let _ = job_tx.send(EngineMuHashJob {
-                        block_arc: ej.block_arc,
                         flat_block: ej.flat_block,
                         tx_ids: ej.tx_ids,
                         height,
@@ -1460,8 +1438,7 @@ fn drain_ibd_pending_blocks_before_shutdown(
     blockstore: &Arc<BlockStore>,
     storage: &Arc<Storage>,
     pending_blocks: &mut Vec<(
-        Arc<Block>,
-        Arc<Vec<Vec<Witness>>>,
+        super::types::SharedBlock,
         u64,
         blvm_consensus::reorganization::BlockUndoLog,
     )>,

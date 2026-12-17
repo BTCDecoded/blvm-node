@@ -271,8 +271,7 @@ struct ValidationLoopState {
     incremental_prune_window: u64,
     ibd_undo_window: Option<u64>,
     pending_blocks: Vec<(
-        Arc<Block>,
-        Arc<Vec<Vec<Witness>>>,
+        super::types::SharedBlock,
         u64,
         blvm_consensus::reorganization::BlockUndoLog,
     )>,

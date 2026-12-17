@@ -72,9 +72,9 @@ fn shutdown_validation_loop(
         state
             .pending_blocks
             .last()
-            .map(|(blk, _, h, undo)| CommitSealJob {
+            .map(|(flat, h, undo)| CommitSealJob {
                 height: *h,
-                tip_hash: state.blockstore.get_block_hash(blk.as_ref()),
+                tip_hash: crate::node::parallel_ibd::types::flat_block_hash(flat),
                 undo_log: undo.clone(),
                 persist_tip: true,
                 muhash: seal_muhash_snapshot(
