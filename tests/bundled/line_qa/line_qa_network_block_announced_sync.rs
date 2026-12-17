@@ -10,6 +10,7 @@ use blvm_node::storage::Storage;
 use blvm_protocol::{BitcoinProtocolEngine, BlockHeader, ProtocolVersion};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(parallel_ibd_active)]
 async fn announced_block_rejects_a_missing_peer() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let storage = Arc::new(Storage::new(dir.path()).expect("storage"));

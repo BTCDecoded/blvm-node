@@ -8,6 +8,7 @@ use blvm_node::storage::database::{create_database, default_backend};
 use blvm_protocol::{BitcoinProtocolEngine, ProtocolVersion, UtxoSet};
 
 #[tokio::test]
+#[serial_test::serial(parallel_ibd_active)]
 async fn sync_parallel_rejects_an_empty_peer_list() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let db = create_database(dir.path(), default_backend(), None).expect("database");
