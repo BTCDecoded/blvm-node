@@ -1077,6 +1077,10 @@ pub(crate) async fn download_headers(
         });
     }
 
+    // Anchor where zero-disk PRESYNC began so REDOWNLOAD re-fetches from the exact
+    // same parent hash once cumulative work reaches nMinimumChainWork.
+    let presync_anchor = (current_height, last_hash);
+
     while current_height <= end_height {
         if !super::headers_presync::header_walk_accepts_peer_height(current_height, age_cap) {
             warn!(
@@ -1175,8 +1179,18 @@ pub(crate) async fn download_headers(
                     headers.len(),
                     current_height
                 );
+                let batch_start_height = current_height;
+                let batch_start_hash = last_hash;
+                let batch_presync_cp = header_presync.checkpoint();
+                let batch_in_presync =
+                    header_presync.phase() == super::headers_presync::HeadersSyncPhase::Presync;
+                let mut presync_reached_floor = false;
                 let mut batch_entries: Vec<(blvm_protocol::Hash, BlockHeader, u64)> =
-                    Vec::with_capacity(headers.len());
+                    if batch_in_presync {
+                        Vec::new()
+                    } else {
+                        Vec::with_capacity(headers.len())
+                    };
                 let mut pending_work: Vec<(u64, u64, u64)> = Vec::with_capacity(headers.len());
                 let mut peer_fault = false;
                 let mut stop_for_age = false;
@@ -1197,8 +1211,9 @@ pub(crate) async fn download_headers(
                         // leftover-c1t-recv0: peer rotate never rewound last_hash (5976×).
                         // Cap rewind to shallow tip reorgs (≤ 6 blocks); deeper divergence is
                         // a competing fork peer that would otherwise ping-pong `current_height`.
-                        if let Ok(Some(attach_h)) =
-                            blockstore.get_height_by_hash(&header.prev_block_hash)
+                        if !batch_in_presync
+                            && let Ok(Some(attach_h)) =
+                                blockstore.get_height_by_hash(&header.prev_block_hash)
                             && attach_h > 0
                             && attach_h + 1 < current_height
                         {
@@ -1230,6 +1245,9 @@ pub(crate) async fn download_headers(
                                 current_height
                             );
                             peer_fault = true;
+                            header_presync.rollback(&batch_presync_cp);
+                            current_height = batch_start_height;
+                            last_hash = batch_start_hash;
                             current_peer_idx =
                                 remove_header_peer(&mut peer_addrs, &peer_addr, current_peer_idx);
                             consecutive_failures += 1;
@@ -1240,13 +1258,15 @@ pub(crate) async fn download_headers(
                         if header.prev_block_hash == genesis_hash && current_height > 1 {
                             let back = 2048u64.min(current_height.saturating_sub(1));
                             let new_h = current_height - back;
-                            if let Ok(Some(hh)) =
-                                blockstore.get_hash_by_height(new_h.saturating_sub(1))
+                            if !batch_in_presync
+                                && let Ok(Some(hh)) =
+                                    blockstore.get_hash_by_height(new_h.saturating_sub(1))
                             {
                                 warn!(
                                     "[IBD_HEADER_REWIND] genesis-start at {} — step back to {} peer={}",
                                     current_height, new_h, peer_addr
                                 );
+                                header_presync.rollback(&batch_presync_cp);
                                 current_height = new_h;
                                 last_hash = hh;
                                 consecutive_failures = 0;
@@ -1262,6 +1282,9 @@ pub(crate) async fn download_headers(
                             hex::encode(last_hash),
                             hex::encode(header.prev_block_hash)
                         );
+                        header_presync.rollback(&batch_presync_cp);
+                        current_height = batch_start_height;
+                        last_hash = batch_start_hash;
                         current_peer_idx += 1;
                         consecutive_failures += 1;
                         if consecutive_failures >= headers_max_failures {
@@ -1279,6 +1302,9 @@ pub(crate) async fn download_headers(
                     }
 
                     let stored_at = |h: u64| {
+                        if batch_in_presync && let Some(anc) = header_presync.presync_ancestor(h) {
+                            return Some(anc);
+                        }
                         blockstore
                             .get_header_at_height(h)
                             .ok()
@@ -1303,6 +1329,9 @@ pub(crate) async fn download_headers(
                             current_height, header.bits, peer_addr
                         );
                         peer_fault = true;
+                        header_presync.rollback(&batch_presync_cp);
+                        current_height = batch_start_height;
+                        last_hash = batch_start_hash;
                         batch_entries.clear();
                         pending_work.clear();
                         current_peer_idx =
@@ -1318,9 +1347,55 @@ pub(crate) async fn download_headers(
 
                     let header_hash = crate::storage::hashing::header_double_sha256(header);
 
+                    if batch_in_presync {
+                        pending_work.push((current_height, header.bits, header.timestamp));
+                        if header_presync.presync_record(current_height, header, header_hash) {
+                            info!(
+                                "[IBD_HEADER_PRESYNC] reached nMinimumChainWork at height {} ({} 1-bit salted commitments, {} bytes); resetting to anchor height {} for commitment-verified REDOWNLOAD",
+                                current_height,
+                                header_presync.commitment_count(),
+                                header_presync.commitment_bytes(),
+                                presync_anchor.0
+                            );
+                            presync_reached_floor = true;
+                            break;
+                        }
+                        last_hash = header_hash;
+                        current_height += 1;
+                        if current_height > end_height {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    if let Err(mismatch) = header_presync.verify_redownload_header(header_hash) {
+                        warn!(
+                            "[IBD_HEADER_COMMITMENT_MISMATCH] height {} peer={} commitment #{} expected={} observed={} — evicting peer and discarding batch",
+                            current_height,
+                            peer_addr,
+                            mismatch.commitment_index,
+                            mismatch.expected_bit,
+                            mismatch.observed_bit
+                        );
+                        peer_fault = true;
+                        header_presync.rollback(&batch_presync_cp);
+                        current_height = batch_start_height;
+                        last_hash = batch_start_hash;
+                        batch_entries.clear();
+                        pending_work.clear();
+                        current_peer_idx =
+                            remove_header_peer(&mut peer_addrs, &peer_addr, current_peer_idx);
+                        consecutive_failures += 1;
+                        if consecutive_failures >= headers_max_failures {
+                            return Err(anyhow::anyhow!(
+                                "Header redownload commitment mismatch at height {current_height} ({consecutive_failures} peers failed)"
+                            ));
+                        }
+                        break;
+                    }
+
                     batch_entries.push((header_hash, header.clone(), current_height));
                     pending_work.push((current_height, header.bits, header.timestamp));
-                    header_presync.note(header);
 
                     last_hash = header_hash;
                     current_height += 1;
@@ -1328,6 +1403,55 @@ pub(crate) async fn download_headers(
                     if current_height > end_height {
                         break;
                     }
+                }
+
+                if presync_reached_floor {
+                    consecutive_failures = 0;
+                    short_replies_this_round = 0;
+                    empty_replies_this_round = 0;
+                    current_height = presync_anchor.0;
+                    last_hash = presync_anchor.1;
+                    last_progress_log = current_height;
+                    continue;
+                }
+
+                if batch_in_presync {
+                    // Zero LMDB disk writes during PRESYNC; only advance in-memory cursors.
+                    if pending_work.is_empty() {
+                        if stop_for_age {
+                            break;
+                        }
+                        continue;
+                    }
+                    consecutive_failures = 0;
+                    if stop_for_age {
+                        break;
+                    }
+                    let short_batch = headers.len() < network.protocol_limits().max_headers_results;
+                    if !peer_fault && short_batch {
+                        let fetched_tip = current_height.saturating_sub(1);
+                        short_replies_this_round += 1;
+                        if short_header_batch_completes(
+                            fetched_tip,
+                            end_height,
+                            short_replies_this_round,
+                            peer_addrs.len(),
+                        ) {
+                            warn!(
+                                "[IBD_HEADER_PRESYNC] peer chain ended at height {} below nMinimumChainWork — zero headers written to disk",
+                                fetched_tip
+                            );
+                            return Ok(HeaderSyncResult {
+                                tip_height: presync_anchor.0.saturating_sub(1),
+                                may_assign: false,
+                            });
+                        }
+                        current_peer_idx =
+                            move_header_peer_to_end(&mut peer_addrs, &peer_addr, current_peer_idx);
+                    } else {
+                        short_replies_this_round = 0;
+                    }
+                    continue;
                 }
 
                 let batch_count = batch_entries.len();
@@ -1488,8 +1612,13 @@ pub(crate) async fn download_headers(
         rate
     );
 
+    let persisted_tip = if header_presync.releases_assigner() {
+        current_height.saturating_sub(1)
+    } else {
+        presync_anchor.0.saturating_sub(1)
+    };
     Ok(HeaderSyncResult {
-        tip_height: current_height.saturating_sub(1),
+        tip_height: persisted_tip,
         may_assign: header_presync.releases_assigner(),
     })
 }
