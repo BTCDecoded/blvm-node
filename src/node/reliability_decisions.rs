@@ -234,7 +234,7 @@ mod tests {
         assert!(!cleared, "a flush error cleared the dirty flag");
         assert!(clear_dirty_after_shutdown(Ok::<(), &str>(()), || cleared = true).is_ok());
         assert!(cleared);
-        let src = include_str!("parallel_ibd/validation_loop_parts/scoreboard.rs");
+        let src = include_str!("parallel_ibd/validation_loop_parts/shutdown.rs");
         assert_eq!(src.matches("clear_dirty_after_shutdown(").count(), 2);
         assert_eq!(src.matches("clear_engine_dirty_flag(").count(), 2);
     }
