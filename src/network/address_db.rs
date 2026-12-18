@@ -379,9 +379,19 @@ impl AddressDatabase {
         let now = current_timestamp();
         self.archive_seeds.remove(&addr);
         self.table.note_attempt(addr, true);
-        let terrible = self.terrible_sockets(now);
+        let addresses = &self.addresses;
         self.table
-            .promote_tried(addr, |stored| terrible.contains(&stored));
+            .promote_tried_with_attempts(addr, |stored, failures, successes| {
+                addresses.get(&stored).is_none_or(|entry| {
+                    super::address_table::is_terrible_record(
+                        entry.last_seen,
+                        entry.addr.time,
+                        now,
+                        failures,
+                        successes,
+                    )
+                })
+            });
         self.table.remember_anchor(addr, now);
     }
 
@@ -401,17 +411,19 @@ impl AddressDatabase {
 
     fn place_socket_new(&mut self, socket: SocketAddr) {
         let now = current_timestamp();
-        let terrible = self.terrible_sockets(now);
+        let addresses = &self.addresses;
         self.table
-            .place_new(socket, |stored| terrible.contains(&stored));
-    }
-
-    fn terrible_sockets(&self, now: u64) -> std::collections::HashSet<SocketAddr> {
-        self.addresses
-            .keys()
-            .copied()
-            .filter(|addr| self.socket_is_terrible(*addr, now))
-            .collect()
+            .place_new_with_attempts(socket, |stored, failures, successes| {
+                addresses.get(&stored).is_none_or(|entry| {
+                    super::address_table::is_terrible_record(
+                        entry.last_seen,
+                        entry.addr.time,
+                        now,
+                        failures,
+                        successes,
+                    )
+                })
+            });
     }
 
     fn socket_is_terrible(&self, addr: SocketAddr, now: u64) -> bool {

@@ -42,37 +42,10 @@ const DONTNEED_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 /// Upper bound on cached read-only segment file descriptors per log (`blk` / `rev`).
 const MAX_OPEN_READ_FDS: usize = 64;
 
-const CRC32_TABLE: [u32; 256] = make_crc32_table();
-
-const fn make_crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-}
-
-/// Standard IEEE 802.3 CRC32 checksum.
+/// Standard IEEE 802.3 CRC32 checksum (hardware PCLMULQDQ/PMULL accelerated via `crc32fast`).
 #[inline]
 pub(crate) fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
-    }
-    !crc
+    crc32fast::hash(bytes)
 }
 
 /// Compact 24-byte pointer into `blkNNNNN.dat` or `revNNNNN.dat`.
@@ -893,5 +866,44 @@ mod tests {
             store.read_block_blob(&batch[1]).unwrap().unwrap(),
             b"fresh block payload"
         );
+    }
+
+    #[test]
+    fn crc32_ieee_matches_reference_bitwise_ieee802_3() {
+        fn reference(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in bytes {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+
+        // Standard IEEE 802.3 check value for "123456789".
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_ieee(b""), reference(b""));
+        for len in [1usize, 7, 15, 16, 31, 64, 127, 257, 4099] {
+            let buf: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+            assert_eq!(crc32_ieee(&buf), reference(&buf), "len={len}");
+            // Also check unaligned subslice offsets.
+            if len > 5 {
+                assert_eq!(
+                    crc32_ieee(&buf[3..]),
+                    reference(&buf[3..]),
+                    "unaligned len={len}"
+                );
+            }
+        }
+        // Large 1 MiB block-sized buffer matches reference.
+        let large: Vec<u8> = (0..1_048_576usize)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 8)) & 0xFF) as u8)
+            .collect();
+        assert_eq!(crc32_ieee(&large), reference(&large));
     }
 }
