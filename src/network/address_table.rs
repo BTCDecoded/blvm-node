@@ -89,14 +89,16 @@ impl AddressTable {
         } else {
             0x85eb_ca6b_u64
         };
-        let ip = match addr.ip() {
-            std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
-            std::net::IpAddr::V6(ip) => ip.octets().to_vec(),
+        let mut mix = |bytes: &[u8]| {
+            for &byte in bytes {
+                hash = hash
+                    .wrapping_mul(0x0100_0000_01b3)
+                    .wrapping_add(u64::from(byte));
+            }
         };
-        for byte in ip {
-            hash = hash
-                .wrapping_mul(0x0100_0000_01b3)
-                .wrapping_add(u64::from(byte));
+        match addr.ip() {
+            std::net::IpAddr::V4(ip) => mix(&ip.octets()),
+            std::net::IpAddr::V6(ip) => mix(&ip.octets()),
         }
         hash = hash
             .wrapping_mul(0x0100_0000_01b3)
@@ -105,22 +107,54 @@ impl AddressTable {
     }
 
     pub fn place_new(&mut self, addr: SocketAddr, is_terrible: impl Fn(SocketAddr) -> bool) {
-        if self.contains_tried(addr) || self.contains_new(addr) {
-            return;
-        }
-        let index = Self::bucket_index(addr, NEW_BUCKETS, false);
-        Self::insert_capped(&mut self.new_buckets[index], addr, is_terrible);
+        self.place_new_with_attempts(addr, |stored, _, _| is_terrible(stored));
     }
 
-    pub fn promote_tried(&mut self, addr: SocketAddr, is_terrible: impl Fn(SocketAddr) -> bool) {
-        for bucket in &mut self.new_buckets {
-            bucket.retain(|stored| *stored != addr);
-        }
+    pub(crate) fn place_new_with_attempts(
+        &mut self,
+        addr: SocketAddr,
+        is_terrible: impl Fn(SocketAddr, u32, u32) -> bool,
+    ) {
         if self.contains_tried(addr) {
             return;
         }
-        let index = Self::bucket_index(addr, TRIED_BUCKETS, true);
-        Self::insert_capped(&mut self.tried_buckets[index], addr, is_terrible);
+        let index = Self::bucket_index(addr, NEW_BUCKETS, false);
+        if self.new_buckets[index].contains(&addr) {
+            return;
+        }
+        let attempts = &self.attempts;
+        Self::insert_capped(&mut self.new_buckets[index], addr, |stored| {
+            let (failures, successes) = attempts
+                .get(&stored)
+                .map(|a| (a.failures, a.successes))
+                .unwrap_or((0, 0));
+            is_terrible(stored, failures, successes)
+        });
+    }
+
+    pub fn promote_tried(&mut self, addr: SocketAddr, is_terrible: impl Fn(SocketAddr) -> bool) {
+        self.promote_tried_with_attempts(addr, |stored, _, _| is_terrible(stored));
+    }
+
+    pub(crate) fn promote_tried_with_attempts(
+        &mut self,
+        addr: SocketAddr,
+        is_terrible: impl Fn(SocketAddr, u32, u32) -> bool,
+    ) {
+        let new_index = Self::bucket_index(addr, NEW_BUCKETS, false);
+        self.new_buckets[new_index].retain(|stored| *stored != addr);
+        let tried_index = Self::bucket_index(addr, TRIED_BUCKETS, true);
+        if self.tried_buckets[tried_index].contains(&addr) {
+            return;
+        }
+        let attempts = &self.attempts;
+        Self::insert_capped(&mut self.tried_buckets[tried_index], addr, |stored| {
+            let (failures, successes) = attempts
+                .get(&stored)
+                .map(|a| (a.failures, a.successes))
+                .unwrap_or((0, 0));
+            is_terrible(stored, failures, successes)
+        });
     }
 
     pub fn note_attempt(&mut self, addr: SocketAddr, success: bool) {
@@ -143,12 +177,10 @@ impl AddressTable {
     }
 
     pub fn remove(&mut self, addr: SocketAddr) {
-        for bucket in &mut self.new_buckets {
-            bucket.retain(|stored| *stored != addr);
-        }
-        for bucket in &mut self.tried_buckets {
-            bucket.retain(|stored| *stored != addr);
-        }
+        let new_index = Self::bucket_index(addr, NEW_BUCKETS, false);
+        self.new_buckets[new_index].retain(|stored| *stored != addr);
+        let tried_index = Self::bucket_index(addr, TRIED_BUCKETS, true);
+        self.tried_buckets[tried_index].retain(|stored| *stored != addr);
         self.attempts.remove(&addr);
         self.anchors.retain(|(stored, _)| *stored != addr);
     }
@@ -192,14 +224,9 @@ impl AddressTable {
         }
     }
 
-    fn contains_new(&self, addr: SocketAddr) -> bool {
-        self.new_buckets.iter().any(|bucket| bucket.contains(&addr))
-    }
-
     fn contains_tried(&self, addr: SocketAddr) -> bool {
-        self.tried_buckets
-            .iter()
-            .any(|bucket| bucket.contains(&addr))
+        let index = Self::bucket_index(addr, TRIED_BUCKETS, true);
+        self.tried_buckets[index].contains(&addr)
     }
 }
 
@@ -270,5 +297,60 @@ mod tests {
         assert_eq!(table.anchors(1_000), vec![addr(3), addr(2)]);
         let later = 1_000 + ANCHOR_KEEP_SECS + 1;
         assert!(table.anchors(later).is_empty());
+    }
+
+    #[test]
+    fn place_and_promote_use_hashed_buckets_lazily_without_scanning_terrible() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut table = AddressTable::new();
+        let predicate_calls = AtomicUsize::new(0);
+        let target = addr(42);
+
+        table.place_new_with_attempts(target, |_, _, _| {
+            predicate_calls.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        assert_eq!(predicate_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(table.addrs(TableSide::New), vec![target]);
+
+        // Promoting moves the entry out of new_buckets into tried_buckets.
+        table.promote_tried_with_attempts(target, |_, _, _| {
+            predicate_calls.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        assert_eq!(predicate_calls.load(Ordering::Relaxed), 0);
+        assert!(table.addrs(TableSide::New).is_empty());
+        assert_eq!(table.addrs(TableSide::Tried), vec![target]);
+
+        // Re-adding an already-tried address to new is a no-op.
+        table.place_new_with_attempts(target, |_, _, _| true);
+        assert!(table.addrs(TableSide::New).is_empty());
+
+        // Removing clears it from the tried bucket.
+        table.remove(target);
+        assert!(table.addrs(TableSide::Tried).is_empty());
+    }
+
+    #[test]
+    fn full_bucket_passes_attempt_counts_to_lazy_terrible_predicate() {
+        let mut table = AddressTable::new();
+        let incoming = SocketAddr::from(([198, 51, 100, 1], 8333));
+        let idx = AddressTable::bucket_index(incoming, NEW_BUCKETS, false);
+        let terrible_peer = SocketAddr::from(([198, 51, 100, 2], 8333));
+        for _ in 0..TERRIBLE_FAILURES {
+            table.note_attempt(terrible_peer, false);
+        }
+        table.new_buckets[idx].push(terrible_peer);
+        for n in 3..=(BUCKET_SIZE as u8 + 1) {
+            table.new_buckets[idx].push(SocketAddr::from(([198, 51, 100, n], 8333)));
+        }
+        assert_eq!(table.new_buckets[idx].len(), BUCKET_SIZE);
+
+        table.place_new_with_attempts(incoming, |_, failures, successes| {
+            failures >= TERRIBLE_FAILURES && successes == 0
+        });
+        assert!(table.new_buckets[idx].contains(&incoming));
+        assert!(!table.new_buckets[idx].contains(&terrible_peer));
     }
 }

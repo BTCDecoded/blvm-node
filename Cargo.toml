@@ -96,6 +96,7 @@ toml = "=0.8.2"
 # Pure-Rust secp256k1 (same implementation as blvm-consensus/blvm-protocol)
 blvm-secp256k1 = { version = "0.1" }
 sha2 = "=0.10.9"
+crc32fast = "=1.5.6"  # SIMD PCLMULQDQ/PMULL IEEE 802.3 CRC32 for flat_block_files (bit-for-bit identical)
 # UTC cron schedules. Off unless the timer-cron feature is enabled.
 cron = { version = "=0.17.0", optional = true }
 chrono = { version = "=0.4.45", optional = true, default-features = false }
