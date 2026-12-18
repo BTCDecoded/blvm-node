@@ -14,7 +14,7 @@
 //!   3. Batch-write to the tree via `Tree::batch()`.
 //!   4. Accumulate MuHash3072 in the same pass (no per-op disk reads).
 //!
-//! After writing, the normal `IbdUtxoStore` retire path takes over from the watermark height.
+//! After writing, steady-state block connection continues from the exported watermark height.
 //!
 //! Export uses the existing `Tree` abstraction so snapshots are backend-agnostic (RocksDB,
 //! TidesDB, or Redb). RocksDB SST ingestion (`SstFileWriter` + `ingest_external_file`) is used

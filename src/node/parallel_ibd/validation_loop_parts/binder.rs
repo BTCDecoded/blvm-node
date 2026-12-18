@@ -324,14 +324,9 @@ fn join_utxo_flush_handle_collect_sub_mh(
 /// RAII guard: joins all pending UTXO flush threads on drop (any exit path — success or error).
 ///
 /// Without this guard, an early-return `Err` from `run_validation_loop` detaches the flush
-/// threads (Rust drops `JoinHandle` by detaching, not joining).  The detached threads hold
-/// `Arc<IbdUtxoStore>` clones that keep the standalone ibd_utxo_store LMDB environment open.
-/// `try_catch_up_ibd` then calls `remove_dir_all` on that directory while the threads are still
-/// running, deleting the files out from under the live env (`/proc/self/maps` shows `(deleted)`).
-/// The subsequent session's `create_ibd_utxo_standalone_db` fails because the leaked threads
-/// still hold `lock.mdb`, forcing a fallback to the slow main-storage LMDB.  Under the extra
-/// memory pressure from the leaked ~30 GB mapping, prefetch reads miss single UTXOs → validation
-/// failure → infinite retry loop.
+/// threads (Rust drops `JoinHandle` by detaching, not joining). Joining here ensures the
+/// storage handles and locks are released cleanly before `try_catch_up_ibd` tears down or
+/// reopens the datadir.
 struct UtxoFlushGuard(Arc<Mutex<VecDeque<JoinHandle<Result<blvm_muhash::MuHash3072>>>>>);
 impl Drop for UtxoFlushGuard {
     fn drop(&mut self) {
@@ -876,7 +871,7 @@ struct ValidateResult {
 //     directly from its transaction outputs without running validation.
 //     They equal D(h).additions for any valid block, so correctness holds.
 //   - Results arrive in any order; the orchestrator retires in strict ascending
-//     order so IbdUtxoStore invariants are preserved.
+//     order so UtxoDatabase commit-slot and MuHash invariants are preserved.
 //   - Heights 91710..=91855: force pipeline_depth_live=1 so the two historical
 //     duplicate-coinbase blocks update the index before the next height is dispatched.
 //   - pipeline_depth (max in-flight) is decoupled from n_validate_workers (concurrent execution).
