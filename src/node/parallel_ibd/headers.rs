@@ -168,6 +168,25 @@ pub(crate) fn header_index_after_batch(idx: usize, slow: bool, short_batch: bool
     if slow && !short_batch { idx + 1 } else { idx }
 }
 
+/// Peer rotation decision after a full `PRESYNC` header batch.
+///
+/// Matches the `REDOWNLOAD` slow-peer rule (`header_batch_rtt_should_rotate`) so
+/// `PRESYNC` does not stay glued to a high-RTT peer for the entire 980k-header walk.
+/// Never double-advances when a peer was already evicted (`peer_fault`) or moved to
+/// the back (`short_batch`).
+pub(crate) fn presync_index_after_batch(
+    idx: usize,
+    latency_ms: f64,
+    short_batch: bool,
+    peer_fault: bool,
+) -> (usize, bool) {
+    if peer_fault || short_batch {
+        return (idx, false);
+    }
+    let slow = header_batch_rtt_should_rotate(latency_ms);
+    (header_index_after_batch(idx, slow, false), slow)
+}
+
 /// Download target when no peer has advertised a height above the tip.
 ///
 /// A caught-up node stays at `synced_tip`. Headers that extend the tip set
@@ -1406,6 +1425,17 @@ pub(crate) async fn download_headers(
                 }
 
                 if presync_reached_floor {
+                    let (next_idx, rotated) =
+                        presync_index_after_batch(current_peer_idx, latency_ms, false, peer_fault);
+                    if rotated {
+                        warn!(
+                            "[IBD_HEADER_SLOW] peer={} rtt_ms={:.0} n={} (presync-floor) — rotate",
+                            peer_addr,
+                            latency_ms,
+                            pending_work.len()
+                        );
+                        current_peer_idx = next_idx;
+                    }
                     consecutive_failures = 0;
                     short_replies_this_round = 0;
                     empty_replies_this_round = 0;
@@ -1450,6 +1480,40 @@ pub(crate) async fn download_headers(
                             move_header_peer_to_end(&mut peer_addrs, &peer_addr, current_peer_idx);
                     } else {
                         short_replies_this_round = 0;
+                        let (next_idx, rotated) = presync_index_after_batch(
+                            current_peer_idx,
+                            latency_ms,
+                            short_batch,
+                            peer_fault,
+                        );
+                        if rotated {
+                            warn!(
+                                "[IBD_HEADER_SLOW] peer={} rtt_ms={:.0} n={} (presync) — rotate",
+                                peer_addr,
+                                latency_ms,
+                                pending_work.len()
+                            );
+                            current_peer_idx = next_idx;
+                        }
+                    }
+                    if current_height > last_progress_log
+                        && current_height - last_progress_log >= 100_000
+                    {
+                        let elapsed = start_time.elapsed().as_secs_f64();
+                        let synced = current_height.saturating_sub(start_height);
+                        let rate = if elapsed > 0.0 {
+                            synced as f64 / elapsed
+                        } else {
+                            0.0
+                        };
+                        info!(
+                            "Header presync: {} / {} ({:.1}%) - {:.0} h/s",
+                            current_height,
+                            end_height,
+                            (current_height as f64 / end_height.max(1) as f64) * 100.0,
+                            rate
+                        );
+                        last_progress_log = current_height;
                     }
                     continue;
                 }
@@ -2127,5 +2191,28 @@ mod header_range_timeout_tests {
         let locator = [1u8; 32];
         assert!(!super::header_batch_extends(&locator, &[2u8; 32]));
         assert!(super::header_batch_extends(&locator, &locator));
+    }
+
+    #[test]
+    fn presync_rotates_away_from_slow_peers_without_double_advancing() {
+        // Fast full batch stays on the current peer.
+        assert_eq!(
+            super::presync_index_after_batch(2, 103.0, false, false),
+            (2, false)
+        );
+        // Slow full batch (>400ms RTT, matching REDOWNLOAD) advances to the next peer.
+        assert_eq!(
+            super::presync_index_after_batch(2, 850.0, false, false),
+            (3, true)
+        );
+        // Short batches and peer faults already mutated peer_addrs/idx; never double-advance.
+        assert_eq!(
+            super::presync_index_after_batch(2, 850.0, true, false),
+            (2, false)
+        );
+        assert_eq!(
+            super::presync_index_after_batch(2, 850.0, false, true),
+            (2, false)
+        );
     }
 }
