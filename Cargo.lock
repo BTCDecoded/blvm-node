@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "blvm-node"
-version = "0.3.39"
+version = "0.3.40"
 dependencies = [
  "aes-gcm",
  "anyhow",
