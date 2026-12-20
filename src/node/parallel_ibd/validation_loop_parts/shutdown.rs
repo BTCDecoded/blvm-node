@@ -43,6 +43,9 @@ fn shutdown_validation_loop(
     }
 
     info!("IBD shutdown: validation workers joined; stopping retire thread");
+    if let Some(ref mut w) = workers.ram_retire_worker {
+        w.close_and_join();
+    }
     retire_thread_shutdown(&mut workers.retire_dispatcher, &state.retire_err)?;
     info!("IBD shutdown: retire thread stopped");
 

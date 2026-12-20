@@ -652,6 +652,9 @@ pub struct UtxoIndex {
     /// ascending order by [`Self::retire_ram_index_through`] once consensus validation succeeds.
     pending_ram_retire:
         parking_lot::Mutex<std::collections::BTreeMap<i32, Vec<(OutputKey, OutputId)>>>,
+    /// Serializes [`Self::retire_ram_index_through`] and [`Self::erase_since`] so an async
+    /// background retire worker can never interleave `apply_block` with a reorg rollback.
+    ram_retire_lock: parking_lot::Mutex<()>,
 }
 
 impl UtxoIndex {
@@ -770,6 +773,7 @@ impl UtxoIndex {
             last_critical_pin_trim_ms: AtomicU64::new(0),
             ram_index,
             pending_ram_retire: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
+            ram_retire_lock: parking_lot::Mutex::new(()),
         })
     }
 
@@ -816,6 +820,7 @@ impl UtxoIndex {
         let Some(ref ram) = self.ram_index else {
             return;
         };
+        let _retire_guard = self.ram_retire_lock.lock();
         let ready: Vec<(i32, Vec<(OutputKey, OutputId)>)> = {
             let mut pending = self.pending_ram_retire.lock();
             let mut out = Vec::new();
@@ -1618,13 +1623,16 @@ impl UtxoIndex {
             self.ages[i].erase_since(since);
         }
         {
-            let mut pending = self.pending_ram_retire.lock();
-            pending.split_off(&since);
-        }
-        if let Some(ref ram) = self.ram_index
-            && since <= ram.retired_height()
-        {
-            ram.invalidate_for_reorg(since);
+            let _retire_guard = self.ram_retire_lock.lock();
+            {
+                let mut pending = self.pending_ram_retire.lock();
+                pending.split_off(&since);
+            }
+            if let Some(ref ram) = self.ram_index
+                && since <= ram.retired_height()
+            {
+                ram.invalidate_for_reorg(since);
+            }
         }
         // Roll back contiguous_length.
         self.contiguous_length

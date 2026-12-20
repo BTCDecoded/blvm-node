@@ -336,7 +336,118 @@ impl UtxoDatabase {
     pub fn set_ram_index(&mut self, ram: Option<Arc<super::ram_index::RamUtxoHashIndex>>) {
         self.index.set_ram_index(ram);
     }
+}
 
+struct RamRetireQueue {
+    /// Highest validated height waiting to be retired, or `None` when idle.
+    pending_target: Option<i32>,
+    /// True while the background thread is actively executing `retire_ram_index_through`.
+    busy: bool,
+    closed: bool,
+    exited: bool,
+}
+
+/// Single-threaded background worker that advances [`UtxoDatabase::retire_ram_index_through`]
+/// off the serial IBD validation orchestrator thread.
+///
+/// Coalesces height bursts through a single `(pending_target, busy, closed)` condvar state
+/// (zero per-block allocation, zero channel backlog) and preserves strict ascending
+/// retirement order. Only spawned when P9 `RamUtxoHashIndex` is enabled.
+pub struct RamIndexRetireWorker {
+    state: Arc<(Mutex<RamRetireQueue>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RamIndexRetireWorker {
+    /// Spawn the background worker iff `db` has an enabled `RamUtxoHashIndex`.
+    pub fn spawn_if_enabled(db: &Arc<UtxoDatabase>) -> Option<Self> {
+        db.ram_index_stats()?;
+        let state = Arc::new((
+            Mutex::new(RamRetireQueue {
+                pending_target: None,
+                busy: false,
+                closed: false,
+                exited: false,
+            }),
+            Condvar::new(),
+        ));
+        let state_bg = Arc::clone(&state);
+        let db_bg = Arc::clone(db);
+        let handle = std::thread::Builder::new()
+            .name("ibd-ram-retire".into())
+            .spawn(move || {
+                let (lock, cvar) = &*state_bg;
+                loop {
+                    let target = {
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.pending_target.is_none() && !q.closed {
+                            q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if let Some(t) = q.pending_target.take() {
+                            q.busy = true;
+                            t
+                        } else {
+                            q.exited = true;
+                            cvar.notify_all();
+                            break;
+                        }
+                    };
+                    db_bg.retire_ram_index_through(target);
+                    {
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        q.busy = false;
+                        cvar.notify_all();
+                    }
+                }
+            })
+            .expect("spawn ibd-ram-retire thread");
+        Some(Self {
+            state,
+            handle: Some(handle),
+        })
+    }
+
+    /// Enqueue validated `height` for background retirement (O(1), non-blocking).
+    #[inline]
+    pub fn enqueue(&self, height: i32) {
+        let (lock, cvar) = &*self.state;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.pending_target = Some(q.pending_target.map_or(height, |cur| cur.max(height)));
+        cvar.notify_one();
+    }
+
+    /// Block until all heights enqueued so far have been retired (or worker exited).
+    pub fn flush(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while (q.pending_target.is_some() || q.busy) && !q.exited {
+            q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Signal shutdown, drain all enqueued heights, and join the worker thread.
+    pub fn close_and_join(&mut self) {
+        {
+            let (lock, cvar) = &*self.state;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.closed = true;
+            cvar.notify_all();
+        }
+        if let Some(h) = self.handle.take()
+            && let Err(e) = h.join()
+        {
+            tracing::warn!("IBD ram-retire worker join error: {:?}", e);
+        }
+    }
+}
+
+impl Drop for RamIndexRetireWorker {
+    fn drop(&mut self) {
+        self.close_and_join();
+    }
+}
+
+impl UtxoDatabase {
     /// Read the on-disk view files once before validation starts.
     ///
     /// When the committed `utxo_table.bin` and on-disk `seg_*.bin` files fit inside
@@ -3533,6 +3644,110 @@ mod tests {
         assert!(ram.is_full_resident());
         assert_eq!(ram.live_entries(), 30);
         assert_eq!(query_vec(&db, &keys, 31), ids_full);
+    }
+
+    #[test]
+    fn test_p9_ram_retire_worker_skipped_when_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let table_path = dir.path().join("utxo_table.bin");
+        let mut db = UtxoDatabase::open(&table_path, 4096).unwrap();
+        db.set_ram_index(None);
+        let db = Arc::new(db);
+        assert!(RamIndexRetireWorker::spawn_if_enabled(&db).is_none());
+    }
+
+    #[test]
+    fn test_p9_ram_retire_worker_async_coalesces_and_drains_on_join() {
+        use super::super::ram_index::RamUtxoHashIndex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let table_path = dir.path().join("utxo_table.bin");
+        let mut db = UtxoDatabase::open(&table_path, 4096).unwrap();
+        let ram = Arc::new(RamUtxoHashIndex::new_full_resident(16 * 1024 * 1024, true));
+        db.set_ram_index(Some(Arc::clone(&ram)));
+        let db = Arc::new(db);
+
+        let mut worker =
+            RamIndexRetireWorker::spawn_if_enabled(&db).expect("worker enabled when ram_index set");
+        let mut keys = Vec::new();
+        for h in 1..=40i32 {
+            let txid = make_txid(h as u8);
+            keys.push(make_out_key(&txid, 0));
+            let block = make_block(vec![dummy_coinbase_tx(5_000_000_000)]);
+            let _pin = db.append(&block, &[txid], h).unwrap();
+            // Enqueue every height rapidly so the background worker coalesces bursts.
+            worker.enqueue(h);
+        }
+        worker.close_and_join();
+
+        let st = db.ram_index_stats().unwrap();
+        assert_eq!(st.retired_height, 40);
+        assert_eq!(st.live_entries, 40);
+        assert!(st.full_resident);
+
+        keys.sort_unstable();
+        let mut ids = vec![OutputId::MAX; keys.len()];
+        db.query(&keys, &mut ids, 41);
+        assert!(ids.iter().all(|&id| id != OutputId::MAX));
+    }
+
+    #[test]
+    fn test_p9_ram_retire_worker_concurrent_erase_since_reorg_safety() {
+        use super::super::ram_index::RamUtxoHashIndex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let table_path = dir.path().join("utxo_table.bin");
+        let mut db = UtxoDatabase::open(&table_path, 4096).unwrap();
+        let ram = Arc::new(RamUtxoHashIndex::new_full_resident(16 * 1024 * 1024, true));
+        db.set_ram_index(Some(Arc::clone(&ram)));
+        let db = Arc::new(db);
+
+        let mut worker =
+            RamIndexRetireWorker::spawn_if_enabled(&db).expect("worker enabled when ram_index set");
+        let mut orig_keys = Vec::new();
+        for h in 1..=20i32 {
+            let txid = make_txid(h as u8);
+            orig_keys.push(make_out_key(&txid, 0));
+            let block = make_block(vec![dummy_coinbase_tx(5_000_000_000)]);
+            let _pin = db.append(&block, &[txid], h).unwrap();
+            worker.enqueue(h);
+        }
+        // Roll back heights 11..=20 while async retire may still be draining.
+        worker.flush();
+        db.erase_since(11);
+        assert_eq!(ram.retired_height(), 10);
+
+        // Append replacement branch for 11..=15 with distinct txids.
+        let mut new_keys = Vec::new();
+        for h in 11..=15i32 {
+            let txid = make_txid((100 + h) as u8);
+            new_keys.push(make_out_key(&txid, 0));
+            let block = make_block(vec![dummy_coinbase_tx(5_000_000_000)]);
+            let _pin = db.append(&block, &[txid], h).unwrap();
+            worker.enqueue(h);
+        }
+        worker.close_and_join();
+
+        let mut check = vec![orig_keys[9], orig_keys[10], new_keys[0], new_keys[4]];
+        check.sort_unstable();
+        let mut ids = vec![OutputId::MAX; check.len()];
+        db.query(&check, &mut ids, 16);
+        assert_ne!(
+            ids[check.binary_search(&orig_keys[9]).unwrap()],
+            OutputId::MAX
+        );
+        assert_eq!(
+            ids[check.binary_search(&orig_keys[10]).unwrap()],
+            OutputId::MAX
+        );
+        assert_ne!(
+            ids[check.binary_search(&new_keys[0]).unwrap()],
+            OutputId::MAX
+        );
+        assert_ne!(
+            ids[check.binary_search(&new_keys[4]).unwrap()],
+            OutputId::MAX
+        );
     }
 }
 
