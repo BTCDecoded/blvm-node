@@ -1961,6 +1961,23 @@ fn ibd_undo_horizon_defaults_and_overrides() {
     // Explicit `all` (`None`) persists from height 1.
     assert_eq!(ibd_undo_floor(978_000, 978_000, None), 0);
     assert!(should_persist_ibd_undo(1, 0));
+
+    // Monotonicity: as header_tip rises between dispatch and drain, a height that was
+    // skipped at dispatch (`!should_persist_ibd_undo`) can never become required at drain.
+    let floor_dispatch = ibd_undo_floor(978_000, 978_000, Some(2016));
+    let floor_drain = ibd_undo_floor(978_010, 978_000, Some(2016));
+    assert!(floor_drain >= floor_dispatch);
+    for h in [
+        1u64,
+        680_000,
+        floor_dispatch - 1,
+        floor_dispatch,
+        floor_drain,
+    ] {
+        if !should_persist_ibd_undo(h, floor_dispatch) {
+            assert!(!should_persist_ibd_undo(h, floor_drain));
+        }
+    }
 }
 
 #[test]

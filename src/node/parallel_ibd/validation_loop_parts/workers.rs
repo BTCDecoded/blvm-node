@@ -306,6 +306,7 @@ fn spawn_engine_append_pipeline(
                                     cached_network_time: job.cached_network_time,
                                     partial_session: partial,
                                     engine_append_ms,
+                                    collect_undo: job.collect_undo,
                                 })
                                 .is_err()
                             {
