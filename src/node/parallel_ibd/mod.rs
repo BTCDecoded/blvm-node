@@ -4068,6 +4068,8 @@ pub struct ParallelIBD {
     peer_scorer: Arc<crate::network::peer_scoring::PeerScorer>,
     /// Optional Hashcover (BIP 360 P2MR + `OP_CHECKSHRINCS*`) activation height (`None` = disabled).
     hashcover_activation_height: Option<u64>,
+    /// Optional custom signet challenge script override (`None` = default signet challenge).
+    signet_challenge: Option<Vec<u8>>,
 }
 
 struct IbdCoordinatorCtx {
@@ -8537,12 +8539,19 @@ impl ParallelIBD {
             peer_blocks_semaphores: Arc::new(DashMap::new()),
             peer_scorer: Arc::new(crate::network::peer_scoring::PeerScorer::new()),
             hashcover_activation_height,
+            signet_challenge: None,
         }
     }
 
     /// Override the Hashcover (BIP 360 P2MR + `OP_CHECKSHRINCS*`) activation height for IBD validation.
     pub fn with_hashcover_activation_height(mut self, height: Option<u64>) -> Self {
         self.hashcover_activation_height = height;
+        self
+    }
+
+    /// Override the BIP-325 signet challenge script used for IBD block validation and spacing.
+    pub fn with_signet_challenge(mut self, challenge: Option<Vec<u8>>) -> Self {
+        self.signet_challenge = challenge;
         self
     }
 
@@ -10302,6 +10311,13 @@ impl ParallelIBD {
                 bip54_boundary,
             )
             .with_hashcover_activation(self.hashcover_activation_height);
+        #[cfg(feature = "p2mr-delving")]
+        if self.signet_challenge.as_deref() == Some(blvm_protocol::shrincsnet::CHALLENGE.as_slice())
+        {
+            context = context.with_p2mr_delving_activation(Some(
+                blvm_protocol::shrincsnet::DELVING_P2MR_ACTIVATION_HEIGHT,
+            ));
+        }
         let ibd_block_outputs = match ibd_block_outputs {
             Some(ready) => Some(ready),
             None if height < blvm_consensus::block::get_assume_valid_height() => precomputed_tx_ids
@@ -10315,6 +10331,7 @@ impl ParallelIBD {
             None => None,
         };
         context.ibd_block_outputs = ibd_block_outputs;
+        context.signet_challenge = self.signet_challenge.clone();
         context.sequence_prev_mtp = Some(blockstore.sequence_prev_mtp_lookup());
         context.difficulty_ancestor = Some(blockstore.difficulty_ancestor_lookup());
         // Always preserve `utxo_set`: on the `SpendSessionLookup` fast path, callers
@@ -10476,6 +10493,14 @@ impl ParallelIBD {
                 bip54_boundary,
             )
             .with_hashcover_activation(self.hashcover_activation_height);
+        #[cfg(feature = "p2mr-delving")]
+        if self.signet_challenge.as_deref() == Some(blvm_protocol::shrincsnet::CHALLENGE.as_slice())
+        {
+            context = context.with_p2mr_delving_activation(Some(
+                blvm_protocol::shrincsnet::DELVING_P2MR_ACTIVATION_HEIGHT,
+            ));
+        }
+        context.signet_challenge = self.signet_challenge.clone();
         context.sequence_prev_mtp = Some(blockstore.sequence_prev_mtp_lookup());
         context.difficulty_ancestor = Some(blockstore.difficulty_ancestor_lookup());
         let owned_utxo = std::mem::take(utxo_set);

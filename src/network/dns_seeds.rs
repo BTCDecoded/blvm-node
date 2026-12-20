@@ -79,6 +79,7 @@ pub fn archive_seed_set(network: &str) -> (&'static [&'static str], u16) {
         "testnet4" => (TESTNET4_DNS_SEEDS, 48333),
         "testnet" => (TESTNET_DNS_SEEDS, 18333),
         "signet" => (SIGNET_DNS_SEEDS, 38333),
+        "shrincsnet" => (&[], blvm_protocol::shrincsnet::DEFAULT_PORT),
         "regtest" => (&[], 18444),
         _ => (MAINNET_ARCHIVE_DNS_SEEDS, 8333),
     }
@@ -245,5 +246,8 @@ mod tests {
         let (main_seeds, main_port) = archive_seed_set("mainnet");
         assert_eq!(main_port, 8333);
         assert_eq!(main_seeds, MAINNET_ARCHIVE_DNS_SEEDS);
+        let (shrincs_seeds, shrincs_port) = archive_seed_set("shrincsnet");
+        assert_eq!(shrincs_port, blvm_protocol::shrincsnet::DEFAULT_PORT);
+        assert!(shrincs_seeds.is_empty());
     }
 }

@@ -718,6 +718,39 @@ pub fn parse_signet_challenge_hex(hex_str: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Apply the SHRINCSnet custom-signet preset without overriding an explicit Hashcover height.
+pub fn apply_shrincsnet_preset(config: &mut NodeConfig) {
+    use std::net::ToSocketAddrs;
+    config.signet_challenge = Some(blvm_protocol::shrincsnet::CHALLENGE_HEX.to_string());
+    let activations = config
+        .consensus_activations
+        .get_or_insert_with(Default::default);
+    if activations.hashcover.is_none() {
+        activations.hashcover = Some(blvm_protocol::shrincsnet::HASHCOVER_ACTIVATION_HEIGHT);
+    }
+    let peer = blvm_protocol::shrincsnet::PEER;
+    let resolved = peer
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addrs| addrs.next())
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|| peer.to_string());
+    if !config
+        .persistent_peers
+        .iter()
+        .any(|p| p == peer || p == &resolved)
+    {
+        config.persistent_peers.push(resolved);
+    }
+}
+
+/// True when `challenge_hex` decodes to the SHRINCSnet signet challenge script.
+pub fn is_shrincsnet_challenge(challenge_hex: Option<&str>) -> bool {
+    challenge_hex
+        .and_then(|hex| parse_signet_challenge_hex(hex).ok())
+        .is_some_and(|bytes| bytes.as_slice() == blvm_protocol::shrincsnet::CHALLENGE)
+}
+
 /// Chain-work floor for script skipping. A zero field is the unset default, so this
 /// always returns the network constant. The value fits in `u128`; the high 16 bytes are zero.
 pub fn minimum_chain_work_for_network(network: &str) -> u128 {
@@ -1838,6 +1871,53 @@ mod minimum_chain_work_tests {
         floor_equals_its_lift("testnet4", 0x9a0fe15d0177d086304);
         floor_equals_its_lift("signet", 0xb463ea0a4b8);
         floor_equals_its_lift("regtest", 0);
+        floor_equals_its_lift("shrincsnet", 0);
+    }
+}
+
+#[cfg(test)]
+mod shrincsnet_preset_tests {
+    use super::{
+        ConsensusActivationsConfig, NodeConfig, apply_shrincsnet_preset, is_shrincsnet_challenge,
+    };
+
+    #[test]
+    fn preset_sets_challenge_hashcover_height_and_peer() {
+        let mut config = NodeConfig::default();
+        apply_shrincsnet_preset(&mut config);
+        assert!(is_shrincsnet_challenge(config.signet_challenge.as_deref()));
+        assert_eq!(
+            config
+                .consensus_activations
+                .as_ref()
+                .and_then(|a| a.hashcover),
+            Some(blvm_protocol::shrincsnet::HASHCOVER_ACTIVATION_HEIGHT)
+        );
+        assert_eq!(config.persistent_peers.len(), 1);
+        let peer = &config.persistent_peers[0];
+        assert!(
+            peer == blvm_protocol::shrincsnet::PEER || peer.ends_with(":38333"),
+            "unexpected peer {peer}"
+        );
+
+        let mut custom = NodeConfig {
+            consensus_activations: Some(ConsensusActivationsConfig {
+                hashcover: Some(9),
+                allow_mainnet_experimental: false,
+            }),
+            ..Default::default()
+        };
+        apply_shrincsnet_preset(&mut custom);
+        assert_eq!(
+            custom
+                .consensus_activations
+                .as_ref()
+                .and_then(|a| a.hashcover),
+            Some(9)
+        );
+        apply_shrincsnet_preset(&mut custom);
+        assert_eq!(custom.persistent_peers.len(), 1);
+        assert!(!is_shrincsnet_challenge(None));
     }
 }
 

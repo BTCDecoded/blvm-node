@@ -1069,6 +1069,8 @@ impl ProtocolParser {
             ("testnet4", 48333)
         } else if magic == BITCOIN_MAGIC_SIGNET {
             ("signet", 38333)
+        } else if magic == blvm_protocol::shrincsnet::MESSAGE_START {
+            ("shrincsnet", blvm_protocol::shrincsnet::DEFAULT_PORT)
         } else if magic == BITCOIN_MAGIC_REGTEST {
             ("regtest", 18444)
         } else {

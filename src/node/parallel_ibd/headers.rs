@@ -944,9 +944,13 @@ pub(crate) async fn download_headers(
     );
     let genesis = blvm_consensus::block::genesis_block(consensus_network);
     let genesis_hash = blvm_consensus::block::block_header_hash(&genesis.header);
-    let mut header_presync = super::headers_presync::HeadersPresync::new(
-        super::headers_presync::network_key(consensus_network),
+    let presync_network = super::headers_presync::presync_network_key(
+        consensus_network,
+        network
+            .protocol_engine()
+            .and_then(|engine| engine.get_network_params().signet_challenge.as_deref()),
     );
+    let mut header_presync = super::headers_presync::HeadersPresync::new(presync_network);
 
     // `sync_parallel` passes the next block height to fetch. When resuming (start_height > 0),
     // we must anchor GetHeaders to the stored parent hash — not genesis — or peers return
@@ -1340,6 +1344,12 @@ pub(crate) async fn download_headers(
                             current_height,
                             consensus_network,
                             &ancestor,
+                            crate::network::header_work::spacing_for(
+                                consensus_network,
+                                network.protocol_engine().and_then(|engine| {
+                                    engine.get_network_params().signet_challenge.as_deref()
+                                }),
+                            ),
                         )
                     };
                     if !meets_work {

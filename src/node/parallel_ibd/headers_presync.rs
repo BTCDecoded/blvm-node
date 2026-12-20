@@ -158,7 +158,7 @@ pub(crate) fn headers_sync_params(network: &str) -> HeadersSyncParams {
         "mainnet" | "bitcoinv1" => (649, 15_400),
         "testnet" | "testnet3" => (682, 14_613),
         "testnet4" => (616, 16_199),
-        "signet" => (629, 15_885),
+        "signet" | "shrincsnet" => (629, 15_885),
         "regtest" => (275, 7_017),
         _ => (649, 15_400),
     };
@@ -176,6 +176,19 @@ pub(crate) fn network_key(network: blvm_protocol::types::Network) -> &'static st
         Network::Testnet4 => "testnet4",
         Network::Signet => "signet",
         Network::Regtest => "regtest",
+    }
+}
+
+pub(crate) fn presync_network_key(
+    network: blvm_protocol::types::Network,
+    signet_challenge: Option<&[u8]>,
+) -> &'static str {
+    if network == blvm_protocol::types::Network::Signet
+        && signet_challenge == Some(blvm_protocol::shrincsnet::CHALLENGE.as_slice())
+    {
+        "shrincsnet"
+    } else {
+        network_key(network)
     }
 }
 

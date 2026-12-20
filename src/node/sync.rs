@@ -388,7 +388,8 @@ impl SyncCoordinator {
 
         // Create parallel IBD coordinator (Arc allows dedicated validation thread to call validate_block_only)
         let mut parallel_ibd = ParallelIBD::new(config)
-            .with_hashcover_activation_height(protocol.hashcover_activation_height());
+            .with_hashcover_activation_height(protocol.hashcover_activation_height())
+            .with_signet_challenge(protocol.get_network_params().signet_challenge.clone());
         parallel_ibd.initialize_peers(&peer_addresses);
         let parallel_ibd = std::sync::Arc::new(parallel_ibd);
 
@@ -887,6 +888,10 @@ impl SyncCoordinator {
                         connect_height,
                         consensus_network,
                         &ancestor,
+                        crate::network::header_work::spacing_for(
+                            consensus_network,
+                            protocol.get_network_params().signet_challenge.as_deref(),
+                        ),
                     ))
                 })()
                 .unwrap_or(false);
