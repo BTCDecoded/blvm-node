@@ -127,19 +127,47 @@ pub(crate) fn open_outbound_roles(
     target_count: usize,
     max_peers: usize,
 ) -> Vec<peer::OutboundRole> {
+    open_outbound_roles_with_total(
+        existing_roles,
+        existing_roles.len(),
+        ibd_active,
+        target_count,
+        max_peers,
+    )
+}
+
+/// Outbound slots to fill while also respecting `total_connected` (inbound + outbound)
+/// against `max_peers`, and treating `target_count == 0` as connect-only / zero automatic outbound.
+pub(crate) fn open_outbound_roles_with_total(
+    existing_roles: &[peer::OutboundRole],
+    total_connected: usize,
+    ibd_active: bool,
+    target_count: usize,
+    max_peers: usize,
+) -> Vec<peer::OutboundRole> {
+    if target_count == 0 || total_connected >= max_peers {
+        return Vec::new();
+    }
+    let remaining_total = max_peers.saturating_sub(total_connected);
     let mut filled: Vec<peer::OutboundRole> = existing_roles.to_vec();
     let mut open = Vec::new();
     while let Some(role) = next_outbound_role(&filled, false) {
+        if open.len() >= remaining_total {
+            break;
+        }
         filled.push(role);
         open.push(role);
     }
-    if ibd_active {
+    if ibd_active && open.len() < remaining_total {
         let non_feeler_count = filled
             .iter()
             .filter(|r| !matches!(r, peer::OutboundRole::Feeler))
             .count();
         let ibd_target = target_count.min(max_peers);
         for _ in non_feeler_count..ibd_target {
+            if open.len() >= remaining_total {
+                break;
+            }
             open.push(peer::OutboundRole::BlockRelayOnly);
         }
     }
@@ -157,9 +185,33 @@ pub(crate) fn open_outbound_roles_for_frontier(
     helper_cap: usize,
     max_peers: usize,
 ) -> Vec<peer::OutboundRole> {
+    open_outbound_roles_for_frontier_with_total(
+        existing_roles,
+        existing_roles.len(),
+        ibd_active,
+        helper_cap,
+        max_peers,
+    )
+}
+
+/// Frontier outbound slot calculation bounded by total connected peers (inbound + outbound)
+/// against `max_peers`.
+pub(crate) fn open_outbound_roles_for_frontier_with_total(
+    existing_roles: &[peer::OutboundRole],
+    total_connected: usize,
+    ibd_active: bool,
+    helper_cap: usize,
+    max_peers: usize,
+) -> Vec<peer::OutboundRole> {
     let steady_total = FULL_RELAY_OUTBOUND + BLOCK_RELAY_ONLY_OUTBOUND;
     let frontier_target = steady_total.saturating_add(helper_cap);
-    open_outbound_roles(existing_roles, ibd_active, frontier_target, max_peers)
+    open_outbound_roles_with_total(
+        existing_roles,
+        total_connected,
+        ibd_active,
+        frontier_target,
+        max_peers,
+    )
 }
 
 fn claim_feeler_attempt(now: std::time::Instant) -> bool {
@@ -393,6 +445,10 @@ impl NetworkManager {
 
     /// Connect to peers from address database when below target count
     pub async fn connect_peers_from_database(&self, target_count: usize) -> Result<usize> {
+        if !self.is_network_active_async().await {
+            return Ok(0);
+        }
+
         if crate::network::ibd_peers_pinned() {
             let current: std::collections::HashSet<SocketAddr> = {
                 let pm = self.peer_manager_mutex().lock().await;
@@ -411,6 +467,22 @@ impl NetworkManager {
             return Ok(connected);
         }
 
+        // Respect connect-only / addnode-only / zero-outbound configurations:
+        // do not open automatic steady-state or IBD helper peers when automatic outbound is 0.
+        if target_count == 0 || self.network_timing().effective_target_outbound_peers() == 0 {
+            return Ok(0);
+        }
+
+        // Do not leak clearnet DNS lookups or clearnet TCP dials when TCP is disabled
+        // (e.g. Iroh-only / Quinn-only / proxy-isolated transport preferences).
+        if !self.transport_preference().allows_tcp() {
+            #[cfg(feature = "iroh")]
+            if self.transport_preference().allows_iroh() {
+                return self.connect_iroh_peers_from_database(target_count).await;
+            }
+            return Ok(0);
+        }
+
         let (network_name, network_port) =
             crate::network::protocol::ProtocolParser::dns_seed_network();
         let connected_peers: Vec<SocketAddr> = {
@@ -423,20 +495,28 @@ impl NetworkManager {
             ibd_active && crate::node::parallel_ibd::frontier_driver::frontier_scheduler_enabled();
         let open_roles = {
             let pm = self.peer_manager_mutex().lock().await;
+            let total_connected = pm.peer_count();
             let filled: Vec<peer::OutboundRole> = pm
                 .peers()
                 .values()
                 .filter_map(|peer| peer.outbound_role())
                 .collect();
             if frontier_active {
-                open_outbound_roles_for_frontier(
+                open_outbound_roles_for_frontier_with_total(
                     &filled,
+                    total_connected,
                     ibd_active,
                     crate::node::parallel_ibd::frontier_driver::frontier_helper_cap(),
                     pm.max_peers(),
                 )
             } else {
-                open_outbound_roles(&filled, ibd_active, target_count, pm.max_peers())
+                open_outbound_roles_with_total(
+                    &filled,
+                    total_connected,
+                    ibd_active,
+                    target_count,
+                    pm.max_peers(),
+                )
             }
         };
         let needed = open_roles.len();
@@ -782,6 +862,27 @@ impl NetworkManager {
             return Ok(());
         }
 
+        let timing_config_default = crate::config::NetworkTimingConfig::default();
+        let timing_config = config
+            .network_timing
+            .as_ref()
+            .unwrap_or(&timing_config_default);
+        if !self.is_network_active_async().await {
+            return Ok(());
+        }
+        // Connect-only / addnode-only (`target_peer_count == 0` or `target_outbound_peers == 0`):
+        // skip LAN, DNS, and Iroh discovery and connect strictly to configured persistent peers.
+        if target_peer_count == 0 || timing_config.effective_target_outbound_peers() == 0 {
+            if !config.persistent_peers.is_empty() {
+                let persistent_peers =
+                    crate::config::persistent_peer_sockets(&config.persistent_peers);
+                if let Err(e) = self.connect_persistent_peers(&persistent_peers).await {
+                    warn!("Failed to connect to some persistent peers: {}", e);
+                }
+            }
+            return Ok(());
+        }
+
         info!(
             "Peer discovery in progress — IBD block downloads start once peers connect (typically 15–60s on first start)"
         );
@@ -854,11 +955,6 @@ impl NetworkManager {
             warn!("Iroh peer discovery failed: {}", e);
         }
 
-        let timing_config_default = crate::config::NetworkTimingConfig::default();
-        let timing_config = config
-            .network_timing
-            .as_ref()
-            .unwrap_or(&timing_config_default);
         let delay_seconds = timing_config.peer_connection_delay_seconds;
         tokio::time::sleep(tokio::time::Duration::from_secs(delay_seconds)).await;
 
@@ -1577,5 +1673,181 @@ mod tests {
             !states.get(&addr).unwrap().relay_tx,
             "stamping BlockRelayOnly after Version must clear PeerState::relay_tx"
         );
+    }
+
+    #[test]
+    fn frontier_outbound_roles_respect_inbound_plus_outbound_max_peers_and_zero_target() {
+        use crate::network::peer::OutboundRole::{BlockRelayOnly, FullRelay};
+
+        let steady_full = [
+            vec![FullRelay; FULL_RELAY_OUTBOUND],
+            vec![BlockRelayOnly; BLOCK_RELAY_ONLY_OUTBOUND],
+        ]
+        .concat();
+
+        // Connect-only / target_count == 0 opens zero roles even during active IBD.
+        assert!(
+            open_outbound_roles_with_total(&[], 0, true, 0, 100).is_empty(),
+            "target_count == 0 must not open steady-state or IBD helper slots"
+        );
+
+        // Inbound peers count against max_peers: 10 outbound + 5 inbound = 15 of max 18 -> at most 3 helpers.
+        let roles = open_outbound_roles_for_frontier_with_total(
+            &steady_full,
+            15,
+            true,
+            IBD_FRONTIER_HELPER_OUTBOUND,
+            18,
+        );
+        assert_eq!(roles.len(), 3);
+        assert!(roles.iter().all(|r| *r == BlockRelayOnly));
+
+        // When inbound + outbound already reaches max_peers, open zero helpers.
+        assert!(
+            open_outbound_roles_for_frontier_with_total(
+                &steady_full,
+                18,
+                true,
+                IBD_FRONTIER_HELPER_OUTBOUND,
+                18,
+            )
+            .is_empty()
+        );
+
+        // Steady-state roles themselves must not exceed max_peers when max_peers < 10.
+        let small_cap = open_outbound_roles_with_total(&[], 0, false, 8, 4);
+        assert_eq!(small_cap.len(), 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn frontier_helpers_respect_connect_only_network_inactive_transport_and_ban_list() {
+        use crate::config::{NetworkTimingConfig, RequestTimeoutConfig};
+        use crate::network::transport::TransportPreference;
+        use blvm_protocol::service_flags::standard::NODE_NETWORK;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let _accept = tokio::spawn(async move {
+            loop {
+                let _ = listener.accept().await;
+            }
+        });
+
+        let make_net_addr = |addr: SocketAddr| {
+            let mut ip = [0u8; 16];
+            if let std::net::IpAddr::V4(v4) = addr.ip() {
+                ip[10] = 0xff;
+                ip[11] = 0xff;
+                ip[12..16].copy_from_slice(&v4.octets());
+            }
+            crate::network::protocol::NetworkAddress {
+                time: current_timestamp() as u32,
+                services: NODE_NETWORK,
+                ip,
+                port: addr.port(),
+            }
+        };
+
+        // 1. Connect-only / addnode-only (target_outbound_peers = 0): zero helper dials.
+        {
+            let mut cfg = NodeConfig::default();
+            cfg.network_timing = Some(NetworkTimingConfig {
+                target_outbound_peers: 0,
+                ..Default::default()
+            });
+            let nm = NetworkManager::with_config(
+                "127.0.0.1:0".parse().unwrap(),
+                24,
+                TransportPreference::TCP_ONLY,
+                Some(&cfg),
+            );
+            nm.address_database()
+                .write()
+                .await
+                .add_address(make_net_addr(peer_addr), NODE_NETWORK);
+            assert_eq!(nm.connect_peers_from_database(18).await.unwrap(), 0);
+            assert_eq!(nm.connect_peers_from_database(0).await.unwrap(), 0);
+        }
+
+        // 2. setnetworkactive(false): zero helper dials.
+        {
+            let nm = NetworkManager::with_config(
+                "127.0.0.1:0".parse().unwrap(),
+                24,
+                TransportPreference::TCP_ONLY,
+                None,
+            );
+            nm.set_network_active(false).await.unwrap();
+            nm.address_database()
+                .write()
+                .await
+                .add_address(make_net_addr(peer_addr), NODE_NETWORK);
+            assert_eq!(nm.connect_peers_from_database(18).await.unwrap(), 0);
+        }
+
+        // 3. Non-TCP transport preference (proxy/Tor/Iroh-only isolation): skips clearnet TCP dials.
+        {
+            let nm = NetworkManager::with_config(
+                "127.0.0.1:0".parse().unwrap(),
+                24,
+                TransportPreference::empty(),
+                None,
+            );
+            nm.address_database()
+                .write()
+                .await
+                .add_address(make_net_addr(peer_addr), NODE_NETWORK);
+            assert_eq!(nm.connect_peers_from_database(18).await.unwrap(), 0);
+        }
+
+        // 4. Ban list: banned candidate in address DB is never dialed as a helper.
+        {
+            let mut cfg = NodeConfig::default();
+            let mut timeouts = RequestTimeoutConfig::default();
+            timeouts.connect_timeout_secs = 1;
+            cfg.request_timeouts = Some(timeouts);
+            let nm = NetworkManager::with_config(
+                "127.0.0.1:0".parse().unwrap(),
+                24,
+                TransportPreference::TCP_ONLY,
+                Some(&cfg),
+            );
+            nm.address_database()
+                .write()
+                .await
+                .add_address(make_net_addr(peer_addr), NODE_NETWORK);
+            nm.ban_list()
+                .write()
+                .await
+                .insert(SocketAddr::new(peer_addr.ip(), 0), u64::MAX);
+            assert_eq!(nm.connect_peers_from_database(18).await.unwrap(), 0);
+            assert!(nm.connect_to_peer(peer_addr).await.is_err());
+        }
+
+        // 5. Connect-only initialize_peer_connections skips DNS/LAN/DB discovery and never opens
+        //    automatic or frontier helper peers when target_outbound_peers == 0.
+        {
+            let mut cfg = NodeConfig::default();
+            cfg.network_timing = Some(NetworkTimingConfig {
+                target_outbound_peers: 0,
+                peer_connection_delay_seconds: 0,
+                ..Default::default()
+            });
+            let nm = NetworkManager::with_config(
+                "127.0.0.1:0".parse().unwrap(),
+                24,
+                TransportPreference::TCP_ONLY,
+                Some(&cfg),
+            );
+            nm.address_database()
+                .write()
+                .await
+                .add_address(make_net_addr(peer_addr), NODE_NETWORK);
+            nm.initialize_peer_connections(&cfg, "mainnet", 8333, 18)
+                .await
+                .unwrap();
+            assert_eq!(nm.peer_count(), 0);
+        }
     }
 }

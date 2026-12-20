@@ -1981,6 +1981,27 @@ impl NetworkManager {
             .collect()
     }
 
+    /// Snapshot of manual (`addnode`) peer socket addresses.
+    pub(crate) async fn get_manual_peer_addrs(&self) -> HashSet<SocketAddr> {
+        let pm = self.peer_manager.lock().await;
+        pm.peers()
+            .iter()
+            .filter_map(|(ta, peer)| {
+                if peer.is_manual() {
+                    match ta {
+                        TransportAddr::Tcp(sa) => Some(*sa),
+                        #[cfg(feature = "quinn")]
+                        TransportAddr::Quinn(sa) => Some(*sa),
+                        #[cfg(feature = "iroh")]
+                        TransportAddr::Iroh(_) => None,
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// Non-blocking disconnect of a single slow temporary IBD helper peer (`BlockRelayOnly`).
     ///
     /// Marks its IP session-evicted so it is not immediately redialed during this IBD session,
@@ -3676,6 +3697,11 @@ impl NetworkManager {
         *state = active;
         info!("Network active state set to: {}", active);
         Ok(())
+    }
+
+    /// Get network active state without blocking the Tokio runtime.
+    pub async fn is_network_active_async(&self) -> bool {
+        *self.network_active.lock().await
     }
 
     /// Get network active state
