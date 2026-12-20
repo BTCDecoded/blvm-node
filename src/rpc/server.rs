@@ -1397,6 +1397,11 @@ impl RpcServer {
                 .get_blockchain_info()
                 .await
                 .map_err(errors::rpc_error_from_blockchain_result),
+            "getdeploymentinfo" => self
+                .blockchain
+                .get_deployment_info()
+                .await
+                .map_err(errors::rpc_error_from_blockchain_result),
             "getblock" => {
                 let hash = crate::rpc::params::param_str(&params, 0).unwrap_or("");
                 let verbosity = crate::rpc::params::param_u64_default(&params, 1, 1);

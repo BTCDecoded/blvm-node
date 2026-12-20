@@ -496,6 +496,23 @@ impl BlockchainRpc {
         work.gbt_target_hex()
     }
 
+    fn buried_softfork(height: u64, activation: u64) -> Value {
+        json!({
+            "type": "buried",
+            "active": height >= activation,
+            "height": activation
+        })
+    }
+
+    fn configured_pq_heights(&self) -> (Option<u64>, Option<u64>, Option<u64>) {
+        let protocol = self.protocol.as_ref();
+        (
+            protocol.and_then(|p| p.hashcover_activation_height()),
+            protocol.and_then(|p| p.hashstone_activation_height()),
+            protocol.and_then(|p| p.panic_activation_height()),
+        )
+    }
+
     fn softforks_json(&self, height: u64) -> Value {
         use blvm_consensus::activation::ForkActivationTable;
         use blvm_consensus::types::Network;
@@ -508,33 +525,58 @@ impl BlockchainRpc {
         };
         let table = ForkActivationTable::from_network(network);
         let mut softforks = json!({
-            "segwit": {
-                "type": "buried",
-                "active": height >= table.segwit,
-                "height": table.segwit
-            },
-            "taproot": {
-                "type": "buried",
-                "active": height >= table.taproot,
-                "height": table.taproot
-            }
+            "segwit": Self::buried_softfork(height, table.segwit),
+            "taproot": Self::buried_softfork(height, table.taproot)
         });
-        if let Some(p2mr_height) = self
-            .protocol
-            .as_ref()
-            .and_then(|p| p.hashcover_activation_height())
-            && let Some(map) = softforks.as_object_mut()
-        {
-            map.insert(
-                "p2mr".to_string(),
-                json!({
-                    "type": "buried",
-                    "active": height >= p2mr_height,
-                    "height": p2mr_height
-                }),
-            );
+        let (hashcover, hashstone, panic) = self.configured_pq_heights();
+        // Hashstone and PANIC both enable P2MR. Report the earliest height that turns it on.
+        let p2mr_height = [hashcover, hashstone, panic].into_iter().flatten().min();
+        if let Some(map) = softforks.as_object_mut() {
+            if let Some(p2mr_height) = p2mr_height {
+                map.insert(
+                    "p2mr".to_string(),
+                    Self::buried_softfork(height, p2mr_height),
+                );
+            }
+            if let Some(hashstone_height) = hashstone {
+                let row = Self::buried_softfork(height, hashstone_height);
+                map.insert("hashstone".to_string(), row.clone());
+                map.insert("p521".to_string(), row);
+            }
+            if let Some(panic_height) = panic {
+                let row = Self::buried_softfork(height, panic_height);
+                map.insert("panic".to_string(), row.clone());
+                map.insert("csmux".to_string(), row);
+            }
         }
         softforks
+    }
+
+    /// Core-style deployment dump for the current tip.
+    pub async fn get_deployment_info(&self) -> Result<Value> {
+        #[cfg(debug_assertions)]
+        debug!("RPC: getdeploymentinfo");
+
+        if self.protocol.is_none()
+            && self
+                .storage
+                .as_ref()
+                .and_then(|storage| storage.chain().load_chain_info().ok().flatten())
+                .is_none()
+        {
+            return Err(anyhow::anyhow!("chain is not initialized"));
+        }
+
+        let (best_hash, height) = if let Some(ref storage) = self.storage {
+            storage.chain().get_tip_hash_and_height()?
+        } else {
+            ([0u8; 32], 0)
+        };
+        Ok(json!({
+            "hash": encode_hash32_rpc(&best_hash),
+            "height": height,
+            "deployments": self.softforks_json(height)
+        }))
     }
 
     /// Get blockchain information

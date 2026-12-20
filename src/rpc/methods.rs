@@ -17,6 +17,7 @@ pub const OVERRIDABLE_CORE_RPC_METHODS: &[&str] = &["getdescriptorinfo", "analyz
 pub const CORE_RPC_METHODS: &[&str] = &[
     // Blockchain
     "getblockchaininfo",
+    "getdeploymentinfo",
     "getblock",
     "getblockhash",
     "getblockheader",

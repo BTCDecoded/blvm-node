@@ -394,6 +394,10 @@ async fn rpc_p2mr_address_and_getblockchaininfo_softfork() {
         info_off["softforks"].get("p2mr").is_none(),
         "softforks.p2mr must be omitted when Hashcover is disabled"
     );
+    assert!(info_off["softforks"].get("hashstone").is_none());
+    assert!(info_off["softforks"].get("p521").is_none());
+    assert!(info_off["softforks"].get("panic").is_none());
+    assert!(info_off["softforks"].get("csmux").is_none());
 
     // Default Regtest engine activates Hashcover at height 1.
     let engine_regtest = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap());
@@ -405,6 +409,8 @@ async fn rpc_p2mr_address_and_getblockchaininfo_softfork() {
     assert_eq!(info_regtest["softforks"]["p2mr"]["type"], "buried");
     assert_eq!(info_regtest["softforks"]["p2mr"]["height"], 1);
     assert_eq!(info_regtest["softforks"]["p2mr"]["active"], false);
+    assert!(info_regtest["softforks"].get("hashstone").is_none());
+    assert!(info_regtest["softforks"].get("panic").is_none());
 
     // Configured engine exposes "p2mr" with buried height & active status.
     let engine_on = Arc::new(
@@ -426,4 +432,40 @@ async fn rpc_p2mr_address_and_getblockchaininfo_softfork() {
     assert_eq!(state_on["softforks"]["p2mr"]["type"], "buried");
     assert_eq!(state_on["softforks"]["p2mr"]["height"], 100);
     assert_eq!(state_on["softforks"]["p2mr"]["active"], false);
+
+    // Hashstone alone implies P2MR and reports hashstone/p521.
+    let engine_hashstone = Arc::new(
+        BitcoinProtocolEngine::new(ProtocolVersion::BitcoinV1)
+            .unwrap()
+            .with_hashstone_activation_height(Some(500)),
+    );
+    let rpc_hashstone = BlockchainRpc::with_dependencies_and_protocol(
+        Arc::new(blvm_node::storage::Storage::new(tempfile::tempdir().unwrap().path()).unwrap()),
+        engine_hashstone,
+    );
+    let info_hashstone = rpc_hashstone.get_blockchain_info().await.unwrap();
+    assert_eq!(info_hashstone["softforks"]["p2mr"]["height"], 500);
+    assert_eq!(info_hashstone["softforks"]["hashstone"]["height"], 500);
+    assert_eq!(info_hashstone["softforks"]["p521"]["height"], 500);
+    assert!(info_hashstone["softforks"].get("panic").is_none());
+
+    // PANIC alone implies P2MR and reports panic/csmux.
+    let engine_panic = Arc::new(
+        BitcoinProtocolEngine::new(ProtocolVersion::BitcoinV1)
+            .unwrap()
+            .with_panic_activation_height(Some(600)),
+    );
+    let rpc_panic = BlockchainRpc::with_dependencies_and_protocol(
+        Arc::new(blvm_node::storage::Storage::new(tempfile::tempdir().unwrap().path()).unwrap()),
+        engine_panic,
+    );
+    let info_panic = rpc_panic.get_blockchain_info().await.unwrap();
+    assert_eq!(info_panic["softforks"]["p2mr"]["height"], 600);
+    assert_eq!(info_panic["softforks"]["panic"]["height"], 600);
+    assert_eq!(info_panic["softforks"]["csmux"]["height"], 600);
+    assert!(info_panic["softforks"].get("hashstone").is_none());
+
+    let deployment = rpc_hashstone.get_deployment_info().await.unwrap();
+    assert_eq!(deployment["deployments"]["p521"]["height"], 500);
+    assert_eq!(deployment["deployments"]["hashstone"]["height"], 500);
 }
