@@ -218,12 +218,10 @@ impl ModuleProcessSpawner {
         }
 
         // Connect to the node IPC (modules connect to node; spawner connects for heartbeat)
-        let mut ipc_client = ModuleIpcClient::connect(&socket_path)
-            .await
-            .map_err(|e| {
-                let _ = child.start_kill();
-                ModuleError::IpcError(format!("Failed to connect to node IPC: {e}"))
-            })?;
+        let mut ipc_client = ModuleIpcClient::connect(&socket_path).await.map_err(|e| {
+            let _ = child.start_kill();
+            ModuleError::IpcError(format!("Failed to connect to node IPC: {e}"))
+        })?;
 
         // Send handshake so node registers this connection (for heartbeat)
         #[cfg(unix)]
@@ -242,13 +240,10 @@ impl ModuleProcessSpawner {
                     version,
                 },
             };
-            let response = ipc_client
-                .request(handshake)
-                .await
-                .map_err(|e| {
-                    let _ = child.start_kill();
-                    ModuleError::IpcError(format!("Failed to send handshake: {e}"))
-                })?;
+            let response = ipc_client.request(handshake).await.map_err(|e| {
+                let _ = child.start_kill();
+                ModuleError::IpcError(format!("Failed to send handshake: {e}"))
+            })?;
             if !response.success {
                 let _ = child.start_kill();
                 return Err(ModuleError::IpcError(
@@ -338,13 +333,13 @@ fn drain_module_stderr(
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             warn!("module {module_name}: {line}");
-            if let Ok(mut buf) = tail_for_task.lock() {
-                if buf.len() < 4000 {
-                    if !buf.is_empty() {
-                        buf.push('\n');
-                    }
-                    buf.push_str(&line);
+            if let Ok(mut buf) = tail_for_task.lock()
+                && buf.len() < 4000
+            {
+                if !buf.is_empty() {
+                    buf.push('\n');
                 }
+                buf.push_str(&line);
             }
         }
     });

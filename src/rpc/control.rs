@@ -179,9 +179,7 @@ impl ControlRpc {
 
     /// RPC accepts `loadmodule` before the manager binds `node.sock`. Wait
     /// without holding the manager lock so startup can finish that bind.
-    async fn wait_for_module_ipc(
-        mgr: &Arc<tokio::sync::Mutex<ModuleManager>>,
-    ) -> RpcResult<()> {
+    async fn wait_for_module_ipc(mgr: &Arc<tokio::sync::Mutex<ModuleManager>>) -> RpcResult<()> {
         loop {
             {
                 let manager = mgr.lock().await;
