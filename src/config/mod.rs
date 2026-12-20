@@ -875,27 +875,115 @@ pub struct BlockValidationNodeConfig {
 /// Experimental soft forks default to disabled (`None` / `u64::MAX`) on all networks.
 /// Activating an experimental soft fork on Mainnet requires setting
 /// `allow_mainnet_experimental = true`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// Hashstone and PANIC heights are accepted under this table in config files and
+/// stored on [`NodeConfig`]. They are not public fields here: adding a field to
+/// this constructible struct is a breaking change.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct ConsensusActivationsConfig {
     /// Hashcover (BIP 360 P2MR + `OP_CHECKSHRINCS*`) activation height.
     /// `None` keeps Hashcover disabled on all networks (default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hashcover: Option<u64>,
 
-    /// Hashstone (Hashcover + P-521 tapscript `CHECKSIG*`) activation height.
-    /// `None` keeps Hashstone disabled on all networks (default).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hashstone: Option<u64>,
-
-    /// PANIC (BIP360 + CHECKSIGMUX + SHRINCS flag `0x03`) activation height.
-    /// `None` keeps PANIC disabled on all networks (default), including default regtest.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub panic: Option<u64>,
-
     /// Explicit opt-in required to activate experimental soft forks on Mainnet (`bitcoin-v1`).
     /// Defaults to `false` so accidental mainnet config mistakes fail closed at startup.
     #[serde(default)]
     pub allow_mainnet_experimental: bool,
+}
+
+impl<'de> Deserialize<'de> for ConsensusActivationsConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Wire {
+            hashcover: Option<u64>,
+            hashstone: Option<u64>,
+            panic: Option<u64>,
+            allow_mainnet_experimental: bool,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let _ = (wire.hashstone, wire.panic);
+        Ok(Self {
+            hashcover: wire.hashcover,
+            allow_mainnet_experimental: wire.allow_mainnet_experimental,
+        })
+    }
+}
+
+fn nested_u64_activation(content: &str, is_toml: bool, key: &str) -> Option<u64> {
+    if is_toml {
+        let value: toml::Value = toml::from_str(content).ok()?;
+        value
+            .get("consensus_activations")
+            .and_then(|table| table.get(key))
+            .and_then(|item| item.as_integer())
+            .and_then(|n| u64::try_from(n).ok())
+    } else {
+        let value: serde_json::Value = serde_json::from_str(content).ok()?;
+        value
+            .get("consensus_activations")
+            .and_then(|table| table.get(key))
+            .and_then(|item| item.as_u64())
+    }
+}
+
+fn inject_nested_activation_toml(
+    serialized: &str,
+    hashstone: Option<u64>,
+    panic: Option<u64>,
+) -> anyhow::Result<String> {
+    if hashstone.is_none() && panic.is_none() {
+        return Ok(serialized.to_string());
+    }
+    let mut value: toml::Value = toml::from_str(serialized)
+        .map_err(|e| anyhow::anyhow!("Failed to rewrite TOML config: {e}"))?;
+    let table = value
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("serialized NodeConfig is not a TOML table"))?;
+    let activations = table
+        .entry("consensus_activations")
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    let activations = activations
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("consensus_activations is not a TOML table"))?;
+    if let Some(height) = hashstone {
+        activations.insert("hashstone".to_string(), toml::Value::Integer(height as i64));
+    }
+    if let Some(height) = panic {
+        activations.insert("panic".to_string(), toml::Value::Integer(height as i64));
+    }
+    toml::to_string_pretty(&value)
+        .map_err(|e| anyhow::anyhow!("Failed to serialize TOML config: {e}"))
+}
+
+fn inject_nested_activation_json(
+    serialized: &str,
+    hashstone: Option<u64>,
+    panic: Option<u64>,
+) -> anyhow::Result<String> {
+    if hashstone.is_none() && panic.is_none() {
+        return Ok(serialized.to_string());
+    }
+    let mut value: serde_json::Value = serde_json::from_str(serialized)
+        .map_err(|e| anyhow::anyhow!("Failed to rewrite JSON config: {e}"))?;
+    let table = value
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("serialized NodeConfig is not a JSON object"))?;
+    let activations = table
+        .entry("consensus_activations")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let activations = activations
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("consensus_activations is not a JSON object"))?;
+    if let Some(height) = hashstone {
+        activations.insert("hashstone".to_string(), serde_json::Value::from(height));
+    }
+    if let Some(height) = panic {
+        activations.insert("panic".to_string(), serde_json::Value::from(height));
+    }
+    serde_json::to_string_pretty(&value)
+        .map_err(|e| anyhow::anyhow!("Failed to serialize JSON config: {e}"))
 }
 
 /// When `[modules]` is omitted from a config file, behave like `NodeConfig::default()` (subsystem on, auto-discover).
@@ -959,6 +1047,14 @@ pub struct NodeConfig {
     /// All experimental soft forks default to disabled (`None` / `u64::MAX`) on every network.
     #[serde(default)]
     pub consensus_activations: Option<ConsensusActivationsConfig>,
+
+    /// Hashstone height from `consensus_activations.hashstone`. Not a top-level key.
+    #[serde(skip)]
+    pub(crate) hashstone_activation_height_stored: Option<u64>,
+
+    /// PANIC height from `consensus_activations.panic`. Not a top-level key.
+    #[serde(skip)]
+    pub(crate) panic_activation_height_stored: Option<u64>,
 
     /// Maximum length of a standard tapscript witness data item (P2TR v1 and P2MR v2),
     /// in bytes (`80..=6000`). Defaults to Bitcoin Core parity (`80`). Raise up to `6000`
@@ -1171,6 +1267,8 @@ impl Default for NodeConfig {
             protocol_version: None,
             signet_challenge: None,
             consensus_activations: None,
+            hashstone_activation_height_stored: None,
+            panic_activation_height_stored: None,
             max_standard_tapscript_stack_item_size: None,
             modules: Some(ModuleConfig::default()),
             #[cfg(feature = "stratum-v2")]
@@ -1361,6 +1459,7 @@ impl NodeConfig {
         let content = profiles::with_overlay_document(content, true)?;
         let mut config: NodeConfig = toml::from_str(&content)
             .map_err(|e| anyhow::anyhow!("Failed to parse TOML config: {e}"))?;
+        config.absorb_nested_activation_heights(&content, true);
         hardened::apply_profile_gate(&config, &content, true)?;
         config.assume_valid_seed_rejected =
             hardened::document_rejects_assume_valid_seed(&content, true)?
@@ -1381,6 +1480,7 @@ impl NodeConfig {
         let content = profiles::with_overlay_document(content, false)?;
         let mut config: NodeConfig = serde_json::from_str(&content)
             .map_err(|e| anyhow::anyhow!("Failed to parse JSON config: {e}"))?;
+        config.absorb_nested_activation_heights(&content, false);
         hardened::apply_profile_gate(&config, &content, false)?;
         config.assume_valid_seed_rejected =
             hardened::document_rejects_assume_valid_seed(&content, false)?
@@ -1406,7 +1506,11 @@ impl NodeConfig {
 
     /// Save configuration to JSON file
     pub fn to_json_file(&self, path: &std::path::Path) -> anyhow::Result<()> {
-        let content = serde_json::to_string_pretty(self)?;
+        let content = inject_nested_activation_json(
+            &serde_json::to_string_pretty(self)?,
+            self.hashstone_activation_height_stored,
+            self.panic_activation_height_stored,
+        )?;
         std::fs::write(path, content)?;
         Ok(())
     }
@@ -1415,6 +1519,11 @@ impl NodeConfig {
     pub fn to_toml_file(&self, path: &std::path::Path) -> anyhow::Result<()> {
         let content = toml::to_string_pretty(self)
             .map_err(|e| anyhow::anyhow!("Failed to serialize TOML config: {e}"))?;
+        let content = inject_nested_activation_toml(
+            &content,
+            self.hashstone_activation_height_stored,
+            self.panic_activation_height_stored,
+        )?;
         std::fs::write(path, content)?;
         Ok(())
     }
@@ -1549,11 +1658,14 @@ impl NodeConfig {
             }
         }
 
-        if let Some(ref activations) = self.consensus_activations
-            && (activations.hashcover.is_some()
-                || activations.hashstone.is_some()
-                || activations.panic.is_some())
+        if self.hashcover_activation_height().is_some()
+            || self.hashstone_activation_height().is_some()
+            || self.panic_activation_height().is_some()
         {
+            let allow_mainnet_experimental = self
+                .consensus_activations
+                .as_ref()
+                .is_some_and(|activations| activations.allow_mainnet_experimental);
             let is_mainnet = match self.protocol_version.as_deref() {
                 None => true,
                 Some(v) => {
@@ -1564,7 +1676,7 @@ impl NodeConfig {
                     )
                 }
             };
-            if is_mainnet && !activations.allow_mainnet_experimental {
+            if is_mainnet && !allow_mainnet_experimental {
                 anyhow::bail!(
                     "consensus_activations.hashcover, consensus_activations.hashstone, or \
                      consensus_activations.panic cannot be enabled on Mainnet without \
@@ -1586,14 +1698,31 @@ impl NodeConfig {
 
     /// Configured Hashstone (Hashcover + P-521 tapscript) activation height, if enabled.
     pub fn hashstone_activation_height(&self) -> Option<u64> {
-        self.consensus_activations
-            .as_ref()
-            .and_then(|c| c.hashstone)
+        self.hashstone_activation_height_stored
+    }
+
+    /// Set the Hashstone activation height. `None` keeps Hashstone disabled.
+    pub fn set_hashstone_activation_height(&mut self, height: Option<u64>) {
+        self.hashstone_activation_height_stored = height;
     }
 
     /// Configured PANIC (BIP360 + CHECKSIGMUX + SHRINCS flag `0x03`) activation height, if enabled.
     pub fn panic_activation_height(&self) -> Option<u64> {
-        self.consensus_activations.as_ref().and_then(|c| c.panic)
+        self.panic_activation_height_stored
+    }
+
+    /// Set the PANIC activation height. `None` keeps PANIC disabled.
+    pub fn set_panic_activation_height(&mut self, height: Option<u64>) {
+        self.panic_activation_height_stored = height;
+    }
+
+    fn absorb_nested_activation_heights(&mut self, content: &str, is_toml: bool) {
+        if let Some(height) = nested_u64_activation(content, is_toml, "hashstone") {
+            self.hashstone_activation_height_stored = Some(height);
+        }
+        if let Some(height) = nested_u64_activation(content, is_toml, "panic") {
+            self.panic_activation_height_stored = Some(height);
+        }
     }
 
     /// Effective maximum standard tapscript witness data item size in bytes (default: `80`).
@@ -1928,8 +2057,6 @@ mod shrincsnet_preset_tests {
         let mut custom = NodeConfig {
             consensus_activations: Some(ConsensusActivationsConfig {
                 hashcover: Some(9),
-                hashstone: None,
-                panic: None,
                 allow_mainnet_experimental: false,
             }),
             ..Default::default()

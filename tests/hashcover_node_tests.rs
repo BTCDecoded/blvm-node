@@ -28,8 +28,6 @@ fn mainnet_guardrail_blocks_hashcover_without_explicit_opt_in() {
     let mut cfg = NodeConfig::default();
     cfg.consensus_activations = Some(ConsensusActivationsConfig {
         hashcover: Some(950_000),
-        hashstone: None,
-        panic: None,
         allow_mainnet_experimental: false,
     });
     let err = cfg
@@ -43,8 +41,6 @@ fn mainnet_guardrail_blocks_hashcover_without_explicit_opt_in() {
     // Explicit opt-in on mainnet passes validation.
     cfg.consensus_activations = Some(ConsensusActivationsConfig {
         hashcover: Some(950_000),
-        hashstone: None,
-        panic: None,
         allow_mainnet_experimental: true,
     });
     cfg.validate()
@@ -56,8 +52,6 @@ fn mainnet_guardrail_blocks_hashcover_without_explicit_opt_in() {
         net_cfg.protocol_version = Some(pv.to_string());
         net_cfg.consensus_activations = Some(ConsensusActivationsConfig {
             hashcover: Some(100),
-            hashstone: None,
-            panic: None,
             allow_mainnet_experimental: false,
         });
         net_cfg
@@ -139,10 +133,9 @@ fn hashstone_stays_off_until_configured_and_mainnet_requires_opt_in() {
     let mut cfg = NodeConfig::default();
     cfg.consensus_activations = Some(ConsensusActivationsConfig {
         hashcover: None,
-        hashstone: Some(950_000),
-        panic: None,
         allow_mainnet_experimental: false,
     });
+    cfg.set_hashstone_activation_height(Some(950_000));
     let err = cfg
         .validate()
         .expect_err("mainnet hashstone without opt-in must fail");
@@ -153,8 +146,6 @@ fn hashstone_stays_off_until_configured_and_mainnet_requires_opt_in() {
 
     cfg.consensus_activations = Some(ConsensusActivationsConfig {
         hashcover: None,
-        hashstone: Some(950_000),
-        panic: None,
         allow_mainnet_experimental: true,
     });
     cfg.validate()
@@ -164,10 +155,9 @@ fn hashstone_stays_off_until_configured_and_mainnet_requires_opt_in() {
     regtest.protocol_version = Some("regtest".to_string());
     regtest.consensus_activations = Some(ConsensusActivationsConfig {
         hashcover: None,
-        hashstone: Some(100),
-        panic: None,
         allow_mainnet_experimental: false,
     });
+    regtest.set_hashstone_activation_height(Some(100));
     regtest
         .validate()
         .expect("hashstone on regtest should validate without opt-in");
@@ -232,10 +222,9 @@ fn panic_stays_off_until_configured_and_mainnet_requires_opt_in() {
     let mut cfg = NodeConfig::default();
     cfg.consensus_activations = Some(ConsensusActivationsConfig {
         hashcover: None,
-        hashstone: None,
-        panic: Some(950_000),
         allow_mainnet_experimental: false,
     });
+    cfg.set_panic_activation_height(Some(950_000));
     let err = cfg
         .validate()
         .expect_err("mainnet panic without opt-in must fail");
@@ -246,8 +235,6 @@ fn panic_stays_off_until_configured_and_mainnet_requires_opt_in() {
 
     cfg.consensus_activations = Some(ConsensusActivationsConfig {
         hashcover: None,
-        hashstone: None,
-        panic: Some(950_000),
         allow_mainnet_experimental: true,
     });
     cfg.validate()
@@ -257,10 +244,9 @@ fn panic_stays_off_until_configured_and_mainnet_requires_opt_in() {
     regtest.protocol_version = Some("regtest".to_string());
     regtest.consensus_activations = Some(ConsensusActivationsConfig {
         hashcover: None,
-        hashstone: None,
-        panic: Some(100),
         allow_mainnet_experimental: false,
     });
+    regtest.set_panic_activation_height(Some(100));
     regtest
         .validate()
         .expect("panic on regtest should validate without opt-in");

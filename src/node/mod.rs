@@ -3410,8 +3410,6 @@ mod resume_snapshot_tests {
         cfg.protocol_version = Some("regtest".to_string());
         cfg.consensus_activations = Some(crate::config::ConsensusActivationsConfig {
             hashcover: Some(100),
-            hashstone: None,
-            panic: None,
             allow_mainnet_experimental: false,
         });
 
