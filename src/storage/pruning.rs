@@ -44,6 +44,8 @@ pub struct PruningManager {
     pub config: PruningConfig,
     pub(crate) network: blvm_protocol::types::Network,
     hashcover_activation_height: std::sync::atomic::AtomicU64,
+    hashstone_activation_height: std::sync::atomic::AtomicU64,
+    panic_activation_height: std::sync::atomic::AtomicU64,
     blockstore: Arc<BlockStore>,
     #[cfg(feature = "utxo-commitments")]
     commitment_store: Option<Arc<CommitmentStore>>,
@@ -60,6 +62,8 @@ impl PruningManager {
             config,
             network: blvm_protocol::types::Network::Mainnet,
             hashcover_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
+            hashstone_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
+            panic_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
             blockstore,
             #[cfg(feature = "utxo-commitments")]
             commitment_store: None,
@@ -101,6 +105,38 @@ impl PruningManager {
         (h != u64::MAX).then_some(h)
     }
 
+    /// Set the Hashstone activation height for UTXO reconstruction validation (`None` = disabled).
+    pub fn set_hashstone_activation_height(&self, height: Option<u64>) {
+        self.hashstone_activation_height.store(
+            height.unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Configured Hashstone activation height for UTXO reconstruction validation, if enabled.
+    pub fn hashstone_activation_height(&self) -> Option<u64> {
+        let h = self
+            .hashstone_activation_height
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (h != u64::MAX).then_some(h)
+    }
+
+    /// Set the PANIC activation height for UTXO reconstruction validation (`None` = disabled).
+    pub fn set_panic_activation_height(&self, height: Option<u64>) {
+        self.panic_activation_height.store(
+            height.unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Configured PANIC activation height for UTXO reconstruction validation, if enabled.
+    pub fn panic_activation_height(&self) -> Option<u64> {
+        let h = self
+            .panic_activation_height
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (h != u64::MAX).then_some(h)
+    }
+
     /// Create a new pruning manager with UTXO commitments support
     #[cfg(feature = "utxo-commitments")]
     pub fn with_utxo_commitments(
@@ -113,6 +149,8 @@ impl PruningManager {
             config,
             network: blvm_protocol::types::Network::Mainnet,
             hashcover_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
+            hashstone_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
+            panic_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
             blockstore,
             commitment_store: Some(commitment_store),
             utxostore: Some(utxostore),
@@ -133,6 +171,8 @@ impl PruningManager {
             config,
             network: blvm_protocol::types::Network::Mainnet,
             hashcover_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
+            hashstone_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
+            panic_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
             blockstore,
             #[cfg(feature = "utxo-commitments")]
             commitment_store,
@@ -612,7 +652,9 @@ impl PruningManager {
 
                     let mut ctx =
                         blvm_protocol::block::BlockValidationContext::for_network(self.network)
-                            .with_hashcover_activation(self.hashcover_activation_height());
+                            .with_hashcover_activation(self.hashcover_activation_height())
+                            .with_hashstone_activation(self.hashstone_activation_height())
+                            .with_panic_activation(self.panic_activation_height());
                     ctx.sequence_prev_mtp = Some(self.blockstore.sequence_prev_mtp_lookup());
                     ctx.difficulty_ancestor = Some(self.blockstore.difficulty_ancestor_lookup());
                     let (validation_result, new_utxo_set, _undo_log) =

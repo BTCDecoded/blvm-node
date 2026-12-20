@@ -260,10 +260,9 @@ fn enforce_minimal_hardened(config: &NodeConfig) -> Result<()> {
     if config.effective_max_standard_tapscript_stack_item_size() != 80 {
         bail!("minimal-hardened profile keeps max_standard_tapscript_stack_item_size at 80");
     }
-    if config
-        .consensus_activations
-        .as_ref()
-        .is_some_and(|c| c.hashcover.is_some())
+    if config.hashcover_activation_height().is_some()
+        || config.hashstone_activation_height().is_some()
+        || config.panic_activation_height().is_some()
     {
         bail!("minimal-hardened profile does not enable experimental consensus activations");
     }

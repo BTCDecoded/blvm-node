@@ -364,9 +364,9 @@ dependencies = [
 
 [[package]]
 name = "blvm-consensus"
-version = "0.1.99"
+version = "0.1.100"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fde8bd94767592ed2cd1ec02be9f0c091c9d0ec0652737b531a040f1d70e101"
+checksum = "160f14a1fdacf158c40e39c28225cb9a6765b7d6c9ee5fd18701435a10c36e51"
 dependencies = [
  "bitcoin_hashes",
  "blvm-primitives",
@@ -381,6 +381,7 @@ dependencies = [
  "serde",
  "sha1",
  "sha2 0.10.9",
+ "sha3",
  "smallvec",
 ]
 
@@ -478,9 +479,9 @@ dependencies = [
 
 [[package]]
 name = "blvm-primitives"
-version = "0.1.48"
+version = "0.1.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc33ae0bd826420ec6f0a3b54779f6f5e5a9415ac530f11348354830d46b839d"
+checksum = "a042f9da3a0594b92cbac123a4c8a38753d82890adaec556feab098cd693b1a4"
 dependencies = [
  "bitcoin_hashes",
  "ripemd",
@@ -494,9 +495,9 @@ dependencies = [
 
 [[package]]
 name = "blvm-protocol"
-version = "0.1.62"
+version = "0.1.63"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "99e2cd92ee086c67710c42eae11c3ace9b5a3d2b1bec93992ddec0105ea7cbc0"
+checksum = "36a7c623d96c2970e2cd37e41fd4134d2158bcd02c63ed5926bd1fdad38987d7"
 dependencies = [
  "aead",
  "anyhow",
@@ -2543,6 +2544,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "keccak"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb26cec98cce3a3d96cbb7bced3c4b16e3d13f27ec56dbd62cbc8f39cfb9d653"
+dependencies = [
+ "cpufeatures 0.2.17",
+]
+
+[[package]]
 name = "kqueue"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4529,6 +4539,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha3"
+version = "0.10.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75872d278a8f37ef87fa0ddbda7802605cb18344497949862c0d4dcb291eba60"
+dependencies = [
+ "digest 0.10.7",
+ "keccak",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4555,7 +4575,7 @@ version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
 dependencies = [
- "errno 0.2.8",
+ "errno 0.3.15",
  "libc",
 ]
 

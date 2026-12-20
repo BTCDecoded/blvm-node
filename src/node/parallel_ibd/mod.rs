@@ -4068,6 +4068,10 @@ pub struct ParallelIBD {
     peer_scorer: Arc<crate::network::peer_scoring::PeerScorer>,
     /// Optional Hashcover (BIP 360 P2MR + `OP_CHECKSHRINCS*`) activation height (`None` = disabled).
     hashcover_activation_height: Option<u64>,
+    /// Optional Hashstone (Hashcover + P-521 tapscript) activation height (`None` = disabled).
+    hashstone_activation_height: Option<u64>,
+    /// Optional PANIC (BIP360 + CHECKSIGMUX + SHRINCS flag `0x03`) activation height (`None` = disabled).
+    panic_activation_height: Option<u64>,
     /// Optional custom signet challenge script override (`None` = default signet challenge).
     signet_challenge: Option<Vec<u8>>,
 }
@@ -8532,6 +8536,10 @@ impl ParallelIBD {
     pub fn new(config: ParallelIBDConfig) -> Self {
         let hashcover_activation_height =
             blvm_consensus::activation::default_hashcover_activation(config.network);
+        let hashstone_activation_height =
+            blvm_consensus::activation::default_hashstone_activation(config.network);
+        let panic_activation_height =
+            blvm_consensus::activation::default_panic_activation(config.network);
         Self {
             config,
             bip54_activation_from_version_bits: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -8539,6 +8547,8 @@ impl ParallelIBD {
             peer_blocks_semaphores: Arc::new(DashMap::new()),
             peer_scorer: Arc::new(crate::network::peer_scoring::PeerScorer::new()),
             hashcover_activation_height,
+            hashstone_activation_height,
+            panic_activation_height,
             signet_challenge: None,
         }
     }
@@ -8546,6 +8556,18 @@ impl ParallelIBD {
     /// Override the Hashcover (BIP 360 P2MR + `OP_CHECKSHRINCS*`) activation height for IBD validation.
     pub fn with_hashcover_activation_height(mut self, height: Option<u64>) -> Self {
         self.hashcover_activation_height = height;
+        self
+    }
+
+    /// Override the Hashstone (Hashcover + P-521 tapscript) activation height for IBD validation.
+    pub fn with_hashstone_activation_height(mut self, height: Option<u64>) -> Self {
+        self.hashstone_activation_height = height;
+        self
+    }
+
+    /// Override the PANIC (BIP360 + CHECKSIGMUX + SHRINCS flag `0x03`) activation height for IBD validation.
+    pub fn with_panic_activation_height(mut self, height: Option<u64>) -> Self {
+        self.panic_activation_height = height;
         self
     }
 
@@ -10310,7 +10332,9 @@ impl ParallelIBD {
                 bip54_activation_override,
                 bip54_boundary,
             )
-            .with_hashcover_activation(self.hashcover_activation_height);
+            .with_hashcover_activation(self.hashcover_activation_height)
+            .with_hashstone_activation(self.hashstone_activation_height)
+            .with_panic_activation(self.panic_activation_height);
         #[cfg(feature = "p2mr-delving")]
         if self.signet_challenge.as_deref() == Some(blvm_protocol::shrincsnet::CHALLENGE.as_slice())
         {
@@ -10492,7 +10516,9 @@ impl ParallelIBD {
                 bip54_activation_override,
                 bip54_boundary,
             )
-            .with_hashcover_activation(self.hashcover_activation_height);
+            .with_hashcover_activation(self.hashcover_activation_height)
+            .with_hashstone_activation(self.hashstone_activation_height)
+            .with_panic_activation(self.panic_activation_height);
         #[cfg(feature = "p2mr-delving")]
         if self.signet_challenge.as_deref() == Some(blvm_protocol::shrincsnet::CHALLENGE.as_slice())
         {

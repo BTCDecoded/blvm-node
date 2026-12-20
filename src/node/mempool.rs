@@ -104,6 +104,10 @@ pub struct MempoolManager {
     policy_config: RwLock<Option<MempoolPolicyConfig>>,
     /// Optional Hashcover (BIP 360 P2MR + `OP_CHECKSHRINCS*`) activation height (`None` = disabled).
     hashcover_activation_height: RwLock<Option<u64>>,
+    /// Optional Hashstone (Hashcover + P-521 tapscript) activation height (`None` = disabled).
+    hashstone_activation_height: RwLock<Option<u64>>,
+    /// Optional PANIC (BIP360 + CHECKSIGMUX + SHRINCS flag `0x03`) activation height (`None` = disabled).
+    panic_activation_height: RwLock<Option<u64>>,
     /// Maximum standard tapscript witness data item size in bytes (default: 80).
     max_standard_tapscript_stack_item_size: RwLock<usize>,
     /// RBF tracking: transaction hash -> RBF tracking info
@@ -301,10 +305,15 @@ const MAX_STANDARD_SCRIPTSIG_SIZE: usize = 1_650;
 /// is standard up to `max_op_return_script_bytes` when every following byte is a push.
 /// That limit is the whole script, opcode included.
 fn output_script_is_standard(script: &[u8], max_op_return_script_bytes: usize) -> bool {
+    use blvm_protocol::opcodes::{
+        OP_CHECKSIG, OP_DUP, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, OP_RETURN, PUSH_20_BYTES,
+        PUSH_33_BYTES, PUSH_65_BYTES, SECP256K1_PUBKEY_COMPRESSED_EVEN,
+        SECP256K1_PUBKEY_COMPRESSED_ODD, SECP256K1_PUBKEY_UNCOMPRESSED,
+    };
     if script.is_empty() {
         return false;
     }
-    if script[0] == 0x6a {
+    if script[0] == OP_RETURN {
         return script.len() <= max_op_return_script_bytes
             && op_return_payload_is_push_only(script);
     }
@@ -314,25 +323,33 @@ fn output_script_is_standard(script: &[u8], max_op_return_script_bytes: usize) -
         return true;
     }
     if script.len() == 25
-        && script[0] == 0x76
-        && script[1] == 0xa9
-        && script[2] == 0x14
-        && script[23] == 0x88
-        && script[24] == 0xac
+        && script[0] == OP_DUP
+        && script[1] == OP_HASH160
+        && script[2] == PUSH_20_BYTES
+        && script[23] == OP_EQUALVERIFY
+        && script[24] == OP_CHECKSIG
     {
         return true;
     }
-    if script.len() == 23 && script[0] == 0xa9 && script[1] == 0x14 && script[22] == 0x87 {
+    if script.len() == 23
+        && script[0] == OP_HASH160
+        && script[1] == PUSH_20_BYTES
+        && script[22] == OP_EQUAL
+    {
         return true;
     }
     if script.len() == 35
-        && script[0] == 0x21
-        && (script[1] == 0x02 || script[1] == 0x03)
-        && script[34] == 0xac
+        && script[0] == PUSH_33_BYTES
+        && (script[1] == SECP256K1_PUBKEY_COMPRESSED_EVEN
+            || script[1] == SECP256K1_PUBKEY_COMPRESSED_ODD)
+        && script[34] == OP_CHECKSIG
     {
         return true;
     }
-    script.len() == 67 && script[0] == 0x41 && script[1] == 0x04 && script[66] == 0xac
+    script.len() == 67
+        && script[0] == PUSH_65_BYTES
+        && script[1] == SECP256K1_PUBKEY_UNCOMPRESSED
+        && script[66] == OP_CHECKSIG
         || bare_multisig_is_standard(script)
 }
 
@@ -345,7 +362,7 @@ fn spent_script_is_standard(script: &[u8], max_op_return_script_bytes: usize) ->
 fn op_return_output_count(tx: &blvm_protocol::Transaction) -> usize {
     tx.outputs
         .iter()
-        .filter(|output| output.script_pubkey.first() == Some(&0x6a))
+        .filter(|output| output.script_pubkey.first() == Some(&blvm_protocol::opcodes::OP_RETURN))
         .count()
 }
 
@@ -398,8 +415,9 @@ fn bare_multisig_within(script: &[u8], max_keys: u8) -> bool {
         let Some(header) = header else {
             return false;
         };
-        let compressed = header == 0x02 || header == 0x03;
-        let uncompressed = header == 0x04;
+        let compressed = header == blvm_protocol::opcodes::SECP256K1_PUBKEY_COMPRESSED_EVEN
+            || header == blvm_protocol::opcodes::SECP256K1_PUBKEY_COMPRESSED_ODD;
+        let uncompressed = header == blvm_protocol::opcodes::SECP256K1_PUBKEY_UNCOMPRESSED;
         if pk_len == 33 && !compressed || pk_len == 65 && !uncompressed {
             return false;
         }
@@ -419,10 +437,10 @@ fn op_return_payload_is_push_only(script: &[u8]) -> bool {
     let mut i = 1usize;
     while i < script.len() {
         let opcode = script[i];
-        if opcode > 0x60 {
+        if opcode > blvm_protocol::opcodes::OP_16 {
             return false;
         }
-        if opcode <= 0x4b {
+        if opcode <= blvm_protocol::opcodes::OP_PUSHDATA_DIRECT_MAX {
             let len = opcode as usize;
             if i + 1 + len > script.len() {
                 return false;
@@ -430,16 +448,16 @@ fn op_return_payload_is_push_only(script: &[u8]) -> bool {
             i += 1 + len;
             continue;
         }
-        let (header, len) = if opcode == 0x4c {
+        let (header, len) = if opcode == blvm_protocol::opcodes::OP_PUSHDATA1 {
             (2usize, script.get(i + 1).copied().map(|n| n as usize))
-        } else if opcode == 0x4d {
+        } else if opcode == blvm_protocol::opcodes::OP_PUSHDATA2 {
             (
                 3usize,
                 script
                     .get(i + 1..i + 3)
                     .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize),
             )
-        } else if opcode == 0x4e {
+        } else if opcode == blvm_protocol::opcodes::OP_PUSHDATA4 {
             (
                 5usize,
                 script
@@ -466,7 +484,7 @@ fn op_return_payload_is_push_only(script: &[u8]) -> bool {
 /// `n_size` is the output's wire size plus the bytes a spend of that output adds.
 /// An `OP_RETURN` output is unspendable and is not dust.
 fn output_is_dust(output: &blvm_protocol::TransactionOutput) -> bool {
-    if output.script_pubkey.first().copied() == Some(0x6a) {
+    if output.script_pubkey.first().copied() == Some(blvm_protocol::opcodes::OP_RETURN) {
         return false;
     }
     let script_len = output.script_pubkey.len() as u64;
@@ -499,10 +517,10 @@ fn last_push_payload(script: &[u8]) -> Option<Vec<u8>> {
     let mut last = None;
     while i < script.len() {
         let opcode = script[i];
-        if opcode > 0x60 {
+        if opcode > blvm_protocol::opcodes::OP_16 {
             return None;
         }
-        if opcode <= 0x4b {
+        if opcode <= blvm_protocol::opcodes::OP_PUSHDATA_DIRECT_MAX {
             let len = opcode as usize;
             if i + 1 + len > script.len() {
                 return None;
@@ -511,16 +529,16 @@ fn last_push_payload(script: &[u8]) -> Option<Vec<u8>> {
             i += 1 + len;
             continue;
         }
-        let (header, len) = if opcode == 0x4c {
+        let (header, len) = if opcode == blvm_protocol::opcodes::OP_PUSHDATA1 {
             (2usize, script.get(i + 1).copied().map(|n| n as usize))
-        } else if opcode == 0x4d {
+        } else if opcode == blvm_protocol::opcodes::OP_PUSHDATA2 {
             (
                 3usize,
                 script
                     .get(i + 1..i + 3)
                     .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]) as usize),
             )
-        } else if opcode == 0x4e {
+        } else if opcode == blvm_protocol::opcodes::OP_PUSHDATA4 {
             (
                 5usize,
                 script.get(i + 1..i + 5).map(|bytes| {
@@ -568,7 +586,9 @@ const MAX_STANDARD_P2WSH_SCRIPT_SIZE: usize = 3_600;
 const MAX_STANDARD_P2WSH_STACK_ITEMS: usize = 100;
 
 fn is_p2wsh_script(script: &[u8]) -> bool {
-    script.len() == 34 && script[0] == 0x00 && script[1] == 0x20
+    script.len() == 34
+        && script[0] == blvm_protocol::opcodes::OP_0
+        && script[1] == blvm_protocol::opcodes::PUSH_32_BYTES
 }
 
 fn pay_to_anchor_witness_present(
@@ -683,7 +703,7 @@ fn p2wsh_stack_count_exceeds(
 }
 
 /// First byte of a Taproot annex. No meaning is defined for it, so it is not relayed.
-const TAPROOT_ANNEX_TAG: u8 = 0x50;
+const TAPROOT_ANNEX_TAG: u8 = blvm_protocol::TAPROOT_ANNEX_TAG;
 
 /// A standard tapscript data item is at most this many bytes.
 /// The witness script and the control block are not under this limit.
@@ -695,9 +715,17 @@ const MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE: usize = 80;
 const MAX_STANDARD_SHRINCS_STACK_ITEM_SIZE: usize =
     blvm_consensus::shrincs::STATELESS_SIGNATURE_SIZE + 1;
 
+/// Maximum standard tapscript witness data item size for a leaf with a P-521 key
+/// (132-byte signature plus optional hash type).
+const MAX_STANDARD_P521_STACK_ITEM_SIZE: usize = 133;
+
+/// CHECKSIGMUX stack item limit (S10). Consensus uses the same 6,000-byte cap.
+const MAX_STANDARD_CSMUX_STACK_ITEM_SIZE: usize =
+    blvm_consensus::constants::MAX_SHRINCS_SCRIPT_ELEMENT_SIZE;
+
 /// Low bit of a control-block header is the output-key parity. The rest is the leaf version.
-const TAPROOT_LEAF_MASK: u8 = 0xfe;
-const TAPROOT_LEAF_TAPSCRIPT: u8 = 0xc0;
+const TAPROOT_LEAF_MASK: u8 = blvm_protocol::TAPROOT_LEAF_MASK;
+const TAPROOT_LEAF_TAPSCRIPT: u8 = blvm_protocol::TAPROOT_LEAF_VERSION_TAPSCRIPT;
 
 /// Returns `true` if `script` contains an `OP_CHECKSHRINCS`, `OP_CHECKSHRINCSVERIFY`,
 /// or `OP_CHECKSHRINCSADD` opcode outside of pushdata payloads.
@@ -709,14 +737,15 @@ fn tapscript_contains_checkshrincs(script: &[u8]) -> bool {
         let op = script[i];
         i += 1;
         match op {
-            0x01..=0x4b => {
+            blvm_protocol::opcodes::PUSH_1_BYTE
+                ..=blvm_protocol::opcodes::OP_PUSHDATA_DIRECT_MAX => {
                 let n = op as usize;
                 if i.checked_add(n).is_none_or(|end| end > script.len()) {
                     return false;
                 }
                 i += n;
             }
-            0x4c => {
+            blvm_protocol::opcodes::OP_PUSHDATA1 => {
                 if i >= script.len() {
                     return false;
                 }
@@ -727,7 +756,7 @@ fn tapscript_contains_checkshrincs(script: &[u8]) -> bool {
                 }
                 i += n;
             }
-            0x4d => {
+            blvm_protocol::opcodes::OP_PUSHDATA2 => {
                 if i + 2 > script.len() {
                     return false;
                 }
@@ -738,7 +767,7 @@ fn tapscript_contains_checkshrincs(script: &[u8]) -> bool {
                 }
                 i += n;
             }
-            0x4e => {
+            blvm_protocol::opcodes::OP_PUSHDATA4 => {
                 if i + 4 > script.len() {
                     return false;
                 }
@@ -757,13 +786,82 @@ fn tapscript_contains_checkshrincs(script: &[u8]) -> bool {
     false
 }
 
-fn is_taproot_output(script: &[u8]) -> bool {
-    script.len() == 34 && script[0] == 0x51 && script[1] == 0x20
+/// Returns `true` if `script` has a 66-byte push directly followed by
+/// `OP_CHECKSIG` (`0xac`), `OP_CHECKSIGVERIFY` (`0xad`), or `OP_CHECKSIGADD` (`0xba`).
+fn tapscript_has_p521_key(script: &[u8]) -> bool {
+    use blvm_protocol::opcodes::{OP_CHECKSIG, OP_CHECKSIGADD, OP_CHECKSIGVERIFY};
+
+    let mut i = 0;
+    let mut after_p521_key = false;
+    while i < script.len() {
+        let op = script[i];
+        i += 1;
+        let push_len = match op {
+            blvm_protocol::opcodes::PUSH_1_BYTE
+                ..=blvm_protocol::opcodes::OP_PUSHDATA_DIRECT_MAX => {
+                let n = op as usize;
+                if i.checked_add(n).is_none_or(|end| end > script.len()) {
+                    return false;
+                }
+                i += n;
+                Some(n)
+            }
+            blvm_protocol::opcodes::OP_PUSHDATA1 => {
+                if i >= script.len() {
+                    return false;
+                }
+                let n = script[i] as usize;
+                i += 1;
+                if i.checked_add(n).is_none_or(|end| end > script.len()) {
+                    return false;
+                }
+                i += n;
+                Some(n)
+            }
+            blvm_protocol::opcodes::OP_PUSHDATA2 => {
+                if i + 2 > script.len() {
+                    return false;
+                }
+                let n = u16::from_le_bytes([script[i], script[i + 1]]) as usize;
+                i += 2;
+                if i.checked_add(n).is_none_or(|end| end > script.len()) {
+                    return false;
+                }
+                i += n;
+                Some(n)
+            }
+            blvm_protocol::opcodes::OP_PUSHDATA4 => {
+                if i + 4 > script.len() {
+                    return false;
+                }
+                let n = u32::from_le_bytes([script[i], script[i + 1], script[i + 2], script[i + 3]])
+                    as usize;
+                i += 4;
+                if i.checked_add(n).is_none_or(|end| end > script.len()) {
+                    return false;
+                }
+                i += n;
+                Some(n)
+            }
+            _ => None,
+        };
+        if after_p521_key && matches!(op, OP_CHECKSIG | OP_CHECKSIGVERIFY | OP_CHECKSIGADD) {
+            return true;
+        }
+        after_p521_key = push_len == Some(66);
+    }
+    false
 }
 
-fn is_taproot_or_active_p2mr_output(script: &[u8], hashcover_active: bool) -> bool {
+fn is_taproot_output(script: &[u8]) -> bool {
+    script.len() == 34
+        && script[0] == blvm_protocol::TAPROOT_SCRIPT_PREFIX
+        && script[1] == blvm_protocol::opcodes::PUSH_32_BYTES
+}
+
+fn is_taproot_or_active_p2mr_output(script: &[u8], p2mr_active: bool) -> bool {
     is_taproot_output(script)
-        || (hashcover_active && blvm_protocol::witness::is_p2mr_witness_program(script))
+        || (p2mr_active && blvm_protocol::witness::is_p2mr_witness_program(script))
 }
 
 fn taproot_annex_present(
@@ -795,15 +893,18 @@ fn tapscript_data_item_exceeds(
     witnesses: Option<&[Witness]>,
     max_item_size: usize,
     hashcover_active: bool,
+    hashstone_active: bool,
+    panic_active: bool,
 ) -> bool {
     let Some(witnesses) = witnesses else {
         return false;
     };
+    let p2mr_active = hashcover_active || panic_active;
     prevouts.iter().enumerate().any(|(i, prevout)| {
         let Some(prevout) = prevout.as_ref() else {
             return false;
         };
-        if !is_taproot_or_active_p2mr_output(prevout.script.as_ref(), hashcover_active) {
+        if !is_taproot_or_active_p2mr_output(prevout.script.as_ref(), p2mr_active) {
             return false;
         }
         let Some(stack) = witnesses.get(i) else {
@@ -815,19 +916,26 @@ fn tapscript_data_item_exceeds(
         let Some(control) = stack.last() else {
             return false;
         };
-        if control
-            .first()
-            .is_none_or(|header| header & TAPROOT_LEAF_MASK != TAPROOT_LEAF_TAPSCRIPT)
-        {
+        let Some(header) = control.first().copied() else {
+            return false;
+        };
+        let leaf = header & TAPROOT_LEAF_MASK;
+        let csmux_leaf = panic_active && leaf == blvm_consensus::csmux::LEAF_VERSION_CSMUX;
+        if leaf != TAPROOT_LEAF_TAPSCRIPT && !csmux_leaf {
             return false;
         }
         let data_items = stack.len() - 2;
         let leaf_script = &stack[data_items];
-        let effective_max = if hashcover_active && tapscript_contains_checkshrincs(leaf_script) {
-            max_item_size.max(MAX_STANDARD_SHRINCS_STACK_ITEM_SIZE)
-        } else {
-            max_item_size
-        };
+        let mut effective_max = max_item_size;
+        if hashcover_active && tapscript_contains_checkshrincs(leaf_script) {
+            effective_max = effective_max.max(MAX_STANDARD_SHRINCS_STACK_ITEM_SIZE);
+        }
+        if hashstone_active && tapscript_has_p521_key(leaf_script) {
+            effective_max = effective_max.max(MAX_STANDARD_P521_STACK_ITEM_SIZE);
+        }
+        if csmux_leaf {
+            effective_max = effective_max.max(MAX_STANDARD_CSMUX_STACK_ITEM_SIZE);
+        }
         stack
             .iter()
             .take(data_items)
@@ -854,6 +962,8 @@ fn consensus_checks_reject(
     prevouts: &[Option<InputPrevout<'_>>],
     require_standard: bool,
     hashcover_active: bool,
+    hashstone_active: bool,
+    panic_active: bool,
 ) -> bool {
     use blvm_protocol::ValidationResult;
     use blvm_protocol::block::calculate_script_flags_for_block_network;
@@ -900,9 +1010,17 @@ fn consensus_checks_reject(
     // calculate_script_flags_for_block does not set this bit. Script verification
     // requires it together with the height gate, and this height is past Taproot.
     flags |= blvm_protocol::script::flags::SCRIPT_VERIFY_TAPROOT;
-    if hashcover_active {
+    if hashcover_active || hashstone_active {
         flags |= blvm_protocol::script::flags::SCRIPT_VERIFY_P2MR
             | blvm_protocol::script::flags::SCRIPT_VERIFY_CHECKSHRINCS;
+    }
+    if hashstone_active {
+        flags |= blvm_protocol::script::flags::SCRIPT_VERIFY_P521;
+    }
+    if panic_active {
+        flags |= blvm_protocol::script::flags::SCRIPT_VERIFY_P2MR
+            | blvm_protocol::script::flags::SCRIPT_VERIFY_CSMUX
+            | blvm_protocol::script::flags::SCRIPT_VERIFY_PANIC;
     }
     if require_standard {
         flags |= blvm_protocol::script::flags::SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS
@@ -1043,6 +1161,8 @@ impl MempoolManager {
             rbf_config: RwLock::new(None),
             policy_config: RwLock::new(None),
             hashcover_activation_height: RwLock::new(None),
+            hashstone_activation_height: RwLock::new(None),
+            panic_activation_height: RwLock::new(None),
             max_standard_tapscript_stack_item_size: RwLock::new(
                 MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
             ),
@@ -1095,6 +1215,8 @@ impl MempoolManager {
             rbf_config: RwLock::new(rbf_config),
             policy_config: RwLock::new(None),
             hashcover_activation_height: RwLock::new(None),
+            hashstone_activation_height: RwLock::new(None),
+            panic_activation_height: RwLock::new(None),
             max_standard_tapscript_stack_item_size: RwLock::new(
                 MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
             ),
@@ -1433,6 +1555,40 @@ impl MempoolManager {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Set the Hashstone (Hashcover + P-521 tapscript) activation height for mempool
+    /// script verification (`None` = disabled).
+    pub fn set_hashstone_activation_height(&self, height: Option<u64>) {
+        *self
+            .hashstone_activation_height
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = height;
+    }
+
+    /// Configured Hashstone activation height on this mempool manager, if any.
+    pub fn hashstone_activation_height(&self) -> Option<u64> {
+        *self
+            .hashstone_activation_height
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Set the PANIC (BIP360 + CHECKSIGMUX + SHRINCS flag `0x03`) activation height for mempool
+    /// script verification (`None` = disabled).
+    pub fn set_panic_activation_height(&self, height: Option<u64>) {
+        *self
+            .panic_activation_height
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = height;
+    }
+
+    /// Configured PANIC activation height on this mempool manager, if any.
+    pub fn panic_activation_height(&self) -> Option<u64> {
+        *self
+            .panic_activation_height
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Set the maximum standard tapscript witness data item size in bytes (default: 80).
     pub fn set_max_standard_tapscript_stack_item_size(&self, max_bytes: usize) {
         *self
@@ -1450,7 +1606,20 @@ impl MempoolManager {
     }
 
     fn is_hashcover_active_for_next_block(&self) -> bool {
-        let Some(activation_height) = self.hashcover_activation_height() else {
+        self.is_activation_reached(self.hashcover_activation_height())
+            || self.is_hashstone_active_for_next_block()
+    }
+
+    fn is_hashstone_active_for_next_block(&self) -> bool {
+        self.is_activation_reached(self.hashstone_activation_height())
+    }
+
+    fn is_panic_active_for_next_block(&self) -> bool {
+        self.is_activation_reached(self.panic_activation_height())
+    }
+
+    fn is_activation_reached(&self, activation_height: Option<u64>) -> bool {
+        let Some(activation_height) = activation_height else {
             return false;
         };
         let next_height = self.finality_context().map(|(h, _)| h).unwrap_or(0);
@@ -2684,6 +2853,8 @@ impl MempoolManager {
             .is_none_or(|policy| policy.require_standard);
         let max_tapscript_item_size = self.max_standard_tapscript_stack_item_size();
         let hashcover_active = self.is_hashcover_active_for_next_block();
+        let hashstone_active = self.is_hashstone_active_for_next_block();
+        let panic_active = self.is_panic_active_for_next_block();
         let prevouts = self.script_prevouts(tx, utxo_set);
         if require_standard && p2wsh_data_item_exceeds(tx, &prevouts, witnesses) {
             return true;
@@ -2697,7 +2868,9 @@ impl MempoolManager {
         if require_standard && pay_to_anchor_witness_present(&prevouts, witnesses) {
             return true;
         }
-        if require_standard && taproot_annex_present(&prevouts, witnesses, hashcover_active) {
+        if require_standard
+            && taproot_annex_present(&prevouts, witnesses, hashcover_active || panic_active)
+        {
             return true;
         }
         if require_standard
@@ -2706,11 +2879,21 @@ impl MempoolManager {
                 witnesses,
                 max_tapscript_item_size,
                 hashcover_active,
+                hashstone_active,
+                panic_active,
             )
         {
             return true;
         }
-        if consensus_checks_reject(tx, witnesses, &prevouts, require_standard, hashcover_active) {
+        if consensus_checks_reject(
+            tx,
+            witnesses,
+            &prevouts,
+            require_standard,
+            hashcover_active,
+            hashstone_active,
+            panic_active,
+        ) {
             return true;
         }
         self.admit_vsize(tx, witnesses, utxo_set).1
@@ -3403,6 +3586,9 @@ impl MempoolManager {
             return Ok(false);
         }
         let hashcover_active = self.is_hashcover_active_for_next_block();
+        let hashstone_active = self.is_hashstone_active_for_next_block();
+        let panic_active = self.is_panic_active_for_next_block();
+        let p2mr_active = hashcover_active || panic_active;
         let prevouts = self.script_prevouts(&tx, &utxo_snapshot);
         if effective_policy.require_standard
             && prevouts.iter().any(|prevout| {
@@ -3410,8 +3596,7 @@ impl MempoolManager {
                     let script = prevout.script.as_ref();
                     blvm_protocol::witness::is_upgradable_witness_program(script)
                         && !blvm_protocol::witness::is_pay_to_anchor(script)
-                        && !(hashcover_active
-                            && blvm_protocol::witness::is_p2mr_witness_program(script))
+                        && !(p2mr_active && blvm_protocol::witness::is_p2mr_witness_program(script))
                 })
             })
         {
@@ -3474,7 +3659,7 @@ impl MempoolManager {
             return Ok(false);
         }
         if effective_policy.require_standard
-            && taproot_annex_present(&prevouts, witness_ref, hashcover_active)
+            && taproot_annex_present(&prevouts, witness_ref, hashcover_active || panic_active)
         {
             warn!(
                 "Transaction {} rejected: Taproot annex is non-standard",
@@ -3489,6 +3674,8 @@ impl MempoolManager {
                 witness_ref,
                 max_tapscript_item_size,
                 hashcover_active,
+                hashstone_active,
+                panic_active,
             )
         {
             warn!(
@@ -3504,6 +3691,8 @@ impl MempoolManager {
             &prevouts,
             effective_policy.require_standard,
             hashcover_active,
+            hashstone_active,
+            panic_active,
         ) {
             warn!(
                 "Transaction {} rejected: failed consensus checks",
@@ -5041,8 +5230,9 @@ mod tests;
 #[cfg(test)]
 mod replacement_count_tests {
     use super::{
-        InputPrevout, MAX_STANDARD_SHRINCS_STACK_ITEM_SIZE, MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
-        next_replacement_count, tapscript_contains_checkshrincs, tapscript_data_item_exceeds,
+        InputPrevout, MAX_STANDARD_P521_STACK_ITEM_SIZE, MAX_STANDARD_SHRINCS_STACK_ITEM_SIZE,
+        MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE, next_replacement_count,
+        tapscript_contains_checkshrincs, tapscript_data_item_exceeds, tapscript_has_p521_key,
     };
     use std::borrow::Cow;
 
@@ -5056,36 +5246,92 @@ mod replacement_count_tests {
     #[test]
     fn tapscript_contains_checkshrincs_skips_pushdata() {
         // Real opcodes 0xd2, 0xd3, 0xd4 are detected.
-        assert!(tapscript_contains_checkshrincs(&[0x51, 0xd2]));
-        assert!(tapscript_contains_checkshrincs(&[0xd3]));
-        assert!(tapscript_contains_checkshrincs(&[0x01, 0xaa, 0xd4]));
+        assert!(tapscript_contains_checkshrincs(&[
+            blvm_protocol::opcodes::OP_1,
+            blvm_protocol::opcodes::OP_CHECKSHRINCS
+        ]));
+        assert!(tapscript_contains_checkshrincs(&[
+            blvm_protocol::opcodes::OP_CHECKSHRINCSVERIFY
+        ]));
+        assert!(tapscript_contains_checkshrincs(&[
+            blvm_protocol::opcodes::PUSH_1_BYTE,
+            0xaa,
+            blvm_protocol::opcodes::OP_CHECKSHRINCSADD
+        ]));
 
         // Pushdata payloads containing 0xd2/0xd3/0xd4 are NOT false positives.
-        assert!(!tapscript_contains_checkshrincs(&[0x01, 0xd2, 0x51]));
-        assert!(!tapscript_contains_checkshrincs(&[0x4c, 0x02, 0xd2, 0xd3]));
         assert!(!tapscript_contains_checkshrincs(&[
-            0x4d, 0x02, 0x00, 0xd3, 0xd4
+            blvm_protocol::opcodes::PUSH_1_BYTE,
+            blvm_protocol::opcodes::OP_CHECKSHRINCS,
+            blvm_protocol::opcodes::OP_1
         ]));
         assert!(!tapscript_contains_checkshrincs(&[
-            0x4e, 0x01, 0x00, 0x00, 0x00, 0xd2
+            blvm_protocol::opcodes::OP_PUSHDATA1,
+            0x02,
+            blvm_protocol::opcodes::OP_CHECKSHRINCS,
+            blvm_protocol::opcodes::OP_CHECKSHRINCSVERIFY
+        ]));
+        assert!(!tapscript_contains_checkshrincs(&[
+            blvm_protocol::opcodes::OP_PUSHDATA2,
+            0x02,
+            0x00,
+            blvm_protocol::opcodes::OP_CHECKSHRINCSVERIFY,
+            blvm_protocol::opcodes::OP_CHECKSHRINCSADD
+        ]));
+        assert!(!tapscript_contains_checkshrincs(&[
+            blvm_protocol::opcodes::OP_PUSHDATA4,
+            0x01,
+            0x00,
+            0x00,
+            0x00,
+            blvm_protocol::opcodes::OP_CHECKSHRINCS
         ]));
         // Truncated pushdata returns false without panicking.
-        assert!(!tapscript_contains_checkshrincs(&[0x05, 0xd2]));
-        assert!(!tapscript_contains_checkshrincs(&[0x4c]));
-        assert!(!tapscript_contains_checkshrincs(&[0x4d, 0x01]));
-        assert!(!tapscript_contains_checkshrincs(&[0x4e, 0x01, 0x00]));
+        assert!(!tapscript_contains_checkshrincs(&[
+            0x05,
+            blvm_protocol::opcodes::OP_CHECKSHRINCS
+        ]));
+        assert!(!tapscript_contains_checkshrincs(&[
+            blvm_protocol::opcodes::OP_PUSHDATA1
+        ]));
+        assert!(!tapscript_contains_checkshrincs(&[
+            blvm_protocol::opcodes::OP_PUSHDATA2,
+            0x01
+        ]));
+        assert!(!tapscript_contains_checkshrincs(&[
+            blvm_protocol::opcodes::OP_PUSHDATA4,
+            0x01,
+            0x00
+        ]));
     }
 
     #[test]
     fn tapscript_item_size_cap_relaxes_only_for_active_shrincs_leaves() {
-        let mut p2tr_spk = vec![0x51, 0x20];
+        let mut p2tr_spk = vec![
+            blvm_protocol::TAPROOT_SCRIPT_PREFIX,
+            blvm_protocol::opcodes::PUSH_32_BYTES,
+        ];
         p2tr_spk.extend_from_slice(&[0x11; 32]);
-        let mut p2mr_spk = vec![0x52, 0x20];
+        let mut p2mr_spk = vec![
+            blvm_protocol::P2MR_SCRIPT_PREFIX,
+            blvm_protocol::opcodes::PUSH_32_BYTES,
+        ];
         p2mr_spk.extend_from_slice(&[0x22; 32]);
-        let control = vec![0xc0; 33];
+        let control = vec![
+            blvm_protocol::TAPROOT_LEAF_VERSION_TAPSCRIPT
+                | blvm_protocol::TAPROOT_CONTROL_PARITY;
+            33
+        ];
 
-        let shrincs_leaf = vec![0x51, 0xd2];
-        let push_d2_leaf = vec![0x01, 0xd2, 0xac];
+        let shrincs_leaf = vec![
+            blvm_protocol::opcodes::OP_1,
+            blvm_protocol::opcodes::OP_CHECKSHRINCS,
+        ];
+        let push_d2_leaf = vec![
+            blvm_protocol::opcodes::PUSH_1_BYTE,
+            blvm_protocol::opcodes::OP_CHECKSHRINCS,
+            blvm_protocol::opcodes::OP_CHECKSIG,
+        ];
 
         let make_wit = |item_len: usize, leaf: &[u8]| {
             vec![vec![vec![0xaa; item_len], leaf.to_vec(), control.clone()]]
@@ -5107,18 +5353,24 @@ mod replacement_count_tests {
             Some(&make_wit(5778, &shrincs_leaf)),
             MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
             true,
+            false,
+            false,
         ));
         assert!(tapscript_data_item_exceeds(
             &p2mr_prev,
             Some(&make_wit(5779, &shrincs_leaf)),
             MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
             true,
+            false,
+            false,
         ));
         assert!(!tapscript_data_item_exceeds(
             &p2tr_prev,
             Some(&make_wit(5778, &shrincs_leaf)),
             MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
             true,
+            false,
+            false,
         ));
 
         // Active Hashcover + non-SHRINCS leaf (including 0xd2 inside pushdata): stays capped at 80.
@@ -5127,12 +5379,16 @@ mod replacement_count_tests {
             Some(&make_wit(80, &push_d2_leaf)),
             MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
             true,
+            false,
+            false,
         ));
         assert!(tapscript_data_item_exceeds(
             &p2mr_prev,
             Some(&make_wit(81, &push_d2_leaf)),
             MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
             true,
+            false,
+            false,
         ));
 
         // Pre-activation: P2TR leaf with 0xd2 stays capped at 80.
@@ -5140,6 +5396,143 @@ mod replacement_count_tests {
             &p2tr_prev,
             Some(&make_wit(81, &shrincs_leaf)),
             MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
+            false,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn tapscript_p521_key_relaxes_item_size_to_133() {
+        let mut p2tr_spk = vec![
+            blvm_protocol::TAPROOT_SCRIPT_PREFIX,
+            blvm_protocol::opcodes::PUSH_32_BYTES,
+        ];
+        p2tr_spk.extend_from_slice(&[0x11; 32]);
+        let control = vec![
+            blvm_protocol::TAPROOT_LEAF_VERSION_TAPSCRIPT
+                | blvm_protocol::TAPROOT_CONTROL_PARITY;
+            33
+        ];
+        let mut p521_leaf = vec![blvm_protocol::opcodes::PUSH_66_BYTES];
+        p521_leaf.extend_from_slice(&[0x11; 66]);
+        p521_leaf.push(blvm_protocol::opcodes::OP_CHECKSIG);
+        let secp_leaf = vec![blvm_protocol::opcodes::PUSH_32_BYTES];
+        let mut secp_leaf = secp_leaf;
+        secp_leaf.extend_from_slice(&[0x22; 32]);
+        secp_leaf.push(blvm_protocol::opcodes::OP_CHECKSIG);
+
+        assert!(tapscript_has_p521_key(&p521_leaf));
+        assert!(!tapscript_has_p521_key(&secp_leaf));
+        assert_eq!(MAX_STANDARD_P521_STACK_ITEM_SIZE, 133);
+
+        let make_wit = |item_len: usize, leaf: &[u8]| {
+            vec![vec![vec![0xaa; item_len], leaf.to_vec(), control.clone()]]
+        };
+        let p2tr_prev = [Some(InputPrevout {
+            value: 10_000,
+            script: Cow::Borrowed(&p2tr_spk),
+        })];
+
+        assert!(!tapscript_data_item_exceeds(
+            &p2tr_prev,
+            Some(&make_wit(133, &p521_leaf)),
+            MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
+            false,
+            true,
+            false,
+        ));
+        assert!(tapscript_data_item_exceeds(
+            &p2tr_prev,
+            Some(&make_wit(134, &p521_leaf)),
+            MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
+            false,
+            true,
+            false,
+        ));
+        assert!(tapscript_data_item_exceeds(
+            &p2tr_prev,
+            Some(&make_wit(133, &p521_leaf)),
+            MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
+            false,
+            false,
+            false,
+        ));
+        assert!(tapscript_data_item_exceeds(
+            &p2tr_prev,
+            Some(&make_wit(81, &secp_leaf)),
+            MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
+            false,
+            true,
+            false,
+        ));
+    }
+
+    #[test]
+    fn csmux_leaf_relaxes_item_size_to_6000_when_panic_active() {
+        let mut p2tr_spk = vec![
+            blvm_protocol::TAPROOT_SCRIPT_PREFIX,
+            blvm_protocol::opcodes::PUSH_32_BYTES,
+        ];
+        p2tr_spk.extend_from_slice(&[0x11; 32]);
+        let mut p2mr_spk = vec![
+            blvm_protocol::P2MR_SCRIPT_PREFIX,
+            blvm_protocol::opcodes::PUSH_32_BYTES,
+        ];
+        p2mr_spk.extend_from_slice(&[0x22; 32]);
+        let csmux_control = vec![
+            blvm_consensus::csmux::LEAF_VERSION_CSMUX
+                | blvm_protocol::TAPROOT_CONTROL_PARITY;
+            33
+        ];
+        let leaf = vec![blvm_protocol::opcodes::OP_1];
+        let make_wit = |item_len: usize| {
+            vec![vec![
+                vec![0xaa; item_len],
+                leaf.clone(),
+                csmux_control.clone(),
+            ]]
+        };
+        let p2tr_prev = [Some(InputPrevout {
+            value: 10_000,
+            script: Cow::Borrowed(&p2tr_spk),
+        })];
+        let p2mr_prev = [Some(InputPrevout {
+            value: 10_000,
+            script: Cow::Borrowed(&p2mr_spk),
+        })];
+
+        assert!(!tapscript_data_item_exceeds(
+            &p2tr_prev,
+            Some(&make_wit(6000)),
+            MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
+            false,
+            false,
+            true,
+        ));
+        assert!(tapscript_data_item_exceeds(
+            &p2tr_prev,
+            Some(&make_wit(6001)),
+            MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
+            false,
+            false,
+            true,
+        ));
+        assert!(!tapscript_data_item_exceeds(
+            &p2mr_prev,
+            Some(&make_wit(6000)),
+            MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
+            false,
+            false,
+            true,
+        ));
+        // Inactive PANIC leaves 0xc2 outside the tapscript item-size scan.
+        assert!(!tapscript_data_item_exceeds(
+            &p2tr_prev,
+            Some(&make_wit(81)),
+            MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE,
+            false,
+            false,
             false,
         ));
     }
