@@ -979,13 +979,31 @@ impl MiningRpc {
         if height >= taproot_h {
             rules.push("taproot".to_string());
         }
-        if self
-            .protocol_engine
-            .as_deref()
-            .and_then(|p| p.hashcover_activation_height())
-            .is_some_and(|h| height >= h)
-        {
-            rules.push("p2mr".to_string());
+        if let Some(engine) = self.protocol_engine.as_deref() {
+            let p2mr_height = [
+                engine.hashcover_activation_height(),
+                engine.hashstone_activation_height(),
+                engine.panic_activation_height(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            if p2mr_height.is_some_and(|h| height >= h) {
+                rules.push("p2mr".to_string());
+            }
+            if engine
+                .hashstone_activation_height()
+                .is_some_and(|h| height >= h)
+            {
+                rules.push("p521".to_string());
+            }
+            if engine
+                .panic_activation_height()
+                .is_some_and(|h| height >= h)
+            {
+                rules.push("csmux".to_string());
+                rules.push("panic".to_string());
+            }
         }
         Ok(rules)
     }

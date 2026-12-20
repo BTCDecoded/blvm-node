@@ -31,6 +31,7 @@ thread_local! {
 
 const HELP_COMMANDS: &[&str] = &[
     "getblockchaininfo",
+    "getdeploymentinfo",
     "getblock",
     "getblockhash",
     "getblockheader",
