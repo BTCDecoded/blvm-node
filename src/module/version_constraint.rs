@@ -23,6 +23,43 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     va.cmp(&vb)
 }
 
+/// Return true when `node_version` is at least the floor named by `min_node_version`.
+///
+/// `min_node_version` is a minimum, not a module-version glob. `0.1.*` means
+/// 0.1.0 or newer, so a 0.3 node accepts a module that declared `0.1.*`.
+/// A trailing `*` contributes 0 at that position. An exact `9.0.0` still
+/// rejects a 0.3 node.
+pub fn node_meets_min_version(node_version: &str, min_node_version: &str) -> bool {
+    let min_node_version = min_node_version.trim();
+    if min_node_version.is_empty() || min_node_version == "*" {
+        return true;
+    }
+    let Some(node) = parse_semver_triple(node_version) else {
+        return false;
+    };
+    let constraint = min_node_version.trim_start_matches('v');
+    let mut floor = [0u64; 3];
+    let mut saw = false;
+    for (i, seg) in constraint.split('.').enumerate() {
+        if i >= 3 {
+            return false;
+        }
+        if seg == "*" {
+            saw = true;
+            break;
+        }
+        let Ok(part) = seg.parse::<u64>() else {
+            return false;
+        };
+        floor[i] = part;
+        saw = true;
+    }
+    if !saw {
+        return false;
+    }
+    node >= (floor[0], floor[1], floor[2])
+}
+
 /// Return true when `version` satisfies `constraint`.
 ///
 /// Supported constraints:
@@ -128,6 +165,12 @@ mod tests {
     #[test]
     fn leading_v_stripped() {
         assert!(matches_version_constraint("v0.1.2", "0.1.*"));
+        assert!(node_meets_min_version("0.3.43", "0.1.*"));
+        assert!(node_meets_min_version("0.1.0", "0.1.*"));
+        assert!(!node_meets_min_version("0.0.9", "0.1.*"));
+        assert!(node_meets_min_version("0.3.43", "0.3.0"));
+        assert!(!node_meets_min_version("0.3.43", "9.0.0"));
+        assert!(node_meets_min_version("0.3.43", "*"));
     }
 
     #[test]

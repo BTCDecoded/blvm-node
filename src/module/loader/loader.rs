@@ -170,6 +170,7 @@ impl ModuleLoader {
         load_order: &[String],
         module_configs: &HashMap<String, HashMap<String, String>>,
     ) -> Result<(), ModuleError> {
+        let mut first_err = None;
         for module_name in load_order {
             // Find the discovered module
             let discovered = discovered_modules
@@ -180,10 +181,22 @@ impl ModuleLoader {
             // Get module config (or empty default)
             let config = module_configs.get(module_name).cloned().unwrap_or_default();
 
-            // Load the module
-            Self::load_discovered_module(manager, discovered, config).await?;
+            // Load the module. One failure must not skip the modules after it.
+            // An early `loadmodule` can already have started this name.
+            if let Err(e) = Self::load_discovered_module(manager, discovered, config).await {
+                if e.to_string().contains("already loaded") {
+                    continue;
+                }
+                warn!("Failed to auto-load module {module_name}: {e}");
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
         }
 
+        if let Some(e) = first_err {
+            return Err(e);
+        }
         Ok(())
     }
 

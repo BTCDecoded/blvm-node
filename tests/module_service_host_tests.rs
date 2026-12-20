@@ -325,6 +325,25 @@ kind = "http"
         }
         ValidationResult::Valid => panic!("a future node constraint was accepted"),
     }
+
+    let older_floor = manifest(
+        r#"
+name = "idx"
+version = "0.1.0"
+entry_point = "idx"
+min_node_version = "0.1.*"
+
+[[services]]
+name = "esplora"
+kind = "http"
+"#,
+    );
+    match validator.validate(&older_floor) {
+        ValidationResult::Valid => {}
+        ValidationResult::Invalid(errors) => {
+            panic!("min_node_version 0.1.* is a minimum and must accept this node: {errors:?}")
+        }
+    }
 }
 
 #[test]

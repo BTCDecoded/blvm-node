@@ -663,6 +663,30 @@ impl ModuleManager {
         &self.modules_dir
     }
 
+    /// Node IPC path modules connect to. Before `start`, this is still
+    /// `socket_dir/node.sock`, not a per-module socket.
+    pub fn ipc_socket_path(&self) -> PathBuf {
+        self.node_socket_path
+            .clone()
+            .unwrap_or_else(|| self.spawner.socket_dir.join("node.sock"))
+    }
+
+    /// True once the module IPC listener is bound. RPC answers before that,
+    /// so `loadmodule` has to wait for this instead of spawning into a
+    /// missing socket directory.
+    pub fn ipc_ready(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.node_socket_path
+                .as_ref()
+                .is_some_and(|path| path.exists())
+        }
+        #[cfg(not(unix))]
+        {
+            self.api_hub.is_some()
+        }
+    }
+
     /// Get IPC server reference (for getmoduleclispecs; Unix only)
     #[cfg(unix)]
     pub fn ipc_server(&self) -> Option<Arc<tokio::sync::Mutex<ModuleIpcServer>>> {
@@ -1056,11 +1080,14 @@ impl ModuleManager {
 
         // Create module context
         let module_id = format!("{module_name}_{}", new_request_id());
-        let socket_path = self
-            .node_socket_path
-            .as_ref()
-            .cloned()
-            .unwrap_or_else(|| self.spawner.socket_dir.join(format!("{module_name}.sock")));
+        let socket_path = self.ipc_socket_path();
+        if let Some(parent) = socket_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ModuleError::InitializationError(format!(
+                    "Failed to create module socket directory: {e}"
+                ))
+            })?;
+        }
         let data_dir = self.spawner.data_dir.join(module_name);
 
         // Ensure module data directory exists
@@ -2863,5 +2890,14 @@ entry_point = "{name}"
         let discovered = vec![fake_discovered("alpha", "9.9.9")];
         let filtered = manager.filter_discovered_for_auto_load(discovered);
         assert_eq!(filtered.len(), 1);
+    }
+
+    #[test]
+    fn ipc_is_not_ready_before_start_and_uses_the_shared_node_socket() {
+        let temp = tempfile::tempdir().unwrap();
+        let sockets = temp.path().join("sockets");
+        let manager = ModuleManager::new(temp.path(), temp.path(), &sockets);
+        assert!(!manager.ipc_ready());
+        assert_eq!(manager.ipc_socket_path(), sockets.join("node.sock"));
     }
 }

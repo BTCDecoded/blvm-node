@@ -249,7 +249,7 @@ impl ProcessSandbox {
 
     /// Apply resource limits to a process
     ///
-    /// On Unix (Linux): uses `prlimit` for memory, FDs, and processes.
+    /// On Unix (Linux): uses `prlimit` for memory and file descriptors.
     /// CPU percentage is sampled by the process monitor (`monitor_resources`), not `prlimit`.
     /// On Windows: uses job objects (memory limit, kill-on-close). CPU percentage uses the same monitor.
     pub fn apply_limits(&self, pid: Option<u32>) -> Result<(), ModuleError> {
@@ -261,26 +261,14 @@ impl ProcessSandbox {
                 // Use prlimit (Linux-specific) to set limits on another process
                 #[cfg(all(feature = "libc", target_os = "linux"))]
                 {
-                    use libc::{RLIMIT_AS, RLIMIT_NOFILE, RLIMIT_NPROC, prlimit64, rlimit64};
+                    use libc::{RLIMIT_NOFILE, prlimit64, rlimit64};
 
-                    // Apply memory limit using prlimit
-                    if let Some(max_memory) = limits.max_memory_bytes {
-                        let rlim = rlimit64 {
-                            rlim_cur: max_memory,
-                            rlim_max: max_memory,
-                        };
-                        unsafe {
-                            if prlimit64(pid as libc::pid_t, RLIMIT_AS, &rlim, std::ptr::null_mut())
-                                != 0
-                            {
-                                return Err(ModuleError::op_err(
-                                    "Failed to set memory limit",
-                                    std::io::Error::last_os_error(),
-                                ));
-                            }
-                            debug!("Set memory limit for PID {}: {} bytes", pid, max_memory);
-                        }
-                    }
+                    // Do not apply RLIMIT_AS. That limit is virtual address space,
+                    // and the configured budget is resident memory. A module can
+                    // sit near 512MB of mappings with about 45MB RSS; the next
+                    // thread then fails with EAGAIN and the process aborts.
+                    // The resource monitor already compares RSS to max_memory_bytes.
+                    let _ = limits.max_memory_bytes;
 
                     // Apply file descriptor limit using prlimit
                     if let Some(max_fds) = limits.max_file_descriptors {
@@ -305,28 +293,13 @@ impl ProcessSandbox {
                         }
                     }
 
-                    // Apply process limit using prlimit
-                    if let Some(max_children) = limits.max_child_processes {
-                        let rlim = rlimit64 {
-                            rlim_cur: max_children as u64,
-                            rlim_max: max_children as u64,
-                        };
-                        unsafe {
-                            if prlimit64(
-                                pid as libc::pid_t,
-                                RLIMIT_NPROC,
-                                &rlim,
-                                std::ptr::null_mut(),
-                            ) != 0
-                            {
-                                return Err(ModuleError::op_err(
-                                    "Failed to set process limit",
-                                    std::io::Error::last_os_error(),
-                                ));
-                            }
-                            debug!("Set process limit for PID {}: {}", pid, max_children);
-                        }
-                    }
+                    // Do not apply RLIMIT_NPROC. On Linux that limit counts every
+                    // process and thread of the real user id, not the children of
+                    // this module. The default of 10 is already below the node's
+                    // own thread count, so the module panics as soon as Tokio
+                    // tries to start a worker (`OS can't spawn worker thread`).
+                    // `max_child_processes` stays on the resource monitor.
+                    let _ = limits.max_child_processes;
 
                     // CPU percentage is not a prlimit. The process monitor samples it.
 
@@ -517,5 +490,43 @@ mod tests {
         // 150 ticks over ~1s at 100Hz ≈ 150% raw, clamped to 100
         assert!(pct > 0.0);
         assert!(pct <= 100.0);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "libc"))]
+    #[test]
+    fn apply_limits_does_not_cap_nproc_at_the_child_count() {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let sandbox = ProcessSandbox::new(SandboxConfig::new(std::env::temp_dir()));
+        sandbox
+            .apply_limits(Some(child.id()))
+            .expect("apply limits");
+        let limits = std::fs::read_to_string(format!("/proc/{}/limits", child.id())).unwrap();
+        let nproc = limits
+            .lines()
+            .find(|line| line.starts_with("Max processes"))
+            .expect("Max processes line");
+        let soft = nproc.split_whitespace().nth(2).unwrap_or("");
+        let address = limits
+            .lines()
+            .find(|line| line.starts_with("Max address space"))
+            .expect("Max address space line");
+        let address_soft = address.split_whitespace().nth(3).unwrap_or("");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_ne!(
+            soft, "10",
+            "RLIMIT_NPROC must not be set to max_child_processes: {nproc}"
+        );
+        assert_ne!(
+            address_soft, "524288",
+            "RLIMIT_AS must not be set to the RSS budget: {address}"
+        );
     }
 }

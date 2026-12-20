@@ -177,6 +177,22 @@ impl ControlRpc {
         Ok(())
     }
 
+    /// RPC accepts `loadmodule` before the manager binds `node.sock`. Wait
+    /// without holding the manager lock so startup can finish that bind.
+    async fn wait_for_module_ipc(
+        mgr: &Arc<tokio::sync::Mutex<ModuleManager>>,
+    ) -> RpcResult<()> {
+        loop {
+            {
+                let manager = mgr.lock().await;
+                if manager.ipc_ready() {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
     /// Create a new control RPC handler
     pub fn new() -> Self {
         Self {
@@ -403,6 +419,7 @@ impl ControlRpc {
             RpcError::invalid_params("loadmodule requires module name".to_string())
         })?;
         Self::validate_module_name(name)?;
+        Self::wait_for_module_ipc(mgr).await?;
 
         // Helper: try local discovery + load.
         let try_local = |manager: &mut ModuleManager| {
@@ -493,13 +510,19 @@ impl ControlRpc {
 
         {
             let mut manager = mgr.lock().await;
-            crate::module::loader::ModuleLoader::load_discovered_module(
+            match crate::module::loader::ModuleLoader::load_discovered_module(
                 &mut manager,
                 &discovered,
                 config,
             )
             .await
-            .map_err(|e| RpcError::internal_error(e.to_string()))?;
+            {
+                Ok(()) => {}
+                // Auto-load can win the race after IPC comes up. The module is
+                // loaded, which is what `loadmodule` asked for.
+                Err(e) if e.to_string().contains("already loaded") => {}
+                Err(e) => return Err(RpcError::internal_error(e.to_string())),
+            }
         }
 
         Ok(json!("Module loaded"))
@@ -535,6 +558,7 @@ impl ControlRpc {
         let name = params.get(0).and_then(|v| v.as_str()).ok_or_else(|| {
             RpcError::invalid_params("reloadmodule requires module name".to_string())
         })?;
+        Self::wait_for_module_ipc(mgr).await?;
         let mut manager = mgr.lock().await;
         let discovery = ModuleDiscovery::new(manager.modules_dir());
         let discovered = discovery
