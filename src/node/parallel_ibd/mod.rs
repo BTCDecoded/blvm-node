@@ -5804,6 +5804,15 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Whether an on-disk `ibd_engine` commit file matches the height immediately
+/// preceding `start_height` and can be reopened directly without a heed reseed.
+pub(crate) fn commit_matches_start_height(commit_height: Option<i32>, start_height: u64) -> bool {
+    match (commit_height, i32::try_from(start_height.saturating_sub(1))) {
+        (Some(h), Ok(expected)) => h >= 0 && start_height > 0 && h == expected,
+        _ => false,
+    }
+}
+
 /// `BLVM_IBD_BRIDGE_PENDING_MAX` when it is at least 32, capped by the reorder
 /// limit. Unset, or a value below 32, uses that limit clamped to 128..=512 (F56).
 pub(crate) fn clamped_bridge_pending_max(raw: Option<&str>, coord_buffer_limit: usize) -> usize {
@@ -9310,7 +9319,17 @@ impl ParallelIBD {
         let _ = (utxo_flush_threshold, effective_max_entries);
         let utxo_engine: Option<Arc<crate::storage::ibd_engine::UtxoDatabase>> = {
             let engine_path = crate::config::ibd::ibd_engine_path(storage.data_dir().as_deref());
-            let commit_present = crate::storage::ibd_engine::winning_height(&engine_path).is_some();
+            let commit_height = crate::storage::ibd_engine::winning_height(&engine_path);
+            let commit_present = commit_matches_start_height(commit_height, start_height);
+            let stale_commit = commit_height.is_some() && !commit_present;
+            if stale_commit {
+                warn!(
+                    "IBD engine: commit file height={:?} does not match start_height={} (expected {}) — wiping stale engine files before re-seed",
+                    commit_height,
+                    start_height,
+                    start_height.saturating_sub(1),
+                );
+            }
             if let Some(parent) = engine_path.parent() {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("create IBD engine directory {}", parent.display()))?;
@@ -9358,6 +9377,8 @@ impl ParallelIBD {
                 let segments_recoverable = segs_exist_pre && segment_max_pre >= checkpoint_height;
                 let needs_wipe = if commit_present {
                     false
+                } else if stale_commit {
+                    true
                 } else if resume_seed {
                     if !engine_path.exists() || !segs_exist_pre {
                         true
@@ -9379,18 +9400,16 @@ impl ParallelIBD {
                 };
                 if needs_wipe {
                     info!(
-                        "IBD engine: wiping stale engine files at {} (start_height={}, resume_seed={}, stored_epoch={:?}, was_dirty={}, segments_recoverable={})",
+                        "IBD engine: wiping stale engine files at {} (start_height={}, resume_seed={}, stored_epoch={:?}, was_dirty={}, segments_recoverable={}, commit_height={:?})",
                         engine_path.display(),
                         start_height,
                         resume_seed,
                         stored_epoch,
                         was_dirty_at_open,
                         segments_recoverable,
+                        commit_height,
                     );
-                    let _ = std::fs::remove_file(&engine_path);
-                    crate::storage::ibd_engine::remove_contiguous_length_sidecar(&engine_path);
-                    let _ = std::fs::remove_dir_all(&segs_path_pre);
-                    let _ = std::fs::remove_file(&epoch_path);
+                    crate::config::ibd::clear_ibd_engine_artifacts(&engine_path);
                 }
                 crate::node::reliability_decisions::mark_engine_dirty(&dirty_path)?;
                 let _ = std::fs::write(&epoch_path, format!("{start_height}\n"));
