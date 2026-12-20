@@ -307,7 +307,7 @@ The legacy `RegisterTimer`, `CancelTimer`, and `ScheduleTask` calls answer `time
 
 ## Module Storage
 
-Each module has its **own separate database** at `data/modules/<name>/db/`. By default, modules align with the node’s backend choice (**`auto` → heed3** in typical release builds; module subprocesses use **heed3_module** when the chain uses heed3). Supported backends include **heed3**, **rocksdb**, **redb**, and **sled**. Configurable via `database_backend` in module config or `[modules.<name>]`; when not set, inheritance follows `module_subprocess_database_backend_preference` and related merge rules.
+Each module has its **own separate database** at `data/modules/<name>/db/`. By default, modules align with the node’s backend choice (**`auto` → heed3** in typical release builds; module subprocesses use **heed3_module** when the chain uses heed3). Supported backends include **heed3**, **rocksdb**, and **redb**. `sled` is a retired empty feature and does not open a store. Configurable via `database_backend` in module config or `[modules.<name>]`; when not set, inheritance follows `module_subprocess_database_backend_preference` and related merge rules.
 
 ## Config Override
 

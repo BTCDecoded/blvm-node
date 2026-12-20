@@ -41,7 +41,7 @@ Tier 4 of the BLVM stack. Bitcoin Commons is the specification and the governanc
 - **Payment Processing**: CTV (CheckTemplateVerify) support for advanced payment flows
 - **Advanced Indexing**: Address and value range indexing for efficient queries
 - **RPC Interface**: JSON-RPC server with methods aligned to common Bitcoin node documentation
-- **Storage**: UTXO set management and chain state with multiple backends (redb, sled, rocksdb, heed3)
+- **Storage**: UTXO set management and chain state with multiple backends (heed3, rocksdb, redb)
 - **Module System**: Process-isolated modules for optional features
 - **P2P Governance**: Governance message relay via P2P protocol
 
@@ -54,7 +54,7 @@ Supports multiple database backends via feature flags:
 - **heed3** (default `auto` backend): LMDB + rkyv UTXO encoding; zero-copy mmap reads on IBD hot paths (requires `liblmdb`)
 - **rocksdb**: High-performance database; reads common LevelDB/`blk*.dat` layouts; Core datadir migration
 - **redb**: Embedded database with ACID transactions
-- **sled**: Embedded key-value store (fallback)
+- **sled**: Retired empty feature. It does not open a store.
 
 **heed3 (LMDB)** is the first choice when `database_backend = "auto"` in standard builds (default features include `heed3` and `rocksdb`). Use **`database_backend = "rocksdb"`** for an existing RocksDB datadir or Core LevelDB import.
 

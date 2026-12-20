@@ -191,9 +191,10 @@ Eclipse, Sybil, network partition, and a peer that sends malformed messages are 
 ### Current Implementation Limitations
 
 1. **Storage Layer**
-   - ✅ **RocksDB** is included in default features (performance path for mainnet-scale IBD)
+   - ✅ **heed3** is the default `auto` backend in standard builds
+   - ✅ **RocksDB** is included in default features (Core import and an existing RocksDB datadir)
    - ✅ **redb** available as `--features redb` (pure Rust; no default C++ `rocksdb`)
-   - ⚠️ `sled` available behind `--features sled` (not recommended for production mainnet)
+   - `sled` is a retired empty feature and does not open a store
    - ✅ Database abstraction allows switching backends (`database_backend` config)
    - ⚠️ No advanced indexing (sufficient for current use case)
 
@@ -281,7 +282,7 @@ Eclipse, Sybil, network partition, and a peer that sends malformed messages are 
    - **Never expose RPC to untrusted/public networks** without authentication. The node warns at startup when bound to a non-loopback address without auth (`rpc_auth.required = false`); heed the warning.
    - Do not use for financial operations
    - Do not rely on for consensus without audit
-   - Do not use sled storage for production
+   - Do not name `sled` as a storage backend; that feature does not open a store
 
 ## Dependencies Security
 
