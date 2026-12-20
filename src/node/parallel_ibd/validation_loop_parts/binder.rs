@@ -419,6 +419,9 @@ struct EngineValidateJob {
     cached_network_time: u64,
     partial_session: PartialSpendSession,
     engine_append_ms: u64,
+    /// When false (`!should_persist_ibd_undo`), validation skips `BlockUndoLog`,
+    /// `UtxoDelta`, and non-intra-block overlay allocations via `connect_block_ibd_flat`.
+    collect_undo: bool,
 }
 
 /// Pre-append payload for the serial engine-append thread (`BLVM_IBD_ASYNC_ENGINE_APPEND`).
@@ -433,6 +436,8 @@ struct EngineAppendJob {
     cached_network_time: u64,
     /// R-360: when true the orchestrator skipped txid SHA; the prep thread computes `tx_ids`.
     prep_deferred: bool,
+    /// Forwarded to `EngineValidateJob::collect_undo`.
+    collect_undo: bool,
     /// Pre-encoded outputs and sorted/classified input keys prepared in parallel on
     /// `ibd-engine-prep` threads so the serial `ibd-engine-append` thread only assigns
     /// offsets and appends to `UtxoTable` / `MemoryAge[0]`.
@@ -1115,6 +1120,7 @@ fn run_validation_worker_shared(
                             Some(&ej.tx_ids),
                             Some(ej.best_header_chainwork),
                             Some(&lookup),
+                            ej.collect_undo,
                         )
                     }
                 };

@@ -10368,9 +10368,11 @@ impl ParallelIBD {
     /// Zero-copy `FlatBlock` IBD validation path (P7 Phase B).
     ///
     /// Connects a wire-backed `Arc<FlatBlock>` directly via
-    /// `blvm_consensus::block::connect_block_ibd_flat_with_undo` with zero owned `Block`
-    /// allocation, zero owned `Vec<Vec<Witness>>` allocation, and zero script-byte cloning.
+    /// `blvm_consensus::block::connect_block_ibd_flat_with_undo` (when `collect_undo` is true)
+    /// or `blvm_consensus::block::connect_block_ibd_flat` (when `collect_undo` is false,
+    /// skipping `BlockUndoLog`, `UtxoDelta`, and non-intra-block overlay allocations).
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn validate_block_flat_only<'a>(
         &self,
         blockstore: &BlockStore,
@@ -10384,6 +10386,7 @@ impl ParallelIBD {
         precomputed_tx_ids: Option<&'a [Hash]>,
         best_header_chainwork: Option<blvm_consensus::pow::U256>,
         ibd_utxo_lookup: Option<&dyn blvm_consensus::utxo_overlay::UtxoLookup>,
+        collect_undo: bool,
     ) -> Result<(
         std::borrow::Cow<'a, [Hash]>,
         Option<blvm_protocol::block::UtxoDelta>,
@@ -10480,7 +10483,7 @@ impl ParallelIBD {
         let hash_at_pin = blockstore.get_hash_by_height(pin_height).ok().flatten();
         let assume_valid_pin_connected = crate::config::assume_valid_pin_connected(hash_at_pin);
         let assume_valid_buried = false;
-        let (result, new_utxo_set, tx_ids, utxo_delta, undo_log) =
+        let (result, new_utxo_set, tx_ids, utxo_delta, undo_log) = if collect_undo {
             blvm_consensus::block::connect_block_ibd_flat_with_undo(
                 flat_block,
                 owned_utxo,
@@ -10492,7 +10495,28 @@ impl ParallelIBD {
                 ibd_utxo_lookup,
                 assume_valid_pin_connected,
                 assume_valid_buried,
+            )?
+        } else {
+            let (result, new_utxo_set, tx_ids) = blvm_consensus::block::connect_block_ibd_flat(
+                flat_block,
+                owned_utxo,
+                height,
+                &context,
+                bip30_index,
+                precomputed_tx_ids,
+                best_header_chainwork,
+                ibd_utxo_lookup,
+                assume_valid_pin_connected,
+                assume_valid_buried,
             )?;
+            (
+                result,
+                new_utxo_set,
+                tx_ids,
+                None,
+                blvm_consensus::reorganization::BlockUndoLog::new(),
+            )
+        };
 
         *utxo_set = new_utxo_set;
         match result {

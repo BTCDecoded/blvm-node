@@ -352,6 +352,12 @@ fn dispatch_single_block(
         ));
     }
     let bip30_for_job: Bip30Index = Bip30Index::default();
+    let undo_floor = super::local_block::ibd_undo_floor(
+        super::live_header_tip(),
+        state.effective_end_height(),
+        state.ibd_undo_window,
+    );
+    let collect_undo = super::local_block::should_persist_ibd_undo(h, undo_floor);
     super::ms_breakdown::note_dispatch_split_us(disp_txid_us, 0);
 
     let job_send = if let Some(ref db) = state.utxo_engine {
@@ -367,6 +373,7 @@ fn dispatch_single_block(
                     best_header_chainwork: header_chainwork_for_job,
                     cached_network_time,
                     prep_deferred,
+                    collect_undo,
                     prepared_append: None,
                 })
                 .map_err(|_| ())
@@ -407,6 +414,7 @@ fn dispatch_single_block(
                     cached_network_time,
                     partial_session: partial,
                     engine_append_ms,
+                    collect_undo,
                 })
                 .map_err(|_| ())
         }
