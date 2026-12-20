@@ -95,6 +95,12 @@ impl ParallelBlockValidator {
             consensus_ctx = consensus_ctx.with_hashcover_activation(height);
         }
         if let Some(ref script) = self.signet_challenge {
+            #[cfg(feature = "p2mr-delving")]
+            if script.as_slice() == blvm_protocol::shrincsnet::CHALLENGE.as_slice() {
+                consensus_ctx = consensus_ctx.with_p2mr_delving_activation(Some(
+                    blvm_protocol::shrincsnet::DELVING_P2MR_ACTIVATION_HEIGHT,
+                ));
+            }
             consensus_ctx.signet_challenge = Some(script.clone());
         }
         consensus_ctx

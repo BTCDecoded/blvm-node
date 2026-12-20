@@ -271,6 +271,10 @@ dandelion = ["blvm-protocol/dandelion"]
 protocol-verification = ["blvm-protocol/protocol-verification"]
 # CTV (BIP119 CheckTemplateVerify) - passed through from blvm-protocol
 ctv = ["blvm-protocol/ctv", "dep:blvm-consensus"]
+# Hashcover (BIP 360 P2MR + OP_CHECKSHRINCS*) - passed through from blvm-protocol/blvm-consensus
+hashcover = ["blvm-protocol/hashcover", "blvm-consensus?/hashcover"]
+# Delving Bitcoin P2MR (0xc2 PQC, 0xc4 ECC / P-521, Tripwire) - passed through from blvm-protocol/blvm-consensus
+p2mr-delving = ["blvm-protocol/p2mr-delving", "blvm-consensus?/p2mr-delving"]
 # v2 encrypted transport. Off unless this feature is enabled. The offer flag stays false.
 bip324 = ["blvm-protocol/bip324"]
 # Commons client and NODE_GOVERNANCE. Off the ship default. Not the module downloader.

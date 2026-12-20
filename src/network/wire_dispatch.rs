@@ -1108,6 +1108,12 @@ impl NetworkManager {
                                     next_height,
                                     network,
                                     &ancestor,
+                                    crate::network::header_work::spacing_for(
+                                        network,
+                                        self.protocol_engine().and_then(|engine| {
+                                            engine.get_network_params().signet_challenge.as_deref()
+                                        }),
+                                    ),
                                 )
                             };
                             let version_ok = blvm_consensus::bip_validation::check_bip90_network(

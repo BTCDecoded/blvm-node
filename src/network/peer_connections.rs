@@ -183,6 +183,13 @@ impl NetworkManager {
     ) -> Result<()> {
         use crate::network::dns_seeds;
 
+        if network == "signet"
+            && crate::config::is_shrincsnet_challenge(config.signet_challenge.as_deref())
+        {
+            info!("SHRINCSnet challenge: skipping public signet DNS seeds");
+            return Ok(());
+        }
+
         let seeds = match network {
             "mainnet" => dns_seeds::MAINNET_DNS_SEEDS,
             "testnet" => dns_seeds::TESTNET_DNS_SEEDS,

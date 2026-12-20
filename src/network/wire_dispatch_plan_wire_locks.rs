@@ -43,6 +43,7 @@ fn easy_self_target_does_not_meet_the_next_height() {
         101,
         blvm_protocol::types::Network::Mainnet,
         &ancestor,
+        None,
     ));
 }
 

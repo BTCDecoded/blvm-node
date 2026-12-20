@@ -21,6 +21,11 @@ pub(crate) fn ancestor_seeing_pending<'a>(
     }
 }
 
+/// Signet target spacing for this challenge. `None` keeps the 600-second rule.
+pub(crate) fn spacing_for(network: Network, challenge: Option<&[u8]>) -> Option<u64> {
+    blvm_protocol::pow::signet_target_spacing(network, challenge)
+}
+
 /// The header at `height` carries the bits that height requires, and its hash meets them.
 ///
 /// Height 0 has no parent. A missing ancestor, or bits other than the required bits,
@@ -30,13 +35,18 @@ pub(crate) fn header_meets_required_work(
     height: u64,
     network: Network,
     ancestor: &dyn Fn(u64) -> Option<(u64, u64)>,
+    spacing: Option<u64>,
 ) -> bool {
     if height == 0 {
         return blvm_protocol::pow::check_proof_of_work(header).unwrap_or(false);
     }
-    let Ok(Some(required)) =
-        blvm_protocol::pow::next_required_bits(network, height, header.timestamp, ancestor)
-    else {
+    let Ok(Some(required)) = blvm_protocol::pow::custom_signet_next_required_bits(
+        network,
+        height,
+        header.timestamp,
+        ancestor,
+        spacing,
+    ) else {
         return false;
     };
     header.bits == required && blvm_protocol::pow::check_proof_of_work(header).unwrap_or(false)
@@ -90,6 +100,7 @@ mod tests {
             101,
             Network::Mainnet,
             &ancestor,
+            None,
         ));
     }
 
@@ -115,7 +126,8 @@ mod tests {
             &first,
             101,
             Network::Mainnet,
-            &stored
+            &stored,
+            None,
         ));
         let pending = [(101u64, first.bits, first.timestamp)];
         let with_batch = ancestor_seeing_pending(&pending, &stored);
@@ -128,11 +140,11 @@ mod tests {
             nonce: 0,
         });
         assert!(
-            header_meets_required_work(&second, 102, Network::Mainnet, &with_batch),
+            header_meets_required_work(&second, 102, Network::Mainnet, &with_batch, None),
             "the parent accepted earlier in this message supplies the required bits"
         );
         assert!(
-            !header_meets_required_work(&second, 102, Network::Mainnet, &stored),
+            !header_meets_required_work(&second, 102, Network::Mainnet, &stored, None),
             "without that parent the next header has no required work"
         );
 
@@ -142,7 +154,8 @@ mod tests {
             &second,
             102,
             Network::Mainnet,
-            &hard
+            &hard,
+            None,
         ));
     }
 }
