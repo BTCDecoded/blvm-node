@@ -1195,6 +1195,8 @@ pub fn try_activate_heavier_fork(
         Some(headers)
     };
     let hashcover_activation = protocol.hashcover_activation_height();
+    let hashstone_activation = protocol.hashstone_activation_height();
+    let panic_activation = protocol.panic_activation_height();
     let signet_challenge = protocol.get_network_params().signet_challenge.clone();
     let mut connect_context = move |_height: u64,
                                     recent_headers: Option<&[BlockHeader]>,
@@ -1206,7 +1208,9 @@ pub fn try_activate_heavier_fork(
             network_time,
             net,
         )
-        .with_hashcover_activation(hashcover_activation);
+        .with_hashcover_activation(hashcover_activation)
+        .with_hashstone_activation(hashstone_activation)
+        .with_panic_activation(panic_activation);
         ctx.signet_challenge = signet_challenge.clone();
         let mtp_store = mtp_store.clone();
         let mtp_headers = mtp_headers.clone();

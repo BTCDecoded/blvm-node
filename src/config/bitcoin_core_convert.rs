@@ -63,6 +63,40 @@ impl BitcoinCoreConfig {
             }
         })
     }
+
+    /// Extract Hashstone activation height from `testactivationheight=p521@<height>`
+    /// (or `hashstone@<height>`) entries if present.
+    pub fn hashstone_activation_height(&self) -> Option<u64> {
+        self.unmapped.iter().rev().find_map(|(k, v)| {
+            if k != "testactivationheight" {
+                return None;
+            }
+            let (name, height_str) = v.split_once('@')?;
+            let name_lower = name.trim().to_ascii_lowercase();
+            if matches!(name_lower.as_str(), "p521" | "hashstone") {
+                height_str.trim().parse::<u64>().ok()
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Extract PANIC activation height from `testactivationheight=panic@<height>`
+    /// (or `csmux@<height>`) entries if present.
+    pub fn panic_activation_height(&self) -> Option<u64> {
+        self.unmapped.iter().rev().find_map(|(k, v)| {
+            if k != "testactivationheight" {
+                return None;
+            }
+            let (name, height_str) = v.split_once('@')?;
+            let name_lower = name.trim().to_ascii_lowercase();
+            if matches!(name_lower.as_str(), "panic" | "csmux") {
+                height_str.trim().parse::<u64>().ok()
+            } else {
+                None
+            }
+        })
+    }
 }
 
 /// Parse a Bitcoin Core bitcoin.conf file.
@@ -462,9 +496,20 @@ pub fn generate_toml_config(config: &BitcoinCoreConfig, input_path: &Path) -> St
         toml.push_str(&format!("max_mempool_mb = {mb}\n"));
     }
 
-    if let Some(height) = config.hashcover_activation_height() {
+    if config.hashcover_activation_height().is_some()
+        || config.hashstone_activation_height().is_some()
+        || config.panic_activation_height().is_some()
+    {
         toml.push_str("\n[consensus_activations]\n");
-        toml.push_str(&format!("hashcover = {height}\n"));
+        if let Some(height) = config.hashcover_activation_height() {
+            toml.push_str(&format!("hashcover = {height}\n"));
+        }
+        if let Some(height) = config.hashstone_activation_height() {
+            toml.push_str(&format!("hashstone = {height}\n"));
+        }
+        if let Some(height) = config.panic_activation_height() {
+            toml.push_str(&format!("panic = {height}\n"));
+        }
     }
 
     toml.push_str("\n[network_timing]\n");
@@ -486,7 +531,7 @@ pub fn generate_toml_config(config: &BitcoinCoreConfig, input_path: &Path) -> St
             && let Some((name, height_str)) = value.split_once('@')
             && matches!(
                 name.trim().to_ascii_lowercase().as_str(),
-                "p2mr" | "hashcover" | "checkshrincs"
+                "p2mr" | "hashcover" | "checkshrincs" | "p521" | "hashstone" | "panic" | "csmux"
             )
             && height_str.trim().parse::<u64>().is_ok()
         {

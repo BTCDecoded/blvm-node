@@ -162,8 +162,13 @@ impl Node {
         mempool_manager_arc.set_storage(Arc::clone(&storage_arc));
         mempool_manager_arc
             .set_hashcover_activation_height(protocol_arc.hashcover_activation_height());
+        mempool_manager_arc
+            .set_hashstone_activation_height(protocol_arc.hashstone_activation_height());
+        mempool_manager_arc.set_panic_activation_height(protocol_arc.panic_activation_height());
         if let Some(pm) = storage_arc.pruning() {
             pm.set_hashcover_activation_height(protocol_arc.hashcover_activation_height());
+            pm.set_hashstone_activation_height(protocol_arc.hashstone_activation_height());
+            pm.set_panic_activation_height(protocol_arc.panic_activation_height());
         }
         let metrics_arc = Arc::new(MetricsCollector::new());
         let profiler_arc = Arc::new(PerformanceProfiler::new(1000));
@@ -284,6 +289,8 @@ impl Node {
         blvm_protocol::consensus_config::init_rayon_for_script_verification();
 
         let hashcover_height = config.hashcover_activation_height();
+        let hashstone_height = config.hashstone_activation_height();
+        let panic_height = config.panic_activation_height();
         let signet_override = if self.protocol_version == ProtocolVersion::Signet
             && let Some(ref hex) = config.signet_challenge
         {
@@ -300,7 +307,11 @@ impl Node {
         } else {
             None
         };
-        if signet_override.is_some() || hashcover_height.is_some() {
+        if signet_override.is_some()
+            || hashcover_height.is_some()
+            || hashstone_height.is_some()
+            || panic_height.is_some()
+        {
             let mut engine = BitcoinProtocolEngine::new(self.protocol_version)?;
             if let Some(override_script) = signet_override {
                 engine = engine.with_signet_challenge(Some(override_script));
@@ -312,6 +323,16 @@ impl Node {
                 engine = engine.with_hashcover_activation_height(Some(h));
                 info!(
                     "Hashcover (BIP 360 P2MR + OP_CHECKSHRINCS*) enabled at activation height {h}"
+                );
+            }
+            if let Some(h) = hashstone_height {
+                engine = engine.with_hashstone_activation_height(Some(h));
+                info!("Hashstone (Hashcover + P-521 tapscript) enabled at activation height {h}");
+            }
+            if let Some(h) = panic_height {
+                engine = engine.with_panic_activation_height(Some(h));
+                info!(
+                    "PANIC (BIP360 + CHECKSIGMUX + SHRINCS flag 0x03) enabled at activation height {h}"
                 );
             }
             self.protocol = Arc::new(engine);
@@ -397,14 +418,22 @@ impl Node {
         // Apply RBF and mempool policy configurations to mempool manager
         // Uses interior mutability so we can set configs even when mempool is in an Arc
         let effective_hashcover = self.protocol.hashcover_activation_height();
+        let effective_hashstone = self.protocol.hashstone_activation_height();
+        let effective_panic = self.protocol.panic_activation_height();
         self.mempool_manager
             .set_hashcover_activation_height(effective_hashcover);
+        self.mempool_manager
+            .set_hashstone_activation_height(effective_hashstone);
+        self.mempool_manager
+            .set_panic_activation_height(effective_panic);
         self.mempool_manager
             .set_max_standard_tapscript_stack_item_size(
                 config.effective_max_standard_tapscript_stack_item_size(),
             );
         if let Some(pm) = self.storage.pruning() {
             pm.set_hashcover_activation_height(effective_hashcover);
+            pm.set_hashstone_activation_height(effective_hashstone);
+            pm.set_panic_activation_height(effective_panic);
         }
         if let Some(ref rbf_config) = config.rbf {
             self.mempool_manager
@@ -3381,6 +3410,8 @@ mod resume_snapshot_tests {
         cfg.protocol_version = Some("regtest".to_string());
         cfg.consensus_activations = Some(crate::config::ConsensusActivationsConfig {
             hashcover: Some(100),
+            hashstone: None,
+            panic: None,
             allow_mainnet_experimental: false,
         });
 

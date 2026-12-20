@@ -40,6 +40,12 @@ pub struct ParallelBlockValidator {
     /// Optional Hashcover activation height override (`None` = use network default,
     /// `Some(h)` = override activation height to `h`).
     hashcover_activation_height: Option<Option<u64>>,
+    /// Optional Hashstone activation height override (`None` = use network default,
+    /// `Some(h)` = override activation height to `h`).
+    hashstone_activation_height: Option<Option<u64>>,
+    /// Optional PANIC activation height override (`None` = use network default,
+    /// `Some(h)` = override activation height to `h`).
+    panic_activation_height: Option<Option<u64>>,
     /// Optional signet challenge script override.
     signet_challenge: Option<Vec<u8>>,
 }
@@ -57,6 +63,8 @@ impl ParallelBlockValidator {
         Self {
             max_parallel_depth,
             hashcover_activation_height: None,
+            hashstone_activation_height: None,
+            panic_activation_height: None,
             signet_challenge: None,
         }
     }
@@ -64,6 +72,18 @@ impl ParallelBlockValidator {
     /// Override the Hashcover (BIP 360 P2MR + `OP_CHECKSHRINCS*`) activation height.
     pub fn with_hashcover_activation_height(mut self, height: Option<u64>) -> Self {
         self.hashcover_activation_height = Some(height);
+        self
+    }
+
+    /// Override the Hashstone (Hashcover + P-521 tapscript) activation height.
+    pub fn with_hashstone_activation_height(mut self, height: Option<u64>) -> Self {
+        self.hashstone_activation_height = Some(height);
+        self
+    }
+
+    /// Override the PANIC (BIP360 + CHECKSIGMUX + SHRINCS flag `0x03`) activation height.
+    pub fn with_panic_activation_height(mut self, height: Option<u64>) -> Self {
+        self.panic_activation_height = Some(height);
         self
     }
 
@@ -77,6 +97,8 @@ impl ParallelBlockValidator {
     /// configured protocol engine.
     pub fn with_protocol_engine(mut self, protocol: &blvm_protocol::BitcoinProtocolEngine) -> Self {
         self.hashcover_activation_height = Some(protocol.hashcover_activation_height());
+        self.hashstone_activation_height = Some(protocol.hashstone_activation_height());
+        self.panic_activation_height = Some(protocol.panic_activation_height());
         self.signet_challenge = protocol.get_network_params().signet_challenge.clone();
         self
     }
@@ -93,6 +115,12 @@ impl ParallelBlockValidator {
         );
         if let Some(height) = self.hashcover_activation_height {
             consensus_ctx = consensus_ctx.with_hashcover_activation(height);
+        }
+        if let Some(height) = self.hashstone_activation_height {
+            consensus_ctx = consensus_ctx.with_hashstone_activation(height);
+        }
+        if let Some(height) = self.panic_activation_height {
+            consensus_ctx = consensus_ctx.with_panic_activation(height);
         }
         if let Some(ref script) = self.signet_challenge {
             #[cfg(feature = "p2mr-delving")]

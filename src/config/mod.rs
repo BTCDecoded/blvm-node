@@ -882,6 +882,16 @@ pub struct ConsensusActivationsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hashcover: Option<u64>,
 
+    /// Hashstone (Hashcover + P-521 tapscript `CHECKSIG*`) activation height.
+    /// `None` keeps Hashstone disabled on all networks (default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hashstone: Option<u64>,
+
+    /// PANIC (BIP360 + CHECKSIGMUX + SHRINCS flag `0x03`) activation height.
+    /// `None` keeps PANIC disabled on all networks (default), including default regtest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panic: Option<u64>,
+
     /// Explicit opt-in required to activate experimental soft forks on Mainnet (`bitcoin-v1`).
     /// Defaults to `false` so accidental mainnet config mistakes fail closed at startup.
     #[serde(default)]
@@ -1540,7 +1550,9 @@ impl NodeConfig {
         }
 
         if let Some(ref activations) = self.consensus_activations
-            && activations.hashcover.is_some()
+            && (activations.hashcover.is_some()
+                || activations.hashstone.is_some()
+                || activations.panic.is_some())
         {
             let is_mainnet = match self.protocol_version.as_deref() {
                 None => true,
@@ -1554,9 +1566,10 @@ impl NodeConfig {
             };
             if is_mainnet && !activations.allow_mainnet_experimental {
                 anyhow::bail!(
-                    "consensus_activations.hashcover cannot be enabled on Mainnet without \
-                     consensus_activations.allow_mainnet_experimental = true \
-                     (or --allow-mainnet-experimental)"
+                    "consensus_activations.hashcover, consensus_activations.hashstone, or \
+                     consensus_activations.panic cannot be enabled on Mainnet without \
+                     consensus_activations.allow_mainnet_experimental = true (or \
+                     --allow-mainnet-experimental)"
                 );
             }
         }
@@ -1569,6 +1582,18 @@ impl NodeConfig {
         self.consensus_activations
             .as_ref()
             .and_then(|c| c.hashcover)
+    }
+
+    /// Configured Hashstone (Hashcover + P-521 tapscript) activation height, if enabled.
+    pub fn hashstone_activation_height(&self) -> Option<u64> {
+        self.consensus_activations
+            .as_ref()
+            .and_then(|c| c.hashstone)
+    }
+
+    /// Configured PANIC (BIP360 + CHECKSIGMUX + SHRINCS flag `0x03`) activation height, if enabled.
+    pub fn panic_activation_height(&self) -> Option<u64> {
+        self.consensus_activations.as_ref().and_then(|c| c.panic)
     }
 
     /// Effective maximum standard tapscript witness data item size in bytes (default: `80`).
@@ -1903,6 +1928,8 @@ mod shrincsnet_preset_tests {
         let mut custom = NodeConfig {
             consensus_activations: Some(ConsensusActivationsConfig {
                 hashcover: Some(9),
+                hashstone: None,
+                panic: None,
                 allow_mainnet_experimental: false,
             }),
             ..Default::default()

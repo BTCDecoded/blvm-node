@@ -263,7 +263,7 @@ fn enforce_minimal_hardened(config: &NodeConfig) -> Result<()> {
     if config
         .consensus_activations
         .as_ref()
-        .is_some_and(|c| c.hashcover.is_some())
+        .is_some_and(|c| c.hashcover.is_some() || c.hashstone.is_some() || c.panic.is_some())
     {
         bail!("minimal-hardened profile does not enable experimental consensus activations");
     }

@@ -28,6 +28,8 @@ fn mainnet_guardrail_blocks_hashcover_without_explicit_opt_in() {
     let mut cfg = NodeConfig::default();
     cfg.consensus_activations = Some(ConsensusActivationsConfig {
         hashcover: Some(950_000),
+        hashstone: None,
+        panic: None,
         allow_mainnet_experimental: false,
     });
     let err = cfg
@@ -41,6 +43,8 @@ fn mainnet_guardrail_blocks_hashcover_without_explicit_opt_in() {
     // Explicit opt-in on mainnet passes validation.
     cfg.consensus_activations = Some(ConsensusActivationsConfig {
         hashcover: Some(950_000),
+        hashstone: None,
+        panic: None,
         allow_mainnet_experimental: true,
     });
     cfg.validate()
@@ -52,6 +56,8 @@ fn mainnet_guardrail_blocks_hashcover_without_explicit_opt_in() {
         net_cfg.protocol_version = Some(pv.to_string());
         net_cfg.consensus_activations = Some(ConsensusActivationsConfig {
             hashcover: Some(100),
+            hashstone: None,
+            panic: None,
             allow_mainnet_experimental: false,
         });
         net_cfg
@@ -123,6 +129,152 @@ fn bitcoin_core_convert_maps_testactivationheight_p2mr() {
     let node_cfg = NodeConfig::from_toml_str(&toml_str).unwrap();
     assert_eq!(node_cfg.hashcover_activation_height(), Some(250));
     node_cfg.validate().unwrap();
+}
+
+#[test]
+fn hashstone_stays_off_until_configured_and_mainnet_requires_opt_in() {
+    let default_cfg = NodeConfig::default();
+    assert_eq!(default_cfg.hashstone_activation_height(), None);
+
+    let mut cfg = NodeConfig::default();
+    cfg.consensus_activations = Some(ConsensusActivationsConfig {
+        hashcover: None,
+        hashstone: Some(950_000),
+        panic: None,
+        allow_mainnet_experimental: false,
+    });
+    let err = cfg
+        .validate()
+        .expect_err("mainnet hashstone without opt-in must fail");
+    assert!(
+        err.to_string().contains("allow_mainnet_experimental"),
+        "unexpected error: {err}"
+    );
+
+    cfg.consensus_activations = Some(ConsensusActivationsConfig {
+        hashcover: None,
+        hashstone: Some(950_000),
+        panic: None,
+        allow_mainnet_experimental: true,
+    });
+    cfg.validate()
+        .expect("mainnet hashstone with allow_mainnet_experimental=true must validate");
+
+    let mut regtest = NodeConfig::default();
+    regtest.protocol_version = Some("regtest".to_string());
+    regtest.consensus_activations = Some(ConsensusActivationsConfig {
+        hashcover: None,
+        hashstone: Some(100),
+        panic: None,
+        allow_mainnet_experimental: false,
+    });
+    regtest
+        .validate()
+        .expect("hashstone on regtest should validate without opt-in");
+    assert_eq!(regtest.hashstone_activation_height(), Some(100));
+}
+
+#[test]
+fn minimal_hardened_rejects_hashstone() {
+    let base = NodeConfig::minimal_hardened_document();
+    let with_hs = format!("{base}\n[consensus_activations]\nhashstone = 100\n");
+    assert!(
+        NodeConfig::from_toml_str(&with_hs).is_err(),
+        "minimal-hardened must reject experimental consensus_activations.hashstone"
+    );
+}
+
+#[test]
+fn bitcoin_core_convert_maps_testactivationheight_p521() {
+    let mut f = NamedTempFile::new().unwrap();
+    writeln!(f, "regtest=1").unwrap();
+    writeln!(f, "testactivationheight=p521@250").unwrap();
+    f.flush().unwrap();
+
+    let parsed = parse_bitcoin_conf(f.path()).unwrap();
+    assert_eq!(parsed.hashstone_activation_height(), Some(250));
+
+    let toml_str = generate_toml_config(&parsed, f.path());
+    assert!(
+        toml_str.contains("hashstone = 250"),
+        "converted TOML missing consensus_activations.hashstone:\n{toml_str}"
+    );
+    let node_cfg = NodeConfig::from_toml_str(&toml_str).unwrap();
+    assert_eq!(node_cfg.hashstone_activation_height(), Some(250));
+    node_cfg.validate().unwrap();
+}
+
+#[test]
+fn bitcoin_core_convert_maps_testactivationheight_panic() {
+    let mut f = NamedTempFile::new().unwrap();
+    writeln!(f, "regtest=1").unwrap();
+    writeln!(f, "testactivationheight=panic@250").unwrap();
+    f.flush().unwrap();
+
+    let parsed = parse_bitcoin_conf(f.path()).unwrap();
+    assert_eq!(parsed.panic_activation_height(), Some(250));
+
+    let toml_str = generate_toml_config(&parsed, f.path());
+    assert!(
+        toml_str.contains("panic = 250"),
+        "converted TOML missing consensus_activations.panic:\n{toml_str}"
+    );
+    let node_cfg = NodeConfig::from_toml_str(&toml_str).unwrap();
+    assert_eq!(node_cfg.panic_activation_height(), Some(250));
+    node_cfg.validate().unwrap();
+}
+
+#[test]
+fn panic_stays_off_until_configured_and_mainnet_requires_opt_in() {
+    let default_cfg = NodeConfig::default();
+    assert_eq!(default_cfg.panic_activation_height(), None);
+
+    let mut cfg = NodeConfig::default();
+    cfg.consensus_activations = Some(ConsensusActivationsConfig {
+        hashcover: None,
+        hashstone: None,
+        panic: Some(950_000),
+        allow_mainnet_experimental: false,
+    });
+    let err = cfg
+        .validate()
+        .expect_err("mainnet panic without opt-in must fail");
+    assert!(
+        err.to_string().contains("allow_mainnet_experimental"),
+        "unexpected error: {err}"
+    );
+
+    cfg.consensus_activations = Some(ConsensusActivationsConfig {
+        hashcover: None,
+        hashstone: None,
+        panic: Some(950_000),
+        allow_mainnet_experimental: true,
+    });
+    cfg.validate()
+        .expect("mainnet panic with allow_mainnet_experimental=true must validate");
+
+    let mut regtest = NodeConfig::default();
+    regtest.protocol_version = Some("regtest".to_string());
+    regtest.consensus_activations = Some(ConsensusActivationsConfig {
+        hashcover: None,
+        hashstone: None,
+        panic: Some(100),
+        allow_mainnet_experimental: false,
+    });
+    regtest
+        .validate()
+        .expect("panic on regtest should validate without opt-in");
+    assert_eq!(regtest.panic_activation_height(), Some(100));
+}
+
+#[test]
+fn minimal_hardened_rejects_panic() {
+    let base = NodeConfig::minimal_hardened_document();
+    let with_panic = format!("{base}\n[consensus_activations]\npanic = 100\n");
+    assert!(
+        NodeConfig::from_toml_str(&with_panic).is_err(),
+        "minimal-hardened must reject experimental consensus_activations.panic"
+    );
 }
 
 #[derive(Deserialize)]
