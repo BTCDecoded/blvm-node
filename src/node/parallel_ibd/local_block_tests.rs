@@ -2021,6 +2021,10 @@ fn load_contiguous_store_batch_streams_prefix_and_stops_at_gap() {
     .expect("load_contiguous_store_batch");
     let heights: Vec<u64> = loaded.iter().map(|(h, _)| *h).collect();
     assert_eq!(heights, vec![101, 102]);
+    // The flat load path must not publish a process-wide disk-read mark.
+    // Another test validating height 101 would otherwise skip the body write.
+    assert!(!take_block_read_from_disk(101));
+    assert!(!take_block_read_from_disk(102));
 }
 
 #[test]

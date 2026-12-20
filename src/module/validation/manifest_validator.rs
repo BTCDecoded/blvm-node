@@ -192,8 +192,8 @@ impl ManifestValidator {
         }
     }
 
-    /// `[[services]]` and `http_wants` require `min_node_version`, checked with
-    /// `matches_version_constraint` against this crate's version.
+    /// `[[services]]` and `http_wants` require `min_node_version`. The value is a
+    /// minimum node version, so `0.1.*` is satisfied by this crate's 0.3 release.
     fn validate_hosted_declarations(&self, manifest: &ModuleManifest) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
         let declares_host =
@@ -211,9 +211,8 @@ impl ManifestValidator {
                 ),
                 Some(constraint) => {
                     let node = env!("CARGO_PKG_VERSION");
-                    if !crate::module::version_constraint::matches_version_constraint(
-                        node, constraint,
-                    ) {
+                    if !crate::module::version_constraint::node_meets_min_version(node, constraint)
+                    {
                         errors.push(format!(
                             "min_node_version constraint '{constraint}' is not satisfied by node {node}"
                         ));

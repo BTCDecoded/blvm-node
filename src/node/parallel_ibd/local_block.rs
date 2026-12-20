@@ -1583,6 +1583,10 @@ fn finish_disk_load_flat(
     height: u64,
 ) -> Result<Result<SharedBlock, LocalBlockMiss>> {
     if accepted.is_ok() {
+        // Same isolation as `finish_disk_load`. Unit tests share this process,
+        // and the disk-read mark is keyed only by height. A fixture load of
+        // height 101 must not make another test skip storing that body.
+        #[cfg(not(test))]
         note_block_read_from_disk(height);
     }
     Ok(accepted)

@@ -517,6 +517,14 @@ impl Node {
                 &module_config.socket_dir,
                 module_resource_limits,
             );
+            // RPC starts long before the manager finishes startup. Apply the
+            // load policy now so an early `loadmodule` sees the same flags the
+            // config file already contains.
+            module_manager.set_allow_unsigned_modules(module_config.allow_unsigned_modules);
+            module_manager.set_disabled_modules(module_config.disabled_modules.clone());
+            if !module_config.enabled_modules.is_empty() {
+                module_manager.set_enabled_modules(module_config.enabled_modules.clone());
+            }
             #[cfg(feature = "wasm-modules")]
             if let Some(ref loader) = self.wasm_loader {
                 module_manager.set_wasm_loader(std::sync::Arc::clone(loader));

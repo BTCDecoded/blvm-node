@@ -161,6 +161,7 @@ impl ModuleProcessSpawner {
         let mut child = command.spawn().map_err(|e| {
             ModuleError::InitializationError(format!("Failed to spawn module process: {e}"))
         })?;
+        let stderr_tail = drain_module_stderr(module_name, child.stderr.take());
 
         // Apply resource limits if sandbox is configured. A failure kills the child.
         if let Some(ref sandbox) = self.process_sandbox {
@@ -180,6 +181,14 @@ impl ModuleProcessSpawner {
             .map(|c| c.module_startup_wait_millis)
             .unwrap_or(100);
         tokio::time::sleep(Duration::from_millis(startup_wait)).await;
+        if let Some(status) = child.try_wait().map_err(|e| {
+            ModuleError::InitializationError(format!("Failed to check module process: {e}"))
+        })? {
+            return Err(ModuleError::InitializationError(format!(
+                "Module {module_name} exited during startup ({status}){}",
+                stderr_suffix(&stderr_tail)
+            )));
+        }
 
         // Wait for socket to be created (with timeout from config)
         let socket_timeout = self
@@ -197,19 +206,22 @@ impl ModuleProcessSpawner {
                 info!("Module {} socket ready", module_name);
             }
             Ok(Err(e)) => {
+                let _ = child.kill().await;
                 return Err(ModuleError::InitializationError(format!(
                     "Failed to wait for module socket: {e}"
                 )));
             }
             Err(_) => {
+                let _ = child.kill().await;
                 return Err(ModuleError::Timeout);
             }
         }
 
         // Connect to the node IPC (modules connect to node; spawner connects for heartbeat)
-        let mut ipc_client = ModuleIpcClient::connect(&socket_path)
-            .await
-            .map_err(|e| ModuleError::IpcError(format!("Failed to connect to node IPC: {e}")))?;
+        let mut ipc_client = ModuleIpcClient::connect(&socket_path).await.map_err(|e| {
+            let _ = child.start_kill();
+            ModuleError::IpcError(format!("Failed to connect to node IPC: {e}"))
+        })?;
 
         // Send handshake so node registers this connection (for heartbeat)
         #[cfg(unix)]
@@ -228,11 +240,12 @@ impl ModuleProcessSpawner {
                     version,
                 },
             };
-            let response = ipc_client
-                .request(handshake)
-                .await
-                .map_err(|e| ModuleError::IpcError(format!("Failed to send handshake: {e}")))?;
+            let response = ipc_client.request(handshake).await.map_err(|e| {
+                let _ = child.start_kill();
+                ModuleError::IpcError(format!("Failed to send handshake: {e}"))
+            })?;
             if !response.success {
+                let _ = child.start_kill();
                 return Err(ModuleError::IpcError(
                     response
                         .error
@@ -240,6 +253,17 @@ impl ModuleProcessSpawner {
                 ));
             }
         } // end #[cfg(unix)] handshake block
+
+        // Handshake can succeed and the process can still die a moment later.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Some(status) = child.try_wait().map_err(|e| {
+            ModuleError::InitializationError(format!("Failed to check module process: {e}"))
+        })? {
+            return Err(ModuleError::InitializationError(format!(
+                "Module {module_name} exited after handshake ({status}){}",
+                stderr_suffix(&stderr_tail)
+            )));
+        }
 
         let client = Some(ipc_client);
 
@@ -291,6 +315,43 @@ impl ModuleProcessSpawner {
                 "Module socket/pipe did not appear within timeout".to_string(),
             )
         })
+    }
+}
+
+fn drain_module_stderr(
+    module_name: &str,
+    stderr: Option<tokio::process::ChildStderr>,
+) -> std::sync::Arc<std::sync::Mutex<String>> {
+    let tail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let Some(stderr) = stderr else {
+        return tail;
+    };
+    let module_name = module_name.to_string();
+    let tail_for_task = std::sync::Arc::clone(&tail);
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            warn!("module {module_name}: {line}");
+            if let Ok(mut buf) = tail_for_task.lock()
+                && buf.len() < 4000
+            {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(&line);
+            }
+        }
+    });
+    tail
+}
+
+fn stderr_suffix(tail: &std::sync::Arc<std::sync::Mutex<String>>) -> String {
+    let text = tail.lock().map(|buf| buf.clone()).unwrap_or_default();
+    if text.is_empty() {
+        String::new()
+    } else {
+        format!(": {text}")
     }
 }
 
@@ -379,13 +440,9 @@ impl ModuleProcess {
         // Wait for process to exit
         let _ = self.process.wait().await;
 
-        // Clean up socket file if it exists (Unix; Windows named pipes don't create files)
-        if self.socket_path.exists()
-            && let Err(e) = std::fs::remove_file(&self.socket_path)
-        {
-            warn!("Failed to remove socket file {:?}: {}", self.socket_path, e);
-        }
-
+        // `socket_path` is the node's shared IPC socket. Unlinking it here
+        // leaves the listener alive for modules that already connected, and
+        // every later load waits for a path that no longer exists.
         Ok(())
     }
 
