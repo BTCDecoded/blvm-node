@@ -331,7 +331,9 @@ impl MiningRpc {
                     match info.chain_params.network.as_str() {
                         "mainnet" => "main",
                         "testnet" => "test",
+                        "testnet4" => "testnet4",
                         "regtest" => "regtest",
+                        "signet" => "signet",
                         _ => "main",
                     }
                 } else {
