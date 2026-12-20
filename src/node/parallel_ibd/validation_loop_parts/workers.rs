@@ -36,6 +36,7 @@ impl Drop for EngineAppendPipeline {
 
 struct ValidationWorkers {
     commit_seal_worker: Option<CommitSealWorker>,
+    ram_retire_worker: Option<crate::storage::ibd_engine::RamIndexRetireWorker>,
     retire_dispatcher: super::retire_dispatcher::RetireDispatcher,
     n_pipeline_depth: usize,
     valjob_tx: Option<crossbeam_channel::Sender<ValidateJob>>,
@@ -474,9 +475,14 @@ impl ValidationWorkers {
         drop(muhash_tx);
 
         let _watchdog_guard = spawn_validation_watchdog(state);
+        let ram_retire_worker = state
+            .utxo_engine
+            .as_ref()
+            .and_then(crate::storage::ibd_engine::RamIndexRetireWorker::spawn_if_enabled);
 
         Self {
             commit_seal_worker,
+            ram_retire_worker,
             retire_dispatcher,
             n_pipeline_depth,
             valjob_tx: Some(valjob_tx),

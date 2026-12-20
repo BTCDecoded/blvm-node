@@ -39,7 +39,9 @@ fn drain_and_retire_collected(
     let (sync_ms, evict_ms, rss_pressure, apply_utxo_ms, validation_result) = match validation_result
     {
         Ok(_utxo_delta_opt) => {
-            if let Some(ref db) = state.utxo_engine {
+            if let Some(ref worker) = workers.ram_retire_worker {
+                worker.enqueue(next_height as i32);
+            } else if let Some(ref db) = state.utxo_engine {
                 db.retire_ram_index_through(next_height as i32);
             }
             if workers
@@ -719,6 +721,9 @@ fn handle_validation_error(
     let _ = state
         .skip_undo_flusher
         .close_and_join(&mut state.pending_skip_undos);
+    if let Some(ref mut w) = workers.ram_retire_worker {
+        w.close_and_join();
+    }
     for handle in state.utxo_flush_handles.lock().drain(..) {
         let _ = handle.join();
     }

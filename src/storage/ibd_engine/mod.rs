@@ -53,7 +53,7 @@ pub mod table;
 pub mod types;
 
 pub use commit::winning_height;
-pub use database::UtxoDatabase;
+pub use database::{RamIndexRetireWorker, UtxoDatabase};
 pub use export::{
     CKPT_TREE_A, CKPT_TREE_B, CheckpointExportTimings, IBD_UTXOS_TREE, Phase3Finish,
     ckpt_inactive_slot, ckpt_tree_for_slot, is_ibd_utxo_tree_name, phase3_path,
