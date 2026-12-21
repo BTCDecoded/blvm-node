@@ -358,6 +358,7 @@ fn persist_and_flush_validated_block(
     }
 
     state.validation_height.store(next_height, Ordering::Relaxed);
+    state.muhash_folder.allow_through(next_height);
     let gc_height =
         super::local_block::ibd_prune_gc_height(next_height, state.incremental_prune_window);
     let gc_far_below_horizon = super::local_block::published_prune_horizon()
@@ -448,7 +449,8 @@ fn handle_skipped_storage_block(
             persist_tip: commit_persist_tip_for_block,
             muhash: seal_muhash_snapshot(
                 state.muhash_fold_active,
-                &state.muhash_folder,
+                &mut state.muhash_folder,
+                &workers.muhash_rx,
                 &state.ibd_muhash_accumulator,
                 next_height,
             ),
@@ -547,7 +549,8 @@ fn spawn_async_block_flush_batch(
                 persist_tip: true,
                 muhash: seal_muhash_snapshot(
                     state.muhash_fold_active,
-                    &state.muhash_folder,
+                    &mut state.muhash_folder,
+                    &workers.muhash_rx,
                     &state.ibd_muhash_accumulator,
                     *h,
                 ),

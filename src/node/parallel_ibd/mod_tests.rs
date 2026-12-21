@@ -5402,6 +5402,43 @@ mod invalid_block_marking_c2_tests {
         (db, txid)
     }
 
+    /// A restart resumes the coins from the sealed commit, so the fold resumes from that
+    /// commit too, not from the periodic chain-info save at another height.
+    #[test]
+    fn resume_takes_the_muhash_sealed_with_the_coins() {
+        use crate::storage::ibd_utxo_muhash::resume_ibd_muhash;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = crate::storage::Storage::new(&dir.path().join("chain")).unwrap();
+        let (db, _txid) = one_coin_engine(dir.path());
+        let sealed = db.live_set_muhash_bytes().unwrap();
+        db.note_seal_muhash(&sealed);
+        db.seal_commit(db.contiguous_length(), [1u8; 32], b"undo")
+            .unwrap();
+
+        let mut saved_elsewhere = blvm_muhash::MuHash3072::new();
+        saved_elsewhere.insert_mut(&[7u8; 40]);
+        storage
+            .chain()
+            .persist_ibd_utxo_muhash_running_only(&saved_elsewhere.serialize_running_state())
+            .unwrap();
+
+        let start = db.contiguous_length() as u64 + 1;
+        let resumed = resume_ibd_muhash(storage.chain(), Some(&db), start)
+            .unwrap()
+            .expect("the sealed commit carries a MuHash");
+        assert_eq!(
+            resumed.serialize_running_state().as_slice(),
+            sealed.as_slice()
+        );
+        assert!(
+            resume_ibd_muhash(storage.chain(), Some(&db), start + 1)
+                .unwrap()
+                .is_none(),
+            "a session that does not start right after the seal has no MuHash to resume"
+        );
+    }
+
     #[test]
     fn fast_path_miss_of_a_held_coin_requests_repair() {
         use crate::node::parallel_ibd::{ConsensusBlockInvalid, should_mark_block_invalid};
