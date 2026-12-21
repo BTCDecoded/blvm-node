@@ -233,10 +233,11 @@ pub struct NetworkManager {
     peer_states: Arc<RwLock<HashMap<SocketAddr, blvm_protocol::network::PeerState>>>,
     /// Persistent peer list (peers to connect to on startup)
     persistent_peers: Arc<Mutex<HashSet<SocketAddr>>>,
-    /// Eclipse attack prevention: track peer diversity
-    /// Maps IP address prefixes (first 3 octets) to connection count
-    /// Prevents too many connections from same IP range
-    peer_diversity: Arc<Mutex<HashMap<[u8; 3], usize>>>,
+    /// Eclipse attack prevention: track outbound peer diversity by netgroup
+    /// (public IPv4 `/16` and IPv6 `/32` max 1; private/loopback `/24` max 3).
+    peer_diversity: Arc<Mutex<HashMap<[u8; 4], usize>>>,
+    /// Guard so periodic steady-state outbound maintenance does not stack overlapping dials.
+    outbound_maintenance_in_flight: Arc<std::sync::atomic::AtomicBool>,
     /// Network active state (true = enabled, false = disabled)
     network_active: Arc<Mutex<bool>>,
     /// True while parallel IBD is active: suppresses P2P tx `inv` DB lookups,
@@ -645,6 +646,7 @@ impl NetworkManager {
         Self {
             peer_manager: Arc::new(Mutex::new(PeerManager::new(max_peers))),
             peer_diversity: Arc::new(Mutex::new(HashMap::new())),
+            outbound_maintenance_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tcp_transport,
             #[cfg(feature = "quinn")]
             quinn_transport: std::sync::Mutex::new(None),
@@ -1075,57 +1077,60 @@ impl NetworkManager {
         false
     }
 
-    /// Evict extra outbound peers if we have too many
-    /// Standard policy protects up to MAX_OUTBOUND_PEERS_TO_PROTECT peers
-    /// based on block announcement recency
+    /// Evict extra outbound peers if we exceed steady-state role budgets
     #[allow(dead_code)]
     async fn evict_extra_outbound_peers(&self) {
-        use crate::network::peer_manager::MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT;
+        use crate::network::background_tasks::select_steady_state_outbound_evictions;
 
-        let mut pm = self.peer_manager.lock().await;
+        let now = current_timestamp();
+        let victims: Vec<(TransportAddr, Option<u64>)> = {
+            let pm = self.peer_manager.lock().await;
+            let outbound_peers: Vec<(
+                TransportAddr,
+                Option<crate::network::peer::OutboundRole>,
+                Option<u64>,
+                u64,
+            )> = pm
+                .peers()
+                .iter()
+                .filter(|(_, peer)| peer.is_outbound() && !peer.is_manual())
+                .map(|(addr, peer)| {
+                    (
+                        addr.clone(),
+                        peer.outbound_role(),
+                        peer.last_block_announcement(),
+                        now.saturating_sub(peer.conntime()),
+                    )
+                })
+                .collect();
+            let summary: Vec<_> = outbound_peers
+                .iter()
+                .map(|&(_, role, ann, age)| (role, ann, age))
+                .collect();
+            select_steady_state_outbound_evictions(&summary)
+                .into_iter()
+                .filter_map(|idx| outbound_peers.get(idx).map(|p| (p.0.clone(), p.2)))
+                .collect()
+        };
 
-        // Get all outbound peers with their last block announcement time
-        let mut outbound_peers: Vec<(TransportAddr, u64)> = pm
-            .peers()
-            .iter()
-            .filter(|(_, peer)| peer.is_outbound() && !peer.is_manual())
-            .map(|(addr, peer)| {
-                let last_announce = peer.last_block_announcement().unwrap_or(0);
-                (addr.clone(), last_announce)
-            })
-            .collect();
-
-        if outbound_peers.len() <= MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT {
-            return; // Not too many peers, no eviction needed
-        }
-
-        // Sort by last announcement (oldest first) - peers with no announcements (0) come first
-        outbound_peers.sort_by_key(|(_, time)| *time);
-
-        // Disconnect oldest peers (keep best MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT)
-        let peers_to_evict = outbound_peers.len() - MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT;
-        for (addr, last_announce) in outbound_peers.iter().take(peers_to_evict) {
-            let now = current_timestamp();
-            let time_ago = if *last_announce > 0 {
-                now.saturating_sub(*last_announce)
+        for (addr, last_announce) in victims {
+            let last = last_announce.unwrap_or(0);
+            let time_ago = if last > 0 {
+                now.saturating_sub(last)
             } else {
                 0
             };
             warn!(
-                "Evicting extra outbound peer {:?} (last block announcement: {} seconds ago)",
+                "Evicting extra/stale outbound peer {:?} (last block announcement: {} seconds ago)",
                 addr, time_ago
             );
-            drop(pm); // Release lock before sending message
             {
                 let mut pm = self.peer_manager.lock().await;
-                if let Some(peer) = pm.get_peer_mut(addr) {
+                if let Some(peer) = pm.get_peer_mut(&addr) {
                     peer.shutdown_connection();
                 }
             }
-            let _ = self
-                .peer_tx
-                .send(NetworkMessage::PeerDisconnected(addr.clone()));
-            pm = self.peer_manager.lock().await; // Re-acquire lock for next iteration
+            let _ = self.peer_tx.send(NetworkMessage::PeerDisconnected(addr));
         }
     }
 
@@ -2001,39 +2006,83 @@ impl NetworkManager {
 
     /// Close temporary `BlockRelayOnly` IBD helper peers above the steady-state
     /// `BLOCK_RELAY_ONLY_OUTBOUND` (`2`) budget when IBD exits.
+    /// Keeps the best 2 peers (preferring distinct netgroups, most recent block announcement,
+    /// and lowest ping) and records them as startup anchors.
     pub(crate) async fn close_temporary_ibd_helpers(&self) -> usize {
         use crate::network::peer::OutboundRole;
         use crate::network::peer_connections::BLOCK_RELAY_ONLY_OUTBOUND;
+        use crate::network::peer_manager::outbound_netgroup_key;
+        use std::collections::HashSet;
 
         if crate::network::ibd_peers_pinned() {
             return 0;
         }
-        let block_relay_addrs: Vec<SocketAddr> = {
+        let mut block_relay_peers: Vec<(SocketAddr, u64, f64)> = {
             let pm = self.peer_manager.lock().await;
             pm.peers()
                 .iter()
                 .filter_map(|(ta, p)| {
                     if p.outbound_role() == Some(OutboundRole::BlockRelayOnly) {
-                        match ta {
+                        let sa = match ta {
                             TransportAddr::Tcp(sa) => Some(*sa),
                             #[cfg(feature = "quinn")]
                             TransportAddr::Quinn(sa) => Some(*sa),
                             #[cfg(feature = "iroh")]
                             TransportAddr::Iroh(_) => None,
-                        }
+                        }?;
+                        let ping = p.ping_secs();
+                        let ping_key = if ping > 0.0 && ping.is_finite() {
+                            ping
+                        } else {
+                            f64::INFINITY
+                        };
+                        Some((sa, p.last_block_announcement().unwrap_or(0), ping_key))
                     } else {
                         None
                     }
                 })
                 .collect()
         };
-        if block_relay_addrs.len() <= BLOCK_RELAY_ONLY_OUTBOUND {
+        if block_relay_peers.len() <= BLOCK_RELAY_ONLY_OUTBOUND {
+            let mut db = self.address_database.write().await;
+            for (sa, _, _) in &block_relay_peers {
+                db.remember_anchor(*sa);
+            }
             return 0;
         }
-        let mut sorted = block_relay_addrs;
-        sorted.sort_unstable();
-        let excess = &sorted[BLOCK_RELAY_ONLY_OUTBOUND..];
-        for &sa in excess {
+        // Best first: most recent block announcement, then lowest ping, then deterministic addr.
+        block_relay_peers.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut kept: Vec<SocketAddr> = Vec::with_capacity(BLOCK_RELAY_ONLY_OUTBOUND);
+        let mut kept_groups: HashSet<[u8; 4]> = HashSet::new();
+        let mut remaining: Vec<SocketAddr> = Vec::new();
+        for (sa, _, _) in block_relay_peers {
+            let group = outbound_netgroup_key(sa.ip());
+            if kept.len() < BLOCK_RELAY_ONLY_OUTBOUND && kept_groups.insert(group) {
+                kept.push(sa);
+            } else {
+                remaining.push(sa);
+            }
+        }
+        let mut excess: Vec<SocketAddr> = Vec::new();
+        for sa in remaining {
+            if kept.len() < BLOCK_RELAY_ONLY_OUTBOUND {
+                kept.push(sa);
+            } else {
+                excess.push(sa);
+            }
+        }
+        {
+            let mut db = self.address_database.write().await;
+            for &sa in &kept {
+                db.remember_anchor(sa);
+            }
+        }
+        for &sa in &excess {
             let _ = self
                 .peer_tx
                 .send(NetworkMessage::PeerDisconnected(TransportAddr::Tcp(sa)));
@@ -3362,23 +3411,27 @@ impl NetworkManager {
     }
 
     /// Async eclipse-prevention check (avoids `block_in_place` + `block_on` inside async callers).
+    /// Public IPv4 `/16` and IPv6 `/32` netgroups allow at most 1 outbound connection;
+    /// private LAN and loopback allow up to 3.
     pub(crate) async fn check_eclipse_prevention_async(&self, ip: std::net::IpAddr) -> bool {
-        let prefix = self.get_ip_prefix(ip);
+        let key = super::peer_manager::outbound_netgroup_key(ip);
+        let limit = super::peer_manager::outbound_netgroup_limit(ip);
         let diversity = self.peer_diversity.lock().await;
-        let count = diversity.get(&prefix).copied().unwrap_or(0);
-        count < 3
+        let count = diversity.get(&key).copied().unwrap_or(0);
+        count < limit
     }
 
     /// Check eclipse prevention for an IP address
     /// Returns true if connection is allowed, false if it would violate eclipse prevention
     pub fn check_eclipse_prevention(&self, ip: std::net::IpAddr) -> bool {
-        let prefix = self.get_ip_prefix(ip);
+        let key = super::peer_manager::outbound_netgroup_key(ip);
+        let limit = super::peer_manager::outbound_netgroup_limit(ip);
         // Use block_in_place to avoid blocking async runtime
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
                 let diversity = self.peer_diversity.lock().await;
-                let count = diversity.get(&prefix).copied().unwrap_or(0);
-                count < 3 // Allow max 3 connections from same IP prefix
+                let count = diversity.get(&key).copied().unwrap_or(0);
+                count < limit
             })
         })
     }
@@ -3399,30 +3452,30 @@ impl NetworkManager {
 
     /// Async diversity removal (avoids `block_in_place` + `block_on` inside async callers).
     pub(crate) async fn remove_peer_diversity_async(&self, ip: std::net::IpAddr) {
-        let prefix = self.get_ip_prefix(ip);
+        let key = super::peer_manager::outbound_netgroup_key(ip);
         let mut diversity = self.peer_diversity.lock().await;
-        if let Some(count) = diversity.get_mut(&prefix) {
+        if let Some(count) = diversity.get_mut(&key) {
             if *count > 0 {
                 *count -= 1;
             }
             if *count == 0 {
-                diversity.remove(&prefix);
+                diversity.remove(&key);
             }
         }
     }
 
     /// Remove peer diversity tracking for an IP address
     pub fn remove_peer_diversity(&self, ip: std::net::IpAddr) {
-        let prefix = self.get_ip_prefix(ip);
+        let key = super::peer_manager::outbound_netgroup_key(ip);
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
                 let mut diversity = self.peer_diversity.lock().await;
-                if let Some(count) = diversity.get_mut(&prefix) {
+                if let Some(count) = diversity.get_mut(&key) {
                     if *count > 0 {
                         *count -= 1;
                     }
                     if *count == 0 {
-                        diversity.remove(&prefix);
+                        diversity.remove(&key);
                     }
                 }
             })
@@ -3432,8 +3485,12 @@ impl NetworkManager {
     /// Increment the eclipse-prevention diversity count for an IP.
     /// Must be called when a connection to `ip` is successfully established.
     pub(crate) async fn add_peer_diversity(&self, ip: std::net::IpAddr) {
-        let prefix = self.get_ip_prefix(ip);
-        *self.peer_diversity.lock().await.entry(prefix).or_insert(0) += 1;
+        let key = super::peer_manager::outbound_netgroup_key(ip);
+        *self.peer_diversity.lock().await.entry(key).or_insert(0) += 1;
+    }
+
+    pub(crate) fn outbound_maintenance_in_flight(&self) -> &Arc<std::sync::atomic::AtomicBool> {
+        &self.outbound_maintenance_in_flight
     }
 
     /// Get filter service reference

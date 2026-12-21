@@ -1372,31 +1372,69 @@ impl NetworkManager {
                     .await
                     .promote_tried(peer_addr);
 
-                self.fill_high_bandwidth_slots().await;
+                let (peer_role, transport_addr) = {
+                    let pm = self.peer_manager_mutex().lock().await;
+                    let transport = pm
+                        .find_transport_addr_by_socket(peer_addr)
+                        .unwrap_or(TransportAddr::Tcp(peer_addr));
+                    let role = pm.get_peer(&transport).and_then(|p| p.outbound_role());
+                    (role, transport)
+                };
 
-                let fee_rate = self
-                    .mempool_manager()
-                    .map(|mm| mm.min_relay_fee_sat_per_kvb())
-                    .unwrap_or(100);
-                let fee_msg =
-                    ProtocolMessage::FeeFilter(crate::network::protocol::FeeFilterMessage {
-                        feerate: fee_rate,
-                    });
-                if let Ok(wire) = ProtocolParser::serialize_message(&fee_msg) {
-                    let _ = self.send_to_peer(peer_addr, wire).await;
-                }
-
-                // Send GetAddr immediately after handshake to populate the address DB
-                // with peers known to this node — including potentially full-history
-                // archival nodes that aren't in the DNS seeds.
-                match ProtocolParser::serialize_message(&ProtocolMessage::GetAddr) {
-                    Ok(wire) => {
-                        if let Err(e) = self.send_to_peer(peer_addr, wire).await {
-                            tracing::debug!("GetAddr to {} failed: {}", peer_addr, e);
+                // Feeler connections exist solely to verify reachability and promote the
+                // address to Tried; close immediately on Verack without exchanging gossip/tx state.
+                if peer_role == Some(crate::network::peer::OutboundRole::Feeler) {
+                    {
+                        let mut pm = self.peer_manager_mutex().lock().await;
+                        if let Some(peer) = pm.get_peer_mut(&transport_addr) {
+                            peer.shutdown_connection();
                         }
                     }
-                    Err(e) => {
-                        tracing::debug!("Failed to serialize GetAddr: {}", e);
+                    let _ = self
+                        .peer_tx()
+                        .send(NetworkMessage::PeerDisconnected(transport_addr));
+                    return Ok(());
+                }
+
+                let is_block_relay_only =
+                    peer_role == Some(crate::network::peer::OutboundRole::BlockRelayOnly);
+                if is_block_relay_only {
+                    self.address_database()
+                        .write()
+                        .await
+                        .remember_anchor(peer_addr);
+                }
+
+                self.fill_high_bandwidth_slots().await;
+
+                // Block-relay-only peers intentionally do not participate in tx relay or
+                // address gossip (`FeeFilter` / `GetAddr`), matching Bitcoin Core's stealth
+                // block-relay connections.
+                if !is_block_relay_only {
+                    let fee_rate = self
+                        .mempool_manager()
+                        .map(|mm| mm.min_relay_fee_sat_per_kvb())
+                        .unwrap_or(100);
+                    let fee_msg =
+                        ProtocolMessage::FeeFilter(crate::network::protocol::FeeFilterMessage {
+                            feerate: fee_rate,
+                        });
+                    if let Ok(wire) = ProtocolParser::serialize_message(&fee_msg) {
+                        let _ = self.send_to_peer(peer_addr, wire).await;
+                    }
+
+                    // Send GetAddr immediately after handshake to populate the address DB
+                    // with peers known to this node — including potentially full-history
+                    // archival nodes that aren't in the DNS seeds.
+                    match ProtocolParser::serialize_message(&ProtocolMessage::GetAddr) {
+                        Ok(wire) => {
+                            if let Err(e) = self.send_to_peer(peer_addr, wire).await {
+                                tracing::debug!("GetAddr to {} failed: {}", peer_addr, e);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!("Failed to serialize GetAddr: {}", e);
+                        }
                     }
                 }
                 match ProtocolParser::serialize_message(&ProtocolMessage::SendHeaders) {

@@ -379,14 +379,51 @@ impl NetworkManager {
         Ok(connected)
     }
 
-    /// Open connections when the peer set is empty.
+    /// Open connections when no outbound peers are connected.
     ///
     /// Catch-up calls this when no peer has reported a start height, so a node
-    /// whose outbound peers are gone still dials the address database.
+    /// whose outbound peers are gone still dials the address database even if
+    /// inbound peers are connected.
     pub(crate) async fn connect_outbound_when_no_peers(&self) -> Result<usize> {
-        if self.peer_count() > 0 {
+        let has_outbound = {
+            let pm = self.peer_manager_mutex().lock().await;
+            pm.outbound_count() > 0
+        };
+        if has_outbound {
             return Ok(0);
         }
+        let target = self.network_timing().effective_target_outbound_peers();
+        self.connect_peers_from_database(target).await
+    }
+
+    /// Periodic steady-state outbound maintenance: refills missing `FullRelay` (8)
+    /// and `BlockRelayOnly` (2) slots when peers drop, and runs a rate-limited
+    /// feeler when all outbound slots are filled.
+    ///
+    /// Uses an in-flight guard so slow dial attempts never pile up concurrent tasks.
+    pub(crate) async fn maintain_outbound_peers(&self) -> Result<usize> {
+        use std::sync::atomic::Ordering;
+
+        if crate::config::ibd_serve_only()
+            || crate::node::parallel_ibd::PARALLEL_IBD_SESSION_ACTIVE.load(Ordering::Acquire)
+        {
+            return Ok(0);
+        }
+        let flag = self.outbound_maintenance_in_flight();
+        if flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(0);
+        }
+        struct ResetOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for ResetOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ResetOnDrop(flag);
+
         let target = self.network_timing().effective_target_outbound_peers();
         self.connect_peers_from_database(target).await
     }
@@ -676,7 +713,7 @@ impl NetworkManager {
     }
 
     async fn stamp_outbound_role(&self, addr: SocketAddr, role: peer::OutboundRole) {
-        {
+        let transport = {
             let mut pm = self.peer_manager_mutex().lock().await;
             let transport = pm
                 .find_transport_addr_by_socket(addr)
@@ -684,11 +721,29 @@ impl NetworkManager {
             if let Some(peer) = pm.get_peer_mut(&transport) {
                 peer.set_outbound_role(Some(role));
             }
-        }
+            transport
+        };
         if role == peer::OutboundRole::BlockRelayOnly {
             let mut states = self.peer_states().write().await;
             if let Some(state) = states.get_mut(&addr) {
                 state.relay_tx = false;
+            }
+        } else if role == peer::OutboundRole::Feeler {
+            // If Verack already arrived on a fast peer before stamping completed, close now.
+            let already_handshaked = {
+                let states = self.peer_states().read().await;
+                states.get(&addr).is_some_and(|s| s.handshake_complete)
+            };
+            if already_handshaked {
+                {
+                    let mut pm = self.peer_manager_mutex().lock().await;
+                    if let Some(peer) = pm.get_peer_mut(&transport) {
+                        peer.shutdown_connection();
+                    }
+                }
+                let _ = self
+                    .peer_tx()
+                    .send(NetworkMessage::PeerDisconnected(transport));
             }
         }
     }
@@ -861,6 +916,29 @@ impl NetworkManager {
             .unwrap_or(&timing_config_default);
         let delay_seconds = timing_config.peer_connection_delay_seconds;
         tokio::time::sleep(tokio::time::Duration::from_secs(delay_seconds)).await;
+
+        // Reconnect saved block-relay-only anchor peers first (up to 2) for restart eclipse resistance.
+        if !crate::network::ibd_peers_pinned() && config.persistent_peers.is_empty() {
+            let anchor_addrs = self.address_database().write().await.anchor_sockets();
+            for anchor in anchor_addrs.into_iter().take(BLOCK_RELAY_ONLY_OUTBOUND) {
+                let already_connected = {
+                    let pm = self.peer_manager_mutex().lock().await;
+                    pm.peer_socket_addresses().contains(&anchor)
+                };
+                if already_connected {
+                    continue;
+                }
+                match self.connect_to_peer(anchor).await {
+                    Ok(()) => {
+                        self.stamp_outbound_role(anchor, peer::OutboundRole::BlockRelayOnly)
+                            .await;
+                    }
+                    Err(e) => {
+                        debug!("Startup anchor peer {} dial failed: {}", anchor, e);
+                    }
+                }
+            }
+        }
 
         if let Err(e) = self.connect_peers_from_database(target_peer_count).await {
             warn!("Failed to connect peers from database: {}", e);
@@ -1576,6 +1654,205 @@ mod tests {
         assert!(
             !states.get(&addr).unwrap().relay_tx,
             "stamping BlockRelayOnly after Version must clear PeerState::relay_tx"
+        );
+    }
+
+    async fn make_role_peer(
+        role: Option<peer::OutboundRole>,
+        announced_block: bool,
+    ) -> (peer::Peer, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut p = peer::Peer::from_tcp_stream_split(
+            server,
+            addr,
+            tx,
+            crate::network::protocol::MAX_PROTOCOL_MESSAGE_LENGTH,
+        );
+        p.set_is_outbound(true);
+        p.set_outbound_role(role);
+        if announced_block {
+            p.record_block_announcement();
+        }
+        (p, client)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn feeler_verack_promotes_tried_and_disconnects_without_gossip() {
+        use crate::network::protocol::ProtocolMessage;
+        use tokio::io::AsyncReadExt;
+
+        let nm = NetworkManager::new("127.0.0.1:0".parse().unwrap());
+        let feeler_addr: SocketAddr = "198.51.100.77:8333".parse().unwrap();
+        let (p, mut client) = make_role_peer(Some(peer::OutboundRole::Feeler), false).await;
+        {
+            let mut pm = nm.peer_manager_mutex().lock().await;
+            pm.add_peer(TransportAddr::Tcp(feeler_addr), p).unwrap();
+        }
+        {
+            let mut states = nm.peer_states().write().await;
+            let mut state = blvm_protocol::network::PeerState::new();
+            state.version = 70016;
+            states.insert(feeler_addr, state);
+        }
+
+        nm.dispatch_protocol_message(feeler_addr, &ProtocolMessage::Verack, Vec::new())
+            .await
+            .unwrap();
+
+        // Anchor table must not be polluted by a feeler.
+        assert!(
+            nm.address_database()
+                .write()
+                .await
+                .anchor_sockets()
+                .is_empty(),
+            "feeler Verack must not overwrite block-relay anchors"
+        );
+
+        // Connection must be closed without sending FeeFilter, GetAddr, or SendHeaders.
+        let mut buf = [0u8; 64];
+        let read_res =
+            tokio::time::timeout(std::time::Duration::from_millis(500), client.read(&mut buf))
+                .await
+                .expect("feeler peer socket should close promptly on Verack")
+                .unwrap();
+        assert_eq!(
+            read_res, 0,
+            "feeler must not send FeeFilter/GetAddr/SendHeaders before closing"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn block_relay_only_verack_remembers_anchor_and_skips_tx_gossip() {
+        use crate::network::protocol::ProtocolMessage;
+        use tokio::io::AsyncReadExt;
+
+        let nm = NetworkManager::new("127.0.0.1:0".parse().unwrap());
+        let peer_addr: SocketAddr = "203.0.113.42:8333".parse().unwrap();
+        let (p, mut client) = make_role_peer(Some(peer::OutboundRole::BlockRelayOnly), false).await;
+        {
+            let mut pm = nm.peer_manager_mutex().lock().await;
+            pm.add_peer(TransportAddr::Tcp(peer_addr), p).unwrap();
+        }
+        {
+            let mut states = nm.peer_states().write().await;
+            let mut state = blvm_protocol::network::PeerState::new();
+            state.version = 70016;
+            states.insert(peer_addr, state);
+        }
+
+        nm.dispatch_protocol_message(peer_addr, &ProtocolMessage::Verack, Vec::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            nm.address_database().write().await.anchor_sockets(),
+            vec![peer_addr],
+            "BlockRelayOnly Verack must record peer as startup anchor"
+        );
+
+        // Read wire bytes sent on Verack: should contain sendheaders, not feefilter or getaddr.
+        let mut received = Vec::new();
+        let mut tmp = [0u8; 512];
+        while let Ok(Ok(n)) =
+            tokio::time::timeout(std::time::Duration::from_millis(150), client.read(&mut tmp)).await
+        {
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&tmp[..n]);
+        }
+        assert!(
+            received.windows(11).any(|w| w == b"sendheaders"),
+            "BlockRelayOnly Verack must still send SendHeaders"
+        );
+        assert!(
+            !received.windows(9).any(|w| w == b"feefilter"),
+            "BlockRelayOnly Verack must NOT send FeeFilter"
+        );
+        assert!(
+            !received.windows(7).any(|w| w == b"getaddr"),
+            "BlockRelayOnly Verack must NOT send GetAddr"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn close_temporary_ibd_helpers_keeps_best_distinct_netgroups_and_records_anchors() {
+        let nm = NetworkManager::new("127.0.0.1:0".parse().unwrap());
+        let a_good: SocketAddr = "203.0.10.1:8333".parse().unwrap();
+        let a_same_netgroup: SocketAddr = "203.0.20.2:8333".parse().unwrap();
+        let b_good: SocketAddr = "198.51.30.3:8333".parse().unwrap();
+        let c_silent: SocketAddr = "192.0.2.4:8333".parse().unwrap();
+
+        let (p1, _c1) = make_role_peer(Some(peer::OutboundRole::BlockRelayOnly), true).await;
+        let (p2, _c2) = make_role_peer(Some(peer::OutboundRole::BlockRelayOnly), true).await;
+        let (p3, _c3) = make_role_peer(Some(peer::OutboundRole::BlockRelayOnly), true).await;
+        let (p4, _c4) = make_role_peer(Some(peer::OutboundRole::BlockRelayOnly), false).await;
+
+        {
+            let mut pm = nm.peer_manager_mutex().lock().await;
+            pm.add_peer(TransportAddr::Tcp(a_good), p1).unwrap();
+            pm.add_peer(TransportAddr::Tcp(a_same_netgroup), p2)
+                .unwrap();
+            pm.add_peer(TransportAddr::Tcp(b_good), p3).unwrap();
+            pm.add_peer(TransportAddr::Tcp(c_silent), p4).unwrap();
+        }
+
+        let closed = nm.close_temporary_ibd_helpers().await;
+        assert_eq!(closed, 2, "must close 2 excess BlockRelayOnly IBD helpers");
+
+        let anchors = nm.address_database().write().await.anchor_sockets();
+        assert_eq!(anchors.len(), 2);
+        assert!(
+            anchors.contains(&b_good),
+            "distinct-netgroup announcer 198.51.30.3 must be kept as anchor"
+        );
+        assert!(
+            anchors.contains(&a_good) || anchors.contains(&a_same_netgroup),
+            "one announcer from 203.0/16 must be kept as anchor"
+        );
+        assert!(
+            !(anchors.contains(&a_good) && anchors.contains(&a_same_netgroup)),
+            "must prefer distinct /16 netgroups over keeping two from 203.0/16"
+        );
+        assert!(
+            !anchors.contains(&c_silent),
+            "silent peer must not beat block announcers"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn public_ipv4_eclipse_diversity_caps_same_slash16_at_one() {
+        let nm = NetworkManager::new("127.0.0.1:0".parse().unwrap());
+        let pub1: std::net::IpAddr = "203.0.1.1".parse().unwrap();
+        let pub2: std::net::IpAddr = "203.0.2.2".parse().unwrap();
+        let pub3: std::net::IpAddr = "203.1.1.1".parse().unwrap();
+
+        assert!(nm.check_eclipse_prevention_async(pub1).await);
+        nm.add_peer_diversity(pub1).await;
+        assert!(
+            !nm.check_eclipse_prevention_async(pub2).await,
+            "second public IP in same /16 must be rejected"
+        );
+        assert!(
+            nm.check_eclipse_prevention_async(pub3).await,
+            "public IP in a different /16 must be allowed"
+        );
+        nm.remove_peer_diversity_async(pub1).await;
+        assert!(nm.check_eclipse_prevention_async(pub2).await);
+
+        let local: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        for _ in 0..3 {
+            assert!(nm.check_eclipse_prevention_async(local).await);
+            nm.add_peer_diversity(local).await;
+        }
+        assert!(
+            !nm.check_eclipse_prevention_async(local).await,
+            "loopback allows 3 peers then caps"
         );
     }
 }
