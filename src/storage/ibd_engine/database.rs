@@ -1322,6 +1322,14 @@ impl UtxoDatabase {
         self.commit_mode.load(Ordering::Acquire)
     }
 
+    /// The MuHash running state sealed with the winning commit, when that commit is at `height`.
+    pub fn sealed_muhash_at(&self, height: i32) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(match super::commit::load_slot(&self.table_path)? {
+            super::commit::SlotLoad::Record(rec) if rec.height == height => rec.muhash,
+            _ => None,
+        })
+    }
+
     /// Store a MuHash running state on the next `seal_commit` when the fold is on.
     pub fn note_seal_muhash(&self, bytes: &[u8]) {
         *self.seal_muhash.lock().expect("seal muhash") = Some(bytes.to_vec());

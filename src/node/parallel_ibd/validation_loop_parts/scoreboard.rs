@@ -6,21 +6,27 @@ struct CommitSealJob {
     tip_hash: [u8; 32],
     undo_log: blvm_consensus::reorganization::BlockUndoLog,
     persist_tip: bool,
-    /// Fold state at `height`, stored on the commit when the fold is caught up.
+    /// Fold state at `height`, stored on the commit so a restart resumes the fold with the coins.
     muhash: Option<Vec<u8>>,
 }
 
+/// Fold through exactly `height` and return its running state. `None` when the fold is off,
+/// or already past `height` (an earlier job asked for a higher one).
 fn seal_muhash_snapshot(
     fold_active: bool,
-    folder: &super::muhash_fold::InOrderMuHashFolder,
-    acc: &Mutex<blvm_muhash::MuHash3072>,
+    folder: &mut super::muhash_fold::InOrderMuHashFolder,
+    rx: &crossbeam_channel::Receiver<super::muhash_fold::MuHashSub>,
+    acc: &Arc<Mutex<blvm_muhash::MuHash3072>>,
     height: u64,
 ) -> Option<Vec<u8>> {
-    if fold_active && folder.folded_through() == height {
-        Some(acc.lock().serialize_running_state().to_vec())
-    } else {
-        None
+    if !fold_active {
+        return None;
     }
+    if let Err(e) = muhash_fold_through(folder, rx, acc, height) {
+        warn!("IBD commit seal at h={height}: no MuHash stored: {e:#}");
+        return None;
+    }
+    (folder.folded_through() == height).then(|| acc.lock().serialize_running_state().to_vec())
 }
 
 /// Tracks ordered durability tickets for async block/undo flush batches so

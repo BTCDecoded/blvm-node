@@ -82,7 +82,8 @@ fn shutdown_validation_loop(
                 persist_tip: true,
                 muhash: seal_muhash_snapshot(
                     state.muhash_fold_active,
-                    &state.muhash_folder,
+                    &mut state.muhash_folder,
+                    &workers.muhash_rx,
                     &state.ibd_muhash_accumulator,
                     *h,
                 ),
