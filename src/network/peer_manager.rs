@@ -4,6 +4,58 @@
 /// Core-style: keep best N peers when rotating outbound connections.
 pub const MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT: usize = 4;
 
+/// Number of outbound slots reserved inside `PeerManager::max_peers` so inbound floods
+/// cannot block steady-state outbound dials (8 full-relay + 2 block-relay-only + feeler + extra).
+pub(crate) const OUTBOUND_SLOT_RESERVE: usize = 12;
+
+/// True for loopback, RFC1918 private LAN, link-local, or IPv6 ULA addresses.
+/// Public routable addresses return `false` and get stricter /16 (IPv4) / /32 (IPv6) diversity.
+pub(crate) fn is_local_or_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+/// Netgroup key used for outbound diversity and inbound eviction clustering.
+/// - Public IPv4: `/16` (`[0, 4, a, b]`)
+/// - Private/loopback IPv4: `/24` (`[1, a, b, c]`)
+/// - IPv6: `/32` (`[b0, b1, b2, b3]`)
+pub(crate) fn outbound_netgroup_key(ip: std::net::IpAddr) -> [u8; 4] {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if is_local_or_private_ip(ip) {
+                [1, o[0], o[1], o[2]]
+            } else {
+                [0, 4, o[0], o[1]]
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            let o = v6.octets();
+            [o[0], o[1], o[2], o[3]]
+        }
+    }
+}
+
+/// Max simultaneous outbound connections allowed in a single netgroup.
+/// Public IPv4 `/16` and public IPv6 `/32` allow 1; loopback/private LAN allow 3.
+pub(crate) fn outbound_netgroup_limit(ip: std::net::IpAddr) -> usize {
+    if is_local_or_private_ip(ip) { 3 } else { 1 }
+}
+
 use crate::utils::current_timestamp;
 use anyhow::Result;
 use std::collections::HashMap;
@@ -157,6 +209,127 @@ impl PeerManager {
 
     pub fn max_peers(&self) -> usize {
         self.max_peers
+    }
+
+    /// Number of currently connected inbound peers.
+    pub(crate) fn inbound_count(&self) -> usize {
+        self.peers.values().filter(|p| !p.is_outbound()).count()
+    }
+
+    /// Number of currently connected outbound peers.
+    pub(crate) fn outbound_count(&self) -> usize {
+        self.peers.values().filter(|p| p.is_outbound()).count()
+    }
+
+    /// Maximum inbound connections allowed while keeping outbound slots reserved.
+    /// Scales smoothly for small `max_peers` (e.g. unit tests with `max_peers = 8`).
+    pub(crate) fn max_inbound_peers(&self) -> usize {
+        let reserve = OUTBOUND_SLOT_RESERVE.min(self.max_peers / 2);
+        self.max_peers.saturating_sub(reserve)
+    }
+
+    /// True if a new inbound peer can be accepted without intruding on reserved outbound slots.
+    pub(crate) fn can_accept_inbound(&self) -> bool {
+        self.peers.len() < self.max_peers && self.inbound_count() < self.max_inbound_peers()
+    }
+
+    /// Select one inbound peer to evict when the inbound table is full.
+    /// Protects up to 4 lowest-ping peers, 4 most-recent block announcers, and the longest-connected
+    /// half of remaining candidates; then evicts the newest peer from the largest netgroup.
+    pub(crate) fn select_inbound_eviction_candidate(&self) -> Option<TransportAddr> {
+        use std::collections::{HashMap, HashSet};
+
+        #[derive(Clone)]
+        struct Candidate {
+            addr: TransportAddr,
+            netgroup: Option<[u8; 4]>,
+            ping_secs: f64,
+            last_block: u64,
+            conntime: u64,
+        }
+
+        let mut candidates: Vec<Candidate> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| !p.is_outbound() && !p.is_manual())
+            .map(|(addr, p)| {
+                let netgroup = match addr {
+                    TransportAddr::Tcp(sa) => Some(outbound_netgroup_key(sa.ip())),
+                    #[cfg(feature = "quinn")]
+                    TransportAddr::Quinn(sa) => Some(outbound_netgroup_key(sa.ip())),
+                    #[cfg(feature = "iroh")]
+                    TransportAddr::Iroh(_) => None,
+                };
+                let ping = p.ping_secs();
+                Candidate {
+                    addr: addr.clone(),
+                    netgroup,
+                    ping_secs: if ping > 0.0 && ping.is_finite() {
+                        ping
+                    } else {
+                        f64::INFINITY
+                    },
+                    last_block: p.last_block_announcement().unwrap_or(0),
+                    conntime: p.conntime(),
+                }
+            })
+            .collect();
+
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let mut protected: HashSet<TransportAddr> = HashSet::new();
+
+        // Protect up to 4 peers with the lowest measured ping.
+        candidates.sort_by(|a, b| {
+            a.ping_secs
+                .partial_cmp(&b.ping_secs)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for c in candidates
+            .iter()
+            .filter(|c| c.ping_secs.is_finite())
+            .take(4)
+        {
+            protected.insert(c.addr.clone());
+        }
+
+        // Protect up to 4 peers with the most recent block announcements.
+        candidates.sort_by_key(|c| std::cmp::Reverse(c.last_block));
+        for c in candidates.iter().filter(|c| c.last_block > 0).take(4) {
+            protected.insert(c.addr.clone());
+        }
+
+        let mut remaining: Vec<Candidate> = candidates
+            .into_iter()
+            .filter(|c| !protected.contains(&c.addr))
+            .collect();
+        if remaining.is_empty() {
+            return None;
+        }
+
+        // Protect the longest-connected half of the remaining peers.
+        remaining.sort_by_key(|c| c.conntime);
+        let protect_oldest = remaining.len() / 2;
+        let evictable = &remaining[protect_oldest..];
+        if evictable.is_empty() {
+            return None;
+        }
+
+        // Group by netgroup and evict the most recently connected peer from the largest netgroup.
+        let mut counts: HashMap<Option<[u8; 4]>, usize> = HashMap::new();
+        for c in evictable {
+            *counts.entry(c.netgroup).or_insert(0) += 1;
+        }
+        evictable
+            .iter()
+            .max_by(|a, b| {
+                let ca = counts.get(&a.netgroup).copied().unwrap_or(0);
+                let cb = counts.get(&b.netgroup).copied().unwrap_or(0);
+                ca.cmp(&cb).then_with(|| a.conntime.cmp(&b.conntime))
+            })
+            .map(|c| c.addr.clone())
     }
 
     /// Internal access for iteration (used by NetworkManager)
@@ -343,5 +516,100 @@ impl PeerByteRateLimiter {
                 .min(self.burst_limit);
             self.last_refill = now;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::peer::Peer;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    async fn test_peer(conntime: u64, is_outbound: bool) -> Peer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut peer = Peer::from_tcp_stream_split(
+            server,
+            addr,
+            tx,
+            crate::network::protocol::MAX_PROTOCOL_MESSAGE_LENGTH,
+        );
+        peer.set_is_outbound(is_outbound);
+        peer.set_conntime(conntime);
+        peer
+    }
+
+    #[test]
+    fn outbound_netgroup_key_and_limit_distinguish_public_and_private() {
+        let pub_a = IpAddr::V4(Ipv4Addr::new(203, 0, 1, 10));
+        let pub_b = IpAddr::V4(Ipv4Addr::new(203, 0, 99, 20));
+        let pub_c = IpAddr::V4(Ipv4Addr::new(203, 1, 1, 10));
+        assert_eq!(outbound_netgroup_key(pub_a), outbound_netgroup_key(pub_b));
+        assert_ne!(outbound_netgroup_key(pub_a), outbound_netgroup_key(pub_c));
+        assert_eq!(outbound_netgroup_limit(pub_a), 1);
+
+        let lan_a = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let lan_b = IpAddr::V4(Ipv4Addr::new(192, 168, 2, 10));
+        assert_ne!(outbound_netgroup_key(lan_a), outbound_netgroup_key(lan_b));
+        assert_eq!(outbound_netgroup_limit(lan_a), 3);
+        assert_eq!(outbound_netgroup_limit(IpAddr::V4(Ipv4Addr::LOCALHOST)), 3);
+
+        let v6_a = IpAddr::V6("2001:db8:1::1".parse::<Ipv6Addr>().unwrap());
+        let v6_b = IpAddr::V6("2001:db8:2::2".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(outbound_netgroup_key(v6_a), outbound_netgroup_key(v6_b));
+        assert_eq!(outbound_netgroup_limit(v6_a), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn inbound_reservation_reserves_outbound_slots_and_evicts_largest_netgroup() {
+        // max_peers = 100 -> 12 reserved for outbound, 88 max inbound.
+        let pm_default = PeerManager::new(100);
+        assert_eq!(pm_default.max_inbound_peers(), 88);
+
+        // Small cap (max_peers = 16 -> 8 reserved for outbound, 8 max inbound)
+        let mut pm = PeerManager::new(16);
+        assert_eq!(pm.max_inbound_peers(), 8);
+
+        // Add 6 inbound peers in 198.51.x.x (largest netgroup) and 2 in distinct /16s.
+        for i in 0..6u8 {
+            let sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, i, 1)), 40000 + i as u16);
+            let mut peer = test_peer(1_000 + i as u64, false).await;
+            if i == 0 {
+                peer.record_block_announcement();
+            }
+            pm.add_peer(TransportAddr::Tcp(sa), peer).unwrap();
+        }
+        for (idx, first) in [(0u8, 203u8), (1u8, 192u8)] {
+            let sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(first, 0, 113, 1 + idx)), 41000);
+            let peer = test_peer(500 + idx as u64, false).await;
+            pm.add_peer(TransportAddr::Tcp(sa), peer).unwrap();
+        }
+
+        assert_eq!(pm.inbound_count(), 8);
+        assert!(
+            !pm.can_accept_inbound(),
+            "inbound must stop at max_inbound_peers to preserve outbound slots"
+        );
+
+        let victim = pm
+            .select_inbound_eviction_candidate()
+            .expect("should select an inbound eviction candidate");
+        // Must come from the largest netgroup (198.51.x.x) and must not be the block announcer (i == 0).
+        let TransportAddr::Tcp(victim_sa) = victim else {
+            panic!("expected TCP addr");
+        };
+        assert_eq!(
+            outbound_netgroup_key(victim_sa.ip()),
+            outbound_netgroup_key(IpAddr::V4(Ipv4Addr::new(198, 51, 0, 1))),
+            "eviction must target the largest inbound netgroup"
+        );
+        assert_ne!(
+            victim_sa.ip(),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 0, 1)),
+            "recent block announcer must be protected"
+        );
     }
 }

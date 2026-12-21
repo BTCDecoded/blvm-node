@@ -61,6 +61,9 @@ pub(crate) fn outbound_chain_sync_disconnect(
     }
 }
 
+/// Maximum lifetime of an incomplete feeler connection before eviction frees the feeler slot.
+pub(crate) const FEELER_MAX_AGE_SECS: u64 = 60;
+
 /// Peers with no block announcement are dropped first. `protect` peers stay.
 /// Indices are into `last_announcements`.
 pub(crate) fn select_outbound_evictions(
@@ -74,6 +77,60 @@ pub(crate) fn select_outbound_evictions(
     order.sort_by_key(|&index| last_announcements[index].unwrap_or(0));
     let evict = last_announcements.len() - protect;
     order.into_iter().take(evict).collect()
+}
+
+/// Steady-state outbound eviction policy.
+///
+/// Never shrinks healthy `FullRelay` (≤ 8) or `BlockRelayOnly` (≤ 2) sets.
+/// Only evicts:
+/// 1. Stale `Feeler` connections that did not complete `Verack` within `FEELER_MAX_AGE_SECS`.
+/// 2. Excess `FullRelay` peers above `FULL_RELAY_OUTBOUND` (8), dropping silent/oldest announcers first.
+/// 3. Excess `BlockRelayOnly` peers above `BLOCK_RELAY_ONLY_OUTBOUND` (2), dropping silent/oldest announcers first.
+/// 4. Excess untyped (`None`) non-manual outbound peers above the remaining steady-state budget (`10`).
+pub(crate) fn select_steady_state_outbound_evictions(
+    peers: &[(Option<crate::network::peer::OutboundRole>, Option<u64>, u64)],
+) -> Vec<usize> {
+    use crate::network::peer::OutboundRole;
+    use crate::network::peer_connections::{BLOCK_RELAY_ONLY_OUTBOUND, FULL_RELAY_OUTBOUND};
+
+    let mut victims = Vec::new();
+    let mut full: Vec<(usize, Option<u64>)> = Vec::new();
+    let mut block: Vec<(usize, Option<u64>)> = Vec::new();
+    let mut untyped: Vec<(usize, Option<u64>)> = Vec::new();
+
+    for (idx, &(role, last_announce, age_secs)) in peers.iter().enumerate() {
+        match role {
+            Some(OutboundRole::Feeler) => {
+                if age_secs >= FEELER_MAX_AGE_SECS {
+                    victims.push(idx);
+                }
+            }
+            Some(OutboundRole::FullRelay) => full.push((idx, last_announce)),
+            Some(OutboundRole::BlockRelayOnly) => block.push((idx, last_announce)),
+            None => untyped.push((idx, last_announce)),
+        }
+    }
+
+    let collect_excess = |bucket: &[(usize, Option<u64>)], cap: usize, out: &mut Vec<usize>| {
+        if bucket.len() <= cap {
+            return;
+        }
+        let announcements: Vec<Option<u64>> = bucket.iter().map(|&(_, ann)| ann).collect();
+        for local_idx in select_outbound_evictions(&announcements, cap) {
+            out.push(bucket[local_idx].0);
+        }
+    };
+
+    collect_excess(&full, FULL_RELAY_OUTBOUND, &mut victims);
+    collect_excess(&block, BLOCK_RELAY_ONLY_OUTBOUND, &mut victims);
+
+    let steady_total = FULL_RELAY_OUTBOUND + BLOCK_RELAY_ONLY_OUTBOUND;
+    let typed_kept =
+        full.len().min(FULL_RELAY_OUTBOUND) + block.len().min(BLOCK_RELAY_ONLY_OUTBOUND);
+    let untyped_cap = steady_total.saturating_sub(typed_kept);
+    collect_excess(&untyped, untyped_cap, &mut victims);
+
+    victims
 }
 
 impl NetworkManager {
@@ -294,57 +351,59 @@ impl NetworkManager {
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(secs));
-            use crate::network::peer_manager::MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT;
 
             loop {
                 interval.tick().await;
 
                 // During active parallel IBD we intentionally hold a multi-peer
-                // download roster; steady-state 4-peer eviction must not tear it down.
+                // download roster; steady-state eviction must not tear it down.
                 if crate::node::parallel_ibd::PARALLEL_IBD_SESSION_ACTIVE
                     .load(std::sync::atomic::Ordering::Acquire)
                 {
                     continue;
                 }
 
-                let mut pm = peer_manager.lock().await;
+                let now = current_timestamp();
+                let pm = peer_manager.lock().await;
 
-                let mut outbound_peers: Vec<(TransportAddr, Option<u64>)> = pm
+                let outbound_peers: Vec<(
+                    TransportAddr,
+                    Option<crate::network::peer::OutboundRole>,
+                    Option<u64>,
+                    u64,
+                )> = pm
                     .peers()
                     .iter()
                     .filter(|(_, peer)| peer.is_outbound() && !peer.is_manual())
-                    .map(|(addr, peer)| (addr.clone(), peer.last_block_announcement()))
+                    .map(|(addr, peer)| {
+                        (
+                            addr.clone(),
+                            peer.outbound_role(),
+                            peer.last_block_announcement(),
+                            now.saturating_sub(peer.conntime()),
+                        )
+                    })
                     .collect();
 
-                let victims = select_outbound_evictions(
-                    &outbound_peers
-                        .iter()
-                        .map(|(_, announced)| *announced)
-                        .collect::<Vec<_>>(),
-                    MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT,
-                );
+                let summary: Vec<_> = outbound_peers
+                    .iter()
+                    .map(|&(_, role, ann, age)| (role, ann, age))
+                    .collect();
+                let victims = select_steady_state_outbound_evictions(&summary);
                 let peers_to_disconnect: Vec<_> = victims
                     .into_iter()
-                    .filter_map(|index| outbound_peers.get(index).map(|(addr, _)| addr.clone()))
+                    .filter_map(|index| outbound_peers.get(index).map(|p| (p.0.clone(), p.2)))
                     .collect();
-                outbound_peers.clear();
 
                 drop(pm);
 
-                for addr in peers_to_disconnect {
-                    let now = current_timestamp();
-                    let pm_check = peer_manager.lock().await;
-                    let last_announce = pm_check
-                        .get_peer(&addr)
-                        .and_then(|p| p.last_block_announcement())
-                        .unwrap_or(0);
-                    drop(pm_check);
-
+                for (addr, last_announce) in peers_to_disconnect {
+                    let last = last_announce.unwrap_or(0);
                     warn!(
-                        "Evicting extra outbound peer {:?} (last block announcement: {} seconds ago)",
+                        "Evicting extra/stale outbound peer {:?} (last block announcement: {} seconds ago)",
                         addr,
-                        if last_announce > 0 {
-                            now.saturating_sub(last_announce)
+                        if last > 0 {
+                            now.saturating_sub(last)
                         } else {
                             0
                         }
@@ -414,6 +473,11 @@ impl NetworkManager {
                 {
                     let mut pm = peer_manager.lock().await;
                     for (addr, peer) in pm.peers_mut().iter_mut() {
+                        // Do not overwrite an unanswered ping's nonce while a pong may still
+                        // be in flight; `start_ping_timeout_check_task` disconnects on timeout.
+                        if peer.pending_ping_nonce().is_some() {
+                            continue;
+                        }
                         peer.record_ping_sent(nonce);
 
                         if let Err(e) = peer.send_tx.try_send(wire_msg.clone()) {
@@ -482,14 +546,12 @@ impl NetworkManager {
                 }
 
                 let now = current_timestamp();
-                // When outbound count is "high", still process: (1) disconnected persistent peers,
-                // (2) any other queued TCP peer (e.g. IBD added the addr after GetData "not found").
+                // When peer count is already healthy (`try_persistent_only`), only reconnect
+                // disconnected persistent peers; otherwise reconnect any queued peer.
                 let mut peers_to_reconnect: Vec<(std::net::SocketAddr, u32, f64, u64)> = queue
                     .iter()
                     .filter(|(addr, _)| {
-                        !try_persistent_only
-                            || disconnected_persistent.contains(addr)
-                            || !persistent_set.contains(addr)
+                        !try_persistent_only || disconnected_persistent.contains(addr)
                     })
                     .map(|(addr, (attempts, last_attempt, quality))| {
                         (*addr, *attempts, *quality, *last_attempt)
@@ -608,6 +670,18 @@ impl NetworkManager {
 
                                 let add_res = {
                                     let mut pm = peer_manager_clone.lock().await;
+                                    let existing_roles: Vec<_> = pm
+                                        .peers()
+                                        .values()
+                                        .filter_map(|p| p.outbound_role())
+                                        .collect();
+                                    let role =
+                                        crate::network::peer_connections::next_outbound_role(
+                                            &existing_roles,
+                                            false,
+                                        )
+                                        .unwrap_or(crate::network::peer::OutboundRole::FullRelay);
+                                    peer.set_outbound_role(Some(role));
                                     pm.add_peer(TransportAddr::Tcp(addr_clone), peer)
                                 };
                                 if let Err(e) = add_res {
@@ -822,5 +896,92 @@ mod tests {
         let bans = nm.ban_list().read().await;
         assert_eq!(bans.len(), 1);
         assert!(bans.contains_key(&SocketAddr::new(ip, 0)));
+    }
+
+    #[test]
+    fn steady_state_eviction_preserves_full_and_block_relay_budgets() {
+        use crate::network::peer::OutboundRole;
+
+        // 8 FullRelay + 2 BlockRelayOnly: zero evictions even if none announced blocks yet.
+        let mut healthy = Vec::new();
+        for _ in 0..8 {
+            healthy.push((Some(OutboundRole::FullRelay), None, 3600));
+        }
+        for _ in 0..2 {
+            healthy.push((Some(OutboundRole::BlockRelayOnly), None, 3600));
+        }
+        assert!(
+            select_steady_state_outbound_evictions(&healthy).is_empty(),
+            "steady-state 8 FullRelay + 2 BlockRelayOnly must never be evicted"
+        );
+
+        // Add 1 extra FullRelay (with announcer), 1 extra BlockRelayOnly, 1 fresh Feeler, 1 stale Feeler.
+        let mut over = Vec::new();
+        for i in 0..9 {
+            let ann = if i == 0 { None } else { Some(100 + i as u64) };
+            over.push((Some(OutboundRole::FullRelay), ann, 3600));
+        }
+        for i in 0..3 {
+            let ann = if i == 0 { None } else { Some(200 + i as u64) };
+            over.push((Some(OutboundRole::BlockRelayOnly), ann, 3600));
+        }
+        let fresh_feeler_idx = over.len();
+        over.push((Some(OutboundRole::Feeler), None, FEELER_MAX_AGE_SECS - 1));
+        let stale_feeler_idx = over.len();
+        over.push((Some(OutboundRole::Feeler), None, FEELER_MAX_AGE_SECS));
+
+        let mut victims = select_steady_state_outbound_evictions(&over);
+        victims.sort_unstable();
+        assert_eq!(
+            victims,
+            vec![0, 9, stale_feeler_idx],
+            "should evict only the silent excess FullRelay (0), silent excess BlockRelayOnly (9), and stale Feeler"
+        );
+        assert!(!victims.contains(&fresh_feeler_idx));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_outbound_when_no_peers_dials_even_with_inbound_peers() {
+        use crate::network::transport::TransportPreference;
+
+        let listen: SocketAddr = "127.0.0.1:18463".parse().unwrap();
+        let nm = NetworkManager::with_config(listen, 8, TransportPreference::TCP_ONLY, None);
+
+        // Insert an inbound peer so total peer_count == 1 while outbound_count == 0.
+        let mut inbound = aged_outbound_peer(10).await;
+        inbound.set_is_outbound(false);
+        let inbound_addr: SocketAddr = "198.51.100.50:54321".parse().unwrap();
+        {
+            let mut pm = nm.peer_manager_mutex().lock().await;
+            pm.add_peer(TransportAddr::Tcp(inbound_addr), inbound)
+                .unwrap();
+            assert_eq!(pm.peer_count(), 1);
+            assert_eq!(pm.outbound_count(), 0);
+            assert_eq!(pm.inbound_count(), 1);
+        }
+
+        let ip = std::net::Ipv4Addr::new(198, 51, 100, 99);
+        let mut octets = [0u8; 16];
+        octets[10] = 0xff;
+        octets[11] = 0xff;
+        octets[12..16].copy_from_slice(&ip.octets());
+        nm.address_database().write().await.add_address(
+            crate::network::protocol::NetworkAddress {
+                time: current_timestamp() as u32,
+                services: blvm_protocol::service_flags::standard::NODE_NETWORK,
+                ip: octets,
+                port: 8333,
+            },
+            blvm_protocol::service_flags::standard::NODE_NETWORK,
+        );
+
+        let _ = nm.connect_outbound_when_no_peers().await.unwrap();
+        assert!(
+            nm.dos_protection()
+                .get_connection_attempts(std::net::IpAddr::V4(ip))
+                .await
+                >= 1,
+            "inbound peers must not prevent dialing outbound when outbound_count == 0"
+        );
     }
 }

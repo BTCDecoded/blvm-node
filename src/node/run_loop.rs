@@ -436,6 +436,17 @@ pub(crate) async fn run(node: &mut super::Node) -> Result<()> {
             }
         }
 
+        // Maintain steady-state outbound peer slots (~30s) so dropped peers are replaced
+        // and feelers periodically probe New addresses without overlapping in-flight dials.
+        if loop_counter.is_multiple_of(300) && !crate::config::ibd_serve_only() {
+            let net = Arc::clone(&node.network);
+            tokio::spawn(async move {
+                if let Err(e) = net.maintain_outbound_peers().await {
+                    debug!("Steady-state outbound maintenance failed: {}", e);
+                }
+            });
+        }
+
         // Check node health periodically
         node.check_health().await?;
 

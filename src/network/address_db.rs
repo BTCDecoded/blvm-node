@@ -392,7 +392,16 @@ impl AddressDatabase {
                     )
                 })
             });
-        self.table.remember_anchor(addr, now);
+    }
+
+    /// Record a `BlockRelayOnly` peer as a startup anchor (max 2, 7-day TTL).
+    pub fn remember_anchor(&mut self, addr: SocketAddr) {
+        self.table.remember_anchor(addr, current_timestamp());
+    }
+
+    /// Return currently valid startup anchor socket addresses (up to 2).
+    pub fn anchor_sockets(&mut self) -> Vec<SocketAddr> {
+        self.table.anchors(current_timestamp())
     }
 
     pub fn note_dial_failure(&mut self, addr: SocketAddr) {

@@ -115,17 +115,36 @@ pub(crate) async fn start_tcp_listener(nm: &NetworkManager, listen_addr: SocketA
                         continue;
                     }
 
-                    let current_connections = {
-                        let pm = peer_manager_clone.lock().await;
-                        pm.peer_count()
+                    let (current_connections, inbound_allowed, evicted_victim) = {
+                        let mut pm = peer_manager_clone.lock().await;
+                        let count = pm.peer_count();
+                        if pm.can_accept_inbound() {
+                            (count, true, None)
+                        } else if let Some(victim) = pm.select_inbound_eviction_candidate() {
+                            if let Some(peer) = pm.get_peer_mut(&victim) {
+                                peer.shutdown_connection();
+                            }
+                            pm.remove_peer(&victim);
+                            (pm.peer_count(), true, Some(victim))
+                        } else {
+                            (count, false, None)
+                        }
                     };
-                    if !dos_protection
-                        .check_active_connections(current_connections)
-                        .await
+                    if let Some(victim) = evicted_victim {
+                        info!(
+                            "Inbound table full: evicted inbound peer {:?} to accept {}",
+                            victim, socket_addr
+                        );
+                        let _ = peer_tx.send(NetworkMessage::PeerDisconnected(victim));
+                    }
+                    if !inbound_allowed
+                        || !dos_protection
+                            .check_active_connections(current_connections)
+                            .await
                     {
                         warn!(
-                            "Active connection limit exceeded, rejecting connection from {}",
-                            socket_addr
+                            "Inbound connection limit reached (active: {}), rejecting connection from {}",
+                            current_connections, socket_addr
                         );
                         drop(stream);
                         continue;
