@@ -2061,7 +2061,9 @@ impl Node {
                     && durable_watermark == chain_tip
                     && validation_tip > chain_tip.saturating_add(10_000);
 
-                let effective_tip = if let Some(h) = commit_h {
+                let effective_tip = if let Some(h) = commit_h
+                    && !post_ibd_snapshot_ahead_of_commit(chain_tip, durable_watermark, Some(h))
+                {
                     info!(
                         "[IBD_RESUME] commit file height={h} — sidecar, watermark, and export_h are not the coin tip"
                     );
@@ -2332,6 +2334,7 @@ impl Node {
         }
 
         let (synced_tip, ibd_first_block_height) = self.ibd_resume_heights()?;
+        let chain_tip = self.storage.chain().get_height()?.unwrap_or(0);
         let mut peer_height = match self.network.get_highest_peer_start_height_async().await {
             Some(h) => h,
             None => {
@@ -2353,6 +2356,7 @@ impl Node {
         // Version start_height is an advertisement. The probe stores linking
         // headers; those heights are the only catch-up target. Folding the
         // advertisement in with `max` lets one peer restart a no-op IBD.
+        let mut probed_peer: Option<SocketAddr> = None;
         if let Ok((tip_hash, _)) = self.storage.chain().get_tip_hash_and_height()
             && let Ok(Some(probed)) = self
                 .network
@@ -2437,6 +2441,9 @@ impl Node {
                 );
                 return Ok(());
             }
+            if probed.peer_height > synced_tip {
+                probed_peer = Some(probed.peer);
+            }
         }
 
         let proven = crate::node::parallel_ibd::headers::highest_extending_height(
@@ -2504,6 +2511,74 @@ impl Node {
                     synced_tip.saturating_add(1)
                 );
                 return Ok(());
+            }
+        }
+
+        // Small post-IBD tip extensions (1..=16 blocks) are fetched via normal P2P
+        // relay `getdata` rather than spinning up parallel IBD (which pauses `inv`
+        // relay, warms multi-GiB engine views, and runs Phase 3 teardown).
+        if catch_up_uses_relay(synced_tip, chain_tip, target_height) {
+            let mut missing_hashes = Vec::new();
+            for h in synced_tip.saturating_add(1)..=target_height {
+                let Ok(Some(hash)) = self.storage.blocks().get_hash_by_height(h) else {
+                    break;
+                };
+                if !self.storage.blocks().has_block_body(&hash).unwrap_or(false) {
+                    missing_hashes.push(hash);
+                }
+            }
+            if !missing_hashes.is_empty() {
+                let now = crate::utils::current_timestamp();
+                let mut to_request = Vec::new();
+                let mut stalled_peers = std::collections::HashSet::new();
+                {
+                    let inv = self
+                        .network
+                        .inventory()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for hash in &missing_hashes {
+                        match inv.pending_request_peer(hash) {
+                            Some((_, ts))
+                                if now.saturating_sub(ts) < RELAY_CATCH_UP_GETDATA_RETRY_SECS => {}
+                            Some((peer, _)) => {
+                                stalled_peers.insert(peer.to_string());
+                                to_request.push(*hash);
+                            }
+                            None => to_request.push(*hash),
+                        }
+                    }
+                }
+                if to_request.is_empty() {
+                    debug!(
+                        "[CATCH_UP] {} tip block(s) already in flight via relay (heights {}..={})",
+                        missing_hashes.len(),
+                        synced_tip.saturating_add(1),
+                        target_height
+                    );
+                    return Ok(());
+                }
+                let connected = self.network.get_connected_peer_addresses().await;
+                if let Some(peer) =
+                    pick_relay_catch_up_peer(probed_peer, &connected, &stalled_peers)
+                {
+                    if let Err(e) = self
+                        .network
+                        .request_header_chain_bodies(peer, &to_request)
+                        .await
+                    {
+                        warn!("[CATCH_UP] tip-relay getdata to {peer} failed: {e}");
+                    } else {
+                        info!(
+                            "[CATCH_UP] requested {} tip block(s) via relay from {} (heights {}..={})",
+                            to_request.len(),
+                            peer,
+                            synced_tip.saturating_add(1),
+                            target_height
+                        );
+                    }
+                    return Ok(());
+                }
             }
         }
 
@@ -3137,6 +3212,57 @@ fn reset_catch_up_seed_blocked() {
     CATCH_UP_SEED_BLOCKED.store(false, std::sync::atomic::Ordering::Release);
 }
 
+/// Seconds before a tip-relay `getdata` that has not yet delivered a block is
+/// re-requested from a different connected peer.
+#[cfg(feature = "production")]
+const RELAY_CATCH_UP_GETDATA_RETRY_SECS: u64 = 15;
+
+/// True when post-IBD block connects advanced both `chain_tip` and the durable
+/// heed3 snapshot (`export_height` / `ibd_utxo_watermark`) past the last
+/// `ibd_engine` commit slot. `run_loop` updates the heed3 snapshot directly
+/// without reopening `ibd_engine`, so `chain_tip` is the real coin tip.
+pub(crate) fn post_ibd_snapshot_ahead_of_commit(
+    chain_tip: u64,
+    durable_watermark: u64,
+    commit_h: Option<i32>,
+) -> bool {
+    let Some(h) = commit_h.and_then(|v| u64::try_from(v).ok()) else {
+        return false;
+    };
+    chain_tip > h && durable_watermark == chain_tip
+}
+
+/// Catch-up gap small enough to fetch via tip-relay `getdata` instead of
+/// launching `parallel_ibd`. Uses `MAX_BLOCK_REQUESTS_PER_INV` (16), the same
+/// boundary peers use to separate tip `getdata` from historical IBD downloads.
+pub(crate) fn catch_up_uses_relay(synced_tip: u64, chain_tip: u64, target_height: u64) -> bool {
+    synced_tip > 0
+        && synced_tip == chain_tip
+        && target_height > synced_tip
+        && target_height - synced_tip
+            <= crate::network::block_announced_sync::MAX_BLOCK_REQUESTS_PER_INV as u64
+}
+
+/// Pick a peer for a short-gap tip-relay `getdata`, preferring `probed_peer`
+/// unless it already has a stalled request for one of these blocks.
+pub(crate) fn pick_relay_catch_up_peer(
+    probed_peer: Option<std::net::SocketAddr>,
+    connected: &[std::net::SocketAddr],
+    stalled_peers: &std::collections::HashSet<String>,
+) -> Option<std::net::SocketAddr> {
+    if let Some(peer) = probed_peer
+        && !stalled_peers.contains(&peer.to_string())
+    {
+        return Some(peer);
+    }
+    connected
+        .iter()
+        .copied()
+        .find(|peer| !stalled_peers.contains(&peer.to_string()))
+        .or(probed_peer)
+        .or_else(|| connected.first().copied())
+}
+
 /// A heavier fork is retried on a fixed 30s gap. `last_secs == 0` is the first probe.
 pub(crate) fn catch_up_fork_retry_elapsed(last_secs: u64, now: u64) -> bool {
     last_secs == 0 || now.saturating_sub(last_secs) >= 30
@@ -3490,5 +3616,316 @@ mod resume_snapshot_tests {
             .await
             .unwrap();
         assert_eq!(default_info["softforks"]["p2mr"]["height"], 1);
+    }
+
+    #[test]
+    fn post_ibd_snapshot_and_relay_catch_up_decisions() {
+        // Mid-IBD commit file wins when durable snapshot lags chain_tip.
+        assert!(!post_ibd_snapshot_ahead_of_commit(
+            500_050,
+            0,
+            Some(500_000)
+        ));
+        assert!(!post_ibd_snapshot_ahead_of_commit(
+            500_050,
+            400_000,
+            Some(500_000)
+        ));
+        assert!(!post_ibd_snapshot_ahead_of_commit(
+            500_000,
+            500_000,
+            Some(500_000)
+        ));
+        assert!(!post_ibd_snapshot_ahead_of_commit(500_050, 500_050, None));
+        assert!(!post_ibd_snapshot_ahead_of_commit(
+            500_050,
+            500_050,
+            Some(-1)
+        ));
+        // Post-IBD relay connects advance both chain_tip and durable snapshot past commit_h.
+        assert!(post_ibd_snapshot_ahead_of_commit(
+            980_991,
+            980_991,
+            Some(980_990)
+        ));
+
+        // Relay catch-up threshold: 1..=16 blocks ahead when synced_tip == chain_tip > 0.
+        assert!(!catch_up_uses_relay(0, 0, 1));
+        assert!(!catch_up_uses_relay(980_990, 980_991, 980_992));
+        assert!(!catch_up_uses_relay(980_990, 980_990, 980_990));
+        assert!(catch_up_uses_relay(980_990, 980_990, 980_991));
+        assert!(catch_up_uses_relay(980_990, 980_990, 981_006));
+        assert!(!catch_up_uses_relay(980_990, 980_990, 981_007));
+
+        // Peer selection prefers probed_peer and rotates away from stalled peers.
+        let p1: SocketAddr = "10.0.0.1:8333".parse().unwrap();
+        let p2: SocketAddr = "10.0.0.2:8333".parse().unwrap();
+        let empty = std::collections::HashSet::new();
+        assert_eq!(
+            pick_relay_catch_up_peer(Some(p1), &[p1, p2], &empty),
+            Some(p1)
+        );
+        let mut stalled = std::collections::HashSet::new();
+        stalled.insert(p1.to_string());
+        assert_eq!(
+            pick_relay_catch_up_peer(Some(p1), &[p1, p2], &stalled),
+            Some(p2)
+        );
+        assert_eq!(
+            pick_relay_catch_up_peer(None, &[p1, p2], &stalled),
+            Some(p2)
+        );
+        assert_eq!(
+            pick_relay_catch_up_peer(Some(p1), &[p1], &stalled),
+            Some(p1)
+        );
+        assert_eq!(pick_relay_catch_up_peer(None, &[], &empty), None);
+
+        #[cfg(feature = "production")]
+        {
+            use crate::node::parallel_ibd::commit_matches_start_height;
+            assert!(!commit_matches_start_height(None, 1));
+            assert!(!commit_matches_start_height(Some(-1), 1));
+            assert!(commit_matches_start_height(Some(0), 1));
+            assert!(!commit_matches_start_height(Some(500), 1));
+            assert!(commit_matches_start_height(Some(980_990), 980_991));
+            assert!(!commit_matches_start_height(Some(980_990), 980_992));
+            assert!(!commit_matches_start_height(Some(980_992), 980_991));
+        }
+    }
+
+    #[cfg(feature = "production")]
+    #[tokio::test]
+    async fn ibd_resume_heights_uses_post_ibd_snapshot_over_stale_commit() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let network: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let rpc: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let node = Node::new(
+            temp.path().to_str().unwrap(),
+            network,
+            rpc,
+            Some(ProtocolVersion::Regtest),
+        )
+        .unwrap();
+        let storage = node.storage();
+        let bits = 0x207fffffu64;
+        let mut prev = [0u8; 32];
+        let mut hashes = Vec::new();
+        let mut tip_header = BlockHeader {
+            version: 1,
+            prev_block_hash: prev,
+            merkle_root: [0u8; 32],
+            timestamp: 1_700_000_000,
+            bits,
+            nonce: 0,
+        };
+        for h in 0..=3u64 {
+            let hdr = BlockHeader {
+                version: 1,
+                prev_block_hash: prev,
+                merkle_root: [0u8; 32],
+                timestamp: 1_700_000_000 + h,
+                bits,
+                nonce: h,
+            };
+            let block = blvm_protocol::Block {
+                header: hdr.clone(),
+                transactions: vec![].into(),
+            };
+            let hash = storage.chain().calculate_hash(&hdr);
+            storage.blocks().store_header(&hash, &hdr).unwrap();
+            storage.blocks().store_height(h, &hash).unwrap();
+            storage.blocks().store_block(&block).unwrap();
+            hashes.push(hash);
+            tip_header = hdr;
+            prev = hash;
+        }
+        storage.ensure_parent_chainwork(&tip_header, 3).unwrap();
+        storage
+            .chain()
+            .update_tip(&hashes[3], &tip_header, 3)
+            .unwrap();
+
+        // Publish an ibd_engine commit slot at height 2.
+        let engine_path = crate::config::ibd::ibd_engine_path(Some(temp.path()));
+        std::fs::create_dir_all(engine_path.parent().unwrap()).unwrap();
+        let rec = crate::storage::ibd_engine::commit::CommitRecord {
+            generation: 1,
+            height: 2,
+            tip_hash: hashes[2],
+            table_len: 0,
+            wal_start: 0,
+            wal_len: 0,
+            undo_len: 0,
+            segments: vec![],
+        };
+        crate::storage::ibd_engine::commit::publish(&engine_path, rec).unwrap();
+
+        // Case 1: mid-IBD crash where durable snapshot has NOT reached chain_tip=3.
+        // Resume must honor commit_h=2.
+        let (synced, next) = node.ibd_resume_heights().unwrap();
+        assert_eq!((synced, next), (2, 3));
+
+        // Case 2: post-IBD relay connected block 3 and updated the durable heed3 snapshot.
+        // Resume must stay at chain_tip=3 and not rewind to stale commit_h=2.
+        let coin = OutPoint {
+            hash: [7u8; 32],
+            index: 0,
+        };
+        let utxo = UTXO {
+            value: 50_000,
+            script_pubkey: vec![0x51].into(),
+            height: 3,
+            is_coinbase: false,
+        };
+        put_ckpt(storage, "ibd_utxos_ckpt_a", &coin, &utxo);
+        storage
+            .chain()
+            .set_ibd_utxo_canonical_tree("ibd_utxos_ckpt_a")
+            .unwrap();
+        crate::node::reorg_executor::note_snapshot_height(storage, 3).unwrap();
+        let (synced, next) = node.ibd_resume_heights().unwrap();
+        assert_eq!((synced, next), (3, 4));
+    }
+
+    #[cfg(feature = "production")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn try_catch_up_ibd_requests_short_tip_gap_via_relay_without_ibd() {
+        use crate::network::protocol::{ProtocolMessage, ProtocolParser};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+        use tokio::time::{Duration, timeout};
+
+        super::reset_catch_up_seed_blocked();
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut node = Node::new(
+            temp.path().to_str().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            Some(ProtocolVersion::Regtest),
+        )
+        .unwrap();
+
+        let bits = 0x207fffffu64;
+        let with_pow = |mut hdr: BlockHeader| -> BlockHeader {
+            for nonce in 0..200_000u64 {
+                hdr.nonce = nonce;
+                if blvm_protocol::pow::check_proof_of_work(&hdr).unwrap_or(false) {
+                    return hdr;
+                }
+            }
+            panic!("regtest PoW not found");
+        };
+
+        let storage = node.storage();
+        let genesis_hdr = with_pow(BlockHeader {
+            version: 4,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [1u8; 32],
+            timestamp: 1_700_000_000,
+            bits,
+            nonce: 0,
+        });
+        let genesis_hash = blvm_consensus::block::block_header_hash(&genesis_hdr);
+        let tip_hdr = with_pow(BlockHeader {
+            version: 4,
+            prev_block_hash: genesis_hash,
+            merkle_root: [2u8; 32],
+            timestamp: 1_700_000_001,
+            bits,
+            nonce: 0,
+        });
+        let tip_hash = blvm_consensus::block::block_header_hash(&tip_hdr);
+        storage
+            .blocks()
+            .store_headers_batch(&[
+                (genesis_hash, genesis_hdr.clone(), 0),
+                (tip_hash, tip_hdr.clone(), 1),
+            ])
+            .unwrap();
+        storage.ensure_parent_chainwork(&tip_hdr, 1).unwrap();
+        storage.chain().update_tip(&tip_hash, &tip_hdr, 1).unwrap();
+        let coin = OutPoint {
+            hash: [8u8; 32],
+            index: 0,
+        };
+        let utxo_row = UTXO {
+            value: 50_000,
+            script_pubkey: vec![0x51].into(),
+            height: 1,
+            is_coinbase: false,
+        };
+        put_ckpt(storage, "ibd_utxos_ckpt_a", &coin, &utxo_row);
+        storage
+            .chain()
+            .set_ibd_utxo_canonical_tree("ibd_utxos_ckpt_a")
+            .unwrap();
+        crate::node::reorg_executor::note_snapshot_height(storage, 1).unwrap();
+        assert_eq!(node.ibd_resume_heights().unwrap(), (1, 2));
+
+        // Next block header extending tip (height 2), body missing on disk.
+        let next_hdr = with_pow(BlockHeader {
+            version: 4,
+            prev_block_hash: tip_hash,
+            merkle_root: [3u8; 32],
+            timestamp: 1_700_000_002,
+            bits,
+            nonce: 0,
+        });
+        let next_hash = blvm_consensus::block::block_header_hash(&next_hdr);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let nm_read = Arc::clone(&node.network);
+        let announced = vec![next_hdr.clone()];
+        let reader = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut getdata = None;
+            for _ in 0..4 {
+                let mut hdr = [0u8; 24];
+                sock.read_exact(&mut hdr).await.unwrap();
+                let len = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as usize;
+                let mut frame = hdr.to_vec();
+                let mut payload = vec![0u8; len];
+                sock.read_exact(&mut payload).await.unwrap();
+                frame.extend(payload);
+                match ProtocolParser::parse_message(&frame).unwrap() {
+                    ProtocolMessage::GetHeaders(_) => {
+                        assert!(nm_read.complete_headers_request(peer_addr, announced.clone()));
+                    }
+                    ProtocolMessage::GetData(msg) => {
+                        getdata = Some(msg);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            getdata.expect("short-gap catch-up should send relay getdata")
+        });
+
+        node.network.connect_to_peer(peer_addr).await.unwrap();
+        let mut utxo = blvm_protocol::UtxoSet::default();
+        timeout(Duration::from_secs(10), node.try_catch_up_ibd(&mut utxo))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let getdata = timeout(Duration::from_secs(10), reader)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(getdata.inventory.len(), 1);
+        assert_eq!(getdata.inventory[0].hash, next_hash);
+        assert!(
+            node.network
+                .inventory()
+                .lock()
+                .unwrap()
+                .has_pending_request(&next_hash)
+        );
+        assert!(
+            !crate::node::parallel_ibd::PARALLEL_IBD_SESSION_ACTIVE
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
     }
 }

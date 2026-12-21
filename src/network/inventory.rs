@@ -126,6 +126,13 @@ impl InventoryManager {
         self.pending_requests.contains_key(hash)
     }
 
+    /// Peer and request timestamp (unix seconds) for an in-flight download, if any.
+    pub fn pending_request_peer(&self, hash: &Hash) -> Option<(&str, u64)> {
+        self.pending_requests
+            .get(hash)
+            .map(|req| (req.peer.as_str(), req.timestamp))
+    }
+
     /// Mark request as fulfilled
     pub fn mark_fulfilled(&mut self, hash: &Hash) {
         self.pending_requests.remove(hash);
