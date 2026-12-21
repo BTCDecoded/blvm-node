@@ -1176,20 +1176,25 @@ impl ChainState {
         block_hash: &Hash,
         height: u64,
         utxo_set: &blvm_protocol::UtxoSet,
-        transaction_count: u64,
+        _transaction_count: u64,
     ) -> Result<()> {
         use crate::storage::assumeutxo::AssumeUtxoManager;
 
         let txouts = utxo_set.len() as u64;
         let total_amount = utxo_money_total(utxo_set.values().map(|utxo| utxo.value))?;
         let muhash = AssumeUtxoManager::calculate_utxo_hash(utxo_set).unwrap_or([0u8; 32]);
+        let transactions = utxo_set
+            .keys()
+            .map(|outpoint| outpoint.hash)
+            .collect::<std::collections::HashSet<_>>()
+            .len() as u64;
 
         let stats = UTXOStats {
             height,
             txouts,
             total_amount,
             muhash,
-            transactions: transaction_count,
+            transactions,
         };
 
         self.store_utxo_stats(block_hash, &stats)?;

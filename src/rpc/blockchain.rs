@@ -418,28 +418,35 @@ impl BlockchainRpc {
         crate::rpc::rawtx::address_string_to_script_pubkey(address, network)
     }
 
-    /// Count, money total, and MuHash of the chain UTXO set.
+    /// Count, money total, MuHash, and unique unspent-tx count of the chain UTXO set.
     ///
     /// A snapshot with rows is the chain. The `utxos` table is the chain only
-    /// when that snapshot is absent.
-    fn chain_txout_figures(storage: &Storage) -> Result<(u64, u128, [u8; 32])> {
+    /// when that snapshot is absent. `transactions` matches Core: one increment
+    /// per txid that still has at least one unspent output.
+    fn chain_txout_figures(storage: &Storage) -> Result<(u64, u128, [u8; 32], u64)> {
         if let Some((_, tree)) = storage.open_engine_resume_snapshot()? {
             return Self::figures_from_snapshot(storage, tree.as_ref());
         }
         let utxos = storage.utxos().get_all_utxos()?;
         let total =
             crate::storage::chainstate::utxo_money_total(utxos.values().map(|utxo| utxo.value))?;
+        let transactions = utxos
+            .keys()
+            .map(|outpoint| outpoint.hash)
+            .collect::<HashSet<_>>()
+            .len() as u64;
         Ok((
             utxos.len() as u64,
             total,
             Self::calculate_utxo_muhash(&utxos),
+            transactions,
         ))
     }
 
     fn figures_from_snapshot(
         storage: &Storage,
         tree: &dyn crate::storage::database::Tree,
-    ) -> Result<(u64, u128, [u8; 32])> {
+    ) -> Result<(u64, u128, [u8; 32], u64)> {
         use crate::storage::database::Tree;
         use crate::storage::disk_utxo::key_to_outpoint;
         use crate::storage::utxo_value_codec::decode_utxo_with_codec;
@@ -450,6 +457,7 @@ impl BlockchainRpc {
         let mut muhash = MuHash3072::new();
         let mut txouts = 0u64;
         let mut total = 0u128;
+        let mut txids = HashSet::new();
         for item in tree.iter() {
             let (key, bytes) = item?;
             if key.len() != 40 {
@@ -464,6 +472,7 @@ impl BlockchainRpc {
             }
             txouts += 1;
             total = total.saturating_add(utxo.value as u128);
+            txids.insert(outpoint.hash);
             let serialized = serialize_coin_for_muhash(
                 &outpoint.hash,
                 outpoint.index,
@@ -474,7 +483,7 @@ impl BlockchainRpc {
             );
             muhash.insert_mut(&serialized);
         }
-        Ok((txouts, total, muhash.finalize()))
+        Ok((txouts, total, muhash.finalize(), txids.len() as u64))
     }
 
     /// Calculate MuHash3072 for UTXO set (Core gettxoutsetinfo muhash).
@@ -1054,13 +1063,13 @@ impl BlockchainRpc {
                     "transactions": stats.transactions,
                     "txouts": stats.txouts,
                     "bogosize": stats.txouts * 180,
-                    "muhash": hex::encode(stats.muhash),
+                    "muhash": encode_hash32_rpc(&stats.muhash),
                     "disk_size": storage.disk_size().unwrap_or(0),
                     "total_amount": stats.total_amount as f64 / 100_000_000.0
                 }))
             } else {
-                let (txouts, total_amount, muhash) = Self::chain_txout_figures(storage)?;
-                let transactions = storage.transaction_count().unwrap_or(0) as u64;
+                let (txouts, total_amount, muhash, transactions) =
+                    Self::chain_txout_figures(storage)?;
                 let stats = crate::storage::chainstate::UTXOStats {
                     height,
                     txouts,
@@ -1079,7 +1088,7 @@ impl BlockchainRpc {
                     "transactions": transactions,
                     "txouts": txouts,
                     "bogosize": txouts * 180,
-                    "muhash": hex::encode(muhash),
+                    "muhash": encode_hash32_rpc(&muhash),
                     "disk_size": storage.disk_size().unwrap_or(0),
                     "total_amount": total_amount as f64 / 100_000_000.0
                 }))

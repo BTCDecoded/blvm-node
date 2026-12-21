@@ -103,7 +103,7 @@ fn test_update_utxo_stats_cache_from_protocol_utxo_set() {
         .unwrap();
     let cached = chain.get_utxo_stats(&tip).unwrap().expect("cached stats");
     assert_eq!(cached.txouts, 1);
-    assert_eq!(cached.transactions, 10);
+    assert_eq!(cached.transactions, 1);
 }
 
 #[test]
