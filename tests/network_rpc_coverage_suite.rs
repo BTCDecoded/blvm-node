@@ -130,13 +130,40 @@ async fn test_set_ban_and_getnodeaddresses() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_addnode_and_disconnect_smoke() {
-    let rpc = rpc_with_network();
-    rpc.add_node(&json!(["127.0.0.1:8333", "add"]))
+    use blvm_node::network::peer::Peer;
+    use blvm_node::network::transport::TransportAddr;
+
+    // addnode stores the address even when the dial is refused. Port 8333 is a
+    // live mainnet listener on some hosts, so this uses a closed local port.
+    let listen: SocketAddr = "127.0.0.1:18412".parse().unwrap();
+    let network = Arc::new(NetworkManager::new(listen));
+    let rpc = NetworkRpc::with_dependencies(network.clone());
+    let added = "127.0.0.1:18413";
+    rpc.add_node(&json!([added, "add"])).await.unwrap();
+    let err = rpc
+        .disconnect_node(&json!([added]))
+        .await
+        .expect_err("refused dial is not a connected peer");
+    assert!(err.message.contains("is not connected"), "{}", err.message);
+
+    let peer_addr: SocketAddr = "192.0.2.1:18333".parse().unwrap();
+    {
+        let mut peers = network.peer_manager().await;
+        peers
+            .add_peer(
+                TransportAddr::Tcp(peer_addr),
+                Peer::new_for_testing(peer_addr),
+            )
+            .unwrap();
+    }
+    rpc.disconnect_node(&json!([peer_addr.to_string()]))
         .await
         .unwrap();
-    rpc.disconnect_node(&json!(["127.0.0.1:8333"]))
+    let err = rpc
+        .disconnect_node(&json!([peer_addr.to_string()]))
         .await
-        .unwrap();
+        .expect_err("removed peer is not connected");
+    assert!(err.message.contains("is not connected"), "{}", err.message);
 }
 
 #[tokio::test]
@@ -152,18 +179,11 @@ async fn test_addnode_invalid_address_errors() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_getaddednodeinfo_reports_peer_connection_state() {
     let rpc = rpc_with_network();
-    rpc.add_node(&json!(["127.0.0.1:8333", "add"]))
-        .await
-        .unwrap();
-    let result = rpc
-        .getaddednodeinfo(&json!(["127.0.0.1:8333"]))
-        .await
-        .unwrap();
+    let added = "127.0.0.1:18414";
+    rpc.add_node(&json!([added, "add"])).await.unwrap();
+    let result = rpc.getaddednodeinfo(&json!([added])).await.unwrap();
     let entry = &result.as_array().unwrap()[0];
-    assert_eq!(
-        entry.get("addednode").and_then(|v| v.as_str()),
-        Some("127.0.0.1:8333")
-    );
+    assert_eq!(entry.get("addednode").and_then(|v| v.as_str()), Some(added));
     let connected = entry
         .get("connected")
         .and_then(|v| v.as_bool())
