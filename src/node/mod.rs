@@ -1308,6 +1308,17 @@ impl Node {
                             );
                         }
                         Err(e) => {
+                            if ibd_error_stops_node(&e) {
+                                error!(
+                                    "[START_COMPONENTS] Parallel IBD failed fatally (live UTXO state is incomplete): {e:#}"
+                                );
+                                if let Err(stop_err) = self.stop().await {
+                                    warn!(
+                                        "[START_COMPONENTS] shutdown after fatal IBD failure failed: {stop_err}"
+                                    );
+                                }
+                                return Err(e);
+                            }
                             warn!(
                                 "[START_COMPONENTS] Parallel IBD failed: {} — continuing to main loop; \
                                  catch-up will retry periodically",
@@ -2517,67 +2528,79 @@ impl Node {
         // Small post-IBD tip extensions (1..=16 blocks) are fetched via normal P2P
         // relay `getdata` rather than spinning up parallel IBD (which pauses `inv`
         // relay, warms multi-GiB engine views, and runs Phase 3 teardown).
+        // Relay connect reads only the exported UTXO snapshot (or chainstate table),
+        // never the IBD engine flat table; skip relay when live UTXO state is missing.
         if catch_up_uses_relay(synced_tip, chain_tip, target_height) {
-            let mut missing_hashes = Vec::new();
-            for h in synced_tip.saturating_add(1)..=target_height {
-                let Ok(Some(hash)) = self.storage.blocks().get_hash_by_height(h) else {
-                    break;
-                };
-                if !self.storage.blocks().has_block_body(&hash).unwrap_or(false) {
-                    missing_hashes.push(hash);
-                }
-            }
-            if !missing_hashes.is_empty() {
-                let now = crate::utils::current_timestamp();
-                let mut to_request = Vec::new();
-                let mut stalled_peers = std::collections::HashSet::new();
-                {
-                    let inv = self
-                        .network
-                        .inventory()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    for hash in &missing_hashes {
-                        match inv.pending_request_peer(hash) {
-                            Some((_, ts))
-                                if now.saturating_sub(ts) < RELAY_CATCH_UP_GETDATA_RETRY_SECS => {}
-                            Some((peer, _)) => {
-                                stalled_peers.insert(peer.to_string());
-                                to_request.push(*hash);
-                            }
-                            None => to_request.push(*hash),
-                        }
+            if !live_utxo_state_ready(&self.storage, chain_tip)? {
+                warn!(
+                    "[CATCH_UP] skipping relay for heights {}..={} — live UTXO state is missing for chain_tip={} (Phase 3 export incomplete); falling back to parallel IBD",
+                    synced_tip.saturating_add(1),
+                    target_height,
+                    chain_tip
+                );
+            } else {
+                let mut missing_hashes = Vec::new();
+                for h in synced_tip.saturating_add(1)..=target_height {
+                    let Ok(Some(hash)) = self.storage.blocks().get_hash_by_height(h) else {
+                        break;
+                    };
+                    if !self.storage.blocks().has_block_body(&hash).unwrap_or(false) {
+                        missing_hashes.push(hash);
                     }
                 }
-                if to_request.is_empty() {
-                    debug!(
-                        "[CATCH_UP] {} tip block(s) already in flight via relay (heights {}..={})",
-                        missing_hashes.len(),
-                        synced_tip.saturating_add(1),
-                        target_height
-                    );
-                    return Ok(());
-                }
-                let connected = self.network.get_connected_peer_addresses().await;
-                if let Some(peer) =
-                    pick_relay_catch_up_peer(probed_peer, &connected, &stalled_peers)
-                {
-                    if let Err(e) = self
-                        .network
-                        .request_header_chain_bodies(peer, &to_request)
-                        .await
+                if !missing_hashes.is_empty() {
+                    let now = crate::utils::current_timestamp();
+                    let mut to_request = Vec::new();
+                    let mut stalled_peers = std::collections::HashSet::new();
                     {
-                        warn!("[CATCH_UP] tip-relay getdata to {peer} failed: {e}");
-                    } else {
-                        info!(
-                            "[CATCH_UP] requested {} tip block(s) via relay from {} (heights {}..={})",
-                            to_request.len(),
-                            peer,
+                        let inv = self
+                            .network
+                            .inventory()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        for hash in &missing_hashes {
+                            match inv.pending_request_peer(hash) {
+                                Some((_, ts))
+                                    if now.saturating_sub(ts)
+                                        < RELAY_CATCH_UP_GETDATA_RETRY_SECS => {}
+                                Some((peer, _)) => {
+                                    stalled_peers.insert(peer.to_string());
+                                    to_request.push(*hash);
+                                }
+                                None => to_request.push(*hash),
+                            }
+                        }
+                    }
+                    if to_request.is_empty() {
+                        debug!(
+                            "[CATCH_UP] {} tip block(s) already in flight via relay (heights {}..={})",
+                            missing_hashes.len(),
                             synced_tip.saturating_add(1),
                             target_height
                         );
+                        return Ok(());
                     }
-                    return Ok(());
+                    let connected = self.network.get_connected_peer_addresses().await;
+                    if let Some(peer) =
+                        pick_relay_catch_up_peer(probed_peer, &connected, &stalled_peers)
+                    {
+                        if let Err(e) = self
+                            .network
+                            .request_header_chain_bodies(peer, &to_request)
+                            .await
+                        {
+                            warn!("[CATCH_UP] tip-relay getdata to {peer} failed: {e}");
+                        } else {
+                            info!(
+                                "[CATCH_UP] requested {} tip block(s) via relay from {} (heights {}..={})",
+                                to_request.len(),
+                                peer,
+                                synced_tip.saturating_add(1),
+                                target_height
+                            );
+                        }
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -2700,6 +2723,12 @@ impl Node {
                 );
             }
             Err(e) => {
+                if ibd_error_stops_node(&e) {
+                    error!(
+                        "[CATCH_UP] Parallel IBD failed fatally (live UTXO state is incomplete): {e:#}"
+                    );
+                    return Err(e);
+                }
                 // Live 2026-07-16: seed-from-ckpt failures under memory pressure retried every
                 // ~5–12s for hours (629 dirty wipe+reseed loops) — burn RAM + hide root cause.
                 // Live 2026-11-14: the same Δ=70 refusal was retried 1422 times across four
@@ -3266,6 +3295,47 @@ pub(crate) fn pick_relay_catch_up_peer(
 /// A heavier fork is retried on a fixed 30s gap. `last_secs == 0` is the first probe.
 pub(crate) fn catch_up_fork_retry_elapsed(last_secs: u64, now: u64) -> bool {
     last_secs == 0 || now.saturating_sub(last_secs) >= 30
+}
+
+/// Parallel IBD failure that leaves live UTXO state incomplete or storage
+/// exhausted (`ENOSPC` / Phase 3 export failure). Continuing into the live run
+/// loop after these failures cannot validate `chain_tip + 1` and masks the root
+/// cause as a permanent sync stall.
+pub(crate) fn ibd_error_stops_node(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+            && (io_err.kind() == std::io::ErrorKind::StorageFull
+                || io_err.raw_os_error() == Some(28))
+        {
+            return true;
+        }
+    }
+    let rendered = format!("{err:#}");
+    rendered.contains("No space left on device")
+        || rendered.contains("Phase 3 watermark export")
+        || rendered.contains("Phase 3 catch-up")
+        || rendered.contains("prepare heed3 for Phase 3")
+        || rendered.contains("persist Phase 3")
+        || rendered.contains("record canonical tree and export height")
+}
+
+/// Whether live single-block connect (`sync.rs`) has coins covering `chain_tip`
+/// in either the exported IBD UTXO snapshot or the chainstate `utxos` table.
+///
+/// An IBD engine commit file alone (`utxo_table.bin.commit_*`) is NOT readable
+/// by live relay block connect; if Phase 3 export failed, `export_h < chain_tip`
+/// and `utxos` is empty, so relay connect would read 0 inputs and reject every
+/// block at `chain_tip + 1`.
+pub(crate) fn live_utxo_state_ready(storage: &Storage, chain_tip: u64) -> Result<bool> {
+    if chain_tip == 0 {
+        return Ok(true);
+    }
+    if storage.open_engine_resume_snapshot()?.is_some() {
+        let export_h = storage.chain().get_engine_export_height()?.unwrap_or(0);
+        let watermark = storage.chain().get_utxo_watermark()?.unwrap_or(0);
+        return Ok(export_h.max(watermark) >= chain_tip);
+    }
+    Ok(storage.utxos().utxo_count()? > 0)
 }
 
 /// A checkpoint the importer already refused will fail the same way on the next
@@ -3927,5 +3997,71 @@ mod resume_snapshot_tests {
             !crate::node::parallel_ibd::PARALLEL_IBD_SESSION_ACTIVE
                 .load(std::sync::atomic::Ordering::Acquire)
         );
+    }
+
+    #[test]
+    fn ibd_error_stops_node_classifies_export_and_enospc() {
+        let enospc = anyhow::Error::from(std::io::Error::from_raw_os_error(28))
+            .context("E4 append run write");
+        assert!(super::ibd_error_stops_node(&enospc));
+
+        let storage_full =
+            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::StorageFull))
+                .context("write failed");
+        assert!(super::ibd_error_stops_node(&storage_full));
+
+        let phase3 = anyhow::anyhow!("Phase 3 watermark export: disk full");
+        assert!(super::ibd_error_stops_node(&phase3));
+
+        let phase3_catchup = anyhow::anyhow!("Phase 3 catch-up checkpoint export failed");
+        assert!(super::ibd_error_stops_node(&phase3_catchup));
+
+        let transient_peer = anyhow::anyhow!("all IBD peers disconnected while syncing");
+        assert!(!super::ibd_error_stops_node(&transient_peer));
+    }
+
+    #[cfg(feature = "production")]
+    #[tokio::test]
+    async fn live_utxo_state_ready_rejects_unexported_or_stale_tip() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let node = Node::new(
+            temp.path().to_str().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            Some(ProtocolVersion::Regtest),
+        )
+        .unwrap();
+        let storage = node.storage();
+
+        // Genesis (tip 0) needs no prior coins.
+        assert!(super::live_utxo_state_ready(storage, 0).unwrap());
+
+        // Chain tip > 0 with neither exported snapshot nor chainstate UTXOs (failed Phase 3 export).
+        assert!(!super::live_utxo_state_ready(storage, 10).unwrap());
+
+        // Snapshot exists at height 5, behind chain_tip 10 -> still not ready for live connect.
+        let coin = OutPoint {
+            hash: [9u8; 32],
+            index: 0,
+        };
+        let utxo_row = UTXO {
+            value: 50_000,
+            script_pubkey: vec![0x51].into(),
+            height: 5,
+            is_coinbase: false,
+        };
+        put_ckpt(storage, "ibd_utxos_ckpt_a", &coin, &utxo_row);
+        storage
+            .chain()
+            .set_ibd_utxo_canonical_tree("ibd_utxos_ckpt_a")
+            .unwrap();
+        crate::node::reorg_executor::note_snapshot_height(storage, 5).unwrap();
+        assert!(!super::live_utxo_state_ready(storage, 10).unwrap());
+        assert!(super::live_utxo_state_ready(storage, 5).unwrap());
+
+        // Non-engine / chainstate table populated without any snapshot tree -> ready.
+        storage.clear_ibd_snapshot_trees();
+        storage.utxos().add_utxo(&coin, &utxo_row).unwrap();
+        assert!(super::live_utxo_state_ready(storage, 10).unwrap());
     }
 }

@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use std::sync::Arc;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::utils::{HANDSHAKE_POLL_SLEEP, log_error, with_custom_timeout};
 
@@ -49,6 +49,13 @@ pub(crate) async fn run(node: &mut super::Node) -> Result<()> {
 
     // Catch up immediately if peers are ahead (do not wait for the periodic check).
     if let Err(e) = node.try_catch_up_ibd(&mut utxo_set).await {
+        if super::ibd_error_stops_node(&e) {
+            error!("Catch-up sync failed fatally: {e:#}");
+            if let Err(stop_err) = node.stop().await {
+                warn!("shutdown after fatal catch-up failure failed: {stop_err}");
+            }
+            return Err(e);
+        }
         warn!("Catch-up sync check failed: {}", e);
     }
     if let Ok(Some(h)) = node.storage.chain().get_height() {
@@ -351,6 +358,13 @@ pub(crate) async fn run(node: &mut super::Node) -> Result<()> {
                 Ok(false) => {
                     warn!("Block rejected at height {}", current_height);
                     if let Err(e) = node.try_catch_up_ibd(&mut utxo_set).await {
+                        if super::ibd_error_stops_node(&e) {
+                            error!("Catch-up after block rejection failed fatally: {e:#}");
+                            if let Err(stop_err) = node.stop().await {
+                                warn!("shutdown after fatal catch-up failure failed: {stop_err}");
+                            }
+                            return Err(e);
+                        }
                         warn!("Catch-up after block rejection failed: {}", e);
                     }
                     if let Ok(Some(h)) = node.storage.chain().get_height() {
@@ -429,6 +443,13 @@ pub(crate) async fn run(node: &mut super::Node) -> Result<()> {
                 warn!("Mempool maintenance failed: {}", e);
             }
             if let Err(e) = node.try_catch_up_ibd(&mut utxo_set).await {
+                if super::ibd_error_stops_node(&e) {
+                    error!("Periodic catch-up sync failed fatally: {e:#}");
+                    if let Err(stop_err) = node.stop().await {
+                        warn!("shutdown after fatal catch-up failure failed: {stop_err}");
+                    }
+                    return Err(e);
+                }
                 warn!("Catch-up sync check failed: {}", e);
             }
             if let Ok(Some(h)) = node.storage.chain().get_height() {
