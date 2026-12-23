@@ -192,7 +192,7 @@ impl Transport for QuinnTransport {
             Ok(QuinnConnection {
                 conn,
                 peer_addr: TransportAddr::Quinn(socket_addr),
-                connected: std::sync::atomic::AtomicBool::new(true),
+                connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 max_message_length: self.max_message_length,
             })
         }
@@ -233,7 +233,7 @@ impl TransportListener for QuinnListener {
             QuinnConnection {
                 conn,
                 peer_addr: transport_addr.clone(),
-                connected: std::sync::atomic::AtomicBool::new(true),
+                connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 max_message_length: self.max_message_length,
             },
             transport_addr,
@@ -250,14 +250,14 @@ impl TransportListener for QuinnListener {
 pub struct QuinnConnection {
     conn: quinn::Connection,
     peer_addr: TransportAddr,
-    connected: std::sync::atomic::AtomicBool,
+    connected: std::sync::Arc<std::sync::atomic::AtomicBool>,
     max_message_length: usize,
 }
 
 #[cfg(feature = "quinn")]
 #[async_trait::async_trait]
 impl TransportConnection for QuinnConnection {
-    async fn send(&self, data: &[u8]) -> Result<()> {
+    async fn send(&mut self, data: &[u8]) -> Result<()> {
         if !self.connected.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow::anyhow!("Connection closed"));
         }
@@ -276,7 +276,7 @@ impl TransportConnection for QuinnConnection {
         Ok(())
     }
 
-    async fn recv(&self) -> Result<Vec<u8>> {
+    async fn recv(&mut self) -> Result<Vec<u8>> {
         if !self.connected.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(Vec::new()); // Graceful close
         }
@@ -327,13 +327,22 @@ impl TransportConnection for QuinnConnection {
             && self.conn.close_reason().is_none()
     }
 
-    async fn close(&self) -> Result<()> {
+    async fn close(&mut self) -> Result<()> {
         if self.connected.load(std::sync::atomic::Ordering::Relaxed) {
             self.conn.close(0u32.into(), b"Connection closed");
             self.connected
                 .store(false, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    fn try_clone_connection(&self) -> Option<Box<dyn TransportConnection>> {
+        Some(Box::new(Self {
+            conn: self.conn.clone(),
+            peer_addr: self.peer_addr.clone(),
+            connected: std::sync::Arc::clone(&self.connected),
+            max_message_length: self.max_message_length,
+        }))
     }
 }
 

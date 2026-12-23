@@ -1121,10 +1121,6 @@ impl BlockchainRpc {
             .ok_or_else(|| RpcError::invalid_params("loadtxoutset requires path (string)"))?;
 
         let path = Path::new(path_str);
-        let manager = AssumeUtxoManager::new(".");
-        let (utxo_set, metadata) = manager
-            .load_snapshot_from_path(path)
-            .map_err(|e| RpcError::internal_error(e.to_string()))?;
         let network = match storage.chain().consensus_network().ok() {
             Some(blvm_protocol::types::Network::Testnet) => "testnet",
             Some(blvm_protocol::types::Network::Testnet4) => "testnet4",
@@ -1132,6 +1128,10 @@ impl BlockchainRpc {
             Some(blvm_protocol::types::Network::Signet) => "signet",
             _ => "mainnet",
         };
+        let manager = AssumeUtxoManager::new_for_network(".", network);
+        let (utxo_set, metadata) = manager
+            .load_snapshot_from_path(path)
+            .map_err(|e| RpcError::internal_error(e.to_string()))?;
         let Some(expected) = crate::storage::assumeutxo::assumeutxo_data_for_blockhash(
             network,
             &metadata.block_hash,

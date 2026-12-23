@@ -869,6 +869,17 @@ impl TxIndex {
             let wtxid = crate::network::txhash::calculate_wtxid(&tx, None);
             let _ = self.tx_by_wtxid.remove(wtxid.as_slice());
         }
+        let stale_wtxids: Vec<Vec<u8>> = self
+            .tx_by_wtxid
+            .iter()
+            .filter_map(|row| {
+                let (key, value) = row.ok()?;
+                (value.as_slice() == tx_hash.as_slice()).then_some(key)
+            })
+            .collect();
+        for wtxid in stale_wtxids {
+            let _ = self.tx_by_wtxid.remove(&wtxid);
+        }
         self.tx_by_hash.remove(tx_hash.as_slice())?;
         self.tx_metadata.remove(tx_hash.as_slice())?;
         let _ = self.tx_by_wtxid.remove(tx_hash.as_slice());

@@ -110,8 +110,8 @@ impl IrohTransport {
             conn,
             peer_node_id: peer_id,
             peer_addr: TransportAddr::Iroh(peer_addr_bytes),
-            connected: std::sync::atomic::AtomicBool::new(true),
-            recv_queue: std::sync::Mutex::new(VecDeque::new()),
+            connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            recv_queue: std::sync::Arc::new(std::sync::Mutex::new(VecDeque::new())),
             max_message_length: self.max_message_length,
         })
     }
@@ -181,8 +181,8 @@ impl Transport for IrohTransport {
             conn,
             peer_node_id: peer_id,
             peer_addr: TransportAddr::Iroh(peer_addr_bytes),
-            connected: std::sync::atomic::AtomicBool::new(true),
-            recv_queue: std::sync::Mutex::new(VecDeque::new()),
+            connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            recv_queue: std::sync::Arc::new(std::sync::Mutex::new(VecDeque::new())),
             max_message_length: self.max_message_length,
         })
     }
@@ -232,8 +232,8 @@ impl TransportListener for IrohListener {
                 conn,
                 peer_node_id,
                 peer_addr: peer_addr.clone(),
-                connected: std::sync::atomic::AtomicBool::new(true),
-                recv_queue: std::sync::Mutex::new(VecDeque::new()),
+                connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                recv_queue: std::sync::Arc::new(std::sync::Mutex::new(VecDeque::new())),
                 max_message_length: self.max_message_length,
             },
             peer_addr,
@@ -251,10 +251,10 @@ pub struct IrohConnection {
     conn: Connection,
     peer_node_id: EndpointId,
     peer_addr: TransportAddr,
-    connected: std::sync::atomic::AtomicBool,
+    connected: std::sync::Arc<std::sync::atomic::AtomicBool>,
     max_message_length: usize,
     /// Buffered messages from additional incoming uni streams (multi-stream QUIC).
-    recv_queue: std::sync::Mutex<VecDeque<Vec<u8>>>,
+    recv_queue: std::sync::Arc<std::sync::Mutex<VecDeque<Vec<u8>>>>,
 }
 
 #[cfg(feature = "iroh")]
@@ -309,7 +309,7 @@ impl IrohConnection {
 #[cfg(feature = "iroh")]
 #[async_trait::async_trait]
 impl TransportConnection for IrohConnection {
-    async fn send(&self, data: &[u8]) -> Result<()> {
+    async fn send(&mut self, data: &[u8]) -> Result<()> {
         if !self.connected.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow::anyhow!("Connection closed"));
         }
@@ -329,11 +329,11 @@ impl TransportConnection for IrohConnection {
     }
 
     /// Send data on a specific channel stream (opens a dedicated uni stream per message).
-    async fn send_on_channel(&self, _channel_id: Option<u32>, data: &[u8]) -> Result<()> {
+    async fn send_on_channel(&mut self, _channel_id: Option<u32>, data: &[u8]) -> Result<()> {
         self.send(data).await
     }
 
-    async fn recv(&self) -> Result<Vec<u8>> {
+    async fn recv(&mut self) -> Result<Vec<u8>> {
         if !self.connected.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(Vec::new()); // Graceful close
         }
@@ -377,13 +377,24 @@ impl TransportConnection for IrohConnection {
             && self.conn.close_reason().is_none()
     }
 
-    async fn close(&self) -> Result<()> {
+    async fn close(&mut self) -> Result<()> {
         if self.connected.load(std::sync::atomic::Ordering::Relaxed) {
             self.conn.close(0u32.into(), b"Connection closed");
             self.connected
                 .store(false, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    fn try_clone_connection(&self) -> Option<Box<dyn TransportConnection>> {
+        Some(Box::new(Self {
+            conn: self.conn.clone(),
+            peer_node_id: self.peer_node_id,
+            peer_addr: self.peer_addr.clone(),
+            connected: std::sync::Arc::clone(&self.connected),
+            max_message_length: self.max_message_length,
+            recv_queue: std::sync::Arc::clone(&self.recv_queue),
+        }))
     }
 }
 

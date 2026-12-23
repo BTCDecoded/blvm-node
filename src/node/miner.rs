@@ -1189,12 +1189,13 @@ impl MiningCoordinator {
         .unwrap_or(4);
         let selected_sigops: u64 = all_transactions
             .iter()
+            .enumerate()
             .skip(1)
-            .map(|tx| {
-                blvm_protocol::sigop::get_transaction_sigop_cost(
+            .map(|(i, tx)| {
+                blvm_protocol::sigop::get_transaction_sigop_cost_with_witness_slices(
                     tx,
                     &utxo_set,
-                    None,
+                    nested.get(i).map(Vec::as_slice),
                     BLOCK_SIGOP_FLAGS,
                 )
                 .unwrap_or(0)

@@ -145,20 +145,20 @@ pub trait Transport: Send + Sync {
 #[async_trait::async_trait]
 pub trait TransportConnection: Send + Sync {
     /// Send data to the peer
-    async fn send(&self, data: &[u8]) -> Result<()>;
+    async fn send(&mut self, data: &[u8]) -> Result<()>;
 
     /// Receive data from the peer
     ///
     /// Returns Ok(Vec<u8>) with received data, or error on failure
     /// May return Ok(vec![]) if connection closed gracefully
-    async fn recv(&self) -> Result<Vec<u8>>;
+    async fn recv(&mut self) -> Result<Vec<u8>>;
 
     /// Send data on a specific channel (for protocols like Stratum V2 that use channels)
     ///
     /// Default implementation just calls `send()` - transports that don't support channels
     /// will use the default behavior. Transports that support channels (e.g., QUIC streams)
     /// should override this method.
-    async fn send_on_channel(&self, _channel_id: Option<u32>, data: &[u8]) -> Result<()> {
+    async fn send_on_channel(&mut self, _channel_id: Option<u32>, data: &[u8]) -> Result<()> {
         // Default: ignore channel_id and use standard send
         // Transports that support channels (e.g., QUIC streams) should override this method
         self.send(data).await
@@ -171,7 +171,14 @@ pub trait TransportConnection: Send + Sync {
     fn is_connected(&self) -> bool;
 
     /// Close the connection
-    async fn close(&self) -> Result<()>;
+    async fn close(&mut self) -> Result<()>;
+
+    /// Return an independent handle to the same underlying connection when the transport
+    /// supports concurrent `send` and `recv` (e.g. split TCP halves or QUIC streams).
+    /// Returns `None` by default for transports that require exclusive `&mut self` access.
+    fn try_clone_connection(&self) -> Option<Box<dyn TransportConnection>> {
+        None
+    }
 }
 
 /// Transport listener - abstraction for accepting incoming connections

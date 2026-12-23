@@ -120,6 +120,71 @@ fn abort_disconnected_reorg(
     Ok(())
 }
 
+struct ConnectedReorgRollback {
+    connect_committed: bool,
+    connect_delta_recorded: bool,
+    muhash_persisted: bool,
+    original_tip_height: u64,
+}
+
+/// Undo a reorg that connected the candidate chain and then failed before the tip moved.
+fn abort_connected_reorg(
+    storage: &Storage,
+    live_tree: Option<&Arc<dyn Tree>>,
+    codec: ValueCodec,
+    disconnected_undos: &[BlockUndoLog],
+    connect_low_to_high: &[&BlockUndoLog],
+    rollback: ConnectedReorgRollback,
+    live_muhash: Option<&mut blvm_muhash::MuHash3072>,
+    chain_view_held: bool,
+    utxo_set: &mut UtxoSet,
+    utxo_backup: UtxoSet,
+) -> Result<()> {
+    *utxo_set = utxo_backup;
+    if let Some(tree) = live_tree {
+        let mut muhash = live_muhash;
+        if rollback.connect_committed && !connect_low_to_high.is_empty() {
+            let tip_first: Vec<&BlockUndoLog> = connect_low_to_high.iter().rev().copied().collect();
+            commit_utxo_snapshot_delta(
+                tree.as_ref(),
+                codec,
+                &tip_first,
+                &[],
+                None,
+                muhash.as_deref_mut(),
+            )?;
+            if rollback.connect_delta_recorded {
+                record_snapshot_coin_delta(
+                    storage,
+                    snapshot_batch_coin_delta(&tip_first, &[]),
+                    Some(rollback.original_tip_height),
+                )?;
+            }
+        }
+        abort_disconnected_reorg(
+            storage,
+            tree.as_ref(),
+            codec,
+            disconnected_undos,
+            muhash.as_deref_mut(),
+            chain_view_held,
+        )?;
+        if rollback.muhash_persisted
+            && let Some(mh) = muhash.as_deref()
+        {
+            storage
+                .chain()
+                .persist_ibd_utxo_muhash_running_only(&mh.serialize_running_state())?;
+        }
+        let _ = tree.remove(SNAPSHOT_REORG_JOURNAL_KEY);
+        let _ = tree.remove(SNAPSHOT_MUHASH_KEY);
+        let _ = tree.remove(SNAPSHOT_REORG_ROLLBACK_KEY);
+    } else if chain_view_held {
+        crate::node::chain_view::clear();
+    }
+    Ok(())
+}
+
 /// Where a reorg or connect reads coins when the in-memory set is empty.
 ///
 /// An IBD export height means the coins live in the snapshot. The chainstate
@@ -1380,50 +1445,82 @@ pub fn try_activate_heavier_fork(
 
     *utxo_set = result.new_utxo_set;
 
-    let new_tip_block = result
-        .connected_blocks
-        .last()
-        .or(new_chain.last())
-        .context("reorg produced no connected blocks")?;
-    let new_tip_hash = blockstore.get_block_hash(new_tip_block);
-    let new_height = result.new_height;
+    let codec = storage.utxo_value_codec();
+    let mut connect_refs: Vec<&BlockUndoLog> = Vec::new();
+    let mut rollback = ConnectedReorgRollback {
+        connect_committed: false,
+        connect_delta_recorded: false,
+        muhash_persisted: false,
+        original_tip_height: tip_height,
+    };
+    let finish = (|| -> Result<(Hash, u64, Block)> {
+        let new_tip_block = result
+            .connected_blocks
+            .last()
+            .or(new_chain.last())
+            .cloned()
+            .context("reorg produced no connected blocks")?;
+        let new_tip_hash = blockstore.get_block_hash(&new_tip_block);
+        let new_height = result.new_height;
 
-    if let Some(tree) = &live_tree {
-        let codec = storage.utxo_value_codec();
-        let mut connect_refs = Vec::with_capacity(result.connected_blocks.len());
-        for block in &result.connected_blocks {
-            let hash = blockstore.get_block_hash(block);
-            let undo = result
-                .connected_block_undo_logs
-                .get(&hash)
-                .with_context(|| format!("missing undo for connected {}", hex::encode(hash)))?;
-            connect_refs.push(undo);
+        if let Some(tree) = &live_tree {
+            connect_refs.reserve(result.connected_blocks.len());
+            for block in &result.connected_blocks {
+                let hash = blockstore.get_block_hash(block);
+                let undo = result
+                    .connected_block_undo_logs
+                    .get(&hash)
+                    .with_context(|| format!("missing undo for connected {}", hex::encode(hash)))?;
+                connect_refs.push(undo);
+            }
+            let written = commit_utxo_snapshot_delta(
+                tree.as_ref(),
+                codec,
+                &[],
+                &connect_refs,
+                Some((new_height, new_tip_hash)),
+                live_muhash.as_mut(),
+            )?;
+            rollback.connect_committed = true;
+            record_snapshot_coin_delta(
+                storage,
+                snapshot_batch_coin_delta(&[], &connect_refs),
+                Some(new_height),
+            )?;
+            rollback.connect_delta_recorded = true;
+            storage.chain().clear_export_count_before_reorg()?;
+            info!("[REORG] wrote {written} connect rows on the live store");
+            if let Some(mh) = live_muhash.as_ref() {
+                storage
+                    .chain()
+                    .persist_ibd_utxo_muhash_running_only(&mh.serialize_running_state())?;
+                rollback.muhash_persisted = true;
+            }
         }
-        let written = commit_utxo_snapshot_delta(
-            tree.as_ref(),
-            codec,
-            &[],
-            &connect_refs,
-            Some((new_height, new_tip_hash)),
-            live_muhash.as_mut(),
-        )?;
-        record_snapshot_coin_delta(
-            storage,
-            snapshot_batch_coin_delta(&[], &connect_refs),
-            Some(new_height),
-        )?;
-        storage.chain().clear_export_count_before_reorg()?;
-        info!("[REORG] wrote {written} connect rows on the live store");
-        if let Some(mh) = live_muhash.as_ref() {
-            storage
-                .chain()
-                .persist_ibd_utxo_muhash_running_only(&mh.serialize_running_state())?;
-        }
-    }
 
-    storage
-        .chain()
-        .update_tip(&new_tip_hash, &new_tip_block.header, new_height)?;
+        storage
+            .chain()
+            .update_tip(&new_tip_hash, &new_tip_block.header, new_height)?;
+        Ok((new_tip_hash, new_height, new_tip_block))
+    })();
+    let (new_tip_hash, new_height, new_tip_block) = match finish {
+        Ok(tip) => tip,
+        Err(error) => {
+            abort_connected_reorg(
+                storage,
+                live_tree.as_ref(),
+                codec,
+                &disconnected_undos,
+                &connect_refs,
+                rollback,
+                live_muhash.as_mut(),
+                chain_view_held,
+                utxo_set,
+                utxo_backup,
+            )?;
+            return Err(error);
+        }
+    };
     let ancestor_height = new_height.saturating_sub(result.connected_blocks.len() as u64);
     refresh_active_height_index(storage, blockstore, &new_tip_hash, Some(ancestor_height))?;
     if tip_height > new_height {

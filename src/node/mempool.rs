@@ -16,6 +16,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tracing::{debug, info, warn};
 
+/// Saved mempool state for a transaction an RBF replacement removed.
+struct RbfVictim {
+    hash: Hash,
+    tx: Transaction,
+    witnesses: Option<Vec<Witness>>,
+    fee_rate: Option<u64>,
+    fee_basis: Option<(u64, u64)>,
+    timestamp: Option<u64>,
+    height: Option<u64>,
+    fee_delta: Option<i64>,
+    tracking: Option<RbfTracking>,
+    adjusted_vsize: Option<u64>,
+}
+
 /// RBF tracking information for a transaction
 #[derive(Debug, Clone)]
 struct RbfTracking {
@@ -3861,24 +3875,9 @@ impl MempoolManager {
         }
 
         // Remove displaced transactions only after every admission check has passed.
-        let mut rbf_saved: Vec<(Hash, Transaction, Option<Vec<Witness>>)> = Vec::new();
+        let mut rbf_saved: Vec<RbfVictim> = Vec::new();
+        let mut rbf_replacement: Option<RbfTracking> = None;
         if !conflicting_tx_hashes.is_empty() {
-            for existing_hash in &conflicting_tx_hashes {
-                if let Some(tx) = self.get_transaction(existing_hash) {
-                    rbf_saved.push((
-                        *existing_hash,
-                        tx,
-                        self.get_transaction_witnesses(existing_hash),
-                    ));
-                }
-            }
-            for existing_hash in &conflicting_tx_hashes {
-                debug!(
-                    "RBF replacement: removing displaced transaction {}",
-                    hex::encode(existing_hash)
-                );
-                self.remove_transaction(existing_hash);
-            }
             let primary_hash = direct_conflicts[0];
             let original_hash = {
                 let tracking = self.rbf_tracking.read().unwrap_or_else(|e| e.into_inner());
@@ -3897,19 +3896,22 @@ impl MempoolManager {
                 });
                 next_replacement_count(counts)
             };
-            {
-                let mut tracking = self.rbf_tracking.write().unwrap_or_else(|e| e.into_inner());
-                tracking.insert(
-                    tx_hash,
-                    RbfTracking {
-                        replacement_count,
-                        last_replacement_time: Self::current_timestamp(),
-                        original_tx_hash: original_hash,
-                    },
-                );
-                for h in &conflicting_tx_hashes {
-                    tracking.remove(h);
+            rbf_replacement = Some(RbfTracking {
+                replacement_count,
+                last_replacement_time: Self::current_timestamp(),
+                original_tx_hash: original_hash,
+            });
+            for existing_hash in &conflicting_tx_hashes {
+                if let Some(tx) = self.get_transaction(existing_hash) {
+                    rbf_saved.push(self.snapshot_rbf_victim(*existing_hash, tx));
                 }
+            }
+            for existing_hash in &conflicting_tx_hashes {
+                debug!(
+                    "RBF replacement: removing displaced transaction {}",
+                    hex::encode(existing_hash)
+                );
+                self.remove_transaction(existing_hash);
             }
         }
 
@@ -3985,6 +3987,12 @@ impl MempoolManager {
             .or_default()
             .push(tx_hash);
         self.invalidate_fee_ranking();
+        if let Some(tracking) = rbf_replacement {
+            self.rbf_tracking
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(tx_hash, tracking);
+        }
 
         let from_reload = self.loading_from_disk.load(Ordering::Acquire);
         let from_package = self.admitting_package.load(Ordering::Acquire);
@@ -4161,29 +4169,139 @@ impl MempoolManager {
         self.pool_lock().transactions.get(hash).cloned()
     }
 
+    fn snapshot_rbf_victim(&self, hash: Hash, tx: Transaction) -> RbfVictim {
+        RbfVictim {
+            hash,
+            witnesses: self.get_transaction_witnesses(&hash),
+            fee_rate: self
+                .fee_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&hash)
+                .copied(),
+            fee_basis: self
+                .fee_basis
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&hash)
+                .copied(),
+            timestamp: self
+                .tx_timestamps
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&hash)
+                .copied(),
+            height: self
+                .tx_heights
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&hash)
+                .copied(),
+            fee_delta: self
+                .fee_deltas
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&hash)
+                .copied(),
+            tracking: self
+                .rbf_tracking
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&hash)
+                .cloned(),
+            adjusted_vsize: self.pool_lock().adjusted_vsize.get(&hash).copied(),
+            tx,
+        }
+    }
+
     /// Put back transactions an RBF replacement removed after a later admission check failed.
-    fn restore_rbf_victims(&self, saved: &[(Hash, Transaction, Option<Vec<Witness>>)]) {
-        for (hash, tx, witnesses) in saved {
-            let wtxid = crate::network::txhash::calculate_wtxid(tx, witnesses.as_deref());
+    fn restore_rbf_victims(&self, saved: &[RbfVictim]) {
+        let restored: HashSet<Hash> = saved.iter().map(|victim| victim.hash).collect();
+        for victim in saved {
+            let wtxid =
+                crate::network::txhash::calculate_wtxid(&victim.tx, victim.witnesses.as_deref());
             let mut pool = self.pool_lock();
-            if pool.transactions.contains_key(hash) {
+            if pool.transactions.contains_key(&victim.hash) {
                 continue;
             }
-            pool.transactions.insert(*hash, tx.clone());
-            pool.wtxids.insert(*hash, wtxid);
-            if let Some(wits) = witnesses {
-                pool.tx_witnesses.insert(*hash, wits.clone());
+            pool.transactions.insert(victim.hash, victim.tx.clone());
+            pool.wtxids.insert(victim.hash, wtxid);
+            if let Some(wits) = &victim.witnesses {
+                pool.tx_witnesses.insert(victim.hash, wits.clone());
             }
-            for input in &tx.inputs {
+            if let Some(vsize) = victim.adjusted_vsize {
+                pool.adjusted_vsize.insert(victim.hash, vsize);
+            }
+            for input in &victim.tx.inputs {
                 pool.spent_outputs.insert(input.prevout);
-                pool.spenders.insert(input.prevout, *hash);
+                pool.spenders.insert(input.prevout, victim.hash);
             }
             drop(pool);
             self.mempool
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(*hash);
+                .insert(victim.hash);
+            if let Some(fee_rate) = victim.fee_rate {
+                self.fee_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(victim.hash, fee_rate);
+                self.fee_index
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(Reverse(fee_rate))
+                    .or_default()
+                    .push(victim.hash);
+            }
+            if let Some(basis) = victim.fee_basis {
+                self.fee_basis
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(victim.hash, basis);
+            }
+            if let Some(timestamp) = victim.timestamp {
+                self.tx_timestamps
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(victim.hash, timestamp);
+            }
+            if let Some(height) = victim.height {
+                self.tx_heights
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(victim.hash, height);
+            }
+            if let Some(delta) = victim.fee_delta {
+                self.fee_deltas
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(victim.hash, delta);
+            }
+            if let Some(tracking) = &victim.tracking {
+                self.rbf_tracking
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(victim.hash, tracking.clone());
+            }
         }
+        let pool_txs: Vec<(Hash, Transaction)> = {
+            let pool = self.pool_lock();
+            pool.transactions
+                .iter()
+                .map(|(hash, tx)| (*hash, tx.clone()))
+                .collect()
+        };
+        for (hash, tx) in pool_txs {
+            if restored.contains(&hash)
+                || tx
+                    .inputs
+                    .iter()
+                    .any(|input| restored.contains(&input.prevout.hash))
+            {
+                self.update_dependency_graph(&tx, &hash);
+            }
+        }
+        self.invalidate_fee_ranking();
     }
 
     /// Look up a pooled transaction by witness txid.

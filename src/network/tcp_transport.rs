@@ -178,7 +178,7 @@ pub struct TcpConnection {
     pub(crate) reader: std::sync::Arc<tokio::sync::Mutex<tokio::io::ReadHalf<TcpStream>>>,
     pub(crate) writer: std::sync::Arc<tokio::sync::Mutex<tokio::io::WriteHalf<TcpStream>>>,
     pub(crate) peer_addr: TransportAddr,
-    pub(crate) connected: std::sync::atomic::AtomicBool,
+    pub(crate) connected: std::sync::Arc<std::sync::atomic::AtomicBool>,
     max_message_length: usize,
 }
 
@@ -192,7 +192,7 @@ impl TcpConnection {
             reader: std::sync::Arc::new(tokio::sync::Mutex::new(reader)),
             writer: std::sync::Arc::new(tokio::sync::Mutex::new(writer)),
             peer_addr,
-            connected: std::sync::atomic::AtomicBool::new(true),
+            connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             max_message_length,
         }
     }
@@ -200,7 +200,7 @@ impl TcpConnection {
 
 #[async_trait::async_trait]
 impl TransportConnection for TcpConnection {
-    async fn send(&self, data: &[u8]) -> Result<()> {
+    async fn send(&mut self, data: &[u8]) -> Result<()> {
         use std::sync::atomic::Ordering;
         use tokio::io::AsyncWriteExt;
 
@@ -219,7 +219,7 @@ impl TransportConnection for TcpConnection {
         Ok(())
     }
 
-    async fn recv(&self) -> Result<Vec<u8>> {
+    async fn recv(&mut self) -> Result<Vec<u8>> {
         use std::sync::atomic::Ordering;
         use tokio::io::AsyncReadExt;
 
@@ -297,7 +297,7 @@ impl TransportConnection for TcpConnection {
         self.connected.load(Ordering::Relaxed)
     }
 
-    async fn close(&self) -> Result<()> {
+    async fn close(&mut self) -> Result<()> {
         use std::sync::atomic::Ordering;
         use tokio::io::AsyncWriteExt;
 
@@ -308,6 +308,16 @@ impl TransportConnection for TcpConnection {
             self.connected.store(false, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    fn try_clone_connection(&self) -> Option<Box<dyn TransportConnection>> {
+        Some(Box::new(Self {
+            reader: std::sync::Arc::clone(&self.reader),
+            writer: std::sync::Arc::clone(&self.writer),
+            peer_addr: self.peer_addr.clone(),
+            connected: std::sync::Arc::clone(&self.connected),
+            max_message_length: self.max_message_length,
+        }))
     }
 }
 
@@ -346,5 +356,32 @@ mod tests {
             let result = transport.connect(iroh_addr).await;
             assert!(result.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn tcp_connection_clone_sends_while_recv_blocks() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let (mut server, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 24];
+            tokio::io::AsyncReadExt::read_exact(&mut server, &mut buf)
+                .await
+                .unwrap();
+            buf
+        });
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut read_half = TcpConnection::new(client, TransportAddr::Tcp(addr), 1024 * 1024);
+        let mut write_half = read_half.try_clone_connection().expect("tcp clones");
+
+        let recv_task = tokio::spawn(async move { read_half.recv().await });
+        tokio::task::yield_now().await;
+
+        let frame = [0xabu8; 24];
+        write_half.send(&frame).await.unwrap();
+        assert_eq!(accept.await.unwrap(), frame);
+        write_half.close().await.unwrap();
+        assert!(!write_half.is_connected());
+        let _ = recv_task.await;
     }
 }
