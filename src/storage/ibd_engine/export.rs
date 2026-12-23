@@ -146,6 +146,36 @@ impl Drop for SpillPath {
     }
 }
 
+/// Removes the E4 append-run directory on drop unless explicitly cleared.
+/// Prevents multi-GiB `blvm-export-e4-*` directories from remaining pinned on
+/// disk if `spill_append_run` fails mid-export (e.g. ENOSPC).
+#[derive(Default)]
+struct AppendDir {
+    path: Option<PathBuf>,
+}
+
+impl AppendDir {
+    fn set(&mut self, path: PathBuf) {
+        self.path = Some(path);
+    }
+
+    fn take(&mut self) -> Option<PathBuf> {
+        self.path.take()
+    }
+
+    fn path(&self) -> Option<&PathBuf> {
+        self.path.as_ref()
+    }
+}
+
+impl Drop for AppendDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.path.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 struct CheckpointChunkWriter<'a> {
     db: &'a UtxoDatabase,
     tree: &'a dyn Tree,
@@ -170,7 +200,7 @@ struct CheckpointChunkWriter<'a> {
     /// E4: defer LMDB puts; spill key-sorted runs; merge + MDB_APPEND.
     append_load: bool,
     append_runs: Vec<PathBuf>,
-    append_dir: Option<PathBuf>,
+    append_dir: AppendDir,
     /// Keys deleted in the in-memory overlay at/below `checkpoint_height`. Filtered out in
     /// `absorb_live_add` before fetch/encode/MuHash/LMDB write so `overlay_ms` is 0 and
     /// checkpoint MuHash never includes spent UTXOs.
@@ -206,7 +236,7 @@ impl<'a> CheckpointChunkWriter<'a> {
             sort_ms: 0,
             append_load: export_append_load(),
             append_runs: Vec::new(),
-            append_dir: None,
+            append_dir: AppendDir::default(),
             mem_deletes: rustc_hash::FxHashSet::default(),
         }
     }
@@ -236,7 +266,7 @@ impl<'a> CheckpointChunkWriter<'a> {
     }
 
     fn ensure_append_dir(&mut self) -> Result<&PathBuf> {
-        if self.append_dir.is_none() {
+        if self.append_dir.path().is_none() {
             let mut dir = export_tmpdir(self.db);
             dir.push(format!(
                 "blvm-export-e4-{}-{}",
@@ -245,9 +275,9 @@ impl<'a> CheckpointChunkWriter<'a> {
             ));
             std::fs::create_dir_all(&dir)
                 .with_context(|| format!("E4 append dir create {}", dir.display()))?;
-            self.append_dir = Some(dir);
+            self.append_dir.set(dir);
         }
-        Ok(self.append_dir.as_ref().expect("append_dir"))
+        Ok(self.append_dir.path().expect("append_dir"))
     }
 
     /// Spill already key-sorted `kv_pairs` as one merge run (E4).
@@ -567,11 +597,10 @@ impl<'a> CheckpointChunkWriter<'a> {
     /// E4: k-way merge of key-sorted runs → `MDB_APPEND` into the (cleared) ping-pong tree.
     fn merge_append_load(&mut self) -> Result<()> {
         let runs = std::mem::take(&mut self.append_runs);
-        let dir = self.append_dir.take();
+        let _dir_guard = AppendDir {
+            path: self.append_dir.take(),
+        };
         if runs.is_empty() {
-            if let Some(d) = dir {
-                let _ = std::fs::remove_dir_all(d);
-            }
             return Ok(());
         }
         let t0 = std::time::Instant::now();
@@ -636,9 +665,6 @@ impl<'a> CheckpointChunkWriter<'a> {
                             for p in &runs {
                                 let _ = std::fs::remove_file(p);
                             }
-                            if let Some(d) = dir.as_ref() {
-                                let _ = std::fs::remove_dir_all(d);
-                            }
                             return Err(e);
                         }
                     }
@@ -671,9 +697,6 @@ impl<'a> CheckpointChunkWriter<'a> {
 
         for p in &runs {
             let _ = std::fs::remove_file(p);
-        }
-        if let Some(d) = dir {
-            let _ = std::fs::remove_dir_all(d);
         }
         Ok(())
     }
@@ -1848,7 +1871,7 @@ mod tests {
         ];
         w.spill_append_run().unwrap();
         w.live_count = 10;
-        let scratch = w.append_dir.clone().expect("append dir");
+        let scratch = w.append_dir.path().cloned().expect("append dir");
         assert!(
             scratch.starts_with(dir.path()),
             "spill lives in the engine dir: {scratch:?}"
@@ -2093,6 +2116,24 @@ mod tests {
         assert_eq!(
             inc_rows, full_rows,
             "UTXO tree KV contents must match exactly"
+        );
+    }
+
+    #[test]
+    fn append_dir_drop_cleans_up_temp_run_dir() {
+        let parent = tempfile::TempDir::new().unwrap();
+        let run_dir = parent.path().join("blvm-export-e4-336363-99999");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(run_dir.join("run-00000.bin"), b"partial").unwrap();
+
+        {
+            let mut guard = AppendDir::default();
+            guard.set(run_dir.clone());
+            assert!(run_dir.exists());
+        }
+        assert!(
+            !run_dir.exists(),
+            "AppendDir drop must remove blvm-export-e4-* after failed spill"
         );
     }
 }
