@@ -18,8 +18,14 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 
 /// Opaque bearer token registered server-side (not a self-describing JWT/HMAC credential).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct AuthToken(String);
+
+impl std::fmt::Debug for AuthToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthToken([redacted])")
+    }
+}
 
 impl AuthToken {
     pub fn new(token: String) -> Self {

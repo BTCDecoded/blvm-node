@@ -204,7 +204,18 @@ pub fn open_trust_anchor_snapshot(
         anyhow::bail!("assumeutxo height {} has no compiled hash", data.height);
     }
     let mut manager = AssumeUtxoManager::new(data_dir);
-    Ok(Some(manager.load_snapshot(data.height)?))
+    let (utxo_set, metadata) = manager.load_snapshot(data.height)?;
+    if metadata.block_hash != data.block_hash || metadata.block_height != data.height {
+        anyhow::bail!("snapshot metadata does not match the compiled AssumeUTXO entry");
+    }
+    let expected = data
+        .hash_serialized
+        .ok_or_else(|| anyhow::anyhow!("assumeutxo height {} has no compiled hash", data.height))?;
+    let computed = AssumeUtxoManager::calculate_utxo_hash(&utxo_set)?;
+    if computed != expected {
+        anyhow::bail!("snapshot hash does not match the compiled AssumeUTXO entry");
+    }
+    Ok(Some((utxo_set, metadata)))
 }
 
 /// Look up full AssumeutxoData for a block hash. Returns None if not a known snapshot.
@@ -619,10 +630,15 @@ impl AssumeUtxoManager {
             }
             info!("Snapshot hash verified!");
         } else {
-            warn!(
-                "No expected hash for snapshot at height {} - using without verification",
-                height
-            );
+            return Err(anyhow::anyhow!(
+                "No expected hash for snapshot at height {height}"
+            ));
+        }
+        if metadata.block_height != height {
+            return Err(anyhow::anyhow!(
+                "snapshot height {} does not match requested height {height}",
+                metadata.block_height
+            ));
         }
 
         self.loaded_snapshot = Some(metadata.clone());
@@ -746,7 +762,9 @@ mod tests {
 
         // Load snapshot
         let mut manager2 = AssumeUtxoManager::new(dir.path());
-        let (loaded_set, loaded_metadata) = manager2.load_snapshot(height).unwrap();
+        let path = dir.path().join(format!("utxo_snapshot_{height}.dat"));
+        let (loaded_set, loaded_metadata) = manager2.load_snapshot_from_path(&path).unwrap();
+        assert!(manager2.load_snapshot(height).is_err());
 
         assert_eq!(loaded_set.len(), utxo_set.len());
         assert_eq!(loaded_metadata.block_height, metadata.block_height);
@@ -866,7 +884,12 @@ mod tests {
         );
 
         let mut round_trip = AssumeUtxoManager::new(dir.path());
-        assert!(round_trip.load_snapshot(100).is_ok());
+        assert!(round_trip.load_snapshot(100).is_err());
+        assert!(
+            round_trip
+                .load_snapshot_from_path(&dir.path().join("utxo_snapshot_100.dat"))
+                .is_ok()
+        );
 
         let manager = AssumeUtxoManager::new(dir.path());
         manager
@@ -884,7 +907,12 @@ mod tests {
             .create_snapshot(&utxo_set, [3u8; 32], 800_000)
             .unwrap();
         let mut written = AssumeUtxoManager::new(dir.path());
-        assert!(written.load_snapshot(800_000).is_ok());
+        assert!(written.load_snapshot(800_000).is_err());
+        assert!(
+            written
+                .load_snapshot_from_path(&dir.path().join("utxo_snapshot_800000.dat"))
+                .is_ok()
+        );
     }
 
     #[test]

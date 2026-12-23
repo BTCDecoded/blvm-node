@@ -41,6 +41,8 @@ fn inventory_requests_tx(inv_type: u32) -> bool {
 
 impl NetworkManager {
     /// Answer a peer `getdata` using chain/mempool storage.
+    /// A body send failure is warned; remaining items are still served.
+    /// Missing storage sends notfound for the whole inventory.
     pub(crate) async fn serve_getdata_request(
         &self,
         peer_addr: SocketAddr,
@@ -301,11 +303,30 @@ impl NetworkManager {
 }
 
 fn inventory_includes_witness(inv_type: u32) -> bool {
-    inv_type & MSG_WITNESS_FLAG != 0
+    inv_type & MSG_WITNESS_FLAG != 0 || inv_type == crate::network::inventory::MSG_WTX
 }
 
 fn block_payload_has_witness_marker(payload: &[u8]) -> bool {
-    payload.len() >= 82 && payload[80] == 0x00 && payload[81] == 0x01
+    if payload.len() < 82 {
+        return false;
+    }
+    let mut i = 80usize;
+    let first = payload[i];
+    i += 1;
+    let tx_count = if first < 0xfd {
+        first as usize
+    } else if first == 0xfd && payload.len() >= i + 2 {
+        let n = u16::from_le_bytes([payload[i], payload[i + 1]]) as usize;
+        i += 2;
+        n
+    } else if first == 0xfe && payload.len() >= i + 4 {
+        let n = u32::from_le_bytes(payload[i..i + 4].try_into().unwrap()) as usize;
+        i += 4;
+        n
+    } else {
+        return false;
+    };
+    tx_count > 0 && payload.len() >= i + 6 && payload[i + 4] == 0x00 && payload[i + 5] == 0x01
 }
 
 fn build_block_wire(
@@ -400,6 +421,20 @@ fn build_tx_wire(
         {
             witnesses = from_pool;
         }
+        let msg = ProtocolMessage::Tx(TxMessage {
+            transaction: tx,
+            witnesses,
+        });
+        return Ok(Some(ProtocolParser::serialize_message(&msg)?));
+    }
+    if let Some(mm) = mempool_mgr
+        && let Some((_txid, tx, pool_witnesses)) = mm.get_transaction_by_wtxid(hash)
+    {
+        let witnesses = if include_witness {
+            pool_witnesses.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let msg = ProtocolMessage::Tx(TxMessage {
             transaction: tx,
             witnesses,

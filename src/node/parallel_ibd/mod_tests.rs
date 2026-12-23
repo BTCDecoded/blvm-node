@@ -4691,6 +4691,7 @@ mod invalid_block_marking_c2_tests {
         blocks_to_feed: &[(u64, Block)],
         fresh_commit: bool,
     ) -> anyhow::Result<()> {
+        crate::node::parallel_ibd::local_block::reset_disk_loaded_for_test();
         let blockstore = storage.blocks();
         let protocol = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::Regtest)?);
         let parallel_ibd = Arc::new(ParallelIBD::new(ParallelIBDConfig {

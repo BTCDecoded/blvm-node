@@ -2975,6 +2975,9 @@ impl MempoolManager {
                 }
             };
             for (tx, _) in &txs {
+                self.fill_snapshot_misses(tx, &mut package_utxo);
+            }
+            for (tx, _) in &txs {
                 let txid = blvm_protocol::block::calculate_tx_id(tx);
                 for (index, output) in tx.outputs.iter().enumerate() {
                     package_utxo.insert(
@@ -3734,6 +3737,33 @@ impl MempoolManager {
             // Pay for every transaction this replacement removes, once. A fee that
             // beats each conflict and stays under their sum still deletes both.
             let displaced: HashSet<Hash> = conflicting_tx_hashes.iter().copied().collect();
+            if utxo_wired {
+                let displaced_txs: Vec<Transaction> = {
+                    let pool = self.pool_lock();
+                    displaced
+                        .iter()
+                        .filter_map(|hash| pool.transactions.get(hash).cloned())
+                        .collect()
+                };
+                for displaced_tx in &displaced_txs {
+                    self.fill_snapshot_misses(displaced_tx, &mut utxo_snapshot);
+                    for input in &displaced_tx.inputs {
+                        if utxo_snapshot.contains_key(&input.prevout) {
+                            continue;
+                        }
+                        if let Some(utxo) = self
+                            .utxo_set_arc
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                            .and_then(|arc| arc.try_lock().ok())
+                            .and_then(|guard| guard.get(&input.prevout).cloned())
+                        {
+                            utxo_snapshot.insert(input.prevout, utxo);
+                        }
+                    }
+                }
+            }
             let (displaced_fee, _) = self.package_fee_and_vsize(&displaced, &utxo_snapshot);
             let new_fee = self.calculate_transaction_fee(&tx, &utxo_snapshot) as i64;
             let bandwidth = (effective_policy.incremental_relay_fee as u128)
@@ -3768,49 +3798,6 @@ impl MempoolManager {
                         hex::encode(existing_hash)
                     );
                     return Ok(false);
-                }
-            }
-
-            // All checks passed — remove every displaced transaction.
-            for existing_hash in &conflicting_tx_hashes {
-                debug!(
-                    "RBF replacement: removing displaced transaction {}",
-                    hex::encode(existing_hash)
-                );
-                self.remove_transaction(existing_hash);
-            }
-
-            // Update RBF tracking (anchor to the primary direct conflict).
-            let primary_hash = direct_conflicts[0];
-            let original_hash = {
-                let tracking = self.rbf_tracking.read().unwrap_or_else(|e| e.into_inner());
-                tracking
-                    .get(&primary_hash)
-                    .map(|t| t.original_tx_hash)
-                    .unwrap_or(primary_hash)
-            };
-            let replacement_count = {
-                let tracking = self.rbf_tracking.read().unwrap_or_else(|e| e.into_inner());
-                let counts = direct_conflicts.iter().map(|hash| {
-                    tracking
-                        .get(hash)
-                        .map(|entry| entry.replacement_count)
-                        .unwrap_or(0)
-                });
-                next_replacement_count(counts)
-            };
-            {
-                let mut tracking = self.rbf_tracking.write().unwrap_or_else(|e| e.into_inner());
-                tracking.insert(
-                    tx_hash,
-                    RbfTracking {
-                        replacement_count,
-                        last_replacement_time: Self::current_timestamp(),
-                        original_tx_hash: original_hash,
-                    },
-                );
-                for h in &conflicting_tx_hashes {
-                    tracking.remove(h);
                 }
             }
         } else {
@@ -3849,6 +3836,49 @@ impl MempoolManager {
             return Ok(false);
         }
 
+        // Remove displaced transactions only after every admission check has passed.
+        if !conflicting_tx_hashes.is_empty() {
+            for existing_hash in &conflicting_tx_hashes {
+                debug!(
+                    "RBF replacement: removing displaced transaction {}",
+                    hex::encode(existing_hash)
+                );
+                self.remove_transaction(existing_hash);
+            }
+            let primary_hash = direct_conflicts[0];
+            let original_hash = {
+                let tracking = self.rbf_tracking.read().unwrap_or_else(|e| e.into_inner());
+                tracking
+                    .get(&primary_hash)
+                    .map(|t| t.original_tx_hash)
+                    .unwrap_or(primary_hash)
+            };
+            let replacement_count = {
+                let tracking = self.rbf_tracking.read().unwrap_or_else(|e| e.into_inner());
+                let counts = direct_conflicts.iter().map(|hash| {
+                    tracking
+                        .get(hash)
+                        .map(|entry| entry.replacement_count)
+                        .unwrap_or(0)
+                });
+                next_replacement_count(counts)
+            };
+            {
+                let mut tracking = self.rbf_tracking.write().unwrap_or_else(|e| e.into_inner());
+                tracking.insert(
+                    tx_hash,
+                    RbfTracking {
+                        replacement_count,
+                        last_replacement_time: Self::current_timestamp(),
+                        original_tx_hash: original_hash,
+                    },
+                );
+                for h in &conflicting_tx_hashes {
+                    tracking.remove(h);
+                }
+            }
+        }
+
         // Add transaction to mempool (store full transaction + optional witnesses)
         {
             let wtxid = crate::network::txhash::calculate_wtxid(&tx, witnesses.as_deref());
@@ -3860,6 +3890,12 @@ impl MempoolManager {
                     pool.transactions.len()
                 );
                 return Ok(false);
+            }
+            for input in &tx.inputs {
+                if pool.spent_outputs.contains(&input.prevout) {
+                    debug!("Transaction conflicts with existing mempool transaction");
+                    return Ok(false);
+                }
             }
             pool.transactions.insert(tx_hash, tx.clone());
             pool.wtxids.insert(tx_hash, wtxid);
@@ -4085,6 +4121,22 @@ impl MempoolManager {
     /// Get transaction by hash
     pub fn get_transaction(&self, hash: &Hash) -> Option<Transaction> {
         self.pool_lock().transactions.get(hash).cloned()
+    }
+
+    /// Look up a pooled transaction by witness txid.
+    pub fn get_transaction_by_wtxid(
+        &self,
+        wtxid: &Hash,
+    ) -> Option<(Hash, Transaction, Option<Vec<Witness>>)> {
+        let pool = self.pool_lock();
+        for (txid, stored) in &pool.wtxids {
+            if stored == wtxid {
+                let tx = pool.transactions.get(txid)?.clone();
+                let witnesses = pool.tx_witnesses.get(txid).cloned();
+                return Some((*txid, tx, witnesses));
+            }
+        }
+        None
     }
 
     /// Get all transactions

@@ -1125,6 +1125,40 @@ impl BlockchainRpc {
         let (utxo_set, metadata) = manager
             .load_snapshot_from_path(path)
             .map_err(|e| RpcError::internal_error(e.to_string()))?;
+        let network = match storage.chain().consensus_network().ok() {
+            Some(blvm_protocol::types::Network::Testnet) => "testnet",
+            Some(blvm_protocol::types::Network::Testnet4) => "testnet4",
+            Some(blvm_protocol::types::Network::Regtest) => "regtest",
+            Some(blvm_protocol::types::Network::Signet) => "signet",
+            _ => "mainnet",
+        };
+        let Some(expected) = crate::storage::assumeutxo::assumeutxo_data_for_blockhash(
+            network,
+            &metadata.block_hash,
+        ) else {
+            return Err(RpcError::invalid_params(
+                "snapshot block hash is not a compiled AssumeUTXO entry",
+            )
+            .into());
+        };
+        if expected.height != metadata.block_height {
+            return Err(RpcError::invalid_params(
+                "snapshot height does not match the compiled entry",
+            )
+            .into());
+        }
+        if let Some(expected_hash) = expected.hash_serialized {
+            let computed = AssumeUtxoManager::calculate_utxo_hash(&utxo_set)
+                .map_err(|e| RpcError::internal_error(e.to_string()))?;
+            if computed != expected_hash {
+                return Err(RpcError::invalid_params(
+                    "snapshot UTXO hash does not match the compiled entry",
+                )
+                .into());
+            }
+        } else {
+            return Err(RpcError::invalid_params("compiled AssumeUTXO entry has no hash").into());
+        }
 
         if let Some(base) = params.get(1).filter(|value| !value.is_null()) {
             let base_hex = base
@@ -2166,7 +2200,7 @@ impl BlockchainRpc {
         }
 
         let deadline = tokio::time::Instant::now()
-            + tokio::time::Duration::from_secs(timeout_secs.unwrap_or(0));
+            + tokio::time::Duration::from_secs(timeout_secs.unwrap_or(0).min(86_400));
         let poll_interval = POLL_INTERVAL_WAIT_FOR_BLOCK;
 
         while tokio::time::Instant::now() < deadline {
@@ -2231,7 +2265,7 @@ impl BlockchainRpc {
         }
 
         let deadline = tokio::time::Instant::now()
-            + tokio::time::Duration::from_secs(timeout_secs.unwrap_or(0));
+            + tokio::time::Duration::from_secs(timeout_secs.unwrap_or(0).min(86_400));
         let poll_interval = POLL_INTERVAL_WAIT_FOR_BLOCK;
 
         while tokio::time::Instant::now() < deadline {
@@ -2282,7 +2316,7 @@ impl BlockchainRpc {
         }
 
         let deadline = tokio::time::Instant::now()
-            + tokio::time::Duration::from_secs(timeout_secs.unwrap_or(0));
+            + tokio::time::Duration::from_secs(timeout_secs.unwrap_or(0).min(86_400));
         let poll_interval = POLL_INTERVAL_WAIT_FOR_BLOCK;
 
         while tokio::time::Instant::now() < deadline {

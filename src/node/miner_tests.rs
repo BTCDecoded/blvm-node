@@ -188,13 +188,14 @@ fn selector_keeps_sigop_cost_at_or_under_80000() {
         mempool.add_transaction(tx);
     }
     let selected = selector.select_transactions(&mempool, &blvm_protocol::UtxoSet::default());
-    assert_eq!(selected.len(), 5);
+    // Coinbase reserves 4. Each fixture tx costs 16_000, so four fit: 4 + 64_000.
+    assert_eq!(selected.len(), 4);
     let mut cost = 0u64;
     for tx in &selected {
         cost += tx_sigop_cost(tx, &blvm_protocol::UtxoSet::default(), &[], None);
     }
-    assert!(cost <= 80_000);
-    assert_eq!(cost, 80_000);
+    assert!(cost + 4 <= 80_000);
+    assert_eq!(cost, 64_000);
 }
 
 #[test]

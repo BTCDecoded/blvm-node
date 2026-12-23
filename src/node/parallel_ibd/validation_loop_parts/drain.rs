@@ -274,7 +274,7 @@ fn persist_and_flush_validated_block(
     let read_from_disk = super::local_block::take_block_read_from_disk(next_height);
     let persisted_by_lane =
         super::local_block::take_block_persisted_by_lane(next_height, &block_hash);
-    let already_persisted = super::local_block::should_skip_block_store_write_loaded(
+    let mut already_persisted = super::local_block::should_skip_block_store_write_loaded(
         state.blockstore.as_ref(),
         next_height,
         &block_hash,
@@ -283,6 +283,14 @@ fn persist_and_flush_validated_block(
         super::local_block::disk_load_covers(next_height) || read_from_disk || persisted_by_lane,
     )
     .unwrap_or(false);
+    // Disk-load marks are process-global. Skip the write only when this store
+    // already has the body, unless prune will drop it.
+    if already_persisted && !(prune_horizon > 0 && next_height < prune_horizon) {
+        already_persisted = state
+            .blockstore
+            .has_block_body(&block_hash)
+            .unwrap_or(already_persisted);
+    }
     let drain_skipchk_us = t_drain_skipchk.elapsed().as_micros() as u64;
 
     if next_height == state.local_replay_max_height + 1 && state.local_replay_max_height > 0 {

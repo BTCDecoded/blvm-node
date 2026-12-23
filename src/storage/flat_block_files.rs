@@ -388,6 +388,14 @@ impl AppendLog {
             .writer
             .lock()
             .map_err(|_| anyhow!("flat-file writer mutex poisoned"))?;
+        self.reclaim_unreferenced_locked(&st, referenced)
+    }
+
+    fn reclaim_unreferenced_locked(
+        &self,
+        st: &WriterState,
+        referenced: &HashSet<u32>,
+    ) -> Result<(usize, u64)> {
         let active_no = st.file_no;
         let mut candidates = Vec::new();
         for entry in fs::read_dir(&self.dir)
@@ -430,7 +438,6 @@ impl AppendLog {
                 }
             }
         }
-        drop(st);
         Ok((removed, freed))
     }
 
@@ -648,6 +655,35 @@ impl FlatBlockFiles {
     /// Fast-path check before scanning LMDB at open: true when at least one older segment exists.
     pub(crate) fn has_inactive_segments(&self) -> bool {
         self.blocks.has_inactive_segments() || self.undos.has_inactive_segments()
+    }
+
+    /// Scan locators while both writer locks are held, then unlink unreferenced segments.
+    pub(crate) fn reclaim_with_locator_scan<F>(&self, scan: F) -> Result<FlatReclaimStats>
+    where
+        F: FnOnce() -> Result<(HashSet<u32>, HashSet<u32>)>,
+    {
+        let _blocks = self
+            .blocks
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("flat-file writer mutex poisoned"))?;
+        let _undos = self
+            .undos
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("flat-file writer mutex poisoned"))?;
+        let (referenced_blk, referenced_rev) = scan()?;
+        let (blk_files_removed, blk_freed) = self
+            .blocks
+            .reclaim_unreferenced_locked(&_blocks, &referenced_blk)?;
+        let (rev_files_removed, rev_freed) = self
+            .undos
+            .reclaim_unreferenced_locked(&_undos, &referenced_rev)?;
+        Ok(FlatReclaimStats {
+            blk_files_removed,
+            rev_files_removed,
+            bytes_freed: blk_freed.saturating_add(rev_freed),
+        })
     }
 
     /// Unlink older (`file_no < active_file_no`) `blk` and `rev` segments not referenced by any

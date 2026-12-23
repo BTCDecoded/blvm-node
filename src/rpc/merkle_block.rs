@@ -166,7 +166,8 @@ fn traverse_and_extract(
         } else {
             left
         };
-        if right == left && height > 0 {
+        if right == left && height > 0 && pos * 2 + 1 < calc_tree_width(n_transactions, height - 1)
+        {
             *bad = true;
         }
         merge_merkle_node(&left, &right)

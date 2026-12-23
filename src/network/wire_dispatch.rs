@@ -850,10 +850,12 @@ impl NetworkManager {
                     .count();
 
                 let mut refused_blocks_only = None;
+                let mut started_ibd_serving = false;
                 if block_getdata_is_historical_download(block_count) {
                     match self.ibd_protection().can_serve_ibd(peer_addr).await {
                         Ok(true) => {
                             self.ibd_protection().start_ibd_serving(peer_addr).await;
+                            started_ibd_serving = true;
                             debug!("IBD protection: Allowing block request from {}", peer_addr);
                         }
                         Ok(false) => {
@@ -901,7 +903,7 @@ impl NetworkManager {
                     self.serve_getdata_request(peer_addr, getdata, protocol_version)
                         .await
                 };
-                if block_getdata_is_historical_download(block_count) {
+                if started_ibd_serving {
                     // Pair start_ibd_serving — without this, concurrent count leaks to the cap
                     // and Mode T / archive getdata is rejected mid-soak.
                     self.ibd_protection().stop_ibd_serving(peer_addr).await;

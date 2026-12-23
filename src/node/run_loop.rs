@@ -157,25 +157,40 @@ pub(crate) async fn run(node: &mut super::Node) -> Result<()> {
                             .get_tip_hash_and_height()
                             .unwrap_or(([0u8; 32], current_height));
 
-                        let connected = match crate::node::block_processor::parse_block_from_wire(
-                            &block_data,
-                        ) {
-                            Ok((block, witnesses)) => {
+                        let connected = match blocks_arc.get_block(&block_hash) {
+                            Ok(Some(block)) => {
+                                let witnesses =
+                                    crate::node::block_processor::load_witnesses_for_block(
+                                        blocks_arc.as_ref(),
+                                        &block,
+                                        tip_height,
+                                        node.protocol.get_protocol_version(),
+                                    )
+                                    .ok();
                                 let obs = crate::node::fee_estimator::block_observation(
-                                    &block, &witnesses, tip_height, block_hash,
+                                    &block,
+                                    witnesses.as_deref().unwrap_or(&[]),
+                                    tip_height,
+                                    block_hash,
                                 );
                                 Some((block, obs))
                             }
-                            Err(err) => {
-                                warn!(
-                                    "wire block parse failed after connect at height {tip_height}: {err}"
-                                );
-                                blocks_arc
-                                    .get_block(&block_hash)
-                                    .ok()
-                                    .flatten()
-                                    .map(|block| (block, None))
-                            }
+                            _ => match crate::node::block_processor::parse_block_from_wire(
+                                &block_data,
+                            ) {
+                                Ok((block, witnesses)) => {
+                                    let obs = crate::node::fee_estimator::block_observation(
+                                        &block, &witnesses, tip_height, block_hash,
+                                    );
+                                    Some((block, obs))
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        "tip block {block_hash:?} missing after connect at height {tip_height}: {err}"
+                                    );
+                                    None
+                                }
+                            },
                         };
                         if let Some((block, obs)) = connected {
                             node.mempool_manager

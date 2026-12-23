@@ -397,6 +397,8 @@ impl Node {
         // Governance is handled via the blvm-governance module (webhooks, proposal store, etc.)
 
         self.network = network;
+        self.mempool_manager
+            .set_utxo_set_arc(self.network.utxo_set_arc());
         self.config = Some(config.clone());
 
         // Apply RPC config (max request size, request timeouts, connection limits).

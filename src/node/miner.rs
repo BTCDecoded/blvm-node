@@ -102,7 +102,8 @@ impl TransactionSelector {
             0
         };
         let mut current_weight = TEMPLATE_RESERVE_WEIGHT.min(self.max_block_weight);
-        let mut current_sigops = 0u64;
+        // Connect counts the coinbase. A standard P2PKH coinbase costs 4.
+        let mut current_sigops = 4u64;
         let mut waiting: VecDeque<Transaction> = VecDeque::new();
 
         let transactions =

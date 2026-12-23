@@ -528,8 +528,10 @@ fn align_snapshot_slot_height(storage: &Storage, height: u64) -> Result<()> {
 /// that batch and before `update_tip` leaves the new coins under the old tip.
 /// Replaying the reorg would then look up coins that are already spent.
 pub(crate) fn recover_snapshot_commit(storage: &Storage, blockstore: &BlockStore) -> Result<()> {
-    let Some((_, tree)) = storage.open_engine_resume_snapshot()? else {
-        return Ok(());
+    let tree = if let Some((_, tree)) = storage.open_engine_resume_snapshot()? {
+        tree
+    } else {
+        storage.utxos().utxo_tree()
     };
     if let Some(raw) = tree.get(SNAPSHOT_REORG_ROLLBACK_KEY)? {
         let connect_finished = tree.get(SNAPSHOT_REORG_JOURNAL_KEY)?.is_some();
@@ -1332,6 +1334,13 @@ pub fn try_activate_heavier_fork(
             rewind_snapshot_height(storage, new_height)?;
             let _ = tree.remove(SNAPSHOT_REORG_JOURNAL_KEY);
             let _ = tree.remove(SNAPSHOT_MUHASH_KEY);
+            let _ = tree.remove(SNAPSHOT_REORG_ROLLBACK_KEY);
+        } else if let Some(tree) = &live_tree {
+            // ChainTable reorg writes the journal into `utxos`. Leaving it there
+            // makes every later `load_utxo_set` fail on the short key.
+            let _ = tree.remove(SNAPSHOT_REORG_JOURNAL_KEY);
+            let _ = tree.remove(SNAPSHOT_MUHASH_KEY);
+            let _ = tree.remove(SNAPSHOT_REORG_ROLLBACK_KEY);
         }
         // The run loop keeps using the store. This map is only the coins the connect touched.
         *utxo_set = UtxoSet::default();
