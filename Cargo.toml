@@ -273,7 +273,7 @@ protocol-verification = ["blvm-protocol/protocol-verification"]
 ctv = ["blvm-protocol/ctv", "dep:blvm-consensus"]
 # Hashcover (BIP 360 P2MR + OP_CHECKSHRINCS*) - passed through from blvm-protocol/blvm-consensus
 hashcover = ["blvm-protocol/hashcover", "blvm-consensus?/hashcover"]
-# Hashstone (Hashcover + P-521 tapscript CHECKSIG) - passed through from blvm-protocol/blvm-consensus
+# Hashstone (BIP360 + tapscript leaf 0xc2) - passed through from blvm-protocol/blvm-consensus
 hashstone = ["blvm-protocol/hashstone", "blvm-consensus?/hashstone"]
 # PANIC (CHECKSIGMUX leaf 0xc2 + SHRINCS flag 0x03) - passed through from blvm-protocol/blvm-consensus
 panic = ["blvm-protocol/panic", "blvm-consensus?/panic"]
