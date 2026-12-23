@@ -702,6 +702,7 @@ impl RawTxRpc {
             }
         }
         let armed = package_error.is_none() && transactions.len() > 1;
+        let _waiver = mempool.lock_waiver_session();
         if armed {
             let package_pairs: Vec<(
                 blvm_protocol::Transaction,

@@ -102,6 +102,24 @@ pub(crate) fn restore_disconnected_coins(
     Ok(())
 }
 
+fn abort_disconnected_reorg(
+    storage: &Storage,
+    tree: &dyn Tree,
+    codec: ValueCodec,
+    disconnected_undos: &[BlockUndoLog],
+    live_muhash: Option<&mut blvm_muhash::MuHash3072>,
+    chain_view_held: bool,
+) -> Result<()> {
+    restore_disconnected_coins(tree, codec, disconnected_undos, live_muhash)?;
+    if chain_view_held {
+        crate::node::chain_view::clear();
+    }
+    let restored: Vec<&BlockUndoLog> = disconnected_undos.iter().rev().collect();
+    record_snapshot_coin_delta(storage, snapshot_batch_coin_delta(&[], &restored), None)?;
+    storage.chain().clear_export_count_before_reorg()?;
+    Ok(())
+}
+
 /// Where a reorg or connect reads coins when the in-memory set is empty.
 ///
 /// An IBD export height means the coins live in the snapshot. The chainstate
@@ -1069,14 +1087,34 @@ pub fn try_activate_heavier_fork(
                 live_muhash.as_mut(),
             ) {
                 Ok(undos) => {
-                    storage.chain().remember_export_count_before_reorg()?;
-                    let refs: Vec<&BlockUndoLog> = undos.iter().collect();
-                    record_snapshot_coin_delta(
+                    disconnected_undos.extend(undos);
+                    if let Err(error) = storage.chain().remember_export_count_before_reorg() {
+                        abort_disconnected_reorg(
+                            storage,
+                            tree.as_ref(),
+                            codec,
+                            &disconnected_undos,
+                            live_muhash.as_mut(),
+                            chain_view_held,
+                        )?;
+                        return Err(error);
+                    }
+                    let refs: Vec<&BlockUndoLog> = disconnected_undos.iter().collect();
+                    if let Err(error) = record_snapshot_coin_delta(
                         storage,
                         snapshot_batch_coin_delta(&refs, &[]),
                         None,
-                    )?;
-                    disconnected_undos.extend(undos);
+                    ) {
+                        abort_disconnected_reorg(
+                            storage,
+                            tree.as_ref(),
+                            codec,
+                            &disconnected_undos,
+                            live_muhash.as_mut(),
+                            chain_view_held,
+                        )?;
+                        return Err(error);
+                    }
                 }
                 Err(error) => {
                     restore_disconnected_coins(
@@ -1104,26 +1142,92 @@ pub fn try_activate_heavier_fork(
                 }
             }
         }
-        if let Some(mh) = live_muhash.as_ref() {
-            storage
+        if let Some(mh) = live_muhash.as_ref()
+            && let Err(error) = storage
                 .chain()
-                .persist_ibd_utxo_muhash_running_only(&mh.serialize_running_state())?;
+                .persist_ibd_utxo_muhash_running_only(&mh.serialize_running_state())
+        {
+            abort_disconnected_reorg(
+                storage,
+                tree.as_ref(),
+                codec,
+                &disconnected_undos,
+                live_muhash.as_mut(),
+                chain_view_held,
+            )?;
+            return Err(error);
         }
-        let new_chain = candidate
+        let new_chain = match candidate
             .iter()
             .map(|hash| load_reorg_block(blockstore, hash))
-            .collect::<Result<Vec<_>>>()?;
-        let ancestor_block = new_chain
-            .first()
-            .cloned()
-            .context("reorg fork has no ancestor")?;
-        let ancestor_height = storage
-            .chain()
-            .block_index()
-            .get(&ancestor)?
-            .map(|entry| entry.height)
-            .context("ancestor missing from block index")?;
-        let loaded = read_snapshot_inputs(tree.as_ref(), codec, &new_chain[1..], utxo_set)?;
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(chain) => chain,
+            Err(error) => {
+                abort_disconnected_reorg(
+                    storage,
+                    tree.as_ref(),
+                    codec,
+                    &disconnected_undos,
+                    live_muhash.as_mut(),
+                    chain_view_held,
+                )?;
+                return Err(error);
+            }
+        };
+        let ancestor_block = match new_chain.first().cloned() {
+            Some(block) => block,
+            None => {
+                abort_disconnected_reorg(
+                    storage,
+                    tree.as_ref(),
+                    codec,
+                    &disconnected_undos,
+                    live_muhash.as_mut(),
+                    chain_view_held,
+                )?;
+                anyhow::bail!("reorg fork has no ancestor");
+            }
+        };
+        let ancestor_height = match storage.chain().block_index().get(&ancestor) {
+            Ok(Some(entry)) => entry.height,
+            Ok(None) => {
+                abort_disconnected_reorg(
+                    storage,
+                    tree.as_ref(),
+                    codec,
+                    &disconnected_undos,
+                    live_muhash.as_mut(),
+                    chain_view_held,
+                )?;
+                anyhow::bail!("ancestor missing from block index");
+            }
+            Err(error) => {
+                abort_disconnected_reorg(
+                    storage,
+                    tree.as_ref(),
+                    codec,
+                    &disconnected_undos,
+                    live_muhash.as_mut(),
+                    chain_view_held,
+                )?;
+                return Err(error);
+            }
+        };
+        let loaded = match read_snapshot_inputs(tree.as_ref(), codec, &new_chain[1..], utxo_set) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                abort_disconnected_reorg(
+                    storage,
+                    tree.as_ref(),
+                    codec,
+                    &disconnected_undos,
+                    live_muhash.as_mut(),
+                    chain_view_held,
+                )?;
+                return Err(error);
+            }
+        };
         info!("[REORG] read {loaded} inputs from the live store after undo");
         (vec![ancestor_block], new_chain, ancestor_height)
     } else {
@@ -1322,6 +1426,11 @@ pub fn try_activate_heavier_fork(
         .update_tip(&new_tip_hash, &new_tip_block.header, new_height)?;
     let ancestor_height = new_height.saturating_sub(result.connected_blocks.len() as u64);
     refresh_active_height_index(storage, blockstore, &new_tip_hash, Some(ancestor_height))?;
+    if tip_height > new_height {
+        for height in (new_height + 1)..=tip_height {
+            let _ = blockstore.clear_height_index(height);
+        }
+    }
     let pin = blvm_consensus::block::get_assume_valid_height();
     if new_height < pin {
         let _ = blockstore.clear_height_index(pin);

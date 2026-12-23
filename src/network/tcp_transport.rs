@@ -200,7 +200,7 @@ impl TcpConnection {
 
 #[async_trait::async_trait]
 impl TransportConnection for TcpConnection {
-    async fn send(&mut self, data: &[u8]) -> Result<()> {
+    async fn send(&self, data: &[u8]) -> Result<()> {
         use std::sync::atomic::Ordering;
         use tokio::io::AsyncWriteExt;
 
@@ -219,7 +219,7 @@ impl TransportConnection for TcpConnection {
         Ok(())
     }
 
-    async fn recv(&mut self) -> Result<Vec<u8>> {
+    async fn recv(&self) -> Result<Vec<u8>> {
         use std::sync::atomic::Ordering;
         use tokio::io::AsyncReadExt;
 
@@ -297,7 +297,7 @@ impl TransportConnection for TcpConnection {
         self.connected.load(Ordering::Relaxed)
     }
 
-    async fn close(&mut self) -> Result<()> {
+    async fn close(&self) -> Result<()> {
         use std::sync::atomic::Ordering;
         use tokio::io::AsyncWriteExt;
 

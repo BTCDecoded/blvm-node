@@ -203,7 +203,7 @@ pub fn open_trust_anchor_snapshot(
     if data.hash_serialized.is_none() {
         anyhow::bail!("assumeutxo height {} has no compiled hash", data.height);
     }
-    let mut manager = AssumeUtxoManager::new(data_dir);
+    let mut manager = AssumeUtxoManager::new_for_network(data_dir, network);
     let (utxo_set, metadata) = manager.load_snapshot(data.height)?;
     if metadata.block_hash != data.block_hash || metadata.block_height != data.height {
         anyhow::bail!("snapshot metadata does not match the compiled AssumeUTXO entry");
@@ -311,11 +311,19 @@ pub struct AssumeUtxoManager {
 impl AssumeUtxoManager {
     /// Create a new AssumeUTXO manager
     pub fn new(data_dir: impl Into<std::path::PathBuf>) -> Self {
+        Self::new_for_network(data_dir, "mainnet")
+    }
+
+    /// Create a manager whose known snapshot hashes come from `network`.
+    pub fn new_for_network(data_dir: impl Into<std::path::PathBuf>, network: &str) -> Self {
         let data_dir = data_dir.into();
         let mut known_snapshots = HashMap::new();
 
-        // Load known mainnet snapshots
-        for &(height, hash_hex) in MAINNET_ASSUMEUTXO_SNAPSHOTS {
+        let table = match network.to_lowercase().as_str() {
+            "testnet" | "testnet3" => TESTNET_ASSUMEUTXO_SNAPSHOTS,
+            _ => MAINNET_ASSUMEUTXO_SNAPSHOTS,
+        };
+        for &(height, hash_hex) in table {
             if let Ok(hash) = hex::decode(hash_hex)
                 && hash.len() == 32
             {

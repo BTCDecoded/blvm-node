@@ -110,8 +110,8 @@ impl IrohTransport {
             conn,
             peer_node_id: peer_id,
             peer_addr: TransportAddr::Iroh(peer_addr_bytes),
-            connected: true,
-            recv_queue: VecDeque::new(),
+            connected: std::sync::atomic::AtomicBool::new(true),
+            recv_queue: std::sync::Mutex::new(VecDeque::new()),
             max_message_length: self.max_message_length,
         })
     }
@@ -181,8 +181,8 @@ impl Transport for IrohTransport {
             conn,
             peer_node_id: peer_id,
             peer_addr: TransportAddr::Iroh(peer_addr_bytes),
-            connected: true,
-            recv_queue: VecDeque::new(),
+            connected: std::sync::atomic::AtomicBool::new(true),
+            recv_queue: std::sync::Mutex::new(VecDeque::new()),
             max_message_length: self.max_message_length,
         })
     }
@@ -232,8 +232,8 @@ impl TransportListener for IrohListener {
                 conn,
                 peer_node_id,
                 peer_addr: peer_addr.clone(),
-                connected: true,
-                recv_queue: VecDeque::new(),
+                connected: std::sync::atomic::AtomicBool::new(true),
+                recv_queue: std::sync::Mutex::new(VecDeque::new()),
                 max_message_length: self.max_message_length,
             },
             peer_addr,
@@ -251,10 +251,10 @@ pub struct IrohConnection {
     conn: Connection,
     peer_node_id: EndpointId,
     peer_addr: TransportAddr,
-    connected: bool,
+    connected: std::sync::atomic::AtomicBool,
     max_message_length: usize,
     /// Buffered messages from additional incoming uni streams (multi-stream QUIC).
-    recv_queue: VecDeque<Vec<u8>>,
+    recv_queue: std::sync::Mutex<VecDeque<Vec<u8>>>,
 }
 
 #[cfg(feature = "iroh")]
@@ -282,16 +282,21 @@ impl IrohConnection {
         Ok(buffer)
     }
 
-    async fn prefetch_ready_streams(&mut self) {
+    async fn prefetch_ready_streams(&self) {
         while let Ok(Ok(stream)) =
             tokio::time::timeout(std::time::Duration::from_millis(0), self.conn.accept_uni()).await
         {
             match Self::read_message_from_stream(stream, self.max_message_length).await {
                 Ok(data) if data.is_empty() => {
-                    self.connected = false;
+                    self.connected
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
-                Ok(data) => self.recv_queue.push_back(data),
+                Ok(data) => self
+                    .recv_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(data),
                 Err(e) => {
                     debug!("Iroh prefetch stream read error: {e}");
                     break;
@@ -304,8 +309,8 @@ impl IrohConnection {
 #[cfg(feature = "iroh")]
 #[async_trait::async_trait]
 impl TransportConnection for IrohConnection {
-    async fn send(&mut self, data: &[u8]) -> Result<()> {
-        if !self.connected {
+    async fn send(&self, data: &[u8]) -> Result<()> {
+        if !self.connected.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow::anyhow!("Connection closed"));
         }
 
@@ -324,31 +329,38 @@ impl TransportConnection for IrohConnection {
     }
 
     /// Send data on a specific channel stream (opens a dedicated uni stream per message).
-    async fn send_on_channel(&mut self, _channel_id: Option<u32>, data: &[u8]) -> Result<()> {
+    async fn send_on_channel(&self, _channel_id: Option<u32>, data: &[u8]) -> Result<()> {
         self.send(data).await
     }
 
-    async fn recv(&mut self) -> Result<Vec<u8>> {
-        if !self.connected {
+    async fn recv(&self) -> Result<Vec<u8>> {
+        if !self.connected.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(Vec::new()); // Graceful close
         }
 
-        if let Some(data) = self.recv_queue.pop_front() {
+        let queued = self
+            .recv_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front();
+        if let Some(data) = queued {
             self.prefetch_ready_streams().await;
             return Ok(data);
         }
 
-        let mut stream = match self.conn.accept_uni().await {
+        let stream = match self.conn.accept_uni().await {
             Ok(stream) => stream,
             Err(e) => {
-                self.connected = false;
+                self.connected
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 return Err(anyhow::anyhow!("Failed to accept stream: {e}"));
             }
         };
 
         let data = Self::read_message_from_stream(stream, self.max_message_length).await?;
         if data.is_empty() {
-            self.connected = false;
+            self.connected
+                .store(false, std::sync::atomic::Ordering::Relaxed);
             return Ok(Vec::new());
         }
 
@@ -361,13 +373,15 @@ impl TransportConnection for IrohConnection {
     }
 
     fn is_connected(&self) -> bool {
-        self.connected && self.conn.close_reason().is_none()
+        self.connected.load(std::sync::atomic::Ordering::Relaxed)
+            && self.conn.close_reason().is_none()
     }
 
-    async fn close(&mut self) -> Result<()> {
-        if self.connected {
+    async fn close(&self) -> Result<()> {
+        if self.connected.load(std::sync::atomic::Ordering::Relaxed) {
             self.conn.close(0u32.into(), b"Connection closed");
-            self.connected = false;
+            self.connected
+                .store(false, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     }

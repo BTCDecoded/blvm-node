@@ -158,7 +158,7 @@ async fn test_auth_invalid_basic_ignored_when_not_required() {
     assert!(!result.requires_auth);
     assert!(result.error.is_none());
     match result.user_id {
-        Some(UserId::Ip(ip)) => assert_eq!(ip, addr),
+        Some(UserId::Ip(ip)) => assert_eq!(ip, addr.ip()),
         _ => panic!("Expected IP-based user_id when auth not required"),
     }
 }
@@ -174,7 +174,7 @@ async fn test_auth_no_auth_required_allows_access() {
     assert!(!result.requires_auth);
     // Should have IP-based user_id
     match result.user_id {
-        Some(UserId::Ip(ip)) => assert_eq!(ip, addr),
+        Some(UserId::Ip(ip)) => assert_eq!(ip, addr.ip()),
         _ => panic!("Expected IP-based user_id when auth not required"),
     }
 }

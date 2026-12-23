@@ -282,21 +282,16 @@ impl Peer {
         // reader and writer internally, so we can share it via Arc without outer Mutex.
         // This allows recv() and send() to run truly concurrently.
         use std::sync::Arc;
-        use tokio::sync::Mutex;
-        let conn = Arc::new(Mutex::new(conn));
+        let conn = Arc::new(conn);
 
         // Clone for reader task
         let conn_read = Arc::clone(&conn);
 
-        // Spawn read task - this task owns its locked access while reading
+        // Spawn read task. send and recv take &self, so a blocked read does not
+        // hold a lock the write task needs.
         let read_task = tokio::spawn(async move {
             loop {
-                // Get mutable access and call recv - this blocks inside recv
-                // but that's fine since TcpConnection.recv() only locks its reader half
-                let result = {
-                    let mut guard = conn_read.lock().await;
-                    guard.recv().await
-                };
+                let result = conn_read.recv().await;
 
                 match result {
                     Ok(data) if data.is_empty() => {
@@ -360,10 +355,7 @@ impl Peer {
             let mut send_rx = send_rx;
 
             while let Some(data) = send_rx.recv().await {
-                let result = {
-                    let mut guard = conn_write.lock().await;
-                    guard.send(&data).await
-                };
+                let result = conn_write.send(&data).await;
                 match result {
                     Ok(_) => {
                         debug!(

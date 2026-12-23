@@ -36,10 +36,10 @@ fn test_user_id_certificate() {
 #[test]
 fn test_user_id_ip() {
     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-    let user_id = UserId::Ip(addr);
+    let user_id = UserId::Ip(addr.ip());
 
     match user_id {
-        UserId::Ip(a) => assert_eq!(a, addr),
+        UserId::Ip(a) => assert_eq!(a, addr.ip()),
         _ => panic!("Expected Ip variant"),
     }
 }

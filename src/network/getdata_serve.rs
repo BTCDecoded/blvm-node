@@ -408,6 +408,26 @@ fn build_tx_wire(
     hash: &blvm_protocol::Hash,
     include_witness: bool,
 ) -> Result<Option<Vec<u8>>> {
+    if let Ok(Some((_txid, tx))) = txindex.get_transaction_by_wtxid(hash) {
+        let txid = blvm_protocol::block::calculate_tx_id(&tx);
+        let mut witnesses = if include_witness {
+            witnesses_for_indexed_tx(txindex, blockstore, &txid)
+        } else {
+            Vec::new()
+        };
+        if include_witness
+            && witnesses.iter().all(|stack| stack.is_empty())
+            && let Some(from_pool) = mempool_mgr.and_then(|mm| mm.get_transaction_witnesses(&txid))
+            && from_pool.iter().any(|stack| !stack.is_empty())
+        {
+            witnesses = from_pool;
+        }
+        let msg = ProtocolMessage::Tx(TxMessage {
+            transaction: tx,
+            witnesses,
+        });
+        return Ok(Some(ProtocolParser::serialize_message(&msg)?));
+    }
     if let Ok(Some(tx)) = txindex.get_transaction(hash) {
         let mut witnesses = if include_witness {
             witnesses_for_indexed_tx(txindex, blockstore, hash)

@@ -877,7 +877,7 @@ impl SyncCoordinator {
                     );
                     let mut side_ancestors = std::collections::HashMap::new();
                     let mut cursor = block.header.prev_block_hash;
-                    for _ in 0..4096 {
+                    loop {
                         let Some(header) = storage.blocks().get_header(&cursor).ok().flatten()
                         else {
                             break;
@@ -890,16 +890,7 @@ impl SyncCoordinator {
                         }
                         cursor = header.prev_block_hash;
                     }
-                    let stored_at = |height: u64| {
-                        side_ancestors.get(&height).copied().or_else(|| {
-                            storage
-                                .blocks()
-                                .get_header_at_height(height)
-                                .ok()
-                                .flatten()
-                                .map(|header| (header.bits, header.timestamp))
-                        })
-                    };
+                    let stored_at = |height: u64| side_ancestors.get(&height).copied();
                     let ancestor =
                         crate::network::header_work::ancestor_seeing_pending(&[], &stored_at);
                     Some(crate::network::header_work::header_meets_required_work(

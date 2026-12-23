@@ -649,6 +649,7 @@ pub(crate) mod redb_impl {
     static CHAIN_INFO_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("chain_info");
     static WORK_CACHE_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("work_cache");
     static TX_BY_HASH_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tx_by_hash");
+    static TX_BY_WTXID_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tx_by_wtxid");
     static TX_BY_BLOCK_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tx_by_block");
     static TX_METADATA_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tx_metadata");
     static ADDRESS_TX_INDEX_TABLE: TableDefinition<&[u8], &[u8]> =
@@ -677,6 +678,8 @@ pub(crate) mod redb_impl {
         TableDefinition::new("utxo_commitment_snapshot");
     static COMMITMENT_HEIGHT_INDEX_TABLE: TableDefinition<&[u8], &[u8]> =
         TableDefinition::new("commitment_height_index");
+    static PRUNE_UTXO_SNAPSHOT_TABLE: TableDefinition<&[u8], &[u8]> =
+        TableDefinition::new("prune_utxo_snapshot");
     // Payment system tables
     static VAULTS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("vaults");
     static POOLS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("pools");
@@ -913,6 +916,7 @@ pub(crate) mod redb_impl {
                 "chain_info" => Some(&CHAIN_INFO_TABLE),
                 "work_cache" => Some(&WORK_CACHE_TABLE),
                 "tx_by_hash" => Some(&TX_BY_HASH_TABLE),
+                "tx_by_wtxid" => Some(&TX_BY_WTXID_TABLE),
                 "tx_by_block" => Some(&TX_BY_BLOCK_TABLE),
                 "tx_metadata" => Some(&TX_METADATA_TABLE),
                 "address_tx_index" => Some(&ADDRESS_TX_INDEX_TABLE),
@@ -930,6 +934,7 @@ pub(crate) mod redb_impl {
                 "utxo_commitments" => Some(&UTXO_COMMITMENTS_TABLE),
                 "utxo_commitment_snapshot" => Some(&UTXO_COMMITMENT_SNAPSHOT_TABLE),
                 "commitment_height_index" => Some(&COMMITMENT_HEIGHT_INDEX_TABLE),
+                "prune_utxo_snapshot" => Some(&PRUNE_UTXO_SNAPSHOT_TABLE),
                 // Payment system tables
                 "vaults" => Some(&VAULTS_TABLE),
                 "pools" => Some(&POOLS_TABLE),

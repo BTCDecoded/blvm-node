@@ -131,8 +131,8 @@ async fn test_auth_manager_ip_rate_limiting() {
     let addr2: SocketAddr = "192.168.1.1:8080".parse().unwrap();
 
     // IP-based rate limiting should be stricter
-    let user1 = UserId::Ip(addr1);
-    let user2 = UserId::Ip(addr2);
+    let user1 = UserId::Ip(addr1.ip());
+    let user2 = UserId::Ip(addr2.ip());
 
     // Both should be rate limited independently
     for i in 0..50 {
@@ -152,7 +152,7 @@ async fn test_auth_manager_ip_rate_limiting() {
 #[tokio::test(start_paused = true)]
 async fn test_auth_manager_rate_limit_recovery() {
     let manager = RpcAuthManager::new(false);
-    let user = UserId::Ip("127.0.0.1:8080".parse().unwrap());
+    let user = UserId::Ip("127.0.0.1".parse().unwrap());
 
     // Default limit is 100 burst, 10/sec
     let mut allowed = 0;
@@ -179,7 +179,7 @@ async fn test_auth_manager_rate_limit_recovery() {
 async fn test_auth_manager_concurrent_rate_limiting() {
     use std::sync::Arc;
     let manager = Arc::new(RpcAuthManager::new(false));
-    let user = UserId::Ip("127.0.0.1:8080".parse().unwrap());
+    let user = UserId::Ip("127.0.0.1".parse().unwrap());
 
     // Simulate concurrent rate limit checks
     let mut handles = vec![];

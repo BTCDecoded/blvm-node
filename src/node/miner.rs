@@ -102,7 +102,8 @@ impl TransactionSelector {
             0
         };
         let mut current_weight = TEMPLATE_RESERVE_WEIGHT.min(self.max_block_weight);
-        // Connect counts the coinbase. A standard P2PKH coinbase costs 4.
+        // Connect counts the coinbase after the template coinbase exists. Reserve a
+        // P2PKH floor here; the finished coinbase is checked again below.
         let mut current_sigops = 4u64;
         let mut waiting: VecDeque<Transaction> = VecDeque::new();
 
@@ -1178,6 +1179,36 @@ impl MiningCoordinator {
             .map_err(|e| anyhow::anyhow!("mempool witnesses unavailable: {e}"))?;
         append_witness_commitment_from_nested(&mut coinbase, &mut all_transactions, Some(&nested))
             .map_err(|e| anyhow::anyhow!("Failed to append witness commitment: {e}"))?;
+        const BLOCK_SIGOP_FLAGS: u32 = 0x01 | 0x800;
+        let coinbase_sigops = blvm_protocol::sigop::get_transaction_sigop_cost(
+            &coinbase,
+            &utxo_set,
+            None,
+            BLOCK_SIGOP_FLAGS,
+        )
+        .unwrap_or(4);
+        let selected_sigops: u64 = all_transactions
+            .iter()
+            .skip(1)
+            .map(|tx| {
+                blvm_protocol::sigop::get_transaction_sigop_cost(
+                    tx,
+                    &utxo_set,
+                    None,
+                    BLOCK_SIGOP_FLAGS,
+                )
+                .unwrap_or(0)
+            })
+            .sum();
+        if coinbase_sigops.saturating_add(selected_sigops)
+            > blvm_protocol::constants::MAX_BLOCK_SIGOPS_COST
+        {
+            anyhow::bail!(
+                "template sigop cost {} exceeds {}",
+                coinbase_sigops.saturating_add(selected_sigops),
+                blvm_protocol::constants::MAX_BLOCK_SIGOPS_COST
+            );
+        }
         let tx_ids: Vec<_> = all_transactions.iter().map(calculate_tx_id).collect();
         let merkle_root = calculate_merkle_root_from_tx_ids(&tx_ids)
             .map_err(|e| anyhow::anyhow!("Failed to calculate merkle root: {e}"))?;

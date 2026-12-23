@@ -457,6 +457,8 @@ impl PruningManager {
                 commitment_store,
                 utxostore,
             )?;
+            let snapshot = self.reconstruct_utxo_set_at_height(actual_prune_height, utxostore)?;
+            commitment_store.store_prune_snapshot(actual_prune_height, &snapshot)?;
         } else {
             warn!("UTXO commitments requested but commitment store or UTXO store not available");
         }
@@ -628,17 +630,23 @@ impl PruningManager {
         use blvm_protocol::UtxoSet;
         use blvm_protocol::block::connect_block;
 
-        // Start with empty UTXO set (genesis)
-        let mut utxo_set = UtxoSet::default();
+        // Start from the last prune snapshot when genesis bodies are already gone.
+        let (mut utxo_set, start_height) = if let Some(store) = self.commitment_store.as_ref()
+            && let Some((snap_height, snap)) = store.load_prune_snapshot()?
+            && snap_height <= target_height
+        {
+            (snap, snap_height)
+        } else {
+            (UtxoSet::default(), 0)
+        };
 
         // If target height is 0, return empty UTXO set (genesis)
         if target_height == 0 {
-            return Ok(utxo_set);
+            return Ok(UtxoSet::default());
         }
 
-        // Replay blocks from genesis (height 0) to target_height
-        // This gives us the exact UTXO set at that historical point
-        for height in 0..target_height {
+        // Replay remaining bodies up to target_height.
+        for height in start_height..target_height {
             // Get block hash at this height
             if let Some(block_hash) = self.blockstore.get_hash_by_height(height)? {
                 // Get block

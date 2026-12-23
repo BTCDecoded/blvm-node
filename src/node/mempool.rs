@@ -155,6 +155,8 @@ pub struct MempoolManager {
     loading_from_disk: AtomicBool,
     /// Set while [`Self::add_package_with_witnesses`] is admitting its transactions.
     admitting_package: AtomicBool,
+    /// Held while a package or dry-run owns the waiver maps.
+    waiver_session: Mutex<()>,
 }
 
 /// Sets `flag` for the guard's lifetime, including a panic unwind.
@@ -1114,6 +1116,7 @@ impl MempoolManager {
             fee_estimator: RwLock::new(None),
             loading_from_disk: AtomicBool::new(false),
             admitting_package: AtomicBool::new(false),
+            waiver_session: Mutex::new(()),
         };
         #[cfg(test)]
         {
@@ -1168,6 +1171,7 @@ impl MempoolManager {
             fee_estimator: RwLock::new(None),
             loading_from_disk: AtomicBool::new(false),
             admitting_package: AtomicBool::new(false),
+            waiver_session: Mutex::new(()),
         }
     }
 
@@ -2887,6 +2891,13 @@ impl MempoolManager {
             .unwrap_or_else(|e| e.into_inner()) = self.ephemeral_dust_parents(txs, &package_utxo);
     }
 
+    /// Hold the waiver maps for a dry-run that arms and then clears them.
+    pub fn lock_waiver_session(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.waiver_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Drop the waivers and ancestor record from [`Self::arm_package_preview`].
     pub fn clear_package_preview(&self) {
         self.relay_floor_waivers
@@ -2945,6 +2956,10 @@ impl MempoolManager {
         &self,
         txs: Vec<(Transaction, Option<Vec<Witness>>)>,
     ) -> Result<Vec<bool>> {
+        let _waiver = self
+            .waiver_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if txs.is_empty() {
             return Ok(Vec::new());
         }
@@ -3259,6 +3274,15 @@ impl MempoolManager {
         tx: Transaction,
         witnesses: Option<Vec<Witness>>,
     ) -> Result<bool> {
+        let _waiver = if self.admitting_package.load(Ordering::Acquire) {
+            None
+        } else {
+            Some(
+                self.waiver_session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            )
+        };
         debug!("Adding transaction to mempool");
 
         use blvm_protocol::block::calculate_tx_id;
@@ -3837,7 +3861,17 @@ impl MempoolManager {
         }
 
         // Remove displaced transactions only after every admission check has passed.
+        let mut rbf_saved: Vec<(Hash, Transaction, Option<Vec<Witness>>)> = Vec::new();
         if !conflicting_tx_hashes.is_empty() {
+            for existing_hash in &conflicting_tx_hashes {
+                if let Some(tx) = self.get_transaction(existing_hash) {
+                    rbf_saved.push((
+                        *existing_hash,
+                        tx,
+                        self.get_transaction_witnesses(existing_hash),
+                    ));
+                }
+            }
             for existing_hash in &conflicting_tx_hashes {
                 debug!(
                     "RBF replacement: removing displaced transaction {}",
@@ -3889,11 +3923,15 @@ impl MempoolManager {
                     hex::encode(tx_hash),
                     pool.transactions.len()
                 );
+                drop(pool);
+                self.restore_rbf_victims(&rbf_saved);
                 return Ok(false);
             }
             for input in &tx.inputs {
                 if pool.spent_outputs.contains(&input.prevout) {
                     debug!("Transaction conflicts with existing mempool transaction");
+                    drop(pool);
+                    self.restore_rbf_victims(&rbf_saved);
                     return Ok(false);
                 }
             }
@@ -4121,6 +4159,31 @@ impl MempoolManager {
     /// Get transaction by hash
     pub fn get_transaction(&self, hash: &Hash) -> Option<Transaction> {
         self.pool_lock().transactions.get(hash).cloned()
+    }
+
+    /// Put back transactions an RBF replacement removed after a later admission check failed.
+    fn restore_rbf_victims(&self, saved: &[(Hash, Transaction, Option<Vec<Witness>>)]) {
+        for (hash, tx, witnesses) in saved {
+            let wtxid = crate::network::txhash::calculate_wtxid(tx, witnesses.as_deref());
+            let mut pool = self.pool_lock();
+            if pool.transactions.contains_key(hash) {
+                continue;
+            }
+            pool.transactions.insert(*hash, tx.clone());
+            pool.wtxids.insert(*hash, wtxid);
+            if let Some(wits) = witnesses {
+                pool.tx_witnesses.insert(*hash, wits.clone());
+            }
+            for input in &tx.inputs {
+                pool.spent_outputs.insert(input.prevout);
+                pool.spenders.insert(input.prevout, *hash);
+            }
+            drop(pool);
+            self.mempool
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(*hash);
+        }
     }
 
     /// Look up a pooled transaction by witness txid.
