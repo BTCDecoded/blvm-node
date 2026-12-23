@@ -10276,20 +10276,28 @@ impl ParallelIBD {
         // BIP54 activation from version bits when miners signal (no fixed height required).
         // Merge candidates with `min` so an earlier period’s lock-in is not overwritten by a
         // later window’s larger computed activation height (see `version_bits` module docs).
-        let candidate = recent_headers.and_then(|hdr| {
-            if hdr.len() >= blvm_protocol::version_bits::LOCK_IN_PERIOD as usize {
-                blvm_protocol::version_bits::activation_height_from_headers(
-                    hdr,
-                    height,
-                    network_time,
-                    &blvm_protocol::version_bits::bip54_deployment_for_network(
-                        &self.config.network,
-                    ),
-                )
-            } else {
-                None
+        let bip9_headers = {
+            let mut headers = Vec::new();
+            let start = height.saturating_sub(blvm_protocol::version_bits::LOCK_IN_PERIOD as u64);
+            for h in start..height {
+                if let Ok(Some(header)) = blockstore.get_header_at_height(h) {
+                    headers.push(header);
+                }
             }
-        });
+            headers
+        };
+        let candidate = if bip9_headers.len()
+            >= blvm_protocol::version_bits::LOCK_IN_PERIOD as usize
+        {
+            blvm_protocol::version_bits::activation_height_from_headers(
+                &bip9_headers,
+                height,
+                network_time,
+                &blvm_protocol::version_bits::bip54_deployment_for_network(&self.config.network),
+            )
+        } else {
+            None
+        };
         let bip54_activation_override = {
             use std::sync::atomic::Ordering;
             // Lock-free monotonic merge: only update when we have a candidate, since merging with
@@ -10463,20 +10471,28 @@ impl ParallelIBD {
             ));
         }
 
-        let candidate = recent_headers.and_then(|hdr| {
-            if hdr.len() >= blvm_protocol::version_bits::LOCK_IN_PERIOD as usize {
-                blvm_protocol::version_bits::activation_height_from_headers(
-                    hdr,
-                    height,
-                    network_time,
-                    &blvm_protocol::version_bits::bip54_deployment_for_network(
-                        &self.config.network,
-                    ),
-                )
-            } else {
-                None
+        let bip9_headers = {
+            let mut headers = Vec::new();
+            let start = height.saturating_sub(blvm_protocol::version_bits::LOCK_IN_PERIOD as u64);
+            for h in start..height {
+                if let Ok(Some(header)) = blockstore.get_header_at_height(h) {
+                    headers.push(header);
+                }
             }
-        });
+            headers
+        };
+        let candidate = if bip9_headers.len()
+            >= blvm_protocol::version_bits::LOCK_IN_PERIOD as usize
+        {
+            blvm_protocol::version_bits::activation_height_from_headers(
+                &bip9_headers,
+                height,
+                network_time,
+                &blvm_protocol::version_bits::bip54_deployment_for_network(&self.config.network),
+            )
+        } else {
+            None
+        };
         let bip54_activation_override = {
             use std::sync::atomic::Ordering;
             if let Some(c) = candidate {

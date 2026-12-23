@@ -172,6 +172,13 @@ pub trait TransportConnection: Send + Sync {
 
     /// Close the connection
     async fn close(&mut self) -> Result<()>;
+
+    /// Return an independent handle to the same underlying connection when the transport
+    /// supports concurrent `send` and `recv` (e.g. split TCP halves or QUIC streams).
+    /// Returns `None` by default for transports that require exclusive `&mut self` access.
+    fn try_clone_connection(&self) -> Option<Box<dyn TransportConnection>> {
+        None
+    }
 }
 
 /// Transport listener - abstraction for accepting incoming connections

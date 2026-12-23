@@ -115,7 +115,9 @@ fn test_assumeutxo_snapshot_chainparams_match() {
     assert_eq!(height_for_blockhash("regtest", &block_hash), Some(100));
 
     // Load snapshot (verifies file format and chainparams alignment)
-    let (loaded, metadata) = manager.load_snapshot(100).unwrap();
+    let path = dir.path().join("utxo_snapshot_100.dat");
+    let (loaded, metadata) = manager.load_snapshot_from_path(&path).unwrap();
+    assert!(manager.load_snapshot(100).is_err());
     assert_eq!(loaded.len(), 1);
     assert_eq!(metadata.block_height, 100);
     assert_eq!(metadata.block_hash, block_hash);
@@ -205,20 +207,10 @@ async fn test_loadtxoutset_rpc() {
     storage.blocks().store_header(&block_hash, &header).unwrap();
     let rpc = BlockchainRpc::with_dependencies(storage);
     let params = json!([path_str]);
-    let result = rpc.load_txout_set(&params).await.unwrap();
-
-    assert_eq!(
-        result["base_blockhash"],
-        blvm_node::storage::hashing::hash_to_rpc_hex(&block_hash)
-    );
-    assert_eq!(result["height"], 200);
-    assert_eq!(result["txout_count"], 1);
-    assert!(result.get("utxo_hash").is_some());
-
-    let info = rpc.get_txoutset_info().await.unwrap();
-    assert_eq!(info["txouts"], 1);
-    assert_eq!(
-        info["bestblock"],
-        blvm_node::storage::hashing::hash_to_rpc_hex(&block_hash)
+    let err = rpc.load_txout_set(&params).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("snapshot block hash is not a compiled AssumeUTXO entry"),
+        "{err}"
     );
 }

@@ -43,6 +43,7 @@ pub(crate) fn admin_rpc_methods() -> &'static HashSet<&'static str> {
             "invalidateblock",
             "reconsiderblock",
             "pruneblockchain",
+            "loadtxoutset",
             // Network manipulation
             "addnode",
             "disconnectnode",
@@ -1200,6 +1201,23 @@ impl RpcServer {
                         };
                     }
                 }
+            }
+        }
+
+        if server.auth_manager.is_none() {
+            let loadtxoutset = method_name == "loadtxoutset"
+                || parsed.as_ref().is_some_and(|value| {
+                    value.as_array().is_some_and(|requests| {
+                        requests.iter().any(|req| {
+                            req.get("method").and_then(|m| m.as_str()) == Some("loadtxoutset")
+                        })
+                    })
+                });
+            if loadtxoutset {
+                return DispatchJsonRpcPostOutcome::Error {
+                    status: StatusCode::FORBIDDEN,
+                    message: "Method 'loadtxoutset' requires admin privileges".to_string(),
+                };
             }
         }
 

@@ -926,17 +926,16 @@ impl Database for Heed3Database {
     }
 
     fn set_ibd_nosync(&self, enable: bool) -> crate::storage::database::Result<()> {
-        let (flags, mode) = (
-            EnvFlags::NO_SYNC,
-            if enable {
-                FlagSetMode::Enable
-            } else {
-                FlagSetMode::Disable
-            },
-        );
-        // SAFETY: MDB_NOSYNC only affects durability guarantees, not memory safety.
-        // We restore normal sync before IBD completion via flush().
-        unsafe { self.env.set_flags(flags, mode) }.context("heed3 set_flags(NO_SYNC) failed")?;
+        let mode = if enable {
+            FlagSetMode::Enable
+        } else {
+            FlagSetMode::Disable
+        };
+        // SAFETY: these flags only affect durability guarantees, not memory safety.
+        unsafe { self.env.set_flags(EnvFlags::NO_SYNC, mode) }
+            .context("heed3 set_flags(NO_SYNC) failed")?;
+        unsafe { self.env.set_flags(EnvFlags::NO_META_SYNC, mode) }
+            .context("heed3 set_flags(NO_META_SYNC) failed")?;
         if !enable {
             // Sync everything that was written without fsync.
             self.env

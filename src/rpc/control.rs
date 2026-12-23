@@ -557,6 +557,7 @@ impl ControlRpc {
         let name = params.get(0).and_then(|v| v.as_str()).ok_or_else(|| {
             RpcError::invalid_params("reloadmodule requires module name".to_string())
         })?;
+        Self::validate_module_name(name)?;
         Self::wait_for_module_ipc(mgr).await?;
         let mut manager = mgr.lock().await;
         let discovery = ModuleDiscovery::new(manager.modules_dir());

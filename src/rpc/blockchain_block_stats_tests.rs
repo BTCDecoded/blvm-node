@@ -802,20 +802,19 @@ async fn loadtxoutset_replaces_a_checkpoint_with_the_loaded_coins() {
         .unwrap();
     let path = snap_dir.path().join("utxo_snapshot_3.dat");
 
-    BlockchainRpc::with_dependencies(Arc::clone(&storage))
+    let err = BlockchainRpc::with_dependencies(Arc::clone(&storage))
         .load_txout_set(&json!([path.to_str().unwrap()]))
         .await
-        .unwrap();
-
-    assert!(storage.open_engine_resume_snapshot().unwrap().is_none());
-    assert!(storage.read_chain_prevout(&stale).unwrap().is_none());
-    assert_eq!(
-        storage.read_chain_prevout(&loaded).unwrap().unwrap().value,
-        10_000
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("snapshot block hash is not a compiled AssumeUTXO entry"),
+        "{err}"
     );
-    assert_eq!(storage.chain().get_height().unwrap(), Some(3));
-    assert_eq!(storage.chain().get_utxo_watermark().unwrap(), Some(3));
-    assert_eq!(storage.chain().get_engine_export_height().unwrap(), Some(0));
+    assert_eq!(
+        storage.read_chain_prevout(&stale).unwrap().unwrap().value,
+        1
+    );
 }
 
 fn put_snapshot_coin_in(

@@ -278,21 +278,28 @@ impl Peer {
         let message_tx_clone = message_tx.clone();
         let message_tx_write = message_tx.clone();
 
-        // Use interior mutability pattern: TcpConnection has separate Arc<Mutex> for
-        // reader and writer internally, so we can share it via Arc without outer Mutex.
-        // This allows recv() and send() to run truly concurrently.
+        // Split into independent handles when the transport supports concurrent
+        // read/write (TCP halves, QUIC/Iroh streams) so a blocked recv() never
+        // holds a lock the write task needs.
         use std::sync::Arc;
         use tokio::sync::Mutex;
-        let conn = Arc::new(Mutex::new(conn));
+        let (conn_read, conn_write): (
+            Arc<Mutex<Box<dyn TransportConnection>>>,
+            Arc<Mutex<Box<dyn TransportConnection>>>,
+        ) = if let Some(write_half) = conn.try_clone_connection() {
+            (
+                Arc::new(Mutex::new(Box::new(conn))),
+                Arc::new(Mutex::new(write_half)),
+            )
+        } else {
+            let shared: Arc<Mutex<Box<dyn TransportConnection>>> =
+                Arc::new(Mutex::new(Box::new(conn)));
+            (Arc::clone(&shared), shared)
+        };
 
-        // Clone for reader task
-        let conn_read = Arc::clone(&conn);
-
-        // Spawn read task - this task owns its locked access while reading
+        // Spawn read task.
         let read_task = tokio::spawn(async move {
             loop {
-                // Get mutable access and call recv - this blocks inside recv
-                // but that's fine since TcpConnection.recv() only locks its reader half
                 let result = {
                     let mut guard = conn_read.lock().await;
                     guard.recv().await
@@ -354,8 +361,7 @@ impl Peer {
             }
         });
 
-        // Spawn write task with its own connection clone
-        let conn_write = conn; // Take ownership since we don't need it anymore
+        // Spawn write task with its own connection handle
         tokio::spawn(async move {
             let mut send_rx = send_rx;
 

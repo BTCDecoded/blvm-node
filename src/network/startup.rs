@@ -92,6 +92,19 @@ pub(crate) async fn start_tcp_listener(nm: &NetworkManager, listen_addr: SocketA
                     info!("New TCP connection from {:?}", socket_addr);
 
                     let ip = socket_addr.ip();
+                    {
+                        let bans = ban_list.read().await;
+                        if bans
+                            .get(&std::net::SocketAddr::new(ip, 0))
+                            .is_some_and(|&until| {
+                                until == u64::MAX || crate::utils::current_timestamp() < until
+                            })
+                        {
+                            warn!("Rejecting banned inbound connection from {}", socket_addr);
+                            drop(stream);
+                            continue;
+                        }
+                    }
                     if !dos_protection.check_connection(ip).await {
                         warn!(
                             "Connection rate limit exceeded for IP {}, rejecting connection",
@@ -278,6 +291,21 @@ pub(crate) async fn start_quinn_listener(
                             };
 
                             let ip = socket_addr.ip();
+                            {
+                                let bans = ban_list.read().await;
+                                if bans.get(&std::net::SocketAddr::new(ip, 0)).is_some_and(
+                                    |&until| {
+                                        until == u64::MAX
+                                            || crate::utils::current_timestamp() < until
+                                    },
+                                ) {
+                                    warn!(
+                                        "Rejecting banned inbound Quinn connection from {}",
+                                        socket_addr
+                                    );
+                                    continue;
+                                }
+                            }
                             if !dos_protection.check_connection(ip).await {
                                 warn!(
                                     "Connection rate limit exceeded for IP {}, rejecting Quinn connection",
@@ -527,6 +555,7 @@ pub(crate) async fn start_iroh_listener(
 
 const INBOUND_CONNECTIONS_PER_IP: usize = 3;
 
+/// TCP inbound accept reserves a slot for this exact IP. A count of 3 refuses.
 async fn reserve_inbound_ip(
     slots: &Arc<tokio::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
     ip: std::net::IpAddr,

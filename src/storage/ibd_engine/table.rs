@@ -1357,6 +1357,9 @@ mod uring {
                             }
                         }
                     }
+                    if ok_mask.iter().any(|ok| !*ok) {
+                        anyhow::bail!("io_uring read failed or was short");
+                    }
 
                     // Scatter coalesced multi-entry spans into `staging`.
                     for (rel_idx, span) in spans[i..end].iter().enumerate() {

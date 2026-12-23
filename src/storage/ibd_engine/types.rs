@@ -230,7 +230,7 @@ impl IdCodec {
 
 // ─── Key conversion helpers ─────────────────────────────────────────────────
 
-/// Convert from the legacy `OutPointKey = [u8; 40]` (txid 32B + vout u64 LE 8B)
+/// Convert from the legacy `OutPointKey = [u8; 40]` (txid 32B + vout u64 BE 8B)
 /// to `OutputKey = [u8; 36]` (txid 32B + vout u32 BE 4B).
 ///
 /// Called once per input key per block during `SpendSession::resolve`.
@@ -238,7 +238,7 @@ impl IdCodec {
 pub fn to_output_key(k: &[u8; 40]) -> OutputKey {
     let mut out = [0u8; 36];
     out[..32].copy_from_slice(&k[..32]);
-    let vout = u64::from_le_bytes(k[32..40].try_into().unwrap()) as u32;
+    let vout = u64::from_be_bytes(k[32..40].try_into().unwrap()) as u32;
     out[32..36].copy_from_slice(&vout.to_be_bytes());
     out
 }
@@ -279,12 +279,12 @@ mod tests {
     fn test_outpoint_key_roundtrip() {
         let mut k40 = [0u8; 40];
         k40[0..32].fill(0xab);
-        let vout: u64 = 7;
-        k40[32..40].copy_from_slice(&vout.to_le_bytes());
+        let vout: u64 = 256;
+        k40[32..40].copy_from_slice(&vout.to_be_bytes());
         let k36 = to_output_key(&k40);
         let op = output_key_to_outpoint(&k36);
         assert_eq!(&op.hash, &k40[..32]);
-        assert_eq!(op.index, 7u32);
+        assert_eq!(op.index, 256u32);
     }
 
     #[test]

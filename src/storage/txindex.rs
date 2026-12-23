@@ -60,6 +60,7 @@ pub struct TxIndex {
     #[allow(dead_code)]
     db: Arc<dyn Database>,
     tx_by_hash: Arc<dyn Tree>,
+    tx_by_wtxid: Arc<dyn Tree>,
     tx_by_block: Arc<dyn Tree>,
     tx_metadata: Arc<dyn Tree>,
     address_tx_index: Arc<dyn Tree>,
@@ -102,6 +103,7 @@ impl TxIndex {
     /// Create a transaction index from full `[storage.indexing]` config.
     pub fn with_config(db: Arc<dyn Database>, config: IndexingConfig) -> Result<Self> {
         let tx_by_hash = Arc::from(db.open_tree("tx_by_hash")?);
+        let tx_by_wtxid = Arc::from(db.open_tree("tx_by_wtxid")?);
         let tx_by_block = Arc::from(db.open_tree("tx_by_block")?);
         let tx_metadata = Arc::from(db.open_tree("tx_metadata")?);
         let address_tx_index = Arc::from(db.open_tree("address_tx_index")?);
@@ -121,6 +123,7 @@ impl TxIndex {
             let worker_index = Self {
                 db: Arc::clone(&db),
                 tx_by_hash: Arc::clone(&tx_by_hash),
+                tx_by_wtxid: Arc::clone(&tx_by_wtxid),
                 tx_by_block: Arc::clone(&tx_by_block),
                 tx_metadata: Arc::clone(&tx_metadata),
                 address_tx_index: Arc::clone(&address_tx_index),
@@ -160,6 +163,7 @@ impl TxIndex {
         Ok(Self {
             db,
             tx_by_hash,
+            tx_by_wtxid,
             tx_by_block,
             tx_metadata,
             address_tx_index,
@@ -254,11 +258,17 @@ impl TxIndex {
         let metadata_data = bincode::serialize(&metadata)?;
         let block_key = self.block_tx_key(block_hash, tx_index);
 
+        let wtxid = crate::network::txhash::calculate_wtxid(tx, None);
         crate::storage::database::commit_keyed(&[
             (
                 self.tx_by_hash.as_ref(),
                 tx_hash.as_slice(),
                 Some(tx_data.as_slice()),
+            ),
+            (
+                self.tx_by_wtxid.as_ref(),
+                wtxid.as_slice(),
+                Some(tx_hash.as_slice()),
             ),
             (
                 self.tx_metadata.as_ref(),
@@ -617,6 +627,37 @@ impl TxIndex {
         }
     }
 
+    /// Resolve a witness txid to the stored transaction. Falls back to txid lookup.
+    pub fn get_transaction_by_wtxid(&self, wtxid: &Hash) -> Result<Option<(Hash, Transaction)>> {
+        if let Some(txid_bytes) = self.tx_by_wtxid.get(wtxid.as_slice())?
+            && txid_bytes.len() == 32
+        {
+            let mut txid = [0u8; 32];
+            txid.copy_from_slice(&txid_bytes);
+            if let Some(tx) = self.get_transaction(&txid)? {
+                return Ok(Some((txid, tx)));
+            }
+        }
+        Ok(self.get_transaction(wtxid)?.map(|tx| (*wtxid, tx)))
+    }
+
+    /// Record wtxid → txid after witnesses are known.
+    pub fn index_wtxid(
+        &self,
+        tx: &Transaction,
+        witnesses: Option<&[blvm_protocol::segwit::Witness]>,
+    ) -> Result<()> {
+        let txid = blvm_protocol::block::calculate_tx_id(tx);
+        let converted: Option<Vec<Vec<Vec<u8>>>> = witnesses.map(|w| {
+            w.iter()
+                .map(|stack| stack.iter().map(|item| item.to_vec()).collect())
+                .collect()
+        });
+        let wtxid = crate::network::txhash::calculate_wtxid(tx, converted.as_deref());
+        self.tx_by_wtxid.insert(wtxid.as_slice(), txid.as_slice())?;
+        Ok(())
+    }
+
     /// Get transaction metadata
     pub fn get_metadata(&self, tx_hash: &Hash) -> Result<Option<TxMetadata>> {
         if let Some(data) = self.tx_metadata.get(tx_hash.as_slice())? {
@@ -824,8 +865,24 @@ impl TxIndex {
             let block_key = self.block_tx_key(&metadata.block_hash, metadata.tx_index);
             self.tx_by_block.remove(&block_key)?;
         }
+        if let Some(tx) = self.get_transaction(tx_hash)? {
+            let wtxid = crate::network::txhash::calculate_wtxid(&tx, None);
+            let _ = self.tx_by_wtxid.remove(wtxid.as_slice());
+        }
+        let stale_wtxids: Vec<Vec<u8>> = self
+            .tx_by_wtxid
+            .iter()
+            .filter_map(|row| {
+                let (key, value) = row.ok()?;
+                (value.as_slice() == tx_hash.as_slice()).then_some(key)
+            })
+            .collect();
+        for wtxid in stale_wtxids {
+            let _ = self.tx_by_wtxid.remove(&wtxid);
+        }
         self.tx_by_hash.remove(tx_hash.as_slice())?;
         self.tx_metadata.remove(tx_hash.as_slice())?;
+        let _ = self.tx_by_wtxid.remove(tx_hash.as_slice());
         Ok(())
     }
 

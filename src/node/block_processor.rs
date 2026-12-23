@@ -146,6 +146,10 @@ pub fn store_block_with_context_and_index(
             // Log error but don't fail block storage if indexing fails
             tracing::warn!("Failed to index block transactions: {}", e);
         }
+        let txindex = storage.transactions();
+        for (tx, wits) in block.transactions.iter().zip(witnesses.iter()) {
+            let _ = txindex.index_wtxid(tx, Some(wits.as_slice()));
+        }
         #[cfg(feature = "production")]
         if let Ok(Some(undo)) = blockstore.get_undo_log(&block_hash) {
             let mut undo_at = rustc_hash::FxHashMap::default();

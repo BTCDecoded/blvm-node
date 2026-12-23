@@ -192,7 +192,7 @@ impl Transport for QuinnTransport {
             Ok(QuinnConnection {
                 conn,
                 peer_addr: TransportAddr::Quinn(socket_addr),
-                connected: true,
+                connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 max_message_length: self.max_message_length,
             })
         }
@@ -233,7 +233,7 @@ impl TransportListener for QuinnListener {
             QuinnConnection {
                 conn,
                 peer_addr: transport_addr.clone(),
-                connected: true,
+                connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 max_message_length: self.max_message_length,
             },
             transport_addr,
@@ -250,7 +250,7 @@ impl TransportListener for QuinnListener {
 pub struct QuinnConnection {
     conn: quinn::Connection,
     peer_addr: TransportAddr,
-    connected: bool,
+    connected: std::sync::Arc<std::sync::atomic::AtomicBool>,
     max_message_length: usize,
 }
 
@@ -258,7 +258,7 @@ pub struct QuinnConnection {
 #[async_trait::async_trait]
 impl TransportConnection for QuinnConnection {
     async fn send(&mut self, data: &[u8]) -> Result<()> {
-        if !self.connected {
+        if !self.connected.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow::anyhow!("Connection closed"));
         }
 
@@ -277,7 +277,7 @@ impl TransportConnection for QuinnConnection {
     }
 
     async fn recv(&mut self) -> Result<Vec<u8>> {
-        if !self.connected {
+        if !self.connected.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(Vec::new()); // Graceful close
         }
 
@@ -285,7 +285,8 @@ impl TransportConnection for QuinnConnection {
         let mut stream = match self.conn.accept_uni().await {
             Ok(stream) => stream,
             Err(e) => {
-                self.connected = false;
+                self.connected
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 return Err(anyhow::anyhow!("Failed to accept stream: {}", e));
             }
         };
@@ -296,7 +297,8 @@ impl TransportConnection for QuinnConnection {
         let len = u32::from_be_bytes(len_bytes) as usize;
 
         if len == 0 {
-            self.connected = false;
+            self.connected
+                .store(false, std::sync::atomic::Ordering::Relaxed);
             return Ok(Vec::new());
         }
 
@@ -321,15 +323,26 @@ impl TransportConnection for QuinnConnection {
     }
 
     fn is_connected(&self) -> bool {
-        self.connected && self.conn.close_reason().is_none()
+        self.connected.load(std::sync::atomic::Ordering::Relaxed)
+            && self.conn.close_reason().is_none()
     }
 
     async fn close(&mut self) -> Result<()> {
-        if self.connected {
+        if self.connected.load(std::sync::atomic::Ordering::Relaxed) {
             self.conn.close(0u32.into(), b"Connection closed");
-            self.connected = false;
+            self.connected
+                .store(false, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    fn try_clone_connection(&self) -> Option<Box<dyn TransportConnection>> {
+        Some(Box::new(Self {
+            conn: self.conn.clone(),
+            peer_addr: self.peer_addr.clone(),
+            connected: std::sync::Arc::clone(&self.connected),
+            max_message_length: self.max_message_length,
+        }))
     }
 }
 

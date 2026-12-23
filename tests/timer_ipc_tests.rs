@@ -31,7 +31,9 @@ struct Running {
 }
 
 async fn start_server() -> Running {
-    let dir = TempDir::new_in("/tmp").expect("temp dir");
+    let dir = TempDir::new_in("/tmp")
+        .or_else(|_| TempDir::new())
+        .expect("temp dir");
     let socket = dir.path().join("s.sock");
     let storage = Arc::new(Storage::new(dir.path()).unwrap());
     let mut api = NodeApiImpl::new(storage);

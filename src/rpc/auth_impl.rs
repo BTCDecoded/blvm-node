@@ -10,7 +10,17 @@ use anyhow::Result;
 use constant_time_eq::constant_time_eq;
 use hyper::HeaderMap;
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        other => other,
+    }
+}
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -18,8 +28,14 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 
 /// Opaque bearer token registered server-side (not a self-describing JWT/HMAC credential).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct AuthToken(String);
+
+impl std::fmt::Debug for AuthToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthToken([redacted])")
+    }
+}
 
 impl AuthToken {
     pub fn new(token: String) -> Self {
@@ -39,7 +55,7 @@ pub enum UserId {
     /// Certificate-based user (identified by certificate fingerprint)
     Certificate(String),
     /// IP-based user (for unauthenticated requests, rate limited by IP)
-    Ip(SocketAddr),
+    Ip(IpAddr),
 }
 
 /// Authentication result
@@ -548,7 +564,7 @@ impl RpcAuthManager {
 
         // No authentication required - use IP-based user ID for rate limiting
         AuthResult {
-            user_id: Some(UserId::Ip(client_addr)),
+            user_id: Some(UserId::Ip(canonical_ip(client_addr.ip()))),
             requires_auth: false,
             error: None,
         }
@@ -636,7 +652,7 @@ impl RpcAuthManager {
         endpoint: Option<&str>,
         n: u32,
     ) -> bool {
-        let user_id = UserId::Ip(client_addr);
+        let user_id = UserId::Ip(canonical_ip(client_addr.ip()));
         // When auth not required (rate-limit-only mode), use default_rate_limit directly.
         // When auth required, unauthenticated IPs get stricter limits (half of authenticated).
         let (ip_burst, ip_rate) = if self.auth_required {
@@ -820,7 +836,7 @@ fn decode_base64_standard(input: &[u8]) -> Result<Vec<u8>, ()> {
 
 /// Tracks authentication failures to detect brute force attacks
 struct AuthFailureTracker {
-    failures: Arc<Mutex<HashMap<SocketAddr, Vec<u64>>>>, // addr -> timestamps
+    failures: Arc<Mutex<HashMap<IpAddr, Vec<u64>>>>,
     failure_threshold: u32,
     time_window_seconds: u64,
 }
@@ -842,7 +858,7 @@ impl AuthFailureTracker {
         let now = current_timestamp();
         let failures = self.failures.lock().await;
         failures
-            .get(&addr)
+            .get(&canonical_ip(addr.ip()))
             .map(|timestamps| {
                 timestamps
                     .iter()
@@ -860,7 +876,9 @@ impl AuthFailureTracker {
         let now = current_timestamp();
 
         let mut failures = self.failures.lock().await;
-        let timestamps = failures.entry(addr).or_insert_with(Vec::new);
+        let timestamps = failures
+            .entry(canonical_ip(addr.ip()))
+            .or_insert_with(Vec::new);
 
         // Remove old failures outside the time window
         timestamps.retain(|&t| now.saturating_sub(t) < self.time_window_seconds);
@@ -1018,8 +1036,8 @@ mod rate_limiter_tests {
     #[tokio::test(start_paused = true)]
     async fn stale_limiters_evicted_on_monotonic_clock() {
         let auth = RpcAuthManager::with_rate_limits(false, 5, 1);
-        let idle = UserId::Ip("127.0.0.1:1".parse().unwrap());
-        let active = UserId::Ip("127.0.0.1:2".parse().unwrap());
+        let idle = UserId::Ip("127.0.0.1".parse().unwrap());
+        let active = UserId::Ip("127.0.0.2".parse().unwrap());
         assert!(auth.check_rate_limit(&idle).await);
         assert!(auth.check_rate_limit(&active).await);
         advance(Duration::from_secs(3599)).await;

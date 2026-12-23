@@ -21,6 +21,7 @@ pub struct CommitmentStore {
     db: Arc<dyn Database>,
     commitments: Arc<dyn Tree>,
     height_index: Arc<dyn Tree>, // Maps height -> block_hash for quick lookup
+    prune_snapshot: Arc<dyn Tree>,
 }
 
 #[cfg(feature = "utxo-commitments")]
@@ -29,11 +30,13 @@ impl CommitmentStore {
     pub fn new(db: Arc<dyn Database>) -> Result<Self> {
         let commitments = Arc::from(db.open_tree("utxo_commitments")?);
         let height_index = Arc::from(db.open_tree("commitment_height_index")?);
+        let prune_snapshot = Arc::from(db.open_tree("prune_utxo_snapshot")?);
 
         Ok(Self {
             db,
             commitments,
             height_index,
+            prune_snapshot,
         })
     }
 
@@ -82,6 +85,25 @@ impl CommitmentStore {
         } else {
             Ok(None)
         }
+    }
+
+    /// Persist the UTXO set at `height` so a later prune can replay from it.
+    pub fn store_prune_snapshot(
+        &self,
+        height: u64,
+        utxo_set: &blvm_protocol::UtxoSet,
+    ) -> Result<()> {
+        let bytes = bincode::serialize(&(height, utxo_set))?;
+        self.prune_snapshot.insert(b"latest", &bytes)?;
+        Ok(())
+    }
+
+    /// Load the last prune snapshot, if one was written.
+    pub fn load_prune_snapshot(&self) -> Result<Option<(u64, blvm_protocol::UtxoSet)>> {
+        let Some(bytes) = self.prune_snapshot.get(b"latest")? else {
+            return Ok(None);
+        };
+        Ok(Some(bincode::deserialize(&bytes)?))
     }
 
     /// Check if a commitment exists for a block

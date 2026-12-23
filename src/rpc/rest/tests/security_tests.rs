@@ -57,7 +57,7 @@ async fn test_rest_api_auth_optional() {
 #[tokio::test(start_paused = true)]
 async fn test_rest_api_rate_limiting_with_endpoint() {
     let auth = RpcAuthManager::with_rate_limits(false, 5, 1); // 5 burst, 1/sec
-    let user_id = UserId::Ip("127.0.0.1:8080".parse().unwrap());
+    let user_id = UserId::Ip("127.0.0.1".parse().unwrap());
     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
 
     // Should allow 5 requests (burst)
@@ -247,7 +247,7 @@ async fn test_rest_oversized_body_returns_error() {
 #[tokio::test(start_paused = true)]
 async fn test_rate_limiting_time_window() {
     let auth = RpcAuthManager::with_rate_limits(false, 5, 1); // 5 burst, 1/sec
-    let user_id = UserId::Ip("127.0.0.1:8080".parse().unwrap());
+    let user_id = UserId::Ip("127.0.0.1".parse().unwrap());
 
     // Exhaust burst
     for _ in 0..5 {

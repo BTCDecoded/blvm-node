@@ -1040,27 +1040,29 @@ impl BlockStore {
         let Some(ref flat) = self.flat_files else {
             return Ok(crate::storage::flat_block_files::FlatReclaimStats::default());
         };
-        let mut referenced_blk = std::collections::HashSet::new();
-        for item in self.blocks.iter() {
-            let (_, val) = item?;
-            if let Some(loc) = crate::storage::flat_block_files::FlatLocator::decode(
-                &val,
-                crate::storage::flat_block_files::FLAT_BLK_MAGIC,
-            ) {
-                referenced_blk.insert(loc.file_no);
+        let stats = flat.reclaim_with_locator_scan(|| {
+            let mut referenced_blk = std::collections::HashSet::new();
+            for item in self.blocks.iter() {
+                let (_, val) = item?;
+                if let Some(loc) = crate::storage::flat_block_files::FlatLocator::decode(
+                    &val,
+                    crate::storage::flat_block_files::FLAT_BLK_MAGIC,
+                ) {
+                    referenced_blk.insert(loc.file_no);
+                }
             }
-        }
-        let mut referenced_rev = std::collections::HashSet::new();
-        for item in self.block_undo.iter() {
-            let (_, val) = item?;
-            if let Some(loc) = crate::storage::flat_block_files::FlatLocator::decode(
-                &val,
-                crate::storage::flat_block_files::FLAT_REV_MAGIC,
-            ) {
-                referenced_rev.insert(loc.file_no);
+            let mut referenced_rev = std::collections::HashSet::new();
+            for item in self.block_undo.iter() {
+                let (_, val) = item?;
+                if let Some(loc) = crate::storage::flat_block_files::FlatLocator::decode(
+                    &val,
+                    crate::storage::flat_block_files::FLAT_REV_MAGIC,
+                ) {
+                    referenced_rev.insert(loc.file_no);
+                }
             }
-        }
-        let stats = flat.reclaim_unreferenced(&referenced_blk, &referenced_rev)?;
+            Ok((referenced_blk, referenced_rev))
+        })?;
         if stats.blk_files_removed > 0 || stats.rev_files_removed > 0 {
             tracing::info!(
                 "[FLAT_RECLAIM] unlinked blk_files={} rev_files={} freed_bytes={}",

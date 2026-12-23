@@ -26,7 +26,9 @@ async fn durable_timer_survives_sigkill() {
         return;
     }
 
-    let dir = tempfile::TempDir::new_in("/tmp").expect("temp dir");
+    let dir = tempfile::TempDir::new_in("/tmp")
+        .or_else(|_| tempfile::TempDir::new())
+        .expect("temp dir");
     let chain = dir.path().join("chain");
     std::fs::create_dir_all(&chain).unwrap();
     let ready = dir.path().join("ready");

@@ -875,14 +875,22 @@ impl SyncCoordinator {
                         Some(protocol.get_protocol_version()),
                         stored_network,
                     );
-                    let stored_at = |height: u64| {
-                        storage
-                            .blocks()
-                            .get_header_at_height(height)
-                            .ok()
-                            .flatten()
-                            .map(|header| (header.bits, header.timestamp))
-                    };
+                    let mut side_ancestors = std::collections::HashMap::new();
+                    let mut cursor = block.header.prev_block_hash;
+                    loop {
+                        let Some(header) = storage.blocks().get_header(&cursor).ok().flatten()
+                        else {
+                            break;
+                        };
+                        if let Ok(Some(height)) = storage.blocks().get_height_by_hash(&cursor) {
+                            side_ancestors.insert(height, (header.bits, header.timestamp));
+                        }
+                        if cursor == [0u8; 32] || header.prev_block_hash == cursor {
+                            break;
+                        }
+                        cursor = header.prev_block_hash;
+                    }
+                    let stored_at = |height: u64| side_ancestors.get(&height).copied();
                     let ancestor =
                         crate::network::header_work::ancestor_seeing_pending(&[], &stored_at);
                     Some(crate::network::header_work::header_meets_required_work(

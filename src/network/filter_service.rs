@@ -201,6 +201,7 @@ impl BlockFilterService {
     ///
     /// # Returns
     /// Vector of filter header hashes (header_hash() from FilterHeader)
+    /// At most 2000 hashes. A farther stop height returns the truncated prefix.
     pub fn get_filter_headers_range(
         &self,
         start_height: u32,
@@ -246,6 +247,7 @@ impl BlockFilterService {
     ///
     /// # Returns
     /// Vector of filter header hashes at checkpoint intervals
+    /// The first missing checkpoint header stops the walk and returns the prefix.
     pub fn get_filter_checkpoints(&self, stop_hash: Hash) -> Result<Vec<Hash>> {
         let height_to_hash = self
             .block_hash_to_height
@@ -265,7 +267,7 @@ impl BlockFilterService {
         // Checkpoints every 1000 blocks (per BIP157)
         let checkpoint_interval = 1000;
 
-        for height in (0..=stop_height).step_by(checkpoint_interval as usize) {
+        for height in (checkpoint_interval..=stop_height).step_by(checkpoint_interval as usize) {
             match headers.get(height as usize).and_then(|h| h.as_ref()) {
                 Some(header) => checkpoints.push(header.header_hash()),
                 None => break,
@@ -443,7 +445,7 @@ mod tests {
         assert_eq!(headers.len(), 2);
 
         let checkpoints = service.get_filter_checkpoints(hash1).unwrap();
-        assert!(!checkpoints.is_empty());
+        assert!(checkpoints.is_empty());
 
         assert!(service.get_filter_header(0).is_some());
         assert!(service.get_prev_filter_header(1).is_some());
