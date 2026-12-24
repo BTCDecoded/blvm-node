@@ -172,6 +172,18 @@ fn test_recover_chain_tip_from_blockstore_without_chain_info() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let storage = blvm_node::storage::Storage::new(temp_dir.path()).unwrap();
     setup_mining_chain_on(&storage, 20).unwrap();
+    // Recovery stops at the highest height that still has connect undo.
+    for height in 1..=19 {
+        let hash = storage
+            .blocks()
+            .get_hash_by_height(height)
+            .unwrap()
+            .expect("stored height");
+        storage
+            .blocks()
+            .store_undo_log(&hash, &blvm_consensus::reorganization::BlockUndoLog::new())
+            .unwrap();
+    }
     storage.chain().reset().unwrap();
     assert!(storage.chain().load_chain_info().unwrap().is_none());
     storage.recover_chain_tip_from_blockstore().unwrap();
