@@ -32,7 +32,7 @@ pub(crate) fn decode_package_transaction(
     {
         return Ok((tx, Some(witnesses)));
     }
-    match bincode::deserialize::<Transaction>(raw) {
+    match crate::network::protocol::deserialize_bounded_bincode::<Transaction>(raw) {
         Ok(tx) => Ok((tx, None)),
         Err(_) => Err(()),
     }

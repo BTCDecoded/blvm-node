@@ -139,37 +139,40 @@ pub fn store_block_with_context_and_index(
         blockstore.store_hash_height(height, &block_hash)?;
     }
 
-    // Index transactions if storage is available
+    // Index transactions if storage is available. Side-chain stores keep the
+    // body and hash-to-height row, and leave txindex on the active chain.
     if let Some(storage) = storage {
         let block_hash = blockstore.get_block_hash(block);
-        if let Err(e) = storage.index_block(block, &block_hash, height) {
-            // Log error but don't fail block storage if indexing fails
-            tracing::warn!("Failed to index block transactions: {}", e);
-        }
-        let txindex = storage.transactions();
-        for (tx, wits) in block.transactions.iter().zip(witnesses.iter()) {
-            let _ = txindex.index_wtxid(tx, Some(wits.as_slice()));
-        }
-        #[cfg(feature = "production")]
-        if let Ok(Some(undo)) = blockstore.get_undo_log(&block_hash) {
-            let mut undo_at = rustc_hash::FxHashMap::default();
-            for entry in &undo.entries {
-                undo_at.entry(entry.outpoint).or_insert(entry);
+        if record_active_height {
+            if let Err(e) = storage.index_block(block, &block_hash, height) {
+                // Log error but don't fail block storage if indexing fails
+                tracing::warn!("Failed to index block transactions: {}", e);
             }
-            for tx in block.transactions.iter() {
-                let tx_hash = blvm_protocol::block::calculate_tx_id(tx);
-                for input in tx.inputs.iter() {
-                    let Some(entry) = undo_at.get(&input.prevout) else {
-                        continue;
-                    };
-                    let Some(prev) = &entry.previous_utxo else {
-                        continue;
-                    };
-                    let _ = storage.transactions().note_spend(
-                        prev.script_pubkey.as_ref(),
-                        prev.value,
-                        &tx_hash,
-                    );
+            let txindex = storage.transactions();
+            for (tx, wits) in block.transactions.iter().zip(witnesses.iter()) {
+                let _ = txindex.index_wtxid(tx, Some(wits.as_slice()));
+            }
+            #[cfg(feature = "production")]
+            if let Ok(Some(undo)) = blockstore.get_undo_log(&block_hash) {
+                let mut undo_at = rustc_hash::FxHashMap::default();
+                for entry in &undo.entries {
+                    undo_at.entry(entry.outpoint).or_insert(entry);
+                }
+                for tx in block.transactions.iter() {
+                    let tx_hash = blvm_protocol::block::calculate_tx_id(tx);
+                    for input in tx.inputs.iter() {
+                        let Some(entry) = undo_at.get(&input.prevout) else {
+                            continue;
+                        };
+                        let Some(prev) = &entry.previous_utxo else {
+                            continue;
+                        };
+                        let _ = storage.transactions().note_spend(
+                            prev.script_pubkey.as_ref(),
+                            prev.value,
+                            &tx_hash,
+                        );
+                    }
                 }
             }
         }

@@ -200,8 +200,8 @@ impl BlockFilterService {
     /// * `stop_hash` - Stop block hash
     ///
     /// # Returns
-    /// Vector of filter header hashes (header_hash() from FilterHeader)
-    /// At most 2000 hashes. A farther stop height returns the truncated prefix.
+    /// Vector of filter hashes for the requested range.
+    /// The span must be strictly less than 2000.
     pub fn get_filter_headers_range(
         &self,
         start_height: u32,
@@ -225,12 +225,14 @@ impl BlockFilterService {
         if start_height > stop_height {
             return Err(anyhow!("Start height > stop height"));
         }
+        if stop_height - start_height >= 2000 {
+            return Err(anyhow!("Filter header range exceeds 2000"));
+        }
 
-        let end = stop_height.min(start_height.saturating_add(1_999));
         let mut header_hashes = Vec::new();
-        for height in start_height..=end {
+        for height in start_height..=stop_height {
             match headers.get(height as usize).and_then(|h| h.as_ref()) {
-                Some(header) => header_hashes.push(header.header_hash()),
+                Some(header) => header_hashes.push(header.filter_hash),
                 None => {
                     return Err(anyhow!("Filter header chain incomplete at height {height}"));
                 }
@@ -443,6 +445,19 @@ mod tests {
 
         let headers = service.get_filter_headers_range(0, hash1).unwrap();
         assert_eq!(headers.len(), 2);
+        assert_eq!(
+            headers[0],
+            service.get_filter_header(0).unwrap().filter_hash
+        );
+        assert_eq!(
+            headers[1],
+            service.get_filter_header(1).unwrap().filter_hash
+        );
+        let prev = [0u8; 32];
+        let header0 = service.get_filter_header(0).unwrap();
+        assert_eq!(header0.prev_header_hash, prev);
+        let header1 = service.get_filter_header(1).unwrap();
+        assert_eq!(header1.prev_header_hash, header0.header_hash());
 
         let checkpoints = service.get_filter_checkpoints(hash1).unwrap();
         assert!(checkpoints.is_empty());

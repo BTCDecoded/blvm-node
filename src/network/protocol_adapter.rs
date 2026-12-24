@@ -286,8 +286,15 @@ impl ProtocolAdapter {
     #[cfg(any(feature = "iroh", feature = "quinn"))]
     /// Deserialize BLVM-internal bincode transport bytes (Iroh/Quinn only).
     fn deserialize_internal_bincode_format(data: &[u8]) -> Result<ConsensusNetworkMessage> {
-        let protocol_msg: crate::network::protocol::ProtocolMessage = bincode::deserialize(data)
-            .map_err(|e| {
+        if data.len() > crate::network::protocol::MAX_PROTOCOL_MESSAGE_LENGTH {
+            anyhow::bail!(
+                "internal transport message is {} bytes (max {})",
+                data.len(),
+                crate::network::protocol::MAX_PROTOCOL_MESSAGE_LENGTH
+            );
+        }
+        let protocol_msg: crate::network::protocol::ProtocolMessage =
+            crate::network::protocol::deserialize_bounded_bincode(data).map_err(|e| {
                 anyhow::anyhow!("Failed to deserialize internal transport message: {e}")
             })?;
         Self::protocol_to_consensus_message(&protocol_msg)

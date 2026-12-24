@@ -5148,6 +5148,16 @@ impl MempoolManager {
             .unwrap_or_default()
     }
 
+    /// Transaction-count cap from `max_mempool_txs`. An unset policy uses the default of 100_000.
+    pub(crate) fn max_mempool_txs(&self) -> usize {
+        self.policy_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_default()
+            .max_mempool_txs
+    }
+
     /// Mempool byte cap from `max_mempool_mb`. An unset policy uses the default of 300 MiB.
     pub(crate) fn max_mempool_bytes(&self) -> u64 {
         self.policy_config
@@ -5236,12 +5246,27 @@ impl MempoolManager {
     /// transactions this load added and returns the error.
     pub fn load_from_disk<P: AsRef<std::path::Path>>(&self, path: P) -> Result<()> {
         let _loading = FlagHold::enter(&self.loading_from_disk);
+        let path = path.as_ref();
+        let file_len = std::fs::metadata(path)?.len();
+        let byte_cap = self.max_mempool_bytes();
+        // Dump encoding adds per-tx trailers, so the file can exceed the in-memory cap.
+        let file_cap = if byte_cap == 0 {
+            300u64.saturating_mul(1_048_576).saturating_mul(2)
+        } else {
+            byte_cap.saturating_mul(2)
+        };
+        if file_len > file_cap {
+            anyhow::bail!("mempool file is {file_len} bytes (max {file_cap})");
+        }
         let bytes = std::fs::read(path)?;
         if bytes.len() >= 8 {
             let version = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
             if version == 1 || version == 2 {
-                let dump = crate::node::core_mempool_dat::decode(&bytes)
-                    .map_err(|err| anyhow::anyhow!(err))?;
+                let dump = crate::node::core_mempool_dat::decode_with_tx_limit(
+                    &bytes,
+                    self.max_mempool_txs(),
+                )
+                .map_err(|err| anyhow::anyhow!(err))?;
                 return self.admit_core_dump(dump);
             }
         }

@@ -25,6 +25,14 @@ fn services_without_a_network_manager() -> u64 {
     services
 }
 
+#[cfg(feature = "iroh")]
+fn parse_iroh_endpoint(subnet: &str) -> Option<Vec<u8>> {
+    if subnet.len() != 64 || !subnet.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    hex::decode(subnet).ok().filter(|bytes| bytes.len() == 32)
+}
+
 fn parse_ban_ip(subnet: &str) -> RpcResult<IpAddr> {
     if let Ok(sock) = subnet.parse::<SocketAddr>() {
         return Ok(sock.ip());
@@ -429,6 +437,10 @@ impl NetworkRpc {
                 "setban: a subnet is not accepted until a prefix parser exists".to_string(),
             ));
         }
+        #[cfg(feature = "iroh")]
+        if let Some(endpoint) = parse_iroh_endpoint(&subnet) {
+            return self.set_iroh_ban(endpoint, command, params).await;
+        }
         let ip = parse_ban_ip(&subnet)?;
         let addr = SocketAddr::new(ip, 0);
 
@@ -480,6 +492,40 @@ impl NetworkRpc {
             Err(RpcError::invalid_params(format!(
                 "Invalid command: {command}. Must be 'add' or 'remove'"
             )))
+        }
+    }
+
+    #[cfg(feature = "iroh")]
+    async fn set_iroh_ban(
+        &self,
+        endpoint: Vec<u8>,
+        command: &str,
+        params: &Value,
+    ) -> RpcResult<Value> {
+        let Some(ref network) = self.network_manager else {
+            return Err(RpcError::internal_error(
+                "setban: network manager is not available".to_string(),
+            ));
+        };
+        let identity = crate::network::transport::PeerIdentity::Iroh(endpoint);
+        let bantime = param_u64_default(params, 2, 86400);
+        let absolute = param_bool_default(params, 3, false);
+        match command {
+            "add" => {
+                if absolute && bantime == 0 {
+                    network.unban_identity(&identity).await;
+                    return Ok(Value::Null);
+                }
+                network.ban_identity(&identity).await;
+                Ok(Value::Null)
+            }
+            "remove" => {
+                network.unban_identity(&identity).await;
+                Ok(Value::Null)
+            }
+            _ => Err(RpcError::invalid_params(format!(
+                "Invalid command: {command}. Must be 'add' or 'remove'"
+            ))),
         }
     }
 

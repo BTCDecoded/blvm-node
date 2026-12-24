@@ -103,6 +103,9 @@ fn test_is_within_sandbox() {
     // Path outside should not be within sandbox
     let outside_file = temp_dir.path().join("outside.txt");
     assert!(!sandbox.is_within_sandbox(&outside_file));
+
+    let escaped = data_dir.join("../../etc/newfile");
+    assert!(!sandbox.is_within_sandbox(&escaped));
 }
 
 #[test]

@@ -196,6 +196,7 @@ impl RestApiServer {
         let headers = req.headers().clone();
 
         // Authenticate request if authentication is enabled
+        let mut caller_is_admin = server.auth_manager.is_none();
         if let Some(ref auth_manager) = server.auth_manager {
             let auth_result = auth_manager.authenticate_request(&headers, addr).await;
 
@@ -262,26 +263,25 @@ impl RestApiServer {
                 ));
             }
 
+            caller_is_admin = match auth_result.user_id.as_ref() {
+                Some(uid) => auth_manager.is_user_admin(uid).await,
+                None => false,
+            };
+
             // RBAC: privileged routes mirror JSON-RPC admin_rpc_methods(); unmapped POST/DELETE fail closed.
-            if rbac::rest_requires_admin(&method, path) {
-                let caller_is_admin = match auth_result.user_id.as_ref() {
-                    Some(uid) => auth_manager.is_user_admin(uid).await,
-                    None => false,
-                };
-                if !caller_is_admin {
-                    warn!(
-                        "REST API admin check failed for {} {} from {}",
-                        method, path, addr
-                    );
-                    return Ok(Self::error_response_with_headers(
-                        server.security_headers_enabled,
-                        StatusCode::FORBIDDEN,
-                        "FORBIDDEN",
-                        "This endpoint requires admin privileges",
-                        None,
-                        request_id,
-                    ));
-                }
+            if rbac::rest_requires_admin(&method, path) && !caller_is_admin {
+                warn!(
+                    "REST API admin check failed for {} {} from {}",
+                    method, path, addr
+                );
+                return Ok(Self::error_response_with_headers(
+                    server.security_headers_enabled,
+                    StatusCode::FORBIDDEN,
+                    "FORBIDDEN",
+                    "This endpoint requires admin privileges",
+                    None,
+                    request_id,
+                ));
             }
         }
 
@@ -300,7 +300,8 @@ impl RestApiServer {
         // Route requests
         let security_headers = server.security_headers_enabled;
         let response = if path.starts_with("/api/v1/chain") {
-            Self::handle_chain_request(server, method, path, req, &uri, request_id).await
+            Self::handle_chain_request(server, method, path, req, &uri, request_id, caller_is_admin)
+                .await
         } else if path.starts_with("/api/v1/indexes") {
             Self::handle_indexes_request(server, method, path, &uri, request_id).await
         } else if path.starts_with("/api/v1/blocks") {
@@ -398,6 +399,7 @@ impl RestApiServer {
         req: Request<Incoming>,
         uri: &Uri,
         request_id: String,
+        caller_is_admin: bool,
     ) -> Response<Full<Bytes>> {
         let security_headers = server.security_headers_enabled;
         match path {
@@ -548,6 +550,16 @@ impl RestApiServer {
                 };
                 let checklevel = body.get("checklevel").and_then(|v| v.as_u64());
                 let numblocks = body.get("numblocks").and_then(|v| v.as_u64());
+                if numblocks == Some(0) && !caller_is_admin {
+                    return Self::error_response_with_headers(
+                        security_headers,
+                        StatusCode::FORBIDDEN,
+                        "FORBIDDEN",
+                        "verifychain with numblocks=0 requires admin privileges",
+                        None,
+                        request_id,
+                    );
+                }
                 match chain::verify_chain(&server.blockchain, checklevel, numblocks).await {
                     Ok(data) => {
                         Self::success_response_with_headers(data, request_id, security_headers)

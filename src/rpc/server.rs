@@ -65,6 +65,17 @@ pub(crate) fn admin_rpc_methods() -> &'static HashSet<&'static str> {
     })
 }
 
+/// `verifychain` with `numblocks = 0` walks the whole chain.
+fn json_rpc_verifychain_full_scan(request: &Value) -> bool {
+    if request.get("method").and_then(|m| m.as_str()) != Some("verifychain") {
+        return false;
+    }
+    let params = request.get("params").cloned().unwrap_or_else(|| json!([]));
+    let numblocks = crate::rpc::params::param_u64(&params, 1)
+        .or_else(|| params.get("numblocks").and_then(|value| value.as_u64()));
+    numblocks == Some(0)
+}
+
 /// Default maximum request body size (1MB) when not configured.
 /// Matches config rpc.max_request_size_bytes default.
 pub const DEFAULT_MAX_REQUEST_SIZE: usize = 1_048_576;
@@ -1200,6 +1211,25 @@ impl RpcServer {
                                 .to_string(),
                         };
                     }
+                }
+            }
+
+            let full_scan = match &parsed {
+                Some(Value::Array(requests)) => requests.iter().any(json_rpc_verifychain_full_scan),
+                Some(request) => json_rpc_verifychain_full_scan(request),
+                None => false,
+            };
+            if full_scan {
+                let caller_is_admin = match auth_result.as_ref().and_then(|r| r.user_id.as_ref()) {
+                    Some(uid) => auth_manager.is_user_admin(uid).await,
+                    None => false,
+                };
+                if !caller_is_admin {
+                    return DispatchJsonRpcPostOutcome::Error {
+                        status: StatusCode::FORBIDDEN,
+                        message: "Method 'verifychain' with numblocks=0 requires admin privileges"
+                            .to_string(),
+                    };
                 }
             }
         }

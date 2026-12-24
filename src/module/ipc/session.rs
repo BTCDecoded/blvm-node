@@ -121,7 +121,9 @@ mod tests {
                 .unwrap();
 
             let bytes = read.next().await.unwrap().unwrap();
-            let ModuleMessage::Request(request) = bincode::deserialize(&bytes).unwrap() else {
+            let ModuleMessage::Request(request) =
+                crate::module::ipc::deserialize_module_ipc(&bytes).unwrap()
+            else {
                 panic!("expected a request");
             };
             let frames = [

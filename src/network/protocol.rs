@@ -1030,7 +1030,9 @@ pub struct ProtocolParser;
 /// Deserialize a bincode-encoded P2P extension payload using the legacy bincode 1.x
 /// wire encoding (little-endian fixint, trailing bytes allowed) with a hard byte limit
 /// equal to `MAX_PROTOCOL_PAYLOAD` so crafted length prefixes cannot trigger unbounded allocation.
-fn deserialize_bounded_bincode<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<T> {
+pub(crate) fn deserialize_bounded_bincode<T: serde::de::DeserializeOwned>(
+    payload: &[u8],
+) -> Result<T> {
     use bincode::Options;
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
@@ -1915,11 +1917,14 @@ fn decode_cfilter(payload: &[u8]) -> anyhow::Result<CfilterMessage> {
     if payload.len() < end {
         anyhow::bail!("cfilter truncated");
     }
+    let filter_data = payload[start..end].to_vec();
+    let num_elements = blvm_protocol::bip157::filter_element_count(&filter_data)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(CfilterMessage {
         filter_type: payload[0],
         block_hash,
-        filter_data: Arc::new(payload[start..end].to_vec()),
-        num_elements: 0,
+        filter_data: Arc::new(filter_data),
+        num_elements,
     })
 }
 
@@ -2236,6 +2241,7 @@ mod tests {
             ProtocolMessage::Cfilter(parsed) => {
                 assert_eq!(parsed.filter_data.as_slice(), &[0x09, 0x08, 0x07]);
                 assert_eq!(parsed.block_hash, stop);
+                assert_eq!(parsed.num_elements, 9);
             }
             other => panic!("expected cfilter, got {other:?}"),
         }

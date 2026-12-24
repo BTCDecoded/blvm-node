@@ -95,26 +95,9 @@ impl FileSystemSandbox {
         &self.allowed_path
     }
 
-    /// Check if a path is within the sandbox (without canonicalizing)
-    ///
-    /// This is a fast check that avoids filesystem I/O for common cases.
+    /// Check if a path is within the sandbox.
     #[inline]
     pub fn is_within_sandbox<P: AsRef<Path>>(&self, path: P) -> bool {
-        let path = path.as_ref();
-
-        // Fast path: check prefix first (no I/O)
-        if !path.starts_with(&self.allowed_path) {
-            return false;
-        }
-
-        // If prefix matches, try to canonicalize for security (handles symlinks)
-        // But don't fail if path doesn't exist yet
-        if let Ok(canonical) = path.canonicalize() {
-            canonical.starts_with(&self.allowed_path)
-        } else {
-            // If canonicalization fails (path doesn't exist), trust prefix check
-            // This is safe because we've already verified the prefix
-            true
-        }
+        self.validate_path(path).is_ok()
     }
 }
