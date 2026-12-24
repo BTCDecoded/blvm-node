@@ -1820,6 +1820,10 @@ async fn wtxidrelay_selects_type_5_and_a_peer_without_it_stays_on_witness_tx() {
         .unwrap();
     assert!(wtxid_flag(&node).await);
 
+    {
+        let mut states = node.manager.peer_states().write().await;
+        states.get_mut(&node.peer).unwrap().handshake_complete = true;
+    }
     let missing = [9u8; 32];
     node.manager
         .dispatch_protocol_message(

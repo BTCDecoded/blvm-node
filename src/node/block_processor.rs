@@ -135,6 +135,8 @@ pub fn store_block_with_context_and_index(
             if let Some(header) = previous_header {
                 blockstore.store_recent_header(height, &header)?;
             }
+        } else if previous.is_none() {
+            blockstore.clear_height_index(height)?;
         }
         blockstore.store_hash_height(height, &block_hash)?;
     }
@@ -323,6 +325,12 @@ pub fn validate_block_protocol_only(
     context
         .context_data
         .insert("network_time".to_string(), network_time.to_string());
+
+    if !crate::node::parallel_ibd::local_block::verify_block_merkle_root(block) {
+        return Ok(ValidationResult::Invalid(
+            "Invalid block merkle root".to_string(),
+        ));
+    }
 
     protocol
         .validate_block_with_protocol_and_witnesses(block, witnesses, utxo_set, height, &context)

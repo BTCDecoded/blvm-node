@@ -3,7 +3,7 @@
 use crate::network::NetworkMessage;
 use crate::network::bandwidth_protection::ServiceType;
 use crate::network::bip157_handler::{
-    handle_getcfcheckpt, handle_getcfheaders, handle_getcfilters,
+    handle_getcfcheckpt_for_chain, handle_getcfheaders_for_chain, handle_getcfilters,
 };
 use crate::network::network_manager::NetworkManager;
 use crate::network::protocol::{ProtocolMessage, ProtocolParser};
@@ -140,7 +140,12 @@ impl NetworkManager {
             _ => return Err(anyhow::anyhow!("Expected GetCfheaders message")),
         };
 
-        let response = handle_getcfheaders(&request, self.filter_service())?;
+        let storage_ref = self.storage().as_ref();
+        let Some(response) =
+            handle_getcfheaders_for_chain(&request, self.filter_service(), storage_ref)?
+        else {
+            return Ok(());
+        };
         let response_wire = ProtocolParser::serialize_message(&response)?;
         let bytes = response_wire.len() as u64;
         self.send_to_peer(peer_addr, response_wire).await?;
@@ -188,7 +193,12 @@ impl NetworkManager {
             _ => return Err(anyhow::anyhow!("Expected GetCfcheckpt message")),
         };
 
-        let response = handle_getcfcheckpt(&request, self.filter_service())?;
+        let storage_ref = self.storage().as_ref();
+        let Some(response) =
+            handle_getcfcheckpt_for_chain(&request, self.filter_service(), storage_ref)?
+        else {
+            return Ok(());
+        };
         let response_wire = ProtocolParser::serialize_message(&response)?;
         let bytes = response_wire.len() as u64;
         self.send_to_peer(peer_addr, response_wire).await?;

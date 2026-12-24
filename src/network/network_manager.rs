@@ -2809,6 +2809,7 @@ impl NetworkManager {
             };
 
             if let NetworkMessage::RawMessageReceived(data, _) = &message {
+                crate::network::parse_offload::note_peer_rx_dequeue();
                 crate::network::parse_offload::release_peer_rx(data.len());
             }
             // Process the message (reuse the same processing logic)
@@ -3058,8 +3059,8 @@ impl NetworkManager {
                 message_count = 0; // Reset after update for next period
             }
 
-            crate::network::parse_offload::note_peer_rx_dequeue();
             if let NetworkMessage::RawMessageReceived(data, _) = &message {
+                crate::network::parse_offload::note_peer_rx_dequeue();
                 crate::network::parse_offload::release_peer_rx(data.len());
             }
 
