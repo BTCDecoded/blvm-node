@@ -401,7 +401,10 @@ impl RpcManager {
                 Arc::clone(pe),
             ),
             None => blockchain::BlockchainRpc::with_dependencies(Arc::clone(&storage)),
-        };
+        }
+        .with_mempool(Some(Arc::clone(&mempool)))
+        .with_event_publisher(self.event_publisher.clone())
+        .with_request_timeouts(self.request_timeouts.clone());
         // Note: mempool_rpc is created later in with_dependencies_auth_and_metrics if needed
         // This early creation was unused - removed to avoid warning
         let _rawtx_rpc = rawtx::RawTxRpc::with_dependencies(
@@ -468,7 +471,10 @@ impl RpcManager {
             self.blockchain_rpc = blockchain::BlockchainRpc::with_dependencies_and_protocol(
                 Arc::clone(storage),
                 Arc::clone(&engine),
-            );
+            )
+            .with_mempool(self.mempool.clone())
+            .with_event_publisher(self.event_publisher.clone())
+            .with_request_timeouts(self.request_timeouts.clone());
             if let Some(ref mempool) = self.mempool {
                 self.mining_rpc =
                     mining::MiningRpc::with_dependencies(Arc::clone(storage), Arc::clone(mempool))
@@ -618,6 +624,7 @@ impl RpcManager {
                     ),
                     None => blockchain::BlockchainRpc::with_dependencies(Arc::clone(storage)),
                 }
+                .with_mempool(Some(Arc::clone(mempool)))
                 .with_event_publisher(self.event_publisher.clone())
                 .with_request_timeouts(self.request_timeouts.clone()),
             );
@@ -805,6 +812,7 @@ impl RpcManager {
                         ),
                         None => blockchain::BlockchainRpc::with_dependencies(Arc::clone(storage)),
                     }
+                    .with_mempool(Some(Arc::clone(mempool)))
                     .with_event_publisher(self.event_publisher.clone()),
                 );
                 let mempool_rpc = Arc::new(mempool::MempoolRpc::with_dependencies(

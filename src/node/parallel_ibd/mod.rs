@@ -10564,6 +10564,27 @@ impl ParallelIBD {
         context.signet_challenge = self.signet_challenge.clone();
         context.sequence_prev_mtp = Some(blockstore.sequence_prev_mtp_lookup());
         context.difficulty_ancestor = Some(blockstore.difficulty_ancestor_lookup());
+        if !collect_undo {
+            let hash = types::flat_block_hash(flat_block);
+            match crate::storage::basic_filter::spent_scripts_from_connect_view(
+                flat_block,
+                |prevout| {
+                    if let Some(utxo) = utxo_set.get(prevout) {
+                        return Some(utxo.script_pubkey.to_vec());
+                    }
+                    ibd_utxo_lookup
+                        .and_then(|lookup| lookup.get(prevout))
+                        .map(|utxo| utxo.script_pubkey.to_vec())
+                },
+            ) {
+                Ok(scripts) => {
+                    crate::storage::basic_filter::remember_connect_spent_scripts(hash, scripts);
+                }
+                Err(_) => {
+                    crate::storage::basic_filter::forget_connect_spent_scripts(&hash);
+                }
+            }
+        }
         let owned_utxo = std::mem::take(utxo_set);
         let pin_height = blvm_consensus::block::get_assume_valid_height();
         let hash_at_pin = blockstore.get_hash_by_height(pin_height).ok().flatten();
@@ -10619,6 +10640,9 @@ impl ParallelIBD {
                 Ok((tx_ids, utxo_delta, undo_log))
             }
             ValidationResult::Invalid(reason) => {
+                crate::storage::basic_filter::forget_connect_spent_scripts(
+                    &types::flat_block_hash(flat_block),
+                );
                 Err(anyhow::Error::new(ConsensusBlockInvalid { height, reason }))
             }
         }
@@ -11244,6 +11268,20 @@ impl ParallelIBD {
                     chunk,
                     &chunk_heights,
                 )?;
+                #[cfg(feature = "production")]
+                {
+                    let undos: Vec<_> = chunk.iter().map(|(_, _, undo)| undo.clone()).collect();
+                    if let Err(error) =
+                        crate::network::bip157_handler::persist_ibd_flushed_basic_filters(
+                            storage,
+                            &block_hashes,
+                            &chunk_heights,
+                            &undos,
+                        )
+                    {
+                        warn!("IBD basic-filter persist failed: {error}");
+                    }
+                }
             }
 
             // Batch all undo logs for this chunk into a single write transaction.

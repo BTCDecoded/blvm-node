@@ -4,6 +4,7 @@
 //! Supports multiple database backends via feature flags (redb, rocksdb, heed3).
 
 pub mod assumeutxo;
+pub mod basic_filter;
 pub mod bitcoin_core_blocks;
 pub mod bitcoin_core_format;
 #[cfg(feature = "rocksdb")]

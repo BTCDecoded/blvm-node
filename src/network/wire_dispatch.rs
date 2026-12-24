@@ -658,21 +658,21 @@ impl NetworkManager {
             }
         }
 
-        if matches!(
-            parsed,
-            ProtocolMessage::Tx(_)
-                | ProtocolMessage::Block(_)
-                | ProtocolMessage::GetData(_)
-                | ProtocolMessage::PkgTxn(_)
-                | ProtocolMessage::SendPkgTxn(_)
-        ) && !handshake_complete
-        {
-            debug!(
-                "Peer {} sent {:?} before Verack — ignoring",
-                peer_addr,
-                std::mem::discriminant(parsed)
-            );
-            return Ok(());
+        if version_received && !handshake_complete {
+            match parsed {
+                ProtocolMessage::Verack
+                | ProtocolMessage::WtxidRelay
+                | ProtocolMessage::SendHeaders
+                | ProtocolMessage::SendPackages(_) => {}
+                _ => {
+                    debug!(
+                        "Peer {} sent {:?} before Verack — ignoring",
+                        peer_addr,
+                        std::mem::discriminant(parsed)
+                    );
+                    return Ok(());
+                }
+            }
         }
 
         if version_received && !self.allow_peer_message(peer_addr).await {

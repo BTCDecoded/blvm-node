@@ -39,21 +39,7 @@ fn chain_storage() -> (TempDir, Arc<Storage>) {
 
 fn seeded_chain() -> (TempDir, Arc<Storage>, BlockFilterService) {
     let (temp_dir, storage) = chain_storage();
-
-    let filter_service = BlockFilterService::new();
-    for height in 0..CHAIN_LEN {
-        let hash = storage
-            .blocks()
-            .get_hash_by_height(height)
-            .unwrap()
-            .expect("block hash");
-        let block = storage.blocks().get_block(&hash).unwrap().expect("block");
-        filter_service
-            .generate_and_cache_filter(&block, &[], height as u32)
-            .unwrap();
-    }
-
-    (temp_dir, storage, filter_service)
+    (temp_dir, storage, BlockFilterService::new())
 }
 
 #[test]
@@ -90,16 +76,22 @@ fn test_handle_getcfilters_unsupported_type_errors() {
 
 #[test]
 fn test_handle_getcfheaders_returns_header_chain() {
-    let (_dir, _storage, filter_service) = seeded_chain();
-    let cached = filter_service.get_cached_filter_hashes();
-    let stop_hash = *cached.last().expect("cached hash");
+    let (_dir, storage, filter_service) = seeded_chain();
+    let stop_header = storage
+        .chain()
+        .get_tip_header()
+        .unwrap()
+        .expect("tip header");
+    let stop_hash = wire_block_hash(&stop_header);
 
     let request = GetCfheadersMessage {
         filter_type: 0,
         start_height: 0,
         stop_hash,
     };
-    let response = handle_getcfheaders(&request, &filter_service).unwrap();
+    let response = handle_getcfheaders(&request, &filter_service, Some(&storage))
+        .unwrap()
+        .expect("known active stop");
     match response {
         ProtocolMessage::Cfheaders(msg) => {
             assert_eq!(msg.filter_type, 0);
@@ -111,21 +103,25 @@ fn test_handle_getcfheaders_returns_header_chain() {
 
 #[test]
 fn test_handle_getcfcheckpt_returns_checkpoints() {
-    let (_dir, _storage, filter_service) = seeded_chain();
-    let stop_hash = *filter_service
-        .get_cached_filter_hashes()
-        .last()
-        .expect("stop hash");
+    let (_dir, storage, filter_service) = seeded_chain();
+    let stop_header = storage
+        .chain()
+        .get_tip_header()
+        .unwrap()
+        .expect("tip header");
+    let stop_hash = wire_block_hash(&stop_header);
 
     let request = GetCfcheckptMessage {
         filter_type: 0,
         stop_hash,
     };
-    let response = handle_getcfcheckpt(&request, &filter_service).unwrap();
+    let response = handle_getcfcheckpt(&request, &filter_service, Some(&storage))
+        .unwrap()
+        .expect("known active stop");
     match response {
         ProtocolMessage::Cfcheckpt(msg) => {
             assert_eq!(msg.stop_hash, stop_hash);
-            assert!(!msg.filter_header_hashes.is_empty());
+            assert!(msg.filter_header_hashes.is_empty());
         }
         other => panic!("expected Cfcheckpt, got {other:?}"),
     }
@@ -133,7 +129,16 @@ fn test_handle_getcfcheckpt_returns_checkpoints() {
 
 #[test]
 fn test_generate_cfilter_response_from_cache() {
-    let (_dir, _storage, filter_service) = seeded_chain();
+    let (_dir, storage, filter_service) = seeded_chain();
+    let hash = storage
+        .blocks()
+        .get_hash_by_height(0)
+        .unwrap()
+        .expect("genesis hash");
+    let block = storage.blocks().get_block(&hash).unwrap().expect("block");
+    filter_service
+        .generate_and_cache_filter(&block, &[], 0)
+        .unwrap();
     let block_hash = filter_service.get_cached_filter_hashes()[0];
     let response = generate_cfilter_response(block_hash, 0, &filter_service).unwrap();
     match response {

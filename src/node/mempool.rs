@@ -4811,6 +4811,32 @@ impl MempoolManager {
         }
     }
 
+    /// Drop pool transactions whose inputs are gone from both the pool and the chain.
+    pub fn evict_transactions_missing_inputs(&self, storage: &crate::storage::Storage) {
+        loop {
+            let mut removed = false;
+            for tx in self.get_transactions() {
+                let txid = blvm_protocol::block::calculate_tx_id(&tx);
+                let missing = tx.inputs.iter().any(|input| {
+                    if self.mempool_creates(&input.prevout) {
+                        return false;
+                    }
+                    storage
+                        .read_chain_prevout(&input.prevout)
+                        .ok()
+                        .flatten()
+                        .is_none()
+                });
+                if missing && self.remove_transaction(&txid) {
+                    removed = true;
+                }
+            }
+            if !removed {
+                break;
+            }
+        }
+    }
+
     fn install_utxo_snapshot(&self, utxo_set: &UtxoSet) {
         let arc = {
             let slot = self.utxo_set_arc.read().unwrap_or_else(|e| e.into_inner());

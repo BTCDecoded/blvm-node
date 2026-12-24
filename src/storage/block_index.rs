@@ -213,6 +213,21 @@ impl BlockIndex {
         Ok(())
     }
 
+    /// Every indexed block hash and its tree row.
+    pub fn all_entries(&self) -> Result<Vec<(Hash, BlockIndexEntry)>> {
+        let mut all = Vec::new();
+        for result in self.entries.iter() {
+            let (key, data) = result?;
+            if key.as_slice() == SEQUENCE_COUNTER_KEY || key.len() != 32 {
+                continue;
+            }
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&key);
+            all.push((hash, bincode::deserialize(&data)?));
+        }
+        Ok(all)
+    }
+
     /// All indexed blocks that are chain tips (no other indexed block lists them as parent).
     pub fn chain_tips(&self) -> Result<Vec<(Hash, BlockIndexEntry)>> {
         let mut all: Vec<(Hash, BlockIndexEntry)> = Vec::new();

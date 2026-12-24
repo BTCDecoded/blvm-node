@@ -300,7 +300,28 @@ async fn spent_script_is_in_the_filter_and_the_header_is_not_zero() {
             bits: 0,
             nonce: 1,
         },
-        transactions: vec![tx_with_output(50_000), spender].into_boxed_slice(),
+        transactions: vec![
+            Transaction {
+                version: 1,
+                inputs: vec![TransactionInput {
+                    prevout: OutPoint {
+                        hash: [0u8; 32],
+                        index: 0xffff_ffff,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: blvm_protocol::constants::SEQUENCE_FINAL as u64,
+                }]
+                .into(),
+                outputs: vec![TransactionOutput {
+                    value: 50_000,
+                    script_pubkey: vec![OP_1],
+                }]
+                .into(),
+                lock_time: 0,
+            },
+            spender,
+        ]
+        .into_boxed_slice(),
     };
     let hash = storage.blocks().get_block_hash(&block);
     storage.blocks().store_block(&block).unwrap();
