@@ -469,9 +469,25 @@ impl ValidationLoopState {
                 params.start_height, bip30_index_dropped
             );
         }
-        let ibd_muhash_accumulator = Arc::new(Mutex::new(
-            crate::storage::ibd_utxo_muhash::load_ibd_muhash_from_chain(params.storage.chain())?,
-        ));
+        let muhash_wanted =
+            params.utxo_engine.is_some() && crate::config::ibd::ibd_engine_muhash_enabled();
+        let resumed_muhash = if muhash_wanted {
+            crate::storage::ibd_utxo_muhash::resume_ibd_muhash(
+                params.storage.chain(),
+                params.utxo_engine.as_deref(),
+                params.start_height,
+            )?
+        } else {
+            None
+        };
+        if muhash_wanted && resumed_muhash.is_none() {
+            warn!(
+                "IBD engine: the commit at h={} holds no MuHash; the fold is off for this session",
+                params.start_height.saturating_sub(1)
+            );
+        }
+        let muhash_fold_active = resumed_muhash.is_some();
+        let ibd_muhash_accumulator = Arc::new(Mutex::new(resumed_muhash.unwrap_or_default()));
         info!(
             "IBD: pending-ops backpressure active (max_pending_ops={}, adaptive: shrinks under \
              RSS pressure; calm growth up to ~1.1× nominal, Emergency floor max(nominal/16, 100k) — \
@@ -523,9 +539,6 @@ impl ValidationLoopState {
         };
         #[cfg(feature = "production")]
         let skip_undo_flusher = SkipUndoFlusher::spawn(Arc::clone(&params.blockstore));
-
-        let muhash_fold_active =
-            params.utxo_engine.is_some() && crate::config::ibd::ibd_engine_muhash_enabled();
 
         Ok(Self {
             feeder_state: params.feeder_state,

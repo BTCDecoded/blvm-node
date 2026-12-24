@@ -14,6 +14,31 @@ pub(crate) fn load_ibd_muhash_from_chain(chain: &ChainState) -> Result<MuHash307
     })
 }
 
+/// Fold state for a validation session that starts at `start_height`.
+///
+/// In commit mode the coins resume from the sealed commit, so the fold must come from that
+/// same commit: the periodic chain-info save is at another height. `None` when the commit
+/// carries no fold at `start_height - 1`, so the fold cannot resume.
+pub(crate) fn resume_ibd_muhash(
+    chain: &ChainState,
+    engine: Option<&crate::storage::ibd_engine::UtxoDatabase>,
+    start_height: u64,
+) -> Result<Option<MuHash3072>> {
+    let Some(db) = engine.filter(|db| db.commit_mode()) else {
+        return load_ibd_muhash_from_chain(chain).map(Some);
+    };
+    if start_height <= 1 {
+        return Ok(Some(MuHash3072::new()));
+    }
+    let sealed_height = i32::try_from(start_height - 1).context("resume height out of range")?;
+    let Some(bytes) = db.sealed_muhash_at(sealed_height)? else {
+        return Ok(None);
+    };
+    let state = <[u8; blvm_muhash::MUHASH_RUNNING_STATE_BYTES]>::try_from(bytes.as_slice())
+        .context("sealed MuHash has the wrong length")?;
+    Ok(Some(MuHash3072::deserialize_running_state(&state)))
+}
+
 /// Reset rolling MuHash bytes to the last completed engine checkpoint snapshot before gap replay.
 pub(crate) fn reset_engine_resume_muhash_baseline(
     chain: &ChainState,

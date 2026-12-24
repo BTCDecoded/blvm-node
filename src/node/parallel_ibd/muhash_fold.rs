@@ -26,6 +26,9 @@ pub(crate) struct MuHashSub {
 /// Holds out-of-order subs and folds them into an accumulator in height order.
 pub(crate) struct InOrderMuHashFolder {
     next: u64,
+    /// Highest height the fold may reach. A commit seal stores the fold at its own height,
+    /// so the fold must not run past the blocks the orchestrator has drained.
+    limit: u64,
     pending: BTreeMap<u64, (MuHash3072, u64)>,
 }
 
@@ -34,8 +37,14 @@ impl InOrderMuHashFolder {
     pub(crate) fn new(first_height: u64) -> Self {
         Self {
             next: first_height,
+            limit: first_height.saturating_sub(1),
             pending: BTreeMap::new(),
         }
+    }
+
+    /// Let the fold reach `height`. The limit never moves down.
+    pub(crate) fn allow_through(&mut self, height: u64) {
+        self.limit = self.limit.max(height);
     }
 
     /// Buffer a sub. Heights below `next` (already folded) are dropped.
@@ -46,11 +55,13 @@ impl InOrderMuHashFolder {
         self.pending.insert(s.height, (s.sub, s.compute_us));
     }
 
-    /// Fold every contiguous sub starting at `next` into `acc`. Returns the summed worker
-    /// compute time (µs) of the subs folded by this call.
+    /// Fold every contiguous sub from `next` up to the limit into `acc`. Returns the summed
+    /// worker compute time (µs) of the subs folded by this call.
     pub(crate) fn fold_ready(&mut self, acc: &mut MuHash3072) -> u64 {
         let mut us = 0u64;
-        while let Some((sub, compute_us)) = self.pending.remove(&self.next) {
+        while self.next <= self.limit
+            && let Some((sub, compute_us)) = self.pending.remove(&self.next)
+        {
             acc.multiply_mut(&sub);
             us = us.saturating_add(compute_us);
             self.next += 1;
@@ -82,6 +93,7 @@ mod tests {
     #[test]
     fn r359_folder_folds_in_height_order_and_matches_serial_product() {
         let mut folder = InOrderMuHashFolder::new(10);
+        folder.allow_through(14);
         let mut acc = MuHash3072::new();
 
         // Out of order: 12 and 11 arrive before 10 — nothing may fold yet.
@@ -137,5 +149,31 @@ mod tests {
         });
         assert_eq!(folder.fold_ready(&mut acc), 2);
         assert_eq!(folder.folded_through(), 14);
+    }
+
+    #[test]
+    fn folder_stops_at_the_allowed_height() {
+        let mut folder = InOrderMuHashFolder::new(10);
+        let mut acc = MuHash3072::new();
+        for h in 10u8..=13 {
+            folder.push(MuHashSub {
+                height: u64::from(h),
+                sub: sub_for(h),
+                compute_us: 1,
+            });
+        }
+        assert_eq!(folder.fold_ready(&mut acc), 0);
+        assert_eq!(folder.folded_through(), 9);
+
+        folder.allow_through(11);
+        folder.fold_ready(&mut acc);
+        assert_eq!(folder.folded_through(), 11);
+        let at_11 = sub_for(10).multiply(&sub_for(11));
+        assert_eq!(acc.clone().finalize(), at_11.finalize());
+
+        folder.allow_through(10);
+        folder.allow_through(13);
+        folder.fold_ready(&mut acc);
+        assert_eq!(folder.folded_through(), 13);
     }
 }
