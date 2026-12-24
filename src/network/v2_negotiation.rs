@@ -38,8 +38,14 @@ pub fn opening_is_v1(bytes: &[u8], magic: [u8; 4]) -> bool {
 }
 
 /// Outbound side. The returned bytes are the 64-byte ellswift, before garbage.
+/// Uses mainnet magic. Other networks call [`begin_outbound_with_magic`].
 pub fn begin_outbound() -> Result<(Vec<u8>, V2Handshake)> {
-    let (opening, handshake) = V2Handshake::new_initiator();
+    begin_outbound_with_magic([0xf9, 0xbe, 0xb4, 0xd9])
+}
+
+/// Outbound [`V2Handshake`] whose HKDF salt includes `magic`.
+pub fn begin_outbound_with_magic(magic: [u8; 4]) -> Result<(Vec<u8>, V2Handshake)> {
+    let (opening, handshake) = V2Handshake::new_initiator_with_magic(magic);
     if opening.len() != ELLSWIFT_LEN {
         return Err(anyhow!("v2 opening is {} bytes", opening.len()));
     }
@@ -66,7 +72,7 @@ pub fn accept_inbound(opening: &[u8], magic: [u8; 4], offer_v2: bool) -> Result<
             opening.len()
         ));
     }
-    let mut handshake = V2Handshake::new_responder();
+    let mut handshake = V2Handshake::new_responder_with_magic(magic);
     let (reply, transport) = handshake
         .process_initiator_message(opening)
         .map_err(|err| anyhow!("v2 handshake: {err}"))?;
@@ -258,8 +264,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        Opening, accept_inbound, begin_outbound, finish_outbound, handshake_if_offered,
-        handshake_initiator, handshake_responder, offer_v2, opening_is_v1, read_application_packet,
+        Opening, accept_inbound, begin_outbound, begin_outbound_with_magic, finish_outbound,
+        handshake_if_offered, handshake_initiator, handshake_responder, offer_v2, opening_is_v1,
+        read_application_packet,
     };
     use crate::network::protocol::{BITCOIN_MAGIC_MAINNET, BITCOIN_MAGIC_REGTEST, ProtocolParser};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -300,6 +307,34 @@ mod tests {
         let packet = initiator.encrypt(plaintext).unwrap();
         let out = responder.decrypt(&packet).unwrap();
         assert_eq!(out, plaintext);
+    }
+
+    #[test]
+    fn a_regtest_v2handshake_uses_regtest_magic() {
+        let magic = BITCOIN_MAGIC_REGTEST;
+        let (opening, initiator_hs) = begin_outbound_with_magic(magic).unwrap();
+        let Opening::V2 {
+            reply,
+            transport: mut responder,
+        } = accept_inbound(&opening, magic, true).unwrap()
+        else {
+            panic!("64-byte opening stayed on v1");
+        };
+        let mut initiator = finish_outbound(initiator_hs, &reply).unwrap();
+        let packet = initiator.encrypt(b"ping").unwrap();
+        assert_eq!(responder.decrypt(&packet).unwrap(), b"ping");
+
+        let (opening, initiator_hs) = begin_outbound_with_magic(magic).unwrap();
+        let Opening::V2 {
+            reply,
+            transport: mut mainnet_responder,
+        } = accept_inbound(&opening, BITCOIN_MAGIC_MAINNET, true).unwrap()
+        else {
+            panic!("64-byte opening stayed on v1");
+        };
+        let mut initiator = finish_outbound(initiator_hs, &reply).unwrap();
+        let packet = initiator.encrypt(b"ping").unwrap();
+        assert!(mainnet_responder.decrypt(&packet).is_err());
     }
 
     #[tokio::test]

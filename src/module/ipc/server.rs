@@ -931,8 +931,9 @@ impl ConnectionCtx {
         // Wait for handshake message from module
         let (module_id, module_name) = match reader.next().await {
             Some(Ok(bytes)) => {
-                let message: ModuleMessage = bincode::deserialize(bytes.as_ref())
-                    .map_err(|e| ModuleError::SerializationError(e.to_string()))?;
+                let message: ModuleMessage =
+                    crate::module::ipc::deserialize_module_ipc(bytes.as_ref())
+                        .map_err(|e| ModuleError::SerializationError(e.to_string()))?;
 
                 match message {
                     ModuleMessage::Request(request) => {
@@ -1288,7 +1289,7 @@ impl ConnectionCtx {
                 "Module IPC identity was revoked".into(),
             ));
         }
-        let message: ModuleMessage = bincode::deserialize(bytes)
+        let message: ModuleMessage = crate::module::ipc::deserialize_module_ipc(bytes)
             .map_err(|e| ModuleError::SerializationError(e.to_string()))?;
 
         match message {

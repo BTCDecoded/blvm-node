@@ -1,10 +1,11 @@
 //! Tests for BIP70 payment verification and signing.
 //!
-//! Payment transaction bytes use **bincode** to match `verify_payment_transactions`
-//! in blvm-protocol (not Bitcoin wire `serialize_transaction`).
+//! Payment transaction bytes use Bitcoin wire encoding to match
+//! `verify_payment_transactions` in blvm-protocol.
 
 use blvm_node::network::protocol::PaymentMessage;
 use blvm_protocol::payment::{Payment, PaymentOutput, PaymentProtocolServer, PaymentRequest};
+use blvm_protocol::serialization::transaction::serialize_transaction;
 use blvm_protocol::{OutPoint, Transaction, TransactionInput, TransactionOutput};
 
 #[test]
@@ -35,8 +36,7 @@ fn test_payment_verification() {
         lock_time: 0,
     };
 
-    let tx_bytes = bincode::serialize(&tx)
-        .expect("bincode tx for BIP70 must match deserialize in verify_payment_transactions");
+    let tx_bytes = serialize_transaction(&tx);
 
     let payment = Payment::new(vec![tx_bytes]);
 
@@ -101,8 +101,7 @@ fn test_payment_ack_signing() {
         lock_time: 0,
     };
 
-    let tx_bytes = bincode::serialize(&tx)
-        .expect("bincode tx for BIP70 must match deserialize in verify_payment_transactions");
+    let tx_bytes = serialize_transaction(&tx);
     let payment = Payment::new(vec![tx_bytes]);
 
     let payment_msg = PaymentMessage {

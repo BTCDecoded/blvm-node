@@ -124,7 +124,7 @@ impl ModuleIpcClient {
         let result = self.reader.next().await;
         match result {
             Some(Ok(bytes)) => {
-                let message: ModuleMessage = bincode::deserialize(&bytes)
+                let message: ModuleMessage = crate::module::ipc::deserialize_module_ipc(&bytes)
                     .map_err(|e| ModuleError::SerializationError(e.to_string()))?;
                 Ok(Some(message))
             }
@@ -159,8 +159,9 @@ impl ModuleIpcClient {
             result = self.reader.next() => {
                 match result {
                     Some(Ok(bytes)) => {
-                        let message: ModuleMessage = bincode::deserialize(&bytes)
-                            .map_err(|e| ModuleError::SerializationError(e.to_string()))?;
+                        let message: ModuleMessage =
+                            crate::module::ipc::deserialize_module_ipc(&bytes)
+                                .map_err(|e| ModuleError::SerializationError(e.to_string()))?;
 
                         match &message {
                             ModuleMessage::Event(_) => Ok(Some(message)),

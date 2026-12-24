@@ -696,3 +696,41 @@ async fn test_dispatch_generatetoaddress_forbidden_for_read_only_token() {
         }
     }
 }
+
+#[tokio::test]
+async fn test_dispatch_verifychain_full_scan_forbidden_for_read_only_token() {
+    use crate::rpc::auth::RpcAuthManager;
+    use hyper::HeaderMap;
+    use std::sync::Arc;
+
+    let addr: SocketAddr = "127.0.0.1:8332".parse().unwrap();
+    let auth = Arc::new(RpcAuthManager::new(true));
+    auth.add_token("read-only".to_string()).await.unwrap();
+
+    let server = Arc::new(RpcServer::with_auth("127.0.0.1:0".parse().unwrap(), auth));
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "Bearer read-only".parse().unwrap());
+
+    let full_scan = r#"{"jsonrpc":"2.0","method":"verifychain","params":[3,0],"id":1}"#;
+    match RpcServer::dispatch_json_rpc_post_body(Arc::clone(&server), &headers, addr, full_scan)
+        .await
+    {
+        DispatchJsonRpcPostOutcome::Error { status, message } => {
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(message.contains("numblocks=0"));
+        }
+        DispatchJsonRpcPostOutcome::Success { .. } => {
+            panic!("verifychain with numblocks=0 must be admin-gated");
+        }
+    }
+
+    let default_scan = r#"{"jsonrpc":"2.0","method":"verifychain","params":[],"id":2}"#;
+    match RpcServer::dispatch_json_rpc_post_body(Arc::clone(&server), &headers, addr, default_scan)
+        .await
+    {
+        DispatchJsonRpcPostOutcome::Error { status, message } => {
+            panic!("default verifychain must stay callable, got HTTP {status}: {message}");
+        }
+        DispatchJsonRpcPostOutcome::Success { .. } => {}
+    }
+}

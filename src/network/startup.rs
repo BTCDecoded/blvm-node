@@ -276,6 +276,7 @@ pub(crate) async fn start_quinn_listener(
             let peer_manager = Arc::clone(nm.peer_manager_mutex());
             let dos_protection = Arc::clone(nm.dos_protection());
             let ban_list = Arc::clone(nm.ban_list());
+            let inbound_slots = Arc::clone(nm.connections_per_ip());
 
             tokio::spawn(async move {
                 loop {
@@ -340,6 +341,15 @@ pub(crate) async fn start_quinn_listener(
                                 warn!(
                                     "Active connection limit exceeded, rejecting Quinn connection from {}",
                                     socket_addr
+                                );
+                                drop(conn);
+                                continue;
+                            }
+
+                            if !reserve_inbound_ip(&inbound_slots, ip).await {
+                                warn!(
+                                    "Per-IP inbound cap reached for {}, rejecting Quinn connection",
+                                    ip
                                 );
                                 drop(conn);
                                 continue;
@@ -426,6 +436,8 @@ pub(crate) async fn start_iroh_listener(
     let dos_protection = Arc::clone(nm.dos_protection());
     let address_database = Arc::clone(nm.address_database());
     let socket_to_transport = Arc::clone(nm.socket_to_transport());
+    #[cfg(feature = "iroh")]
+    let iroh_bans = Arc::clone(nm.iroh_bans());
 
     tokio::spawn(async move {
         loop {
@@ -434,8 +446,8 @@ pub(crate) async fn start_iroh_listener(
                     info!("New Iroh connection from {:?}", addr);
                     let iroh_addr = match &addr {
                         TransportAddr::Iroh(key) => {
-                            if key.is_empty() {
-                                warn!("Invalid Iroh public key: empty");
+                            if key.len() != 32 {
+                                warn!("Invalid Iroh public key length {}", key.len());
                                 continue;
                             }
                             addr.clone()
@@ -445,6 +457,15 @@ pub(crate) async fn start_iroh_listener(
                             continue;
                         }
                     };
+
+                    if let TransportAddr::Iroh(key) = &iroh_addr {
+                        let bans = iroh_bans.read().await;
+                        if bans.contains_key(key) {
+                            warn!("Rejecting banned inbound Iroh connection");
+                            drop(conn);
+                            continue;
+                        }
+                    }
 
                     let current_connections = {
                         let pm = peer_manager.lock().await;

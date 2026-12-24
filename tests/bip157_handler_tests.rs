@@ -315,3 +315,95 @@ fn test_getcfcheckpt_message_structure() {
     assert_eq!(request.filter_type, 0);
     assert_eq!(request.stop_hash, [1u8; 32]);
 }
+
+#[test]
+fn test_handle_getcfilters_unknown_stop_sends_nothing() {
+    let filter_service = create_test_filter_service();
+    let (_, storage) = create_test_storage();
+    let request = GetCfiltersMessage {
+        filter_type: 0,
+        start_height: 0,
+        stop_hash: [0xabu8; 32],
+    };
+    let responses = handle_getcfilters(&request, &filter_service, Some(&storage)).unwrap();
+    assert!(responses.is_empty());
+}
+
+#[test]
+fn test_handle_getcfilters_start_near_u32_max_does_not_panic() {
+    let filter_service = create_test_filter_service();
+    let (_, storage) = create_test_storage();
+    let request = GetCfiltersMessage {
+        filter_type: 0,
+        start_height: u32::MAX - 1,
+        stop_hash: [0xcdu8; 32],
+    };
+    let responses = handle_getcfilters(&request, &filter_service, Some(&storage)).unwrap();
+    assert!(responses.is_empty());
+}
+
+#[test]
+fn test_handle_getcfilters_span_of_1000_sends_nothing() {
+    let filter_service = create_test_filter_service();
+    let (_, storage) = create_test_storage();
+    let stop_hash = [0xabu8; 32];
+    storage
+        .blocks()
+        .store_hash_height(1000, &stop_hash)
+        .unwrap();
+    storage.blocks().store_height(1000, &stop_hash).unwrap();
+    let request = GetCfiltersMessage {
+        filter_type: 0,
+        start_height: 0,
+        stop_hash,
+    };
+    let responses = handle_getcfilters(&request, &filter_service, Some(&storage)).unwrap();
+    assert!(responses.is_empty());
+}
+
+#[test]
+fn test_handle_getcfheaders_genesis_previous_header_is_zero() {
+    let filter_service = create_test_filter_service();
+    let block = Block {
+        header: BlockHeader {
+            version: 1,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [0x11; 32],
+            timestamp: 1_231_006_505,
+            bits: 0x0f00ffff,
+            nonce: 7,
+        },
+        transactions: vec![Transaction {
+            version: 1,
+            inputs: blvm_protocol::tx_inputs![],
+            outputs: blvm_protocol::tx_outputs![TransactionOutput {
+                value: 0,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+        }]
+        .into_boxed_slice(),
+    };
+    filter_service
+        .generate_and_cache_filter(&block, &[], 0)
+        .unwrap();
+    let (_, storage) = create_test_storage();
+    let block_hash = storage.blocks().get_block_hash(&block);
+    let request = GetCfheadersMessage {
+        filter_type: 0,
+        start_height: 0,
+        stop_hash: block_hash,
+    };
+    let message = handle_getcfheaders(&request, &filter_service).unwrap();
+    match message {
+        ProtocolMessage::Cfheaders(cfheaders) => {
+            assert_eq!(cfheaders.prev_header.filter_hash, [0u8; 32]);
+            assert_eq!(cfheaders.filter_headers.len(), 1);
+            assert_eq!(
+                cfheaders.filter_headers[0],
+                filter_service.get_filter_header(0).unwrap().filter_hash
+            );
+        }
+        other => panic!("expected cfheaders, got {other:?}"),
+    }
+}

@@ -73,7 +73,7 @@ impl ModuleIpcClient {
             })?
             .map_err(|e| ModuleError::IpcError(format!("Failed to read response: {e}")))?;
 
-        let message: ModuleMessage = bincode::deserialize(&response_bytes)
+        let message: ModuleMessage = crate::module::ipc::deserialize_module_ipc(&response_bytes)
             .map_err(|e| ModuleError::SerializationError(e.to_string()))?;
 
         match message {
@@ -142,7 +142,7 @@ impl ModuleIpcClient {
     pub async fn receive_message(&mut self) -> Result<Option<ModuleMessage>, ModuleError> {
         match self.reader.next().await {
             Some(Ok(bytes)) => {
-                let message: ModuleMessage = bincode::deserialize(&bytes)
+                let message: ModuleMessage = crate::module::ipc::deserialize_module_ipc(&bytes)
                     .map_err(|e| ModuleError::SerializationError(e.to_string()))?;
                 Ok(Some(message))
             }
@@ -175,8 +175,9 @@ impl ModuleIpcClient {
             result = self.reader.next() => {
                 match result {
                     Some(Ok(bytes)) => {
-                        let message: ModuleMessage = bincode::deserialize(&bytes)
-                            .map_err(|e| ModuleError::SerializationError(e.to_string()))?;
+                        let message: ModuleMessage =
+                            crate::module::ipc::deserialize_module_ipc(&bytes)
+                                .map_err(|e| ModuleError::SerializationError(e.to_string()))?;
                         match &message {
                             ModuleMessage::Event(_) => Ok(Some(message)),
                             _ => {

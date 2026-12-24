@@ -51,6 +51,10 @@ pub fn encode(dump: &CoreMempoolDat) -> Result<Vec<u8>, String> {
 }
 
 pub fn decode(bytes: &[u8]) -> Result<CoreMempoolDat, String> {
+    decode_with_tx_limit(bytes, usize::MAX)
+}
+
+pub fn decode_with_tx_limit(bytes: &[u8], max_txs: usize) -> Result<CoreMempoolDat, String> {
     if bytes.len() < 8 {
         return Err("mempool.dat is shorter than a version".into());
     }
@@ -77,15 +81,22 @@ pub fn decode(bytes: &[u8]) -> Result<CoreMempoolDat, String> {
     } else {
         return Err(format!("mempool.dat version {version} is not 1 or 2"));
     };
-    parse_body(&plain[body..])
+    parse_body(&plain[body..], max_txs)
 }
 
-fn parse_body(mut data: &[u8]) -> Result<CoreMempoolDat, String> {
+fn parse_body(mut data: &[u8], max_txs: usize) -> Result<CoreMempoolDat, String> {
     if data.len() < 8 {
         return Err("mempool.dat transaction count is truncated".into());
     }
-    let count = u64::from_le_bytes(data[..8].try_into().unwrap()) as usize;
+    let count = u64::from_le_bytes(data[..8].try_into().unwrap());
     data = &data[8..];
+    if count > data.len() as u64 {
+        return Err("mempool.dat transaction count exceeds the remaining bytes".into());
+    }
+    let count = count as usize;
+    if count > max_txs {
+        return Err("mempool.dat transaction count exceeds max_mempool_txs".into());
+    }
     let mut txs = Vec::with_capacity(count);
     for _ in 0..count {
         let (tx, witnesses, used) = deserialize_transaction_with_witness(data)
@@ -110,6 +121,9 @@ fn parse_body(mut data: &[u8]) -> Result<CoreMempoolDat, String> {
     }
     let (delta_count, used) = read_compact(data)?;
     data = &data[used..];
+    if delta_count > (data.len() / 40) as u64 {
+        return Err("mempool.dat fee-delta count exceeds the remaining bytes".into());
+    }
     let mut deltas = Vec::with_capacity(delta_count as usize);
     for _ in 0..delta_count {
         if data.len() < 40 {
@@ -123,6 +137,9 @@ fn parse_body(mut data: &[u8]) -> Result<CoreMempoolDat, String> {
     }
     let (unbroadcast_count, used) = read_compact(data)?;
     data = &data[used..];
+    if unbroadcast_count > (data.len() / 32) as u64 {
+        return Err("mempool.dat unbroadcast count exceeds the remaining bytes".into());
+    }
     let mut unbroadcast = Vec::with_capacity(unbroadcast_count as usize);
     for _ in 0..unbroadcast_count {
         if data.len() < 32 {
@@ -229,5 +246,13 @@ mod tests {
         }
         let loaded = decode(&keyed).unwrap();
         assert!(loaded.txs.is_empty());
+    }
+
+    #[test]
+    fn oversized_transaction_count_is_rejected_before_allocate() {
+        let mut bytes = 1u64.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+        let err = decode(&bytes).unwrap_err();
+        assert!(err.contains("remaining bytes"), "{err}");
     }
 }

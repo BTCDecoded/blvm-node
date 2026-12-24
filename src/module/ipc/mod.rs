@@ -14,6 +14,18 @@ pub(crate) fn module_ipc_length_codec() -> LengthDelimitedCodec {
         .new_codec()
 }
 
+/// Decode a module IPC frame with the bincode 1.x wire encoding and the frame cap.
+pub(crate) fn deserialize_module_ipc<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, bincode::Error> {
+    use bincode::Options;
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(MODULE_IPC_MAX_FRAME_LENGTH as u64)
+        .deserialize(bytes)
+}
+
 #[cfg(unix)]
 pub mod client;
 #[cfg(windows)]

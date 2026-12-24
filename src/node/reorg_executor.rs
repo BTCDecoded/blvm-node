@@ -124,6 +124,7 @@ struct ConnectedReorgRollback {
     connect_committed: bool,
     connect_delta_recorded: bool,
     muhash_persisted: bool,
+    memory_utxo_stored: bool,
     original_tip_height: u64,
 }
 
@@ -141,6 +142,9 @@ fn abort_connected_reorg(
     utxo_backup: UtxoSet,
 ) -> Result<()> {
     *utxo_set = utxo_backup;
+    if rollback.memory_utxo_stored {
+        storage.utxos().store_utxo_set(utxo_set)?;
+    }
     if let Some(tree) = live_tree {
         let mut muhash = live_muhash;
         if rollback.connect_committed && !connect_low_to_high.is_empty() {
@@ -989,6 +993,64 @@ fn block_height_in_index(storage: &Storage, blockstore: &BlockStore, block: &Blo
         .unwrap_or(0)
 }
 
+/// Drop disconnected-chain txindex rows, then index the newly connected blocks.
+fn reindex_transactions_after_reorg(
+    storage: &Storage,
+    blockstore: &BlockStore,
+    disconnected: &[Block],
+    connected: &[Block],
+    ancestor_height: u64,
+    protocol: &BitcoinProtocolEngine,
+) {
+    let txindex = storage.transactions();
+    for block in disconnected {
+        let block_hash = blockstore.get_block_hash(block);
+        for tx in block.transactions.iter() {
+            let txid = blvm_protocol::block::calculate_tx_id(tx);
+            if let Ok(Some(metadata)) = txindex.get_metadata(&txid)
+                && metadata.block_hash == block_hash
+            {
+                let _ = txindex.remove_transaction(&txid);
+            }
+        }
+    }
+    let connected_witnesses =
+        witnesses_for_chain_best_effort(blockstore, storage, connected, protocol);
+    for (offset, block) in connected.iter().enumerate() {
+        let height = ancestor_height
+            .saturating_add(1)
+            .saturating_add(offset as u64);
+        let block_hash = blockstore.get_block_hash(block);
+        if let Err(error) = storage.index_block(block, &block_hash, height) {
+            warn!("Failed to index reconnected block transactions: {error}");
+        }
+        if let Some(witnesses) = connected_witnesses.get(offset) {
+            for (tx, wits) in block.transactions.iter().zip(witnesses.iter()) {
+                let _ = txindex.index_wtxid(tx, Some(wits.as_slice()));
+            }
+        }
+        #[cfg(feature = "production")]
+        if let Ok(Some(undo)) = blockstore.get_undo_log(&block_hash) {
+            let mut undo_at = rustc_hash::FxHashMap::default();
+            for entry in &undo.entries {
+                undo_at.entry(entry.outpoint).or_insert(entry);
+            }
+            for tx in block.transactions.iter() {
+                let tx_hash = blvm_protocol::block::calculate_tx_id(tx);
+                for input in tx.inputs.iter() {
+                    let Some(entry) = undo_at.get(&input.prevout) else {
+                        continue;
+                    };
+                    let Some(prev) = &entry.previous_utxo else {
+                        continue;
+                    };
+                    let _ = txindex.note_spend(prev.script_pubkey.as_ref(), prev.value, &tx_hash);
+                }
+            }
+        }
+    }
+}
+
 /// Publish disconnect notifications (tip-first) and a single `ChainReorg` when a runtime is available.
 pub fn publish_reorg_events(
     publisher: Option<&Arc<EventPublisher>>,
@@ -1451,6 +1513,7 @@ pub fn try_activate_heavier_fork(
         connect_committed: false,
         connect_delta_recorded: false,
         muhash_persisted: false,
+        memory_utxo_stored: false,
         original_tip_height: tip_height,
     };
     let finish = (|| -> Result<(Hash, u64, Block)> {
@@ -1498,6 +1561,10 @@ pub fn try_activate_heavier_fork(
             }
         }
 
+        if live_tree.is_none() {
+            storage.utxos().store_utxo_set(utxo_set)?;
+            rollback.memory_utxo_stored = true;
+        }
         storage
             .chain()
             .update_tip(&new_tip_hash, &new_tip_block.header, new_height)?;
@@ -1550,12 +1617,9 @@ pub fn try_activate_heavier_fork(
         }
         // The run loop keeps using the store. This map is only the coins the connect touched.
         *utxo_set = UtxoSet::default();
-    } else {
-        if !result.disconnected_blocks.is_empty() {
-            crate::node::chain_view::enter();
-            chain_view_held = true;
-        }
-        storage.utxos().store_utxo_set(utxo_set)?;
+    } else if !result.disconnected_blocks.is_empty() {
+        crate::node::chain_view::enter();
+        chain_view_held = true;
     }
 
     let disconnected = if result.disconnected_blocks.is_empty() {
@@ -1563,6 +1627,14 @@ pub fn try_activate_heavier_fork(
     } else {
         result.disconnected_blocks.as_slice()
     };
+    reindex_transactions_after_reorg(
+        storage,
+        blockstore,
+        disconnected,
+        &result.connected_blocks,
+        ancestor_height,
+        protocol,
+    );
     if let Some(pool) = mempool {
         let disconnected_witnesses =
             witnesses_for_chain_best_effort(blockstore, storage, disconnected, protocol);

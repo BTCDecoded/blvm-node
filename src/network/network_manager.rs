@@ -3790,6 +3790,20 @@ impl NetworkManager {
         self.iroh_bans.read().await.contains_key(endpoint)
     }
 
+    /// Drop an Iroh endpoint ban.
+    #[cfg(feature = "iroh")]
+    pub async fn unban_identity(&self, id: &super::transport::PeerIdentity) {
+        let super::transport::PeerIdentity::Iroh(endpoint) = id else {
+            return;
+        };
+        self.iroh_bans.write().await.remove(endpoint);
+    }
+
+    #[cfg(feature = "iroh")]
+    pub(crate) fn iroh_bans(&self) -> &Arc<RwLock<HashMap<Vec<u8>, u64>>> {
+        &self.iroh_bans
+    }
+
     /// Record a handshake entry for this Iroh connection alone.
     #[cfg(feature = "iroh")]
     pub async fn remember_handshake(&self, id: &super::transport::PeerIdentity) {
