@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "blvm-node"
-version = "0.3.57"
+version = "0.3.58"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
