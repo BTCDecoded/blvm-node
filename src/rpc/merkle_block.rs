@@ -41,8 +41,14 @@ impl std::fmt::Display for MerkleBlockError {
 
 impl std::error::Error for MerkleBlockError {}
 
+/// Maximum transactions that can fit in a 4,000,000-weight block (`MAX_BLOCK_WEIGHT / 60`).
+const MAX_PARTIAL_MERKLE_TXS: u32 = 4_000_000 / 60;
+
 fn calc_tree_width(n_transactions: u32, height: u32) -> u32 {
-    (n_transactions + (1 << height) - 1) >> height
+    if height >= 32 {
+        return u32::from(n_transactions > 0);
+    }
+    ((u64::from(n_transactions) + (1u64 << height) - 1) >> height) as u32
 }
 
 fn merge_merkle_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
@@ -300,6 +306,10 @@ impl PartialMerkleTree {
         if self.n_transactions == 0 {
             return ([0u8; 32], v_match);
         }
+        if self.n_transactions > MAX_PARTIAL_MERKLE_TXS {
+            self.bad = true;
+            return ([0u8; 32], v_match);
+        }
         if self.v_hash.len() > self.n_transactions as usize {
             self.bad = true;
             return ([0u8; 32], v_match);
@@ -480,5 +490,24 @@ mod tests {
         tree.push(0xff);
         tree.extend_from_slice(&u64::MAX.to_le_bytes());
         assert!(PartialMerkleTree::deserialize(&tree).is_err());
+    }
+
+    #[test]
+    fn oversized_n_transactions_does_not_overflow_or_panic() {
+        assert_eq!(calc_tree_width(u32::MAX, 1), 1u32 << 31);
+        assert_eq!(calc_tree_width(u32::MAX, 31), 2);
+        assert_eq!(calc_tree_width(u32::MAX, 32), 1);
+
+        for n_txs in [MAX_PARTIAL_MERKLE_TXS + 1, 0x8000_0001, u32::MAX] {
+            let mut raw = n_txs.to_le_bytes().to_vec();
+            raw.push(1); // 1 hash
+            raw.extend_from_slice(&[0x11u8; 32]);
+            raw.push(1); // 1 flag byte
+            raw.push(0x01);
+            let mut pmt = PartialMerkleTree::deserialize(&raw).unwrap();
+            let (root, matched) = pmt.extract_matches();
+            assert_eq!(root, [0u8; 32]);
+            assert!(matched.is_empty());
+        }
     }
 }
