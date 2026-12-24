@@ -1032,6 +1032,19 @@ impl ModuleManager {
     ) -> Result<(), ModuleError> {
         info!("Loading module: {}", module_name);
 
+        if module_name.is_empty()
+            || module_name == "."
+            || module_name == ".."
+            || module_name.contains('/')
+            || module_name.contains('\\')
+            || std::path::Path::new(module_name).is_absolute()
+            || std::path::Path::new(module_name).components().count() != 1
+        {
+            return Err(ModuleError::InitializationError(format!(
+                "module name {module_name} is not a single path component"
+            )));
+        }
+
         let mut modules = self.modules.lock().await;
 
         // Check if module already loaded
@@ -1244,7 +1257,11 @@ impl ModuleManager {
         let chain_tip_heartbeat = self.bind_native_grants(&module_id, &metadata).await;
         #[cfg(unix)]
         if let Some(handle) = &self.ipc_handle {
-            handle.issue_module_id_with_protocol(&module_id, metadata.ipc_protocol);
+            handle.issue_module_id_with_protocol_and_name(
+                &module_id,
+                metadata.ipc_protocol,
+                module_name,
+            );
         }
         let started = self
             .spawner

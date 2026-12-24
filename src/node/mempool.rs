@@ -2376,16 +2376,32 @@ impl MempoolManager {
         // The consensus helper only prices coins in the set it is given. An unrelated
         // mempool parent is spendable; an output this replacement removes is not.
         let replacement_view = self.replacement_input_view(new_tx, existing_tx, utxo_set);
+        let existing_witnesses = self.get_transaction_witnesses(&existing_tx_hash);
         let bip125_result = replacement_checks_with_witness(
             new_tx,
             existing_tx,
             &replacement_view,
             &self.mempool.read().unwrap_or_else(|e| e.into_inner()),
             new_witnesses,
-            None,
+            existing_witnesses.as_deref(),
         )?;
         if !bip125_result {
             // BIP125 check failed (likely new dependencies issue)
+            return Ok(false);
+        }
+        // Rule 2 is against confirmed coins only. The fee view may include
+        // unconfirmed parents; those parents are still a new dependency.
+        for input in &new_tx.inputs {
+            if utxo_set.contains_key(&input.prevout) {
+                continue;
+            }
+            if existing_tx
+                .inputs
+                .iter()
+                .any(|existing| existing.prevout == input.prevout)
+            {
+                continue;
+            }
             return Ok(false);
         }
 
@@ -3288,6 +3304,8 @@ impl MempoolManager {
         tx: Transaction,
         witnesses: Option<Vec<Witness>>,
     ) -> Result<bool> {
+        // Package admission already holds `waiver_session`. The mutex is not
+        // reentrant, so the inner admit must not take it again.
         let _waiver = if self.admitting_package.load(Ordering::Acquire) {
             None
         } else {
@@ -4224,6 +4242,13 @@ impl MempoolManager {
             if pool.transactions.contains_key(&victim.hash) {
                 continue;
             }
+            if victim.tx.inputs.iter().any(|input| {
+                pool.spenders
+                    .get(&input.prevout)
+                    .is_some_and(|spender| *spender != victim.hash)
+            }) {
+                continue;
+            }
             pool.transactions.insert(victim.hash, victim.tx.clone());
             pool.wtxids.insert(victim.hash, wtxid);
             if let Some(wits) = &victim.witnesses {
@@ -4302,6 +4327,11 @@ impl MempoolManager {
             }
         }
         self.invalidate_fee_ranking();
+    }
+
+    /// Witness txid recorded when the transaction entered the pool.
+    pub fn get_wtxid(&self, txid: &Hash) -> Option<Hash> {
+        self.pool_lock().wtxids.get(txid).copied()
     }
 
     /// Look up a pooled transaction by witness txid.

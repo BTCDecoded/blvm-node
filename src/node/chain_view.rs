@@ -179,8 +179,12 @@ mod test_view_isolation {
         }
     }
 
+    pub fn marked(storage_ptr: usize) -> bool {
+        storage_ptr != 0 && MARKED.load(Ordering::SeqCst) == storage_ptr
+    }
+
     pub fn share(storage_ptr: usize) -> Option<ShareGuard> {
-        if storage_ptr != 0 && MARKED.load(Ordering::SeqCst) == storage_ptr {
+        if marked(storage_ptr) {
             return None;
         }
         let mut readers = STATE.lock().unwrap_or_else(|err| err.into_inner());
@@ -206,6 +210,13 @@ mod test_view_isolation {
 #[cfg(test)]
 pub(crate) fn share_view_for_test(storage_ptr: usize) -> Option<test_view_isolation::ShareGuard> {
     test_view_isolation::share(storage_ptr)
+}
+
+/// Parallel lib tests share one gate. Only the storage marked by the open-view
+/// test observes that gate; every other `gettxout` reads its own chain.
+#[cfg(test)]
+pub(crate) fn view_is_marked_for_test(storage_ptr: usize) -> bool {
+    test_view_isolation::marked(storage_ptr)
 }
 
 #[cfg(test)]

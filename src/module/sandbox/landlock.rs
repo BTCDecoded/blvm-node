@@ -53,8 +53,6 @@ const FS_MAKE_FIFO: u64 = 1 << 10;
 #[cfg(all(target_os = "linux", feature = "libc"))]
 const FS_MAKE_BLOCK: u64 = 1 << 11;
 #[cfg(all(target_os = "linux", feature = "libc"))]
-const FS_MAKE_SYM: u64 = 1 << 12;
-#[cfg(all(target_os = "linux", feature = "libc"))]
 const FS_REFER: u64 = 1 << 13;
 #[cfg(all(target_os = "linux", feature = "libc"))]
 const FS_TRUNCATE: u64 = 1 << 14;
@@ -500,8 +498,7 @@ fn fs_mask(abi: i64) -> u64 {
         | FS_MAKE_REG
         | FS_MAKE_SOCK
         | FS_MAKE_FIFO
-        | FS_MAKE_BLOCK
-        | FS_MAKE_SYM;
+        | FS_MAKE_BLOCK;
     if abi >= 2 {
         mask |= FS_REFER;
     }

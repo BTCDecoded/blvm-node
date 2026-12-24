@@ -384,6 +384,26 @@ impl RpcAuthManager {
         headers: &HeaderMap,
         client_addr: SocketAddr,
     ) -> AuthResult {
+        self.authenticate_request_with_failure(headers, client_addr, true)
+            .await
+    }
+
+    /// Same as [`Self::authenticate_request`], without recording a lockout failure.
+    pub async fn authenticate_request_without_failure(
+        &self,
+        headers: &HeaderMap,
+        client_addr: SocketAddr,
+    ) -> AuthResult {
+        self.authenticate_request_with_failure(headers, client_addr, false)
+            .await
+    }
+
+    async fn authenticate_request_with_failure(
+        &self,
+        headers: &HeaderMap,
+        client_addr: SocketAddr,
+        record_failure: bool,
+    ) -> AuthResult {
         if self.auth_failure_tracker.is_blocked(client_addr).await {
             SecurityEvent::RepeatedAuthFailures {
                 client_addr,
@@ -432,7 +452,9 @@ impl RpcAuthManager {
                         error: None,
                     };
                 }
-                self.auth_failure_tracker.record_failure(client_addr).await;
+                if record_failure {
+                    self.auth_failure_tracker.record_failure(client_addr).await;
+                }
                 SecurityEvent::AuthFailure {
                     client_addr,
                     reason: "Invalid authentication token".to_string(),
@@ -479,7 +501,9 @@ impl RpcAuthManager {
                 }
 
                 if self.auth_required {
-                    self.auth_failure_tracker.record_failure(client_addr).await;
+                    if record_failure {
+                        self.auth_failure_tracker.record_failure(client_addr).await;
+                    }
                     SecurityEvent::AuthFailure {
                         client_addr,
                         reason: "Invalid HTTP Basic credentials".to_string(),
@@ -492,7 +516,9 @@ impl RpcAuthManager {
                     };
                 }
             } else if self.auth_required {
-                self.auth_failure_tracker.record_failure(client_addr).await;
+                if record_failure {
+                    self.auth_failure_tracker.record_failure(client_addr).await;
+                }
                 SecurityEvent::AuthFailure {
                     client_addr,
                     reason: "Invalid authentication token".to_string(),
@@ -547,7 +573,9 @@ impl RpcAuthManager {
         // exists only to rate-limit. Loopback keeps the anonymous path.
         if self.auth_required || !is_loopback {
             // Record authentication failure
-            self.auth_failure_tracker.record_failure(client_addr).await;
+            if record_failure {
+                self.auth_failure_tracker.record_failure(client_addr).await;
+            }
 
             SecurityEvent::AuthFailure {
                 client_addr,

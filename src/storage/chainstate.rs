@@ -9,6 +9,7 @@ use blvm_muhash::MUHASH_RUNNING_STATE_BYTES;
 use blvm_protocol::types::Network;
 use blvm_protocol::{BlockHeader, Hash};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Sum of UTXO values. A value outside the money range is an error.
@@ -272,6 +273,23 @@ impl ChainState {
     /// Update chain tip and calculate incremental chainwork
     /// This should be called when a new block is connected to the chain
     pub fn update_tip(&self, tip_hash: &Hash, tip_header: &BlockHeader, height: u64) -> Result<()> {
+        if self.is_invalid(tip_hash)? {
+            anyhow::bail!("refusing to mark invalid block as the chain tip");
+        }
+        let mut cursor = tip_header.prev_block_hash;
+        let mut seen = HashSet::new();
+        while cursor != [0u8; 32] && cursor != *tip_hash {
+            if self.is_invalid(&cursor)? {
+                anyhow::bail!("refusing to mark a descendant of an invalid block as the chain tip");
+            }
+            if !seen.insert(cursor) {
+                break;
+            }
+            let Some(entry) = self.block_index.get(&cursor)? else {
+                break;
+            };
+            cursor = entry.prev_hash;
+        }
         let prepared = self.block_index.prepare_insert(
             tip_hash,
             height,

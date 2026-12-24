@@ -942,11 +942,15 @@ impl NetworkManager {
                         .is_some_and(|state| state.wtxid_relay),
                 )
             };
+            let hash = if inv_type == crate::network::inventory::MSG_WTX {
+                self.mempool_manager()
+                    .and_then(|pool| pool.get_wtxid(&txid))
+                    .unwrap_or(txid)
+            } else {
+                txid
+            };
             let message = ProtocolMessage::Inv(crate::network::protocol::InvMessage {
-                inventory: vec![InventoryVector {
-                    inv_type,
-                    hash: txid,
-                }],
+                inventory: vec![InventoryVector { inv_type, hash }],
             });
             if let Ok(wire) = ProtocolParser::serialize_message(&message) {
                 let _ = self.send_to_peer(peer_addr, wire).await;

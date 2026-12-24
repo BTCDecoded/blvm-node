@@ -14,10 +14,34 @@ pub fn chainwork_at(storage: &Storage, hash: &Hash) -> Result<U256> {
         .unwrap_or_else(U256::zero))
 }
 
+/// True when `hash` or any stored ancestor is marked invalid.
+pub fn hash_or_ancestor_invalid(storage: &Storage, hash: &Hash) -> Result<bool> {
+    let mut cursor = *hash;
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if storage.chain().is_invalid(&cursor)? {
+            return Ok(true);
+        }
+        if !seen.insert(cursor) {
+            return Ok(false);
+        }
+        let Some(header) = storage.blocks().get_header(&cursor)? else {
+            return Ok(false);
+        };
+        if header.prev_block_hash == [0u8; 32] || header.prev_block_hash == cursor {
+            return Ok(false);
+        }
+        cursor = header.prev_block_hash;
+    }
+}
+
 /// True when `candidate_tip` has strictly more cumulative chainwork than the active tip.
 pub fn should_activate_over_active_tip(storage: &Storage, candidate_tip: &Hash) -> Result<bool> {
     let (active_tip, _) = storage.chain().get_tip_hash_and_height()?;
     if *candidate_tip == active_tip {
+        return Ok(false);
+    }
+    if hash_or_ancestor_invalid(storage, candidate_tip)? {
         return Ok(false);
     }
     let active_work = chainwork_at(storage, &active_tip)?;

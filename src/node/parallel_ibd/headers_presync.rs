@@ -33,6 +33,7 @@ pub(crate) struct PresyncCheckpoint {
     redownload_seen: u64,
     redownload_idx: usize,
     window_len: usize,
+    window: VecDeque<(u64, u64, u64)>,
 }
 
 /// Compact 1-bit-per-commitment SipHash-2-4 bitset (matches Bitcoin Core's
@@ -290,6 +291,7 @@ impl HeadersPresync {
             redownload_seen: self.redownload_seen,
             redownload_idx: self.redownload_idx,
             window_len: self.presync_window.len(),
+            window: self.presync_window.clone(),
         }
     }
 
@@ -301,9 +303,7 @@ impl HeadersPresync {
         self.commitments.truncate(cp.commitments_len);
         self.redownload_seen = cp.redownload_seen;
         self.redownload_idx = cp.redownload_idx;
-        while self.presync_window.len() > cp.window_len {
-            self.presync_window.pop_back();
-        }
+        self.presync_window = cp.window.clone();
     }
 
     /// Lookup `(bits, timestamp)` from the bounded 2,017-entry in-RAM `PRESYNC` window.

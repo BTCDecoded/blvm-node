@@ -236,6 +236,8 @@ pub struct NetworkManager {
     /// Eclipse attack prevention: track outbound peer diversity by netgroup
     /// (public IPv4 `/16` and IPv6 `/32` max 1; private/loopback `/24` max 3).
     peer_diversity: Arc<Mutex<HashMap<[u8; 4], usize>>>,
+    /// IPs whose diversity count was incremented. Disconnect decrements only these.
+    peer_diversity_counted: Arc<Mutex<HashMap<std::net::IpAddr, usize>>>,
     /// Guard so periodic steady-state outbound maintenance does not stack overlapping dials.
     outbound_maintenance_in_flight: Arc<std::sync::atomic::AtomicBool>,
     /// Network active state (true = enabled, false = disabled)
@@ -646,6 +648,7 @@ impl NetworkManager {
         Self {
             peer_manager: Arc::new(Mutex::new(PeerManager::new(max_peers))),
             peer_diversity: Arc::new(Mutex::new(HashMap::new())),
+            peer_diversity_counted: Arc::new(Mutex::new(HashMap::new())),
             outbound_maintenance_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tcp_transport,
             #[cfg(feature = "quinn")]
@@ -3453,6 +3456,16 @@ impl NetworkManager {
 
     /// Async diversity removal (avoids `block_in_place` + `block_on` inside async callers).
     pub(crate) async fn remove_peer_diversity_async(&self, ip: std::net::IpAddr) {
+        {
+            let mut counted = self.peer_diversity_counted.lock().await;
+            match counted.get_mut(&ip) {
+                Some(n) if *n > 1 => *n -= 1,
+                Some(_) => {
+                    counted.remove(&ip);
+                }
+                None => return,
+            }
+        }
         let key = super::peer_manager::outbound_netgroup_key(ip);
         let mut diversity = self.peer_diversity.lock().await;
         if let Some(count) = diversity.get_mut(&key) {
@@ -3467,25 +3480,20 @@ impl NetworkManager {
 
     /// Remove peer diversity tracking for an IP address
     pub fn remove_peer_diversity(&self, ip: std::net::IpAddr) {
-        let key = super::peer_manager::outbound_netgroup_key(ip);
         tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                let mut diversity = self.peer_diversity.lock().await;
-                if let Some(count) = diversity.get_mut(&key) {
-                    if *count > 0 {
-                        *count -= 1;
-                    }
-                    if *count == 0 {
-                        diversity.remove(&key);
-                    }
-                }
-            })
+            tokio::runtime::Handle::current().block_on(self.remove_peer_diversity_async(ip))
         })
     }
 
     /// Increment the eclipse-prevention diversity count for an IP.
     /// Must be called when a connection to `ip` is successfully established.
     pub(crate) async fn add_peer_diversity(&self, ip: std::net::IpAddr) {
+        *self
+            .peer_diversity_counted
+            .lock()
+            .await
+            .entry(ip)
+            .or_insert(0) += 1;
         let key = super::peer_manager::outbound_netgroup_key(ip);
         *self.peer_diversity.lock().await.entry(key).or_insert(0) += 1;
     }

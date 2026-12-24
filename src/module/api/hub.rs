@@ -212,6 +212,24 @@ impl ModuleApiHub {
         self.node_api.clear_module_service_bits(module_name).await
     }
 
+    /// Permission and consensus checks without running the request.
+    pub fn authorize_request(
+        &self,
+        module_id: &str,
+        payload: &RequestPayload,
+    ) -> Result<(), ModuleError> {
+        self.permission_checker.check_api_call(module_id, payload)?;
+        match self
+            .request_validator
+            .validate_request(module_id, payload)?
+        {
+            crate::module::security::ValidationResult::Allowed => Ok(()),
+            crate::module::security::ValidationResult::Denied(reason) => Err(
+                ModuleError::OperationError(format!("Request denied: {reason}")),
+            ),
+        }
+    }
+
     /// Handle a request from a module
     pub async fn handle_request(
         &mut self,

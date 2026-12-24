@@ -603,9 +603,15 @@ impl NetworkManager {
         };
         let inventory = hashes
             .iter()
-            .map(|hash| crate::network::protocol::InventoryVector {
-                inv_type,
-                hash: *hash,
+            .map(|hash| {
+                let hash = if inv_type == crate::network::inventory::MSG_WTX {
+                    self.mempool_manager()
+                        .and_then(|pool| pool.get_wtxid(hash))
+                        .unwrap_or(*hash)
+                } else {
+                    *hash
+                };
+                crate::network::protocol::InventoryVector { inv_type, hash }
             })
             .collect();
         let getdata =
@@ -747,7 +753,12 @@ impl NetworkManager {
                     return Ok(());
                 }
                 let txid = blvm_protocol::block::calculate_tx_id(&tx_msg.transaction);
-                let follow = self.finish_tx_request(peer_addr, txid);
+                let wtxid = crate::network::txhash::calculate_wtxid(
+                    &tx_msg.transaction,
+                    Some(tx_msg.witnesses.as_slice()),
+                );
+                let mut follow = self.finish_tx_request(peer_addr, txid);
+                follow.extend(self.finish_tx_request(peer_addr, wtxid));
                 self.request_witness_txs(peer_addr, &follow).await;
                 let _ = self
                     .peer_tx()
@@ -975,15 +986,27 @@ impl NetworkManager {
                         if !transaction {
                             continue;
                         }
-                        let in_pool = self
-                            .mempool_manager()
-                            .and_then(|pool| pool.get_transaction(&inv.hash))
-                            .is_some();
+                        let in_pool = self.mempool_manager().is_some_and(|pool| {
+                            pool.get_transaction(&inv.hash).is_some()
+                                || pool.get_transaction_by_wtxid(&inv.hash).is_some()
+                        });
                         let in_chain = self
                             .storage()
                             .as_ref()
                             .and_then(|storage| {
-                                storage.transactions().has_transaction(&inv.hash).ok()
+                                storage
+                                    .transactions()
+                                    .has_transaction(&inv.hash)
+                                    .ok()
+                                    .filter(|found| *found)
+                                    .or_else(|| {
+                                        storage
+                                            .transactions()
+                                            .get_transaction_by_wtxid(&inv.hash)
+                                            .ok()
+                                            .flatten()
+                                            .map(|_| true)
+                                    })
                             })
                             .unwrap_or(false);
                         if !in_pool && !in_chain {
@@ -1344,6 +1367,11 @@ impl NetworkManager {
                             if !mempool_inv_includes(basis, min_sat_per_kvb) {
                                 return None;
                             }
+                            let hash = if inv_type == crate::network::inventory::MSG_WTX {
+                                mm.get_wtxid(&hash).unwrap_or(hash)
+                            } else {
+                                hash
+                            };
                             Some(crate::network::protocol::InventoryVector { inv_type, hash })
                         })
                         .collect();

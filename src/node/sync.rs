@@ -663,6 +663,16 @@ impl SyncCoordinator {
 
         while let Some((block, witnesses)) = pending.pop_front() {
             let parent_hash = block.header.prev_block_hash;
+            let block_hash_now = blockstore.get_block_hash(&block);
+            if crate::node::chain_selector::hash_or_ancestor_invalid(storage, &block_hash_now)?
+                || crate::node::chain_selector::hash_or_ancestor_invalid(storage, &parent_hash)?
+            {
+                warn!("Rejecting block: hash or ancestor is marked invalid");
+                if !stored_any {
+                    return Ok(false);
+                }
+                continue;
+            }
             let (active_tip, active_height) = storage.chain().get_tip_hash_and_height()?;
 
             // A side block is stored without claiming the active height, so the
@@ -736,6 +746,24 @@ impl SyncCoordinator {
                     let loaded = Self::read_table_inputs(storage, &block, &mut utxo_for_connect)?;
                     info!("[CONNECT] read {loaded} inputs from chainstate table");
                 }
+                if from_disk
+                    && crate::node::sync::bip30_created_txid_is_live(
+                        storage,
+                        protocol,
+                        &block,
+                        connect_height,
+                    )?
+                {
+                    *utxo_set = UtxoSet::default();
+                    error!(
+                        "Block validation failed at height {}: BIP30 duplicate txid",
+                        connect_height
+                    );
+                    if !stored_any {
+                        return Ok(false);
+                    }
+                    continue;
+                }
                 let (validation_result, connected_utxo, undo_log) =
                     validate_block_with_context_and_undo(
                         blockstore,
@@ -751,7 +779,7 @@ impl SyncCoordinator {
                     *utxo_set = if from_disk {
                         UtxoSet::default()
                     } else {
-                        utxo_for_connect
+                        connected_utxo
                     };
                     error!(
                         "Block validation failed at height {}: {validation_result:?}",
@@ -1709,6 +1737,65 @@ async fn poll_commitment_replies(
     } else {
         InitialCrossCheck::Silence
     }
+}
+
+/// True when a created txid already has an unspent output on disk.
+/// Live `from_disk` connect loads only spent inputs, so `connect_block` cannot
+/// see that collision in the sparse map.
+pub(crate) fn bip30_created_txid_is_live(
+    storage: &Storage,
+    protocol: &BitcoinProtocolEngine,
+    block: &Block,
+    height: u64,
+) -> Result<bool> {
+    let network = protocol.get_protocol_version().consensus_network();
+    let bip34_hash_matches = match network {
+        blvm_protocol::types::Network::Mainnet => storage
+            .blocks()
+            .get_hash_by_height(blvm_protocol::constants::BIP34_ACTIVATION_MAINNET)
+            .ok()
+            .flatten()
+            .is_some_and(|hash| {
+                blvm_protocol::bip_validation::is_known_bip34_block(
+                    network,
+                    blvm_protocol::constants::BIP34_ACTIVATION_MAINNET,
+                    &hash,
+                )
+            }),
+        blvm_protocol::types::Network::Testnet => storage
+            .blocks()
+            .get_hash_by_height(blvm_protocol::constants::BIP34_ACTIVATION_TESTNET)
+            .ok()
+            .flatten()
+            .is_some_and(|hash| {
+                blvm_protocol::bip_validation::is_known_bip34_block(
+                    network,
+                    blvm_protocol::constants::BIP34_ACTIVATION_TESTNET,
+                    &hash,
+                )
+            }),
+        _ => false,
+    };
+    let skip =
+        blvm_protocol::bip_validation::bip30_lookup_skippable(network, height, bip34_hash_matches);
+    if skip {
+        return Ok(false);
+    }
+    let activation = blvm_consensus::activation::ForkActivationTable::from_network(network);
+    if !blvm_consensus::activation::IsForkActive::is_fork_active(
+        &activation,
+        blvm_consensus::types::ForkId::Bip30,
+        height,
+    ) {
+        return Ok(false);
+    }
+    for tx in &block.transactions {
+        let txid = blvm_protocol::block::calculate_tx_id(tx);
+        if storage.chain_txid_is_unspent(&txid)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]

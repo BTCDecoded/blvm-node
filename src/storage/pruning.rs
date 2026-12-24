@@ -645,8 +645,13 @@ impl PruningManager {
             return Ok(UtxoSet::default());
         }
 
-        // Replay remaining bodies up to target_height.
-        for height in start_height..target_height {
+        // Replay remaining bodies through target_height, inclusive.
+        let replay_from = if start_height == 0 {
+            0
+        } else {
+            start_height.saturating_add(1)
+        };
+        for height in replay_from..=target_height {
             // Get block hash at this height
             if let Some(block_hash) = self.blockstore.get_hash_by_height(height)? {
                 // Get block

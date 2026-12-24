@@ -338,15 +338,18 @@ impl ValidationLoopState {
     fn new(params: ValidationParams) -> Result<Self> {
         use blvm_consensus::pow::U256;
 
-        let local_replay_no_lmdb_max = if params.start_height <= 1 && params.local_replay_max_height > 0 {
-            params.local_replay_max_height
-        } else {
-            0
-        };
-        let local_replay_transition_done =
-            Arc::new(std::sync::atomic::AtomicBool::new(local_replay_no_lmdb_max == 0));
-        let local_replay_hydration_done =
-            Arc::new(std::sync::atomic::AtomicBool::new(local_replay_no_lmdb_max == 0));
+        let local_replay_no_lmdb_max =
+            if params.start_height <= 1 && params.local_replay_max_height > 0 {
+                params.local_replay_max_height
+            } else {
+                0
+            };
+        let local_replay_transition_done = Arc::new(std::sync::atomic::AtomicBool::new(
+            local_replay_no_lmdb_max == 0,
+        ));
+        let local_replay_hydration_done = Arc::new(std::sync::atomic::AtomicBool::new(
+            local_replay_no_lmdb_max == 0,
+        ));
         let system_total_ram_mb = params.mem_guard.system_total_ram_mb();
         let max_pending_ops_nominal = params.mem_guard.nominal_max_pending_ops_for_guard();
         let mem_mtx = Arc::new(Mutex::new(params.mem_guard));
@@ -527,6 +530,30 @@ impl ValidationLoopState {
         let muhash_fold_active =
             params.utxo_engine.is_some() && crate::config::ibd::ibd_engine_muhash_enabled();
 
+        let bip30_index = if bip30_index_dropped {
+            Bip30Index::default()
+        } else {
+            match params
+                .storage
+                .live_bip30_index(params.utxo_engine.as_deref())
+            {
+                Ok(index) => {
+                    info!(
+                        "[IBD] rebuilt BIP30 index from {} txids at height {}",
+                        index.len(),
+                        params.start_height
+                    );
+                    index
+                }
+                Err(e) => {
+                    return Err(anyhow::anyhow!(
+                        "BIP30 index rebuild failed at height {}: {e:#}",
+                        params.start_height
+                    ));
+                }
+            }
+        };
+
         Ok(Self {
             feeder_state: params.feeder_state,
             blockstore: params.blockstore,
@@ -600,7 +627,7 @@ impl ValidationLoopState {
             tip_syncer,
 
             ibd_bps_csv_path: std::env::var("BLVM_IBD_BPS_CSV").ok(),
-            bip30_index: Bip30Index::default(),
+            bip30_index,
             consensus_network,
             bip30_activation,
             bip30_empty_utxo: UtxoSet::default(),

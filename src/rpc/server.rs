@@ -76,6 +76,15 @@ fn json_rpc_verifychain_full_scan(request: &Value) -> bool {
     numblocks == Some(0)
 }
 
+fn json_rpc_verifychain_numblocks(request: &Value) -> Option<u64> {
+    if request.get("method").and_then(|m| m.as_str()) != Some("verifychain") {
+        return None;
+    }
+    let params = request.get("params").cloned().unwrap_or_else(|| json!([]));
+    crate::rpc::params::param_u64(&params, 1)
+        .or_else(|| params.get("numblocks").and_then(|value| value.as_u64()))
+}
+
 /// Default maximum request body size (1MB) when not configured.
 /// Matches config rpc.max_request_size_bytes default.
 pub const DEFAULT_MAX_REQUEST_SIZE: usize = 1_048_576;
@@ -397,9 +406,18 @@ impl RpcServer {
             rpc_timeout: self.rpc_timeout,
         });
 
+        const MAX_CONCURRENT_RPC_CONNECTIONS: usize = 128;
+        let connection_slots =
+            Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_RPC_CONNECTIONS));
+
         loop {
             match listener.accept().await {
                 Ok((stream, addr)) => {
+                    let Ok(permit) = Arc::clone(&connection_slots).try_acquire_owned() else {
+                        debug!("RPC connection rejected (concurrent cap) from {}", addr);
+                        drop(stream);
+                        continue;
+                    };
                     // Connection rate limit check (per-IP per minute)
                     if let Some(ref limiter) = server.connection_limiter {
                         let mut guard = limiter.lock().await;
@@ -419,6 +437,7 @@ impl RpcServer {
                     let server_for_spawn = Arc::clone(&server);
                     let peer_addr_for_spawn = peer_addr;
                     tokio::spawn(async move {
+                        let _permit = permit;
                         // Use hyper for HTTP - it will handle protocol detection and parsing
                         let io = TokioIo::new(stream);
                         let server_clone = Arc::clone(&server_for_spawn);
@@ -434,7 +453,12 @@ impl RpcServer {
                         });
 
                         // Try to serve as HTTP
-                        if let Err(e) = http1::Builder::new().serve_connection(io, service).await {
+                        if let Err(e) = http1::Builder::new()
+                            .timer(hyper_util::rt::TokioTimer::new())
+                            .header_read_timeout(std::time::Duration::from_secs(10))
+                            .serve_connection(io, service)
+                            .await
+                        {
                             // If hyper fails, it might be raw TCP
                             // But we can't recover here since hyper consumed the connection
                             // For now, log and continue - raw TCP support would need separate port
@@ -503,7 +527,13 @@ impl RpcServer {
                 } else if path.starts_with("/health") {
                     // `/health` and `/health/ready` stay status-only probes.
                     // `/health/detailed` carries peer, ban, block, and disk counts.
-                    let auth_result = auth_manager.authenticate_request(&headers, addr).await;
+                    let auth_result = if path == "/health/detailed" {
+                        auth_manager.authenticate_request(&headers, addr).await
+                    } else {
+                        auth_manager
+                            .authenticate_request_without_failure(&headers, addr)
+                            .await
+                    };
                     if path == "/health/detailed"
                         && let Some(error) = &auth_result.error
                     {
@@ -547,6 +577,20 @@ impl RpcServer {
 
         // Extract headers before consuming request body
         let headers = req.headers().clone();
+
+        // Authenticate from headers before buffering the body.
+        if let Some(auth_manager) = &server.auth_manager {
+            let auth_result = auth_manager.authenticate_request(&headers, addr).await;
+            if auth_result.user_id.is_none() && auth_manager.is_authentication_required() {
+                return Ok(Self::http_error_response(
+                    StatusCode::UNAUTHORIZED,
+                    auth_result
+                        .error
+                        .as_deref()
+                        .unwrap_or("Authentication required"),
+                ));
+            }
+        }
 
         // Check Content-Type
         if let Some(content_type) = headers.get("content-type")
@@ -1173,8 +1217,13 @@ impl RpcServer {
                 };
             }
 
+            let module_method = server
+                .module_endpoints
+                .read()
+                .await
+                .contains_key(&method_name);
             // RBAC: admin-only methods require an admin token.
-            if admin_rpc_methods().contains(method_name.as_str()) {
+            if admin_rpc_methods().contains(method_name.as_str()) || module_method {
                 let caller_is_admin = match auth_result.as_ref().and_then(|r| r.user_id.as_ref()) {
                     Some(uid) => auth_manager.is_user_admin(uid).await,
                     None => false,
@@ -1191,12 +1240,14 @@ impl RpcServer {
             // The single-request check above uses method_name="batch" and is bypassed
             // for arrays; this closes that gap by inspecting every sub-request method.
             if let Some(Value::Array(requests)) = &parsed {
+                let endpoints = server.module_endpoints.read().await;
                 let needs_admin = requests.iter().any(|req| {
                     req.get("method")
                         .and_then(|m| m.as_str())
-                        .map(|m| admin_rpc_methods().contains(m))
+                        .map(|m| admin_rpc_methods().contains(m) || endpoints.contains_key(m))
                         .unwrap_or(false)
                 });
+                drop(endpoints);
                 if needs_admin {
                     let caller_is_admin =
                         match auth_result.as_ref().and_then(|r| r.user_id.as_ref()) {
@@ -1214,9 +1265,16 @@ impl RpcServer {
                 }
             }
 
+            let tip = server.blockchain.chain_tip_height().unwrap_or(0);
             let full_scan = match &parsed {
-                Some(Value::Array(requests)) => requests.iter().any(json_rpc_verifychain_full_scan),
-                Some(request) => json_rpc_verifychain_full_scan(request),
+                Some(Value::Array(requests)) => requests.iter().any(|request| {
+                    json_rpc_verifychain_full_scan(request)
+                        || json_rpc_verifychain_numblocks(request).is_some_and(|n| n > tip)
+                }),
+                Some(request) => {
+                    json_rpc_verifychain_full_scan(request)
+                        || json_rpc_verifychain_numblocks(request).is_some_and(|n| n > tip)
+                }
                 None => false,
             };
             if full_scan {
