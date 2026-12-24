@@ -539,7 +539,7 @@ async fn test_load_txoutset_missing_path_errors() {
 }
 
 #[tokio::test]
-async fn test_load_txoutset_installs_outputs_and_rejects_other_base_hash() {
+async fn test_load_txoutset_rejects_uncompiled_snapshot_hash() {
     let temp_dir = TempDir::new().unwrap();
     let storage = Arc::new(Storage::new(temp_dir.path()).unwrap());
     let snap_dir = TempDir::new().unwrap();
@@ -590,13 +590,19 @@ async fn test_load_txoutset_installs_outputs_and_rejects_other_base_hash() {
     let before = rpc.get_txoutset_info().await.unwrap();
     assert_eq!(before["txouts"], 0);
 
+    // Decision: docs/decisions/loadtxoutset-compiled-hash-required.md
     let right = blvm_node::storage::hashing::hash_to_rpc_hex(&snapshot_hash);
-    rpc.load_txout_set(&serde_json::json!([path_str, right]))
+    let err = rpc
+        .load_txout_set(&serde_json::json!([path_str, right]))
         .await
-        .unwrap();
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("snapshot block hash is not a compiled AssumeUTXO entry"),
+        "{err}"
+    );
     let info = rpc.get_txoutset_info().await.unwrap();
-    assert_eq!(info["txouts"], 3);
-    assert_eq!(info["bestblock"], right);
+    assert_eq!(info["txouts"], 0);
 }
 
 #[tokio::test]
