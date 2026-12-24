@@ -93,17 +93,27 @@ impl CommitmentStore {
         height: u64,
         utxo_set: &blvm_protocol::UtxoSet,
     ) -> Result<()> {
-        let bytes = bincode::serialize(&(height, utxo_set))?;
+        let mut bytes = b"v2".to_vec();
+        bytes.extend(bincode::serialize(&(height, utxo_set))?);
         self.prune_snapshot.insert(b"latest", &bytes)?;
         Ok(())
     }
 
     /// Load the last prune snapshot, if one was written.
+    ///
+    /// Snapshots written before the reconstruct loop included `height` stored
+    /// the set after `height - 1`. Those loads report that earlier height so
+    /// the next reconstruct applies the missing block.
     pub fn load_prune_snapshot(&self) -> Result<Option<(u64, blvm_protocol::UtxoSet)>> {
         let Some(bytes) = self.prune_snapshot.get(b"latest")? else {
             return Ok(None);
         };
-        Ok(Some(bincode::deserialize(&bytes)?))
+        if bytes.starts_with(b"v2") {
+            let (height, set) = bincode::deserialize(&bytes[2..])?;
+            return Ok(Some((height, set)));
+        }
+        let (height, set): (u64, blvm_protocol::UtxoSet) = bincode::deserialize(&bytes)?;
+        Ok(Some((height.saturating_sub(1), set)))
     }
 
     /// Check if a commitment exists for a block

@@ -70,7 +70,17 @@ impl FileSystemSandbox {
                         self.allowed_path
                     )));
                 }
-                parent_canonical.join(name)
+                let joined = parent_canonical.join(name);
+                if joined
+                    .symlink_metadata()
+                    .map(|meta| meta.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(ModuleError::OperationError(format!(
+                        "Access denied: path {path:?} is a symlink"
+                    )));
+                }
+                joined
             }
         };
 

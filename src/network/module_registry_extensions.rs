@@ -143,21 +143,19 @@ pub async fn handle_get_module(
                                         module_binary = Some(decrypted);
                                     }
                                     Err(e) => {
-                                        tracing::warn!(
+                                        return Err(anyhow::anyhow!(
                                             "Failed to decrypt module {}: {}",
                                             message.name,
                                             e
-                                        );
-                                        // Fall back to encrypted version
+                                        ));
                                     }
                                 },
                                 Err(e) => {
-                                    tracing::warn!(
+                                    return Err(anyhow::anyhow!(
                                         "Failed to load module master key for {}: {}",
                                         message.name,
                                         e
-                                    );
-                                    module_binary = Some(encrypted_binary);
+                                    ));
                                 }
                             }
                         }
@@ -259,8 +257,13 @@ pub async fn handle_get_module_by_hash(
     let manifest: ModuleManifest = toml::from_str(&manifest_str)
         .map_err(|e| anyhow::anyhow!("Failed to parse manifest: {e}"))?;
 
-    // Get binary if requested
-    let binary = if message.include_binary {
+    // A paid module does not hand out the binary on this path. GetModule is the
+    // payment-checked request.
+    let payment_required = manifest
+        .payment
+        .as_ref()
+        .is_some_and(|payment| payment.required);
+    let binary = if message.include_binary && !payment_required {
         // Get binary hash from manifest and fetch binary from CAS
         if let Some(binary_section) = &manifest.binary {
             if let Some(ref hash_str) = binary_section.hash {

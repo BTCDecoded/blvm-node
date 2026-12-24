@@ -1214,6 +1214,7 @@ pub fn try_activate_heavier_fork(
                 live_muhash.as_mut(),
             ) {
                 Ok(undos) => {
+                    let window_start = disconnected_undos.len();
                     disconnected_undos.extend(undos);
                     if let Err(error) = storage.chain().remember_export_count_before_reorg() {
                         abort_disconnected_reorg(
@@ -1226,7 +1227,8 @@ pub fn try_activate_heavier_fork(
                         )?;
                         return Err(error);
                     }
-                    let refs: Vec<&BlockUndoLog> = disconnected_undos.iter().collect();
+                    let refs: Vec<&BlockUndoLog> =
+                        disconnected_undos[window_start..].iter().collect();
                     if let Err(error) = record_snapshot_coin_delta(
                         storage,
                         snapshot_batch_coin_delta(&refs, &[]),
@@ -1366,7 +1368,22 @@ pub fn try_activate_heavier_fork(
         return Ok(false);
     }
 
-    let mut new_witnesses = witnesses_for_chain(blockstore, storage, &new_chain, protocol)?;
+    let mut new_witnesses = match witnesses_for_chain(blockstore, storage, &new_chain, protocol) {
+        Ok(witnesses) => witnesses,
+        Err(error) => {
+            if let Some((_, tree)) = &snapshot {
+                abort_disconnected_reorg(
+                    storage,
+                    tree.as_ref(),
+                    storage.utxo_value_codec(),
+                    &disconnected_undos,
+                    live_muhash.as_mut(),
+                    chain_view_held,
+                )?;
+            }
+            return Err(error);
+        }
+    };
     for (block, witnesses) in new_chain.iter_mut().zip(new_witnesses.iter_mut()) {
         let hash = blockstore.get_block_hash(block);
         let height = storage
@@ -1387,15 +1404,46 @@ pub fn try_activate_heavier_fork(
         *witnesses = w;
     }
     if let Some((name, tree)) = &snapshot {
-        let loaded = read_snapshot_inputs(
+        let loaded = match read_snapshot_inputs(
             tree.as_ref(),
             storage.utxo_value_codec(),
             &new_chain[1..],
             utxo_set,
-        )?;
+        ) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                abort_disconnected_reorg(
+                    storage,
+                    tree.as_ref(),
+                    storage.utxo_value_codec(),
+                    &disconnected_undos,
+                    live_muhash.as_mut(),
+                    chain_view_held,
+                )?;
+                return Err(error);
+            }
+        };
         info!("[REORG] read {loaded} inputs from UTXO snapshot {name}");
     }
     let network = protocol_network(protocol);
+    if snapshot.is_some() || utxo_set.is_empty() {
+        for (offset, block) in new_chain.iter().enumerate().skip(1) {
+            let height = consensus_height.saturating_add(offset as u64);
+            if crate::node::sync::bip30_created_txid_is_live(storage, protocol, block, height)? {
+                if let Some((_, tree)) = &snapshot {
+                    abort_disconnected_reorg(
+                        storage,
+                        tree.as_ref(),
+                        storage.utxo_value_codec(),
+                        &disconnected_undos,
+                        live_muhash.as_mut(),
+                        chain_view_held,
+                    )?;
+                }
+                anyhow::bail!("reorg refused: BIP30 duplicate txid at height {height}");
+            }
+        }
+    }
     let utxo_backup = utxo_set.clone();
     let owned_utxo = std::mem::take(utxo_set);
 

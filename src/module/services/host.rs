@@ -677,9 +677,11 @@ mod tests {
                 tx,
             )]))),
             pending_invocations: Arc::clone(&pending),
+            pending_invocation_modules: Arc::new(Mutex::new(HashMap::new())),
             next_invocation_id: Arc::new(AtomicU64::new(1)),
             cli_registry: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             issued_module_ids: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            issued_module_names: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
         };
         let pending_reply = Arc::clone(&pending);
         let reply = tokio::spawn(async move {

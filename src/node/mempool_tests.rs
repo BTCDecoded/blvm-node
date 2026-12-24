@@ -2884,7 +2884,7 @@ fn replacement_pays_for_every_conflict() {
 }
 
 #[test]
-fn replacement_may_spend_an_unrelated_mempool_output() {
+fn replacement_may_not_spend_an_unrelated_mempool_output() {
     use std::sync::Arc;
 
     let (prevout, script_sig) = p2sh_of_op_1();
@@ -2939,7 +2939,8 @@ fn replacement_may_spend_an_unrelated_mempool_output() {
         plain.0, with_parent.0, with_parent.1
     );
     assert!(plain.0 && plain.1);
-    assert!(with_parent.0 && with_parent.1);
+    // BIP125 Rule 2: a replacement may not add a new unconfirmed parent.
+    assert!(!with_parent.0 && with_parent.1);
 }
 
 #[test]

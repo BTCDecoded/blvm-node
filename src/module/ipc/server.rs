@@ -26,6 +26,17 @@ use crate::module::ipc::protocol::{
 use crate::module::traits::{EventType, ModuleError, NodeAPI, module_error_msg};
 use tokio::sync::oneshot;
 
+fn handshake_module_name_ok(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    if name.contains('/') || name.contains('\\') {
+        return false;
+    }
+    let path = Path::new(name);
+    !path.is_absolute() && path.components().count() == 1
+}
+
 /// Async invoker for in-process WASM modules. Used when a module has no IPC connection.
 #[cfg(feature = "wasm-modules")]
 #[async_trait]
@@ -78,6 +89,7 @@ pub struct ModuleIpcServer {
     /// Pending CLI/RPC invocations (correlation_id -> response sender)
     pending_invocations:
         Arc<tokio::sync::Mutex<HashMap<u64, oneshot::Sender<InvocationResultMessage>>>>,
+    pending_invocation_modules: Arc<tokio::sync::Mutex<HashMap<u64, String>>>,
     /// Pending RPC responses from IpcRpcHandler (correlation_id -> response sender)
     rpc_pending: Arc<
         tokio::sync::Mutex<
@@ -87,6 +99,7 @@ pub struct ModuleIpcServer {
             >,
         >,
     >,
+    rpc_pending_modules: Arc<tokio::sync::Mutex<HashMap<u64, String>>>,
     /// Next correlation ID for invocations
     next_invocation_id: Arc<AtomicU64>,
     /// In-process WASM invoker (when module has no IPC connection)
@@ -97,6 +110,8 @@ pub struct ModuleIpcServer {
     /// Module ids this node minted, and the sandbox generation from the manifest.
     /// Handshake rejects every other id. Generation 2 rejects a v1 handshake.
     issued_module_ids: Arc<std::sync::RwLock<HashMap<String, u32>>>,
+    /// Names issued with those ids. Handshake must present the same name.
+    issued_module_names: Arc<std::sync::RwLock<HashMap<String, String>>>,
 }
 
 /// Active connection to a module (generic over stream read half)
@@ -160,10 +175,12 @@ pub struct ModuleIpcHandle {
         Arc<tokio::sync::RwLock<HashMap<String, mpsc::UnboundedSender<bytes::Bytes>>>>,
     pub(crate) pending_invocations:
         Arc<tokio::sync::Mutex<HashMap<u64, oneshot::Sender<InvocationResultMessage>>>>,
+    pub(crate) pending_invocation_modules: Arc<tokio::sync::Mutex<HashMap<u64, String>>>,
     pub(crate) next_invocation_id: Arc<AtomicU64>,
     pub(crate) cli_registry: Arc<tokio::sync::RwLock<HashMap<String, CliSpec>>>,
     /// Module ids the node minted, with the manifest `ipc_protocol`.
     pub(crate) issued_module_ids: Arc<std::sync::RwLock<HashMap<String, u32>>>,
+    pub(crate) issued_module_names: Arc<std::sync::RwLock<HashMap<String, String>>>,
 }
 
 impl ModuleIpcHandle {
@@ -171,6 +188,10 @@ impl ModuleIpcHandle {
         self.issued_module_ids
             .write()
             .expect("issued module ids")
+            .remove(module_id);
+        self.issued_module_names
+            .write()
+            .expect("issued module names")
             .remove(module_id);
     }
 
@@ -204,6 +225,20 @@ impl ModuleIpcHandle {
             .insert(module_id.to_string(), ipc_protocol);
     }
 
+    /// Record an id, generation, and the name the handshake must present.
+    pub fn issue_module_id_with_protocol_and_name(
+        &self,
+        module_id: &str,
+        ipc_protocol: u32,
+        module_name: &str,
+    ) {
+        self.issue_module_id_with_protocol(module_id, ipc_protocol);
+        self.issued_module_names
+            .write()
+            .expect("issued module names")
+            .insert(module_id.to_string(), module_name.to_string());
+    }
+
     /// Invoke a subprocess module's registered ModuleAPI method (node → module).
     pub async fn invoke_module_api(
         &self,
@@ -227,6 +262,10 @@ impl ModuleIpcHandle {
         {
             let mut pending = self.pending_invocations.lock().await;
             pending.insert(correlation_id, tx);
+            self.pending_invocation_modules
+                .lock()
+                .await
+                .insert(correlation_id, module_id.to_string());
         }
 
         let invocation = InvocationMessage {
@@ -315,6 +354,10 @@ impl ModuleIpcHandle {
             .lock()
             .await
             .insert(correlation_id, tx);
+        self.pending_invocation_modules
+            .lock()
+            .await
+            .insert(correlation_id, module_id.to_string());
 
         let invocation = InvocationMessage {
             correlation_id,
@@ -436,7 +479,24 @@ impl ModuleIpcHandle {
 
 impl ModuleIpcServer {
     /// Wake a waiting invoke, or ignore the result when the correlation is already gone.
-    pub(crate) async fn complete_pending_invocation(&self, result: InvocationResultMessage) {
+    pub(crate) async fn complete_pending_invocation(
+        &self,
+        result: InvocationResultMessage,
+        module_id: &str,
+    ) {
+        let expected = self
+            .pending_invocation_modules
+            .lock()
+            .await
+            .get(&result.correlation_id)
+            .cloned();
+        if expected.as_deref() != Some(module_id) {
+            return;
+        }
+        self.pending_invocation_modules
+            .lock()
+            .await
+            .remove(&result.correlation_id);
         let mut pending = self.pending_invocations.lock().await;
         if let Some(tx) = pending.remove(&result.correlation_id) {
             let _ = tx.send(result);
@@ -448,9 +508,11 @@ impl ModuleIpcServer {
         ModuleIpcHandle {
             outgoing_tx_by_module: Arc::clone(&self.outgoing_tx_by_module),
             pending_invocations: Arc::clone(&self.pending_invocations),
+            pending_invocation_modules: Arc::clone(&self.pending_invocation_modules),
             next_invocation_id: Arc::clone(&self.next_invocation_id),
             cli_registry: Arc::clone(&self.cli_registry),
             issued_module_ids: Arc::clone(&self.issued_module_ids),
+            issued_module_names: Arc::clone(&self.issued_module_names),
         }
     }
 
@@ -464,12 +526,15 @@ impl ModuleIpcServer {
             cli_registry: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             outgoing_tx_by_module: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             pending_invocations: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            pending_invocation_modules: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             rpc_pending: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            rpc_pending_modules: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             next_invocation_id: Arc::new(AtomicU64::new(1)),
             #[cfg(feature = "wasm-modules")]
             wasm_invoker: None,
             timer_service: None,
             issued_module_ids: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            issued_module_names: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
     }
 
@@ -484,6 +549,23 @@ impl ModuleIpcServer {
             .write()
             .expect("issued module ids")
             .insert(module_id.to_string(), ipc_protocol);
+    }
+
+    /// Record an id, generation, and the name the handshake must present.
+    pub fn issue_module_id_with_protocol_and_name(
+        &self,
+        module_id: &str,
+        ipc_protocol: u32,
+        module_name: &str,
+    ) {
+        self.issued_module_ids
+            .write()
+            .expect("issued module ids")
+            .insert(module_id.to_string(), ipc_protocol);
+        self.issued_module_names
+            .write()
+            .expect("issued module names")
+            .insert(module_id.to_string(), module_name.to_string());
     }
 
     /// Notify this service when modules connect and disconnect.
@@ -567,16 +649,20 @@ impl ModuleIpcServer {
                 .find(|(_, spec)| spec.name == module_name)
                 .map(|(id, _)| id.clone());
             let by_module = self.outgoing_tx_by_module.read().await;
-            module_id.and_then(|id| by_module.get(&id).cloned())
+            module_id.and_then(|id| by_module.get(&id).cloned().map(|tx| (id, tx)))
         };
 
-        if let Some(outgoing_tx) = maybe_ipc {
+        if let Some((target_module_id, outgoing_tx)) = maybe_ipc {
             let correlation_id = self.next_invocation_id.fetch_add(1, Ordering::SeqCst);
             let (tx, rx) = oneshot::channel();
 
             {
                 let mut pending = self.pending_invocations.lock().await;
                 pending.insert(correlation_id, tx);
+                self.pending_invocation_modules
+                    .lock()
+                    .await
+                    .insert(correlation_id, target_module_id);
             }
 
             let invocation = InvocationMessage {
@@ -664,16 +750,20 @@ impl ModuleIpcServer {
                 .find(|(_, spec)| spec.name == module_name)
                 .map(|(id, _)| id.clone());
             let by_module = self.outgoing_tx_by_module.read().await;
-            module_id.and_then(|id| by_module.get(&id).cloned())
+            module_id.and_then(|id| by_module.get(&id).cloned().map(|tx| (id, tx)))
         };
 
-        if let Some(outgoing_tx) = maybe_ipc {
+        if let Some((target_module_id, outgoing_tx)) = maybe_ipc {
             let correlation_id = self.next_invocation_id.fetch_add(1, Ordering::SeqCst);
             let (tx, rx) = oneshot::channel();
 
             {
                 let mut pending = self.pending_invocations.lock().await;
                 pending.insert(correlation_id, tx);
+                self.pending_invocation_modules
+                    .lock()
+                    .await
+                    .insert(correlation_id, target_module_id);
             }
 
             let invocation = InvocationMessage {
@@ -882,6 +972,7 @@ struct ConnectionCtx {
         Arc<tokio::sync::RwLock<HashMap<String, mpsc::UnboundedSender<bytes::Bytes>>>>,
     pending_invocations:
         Arc<tokio::sync::Mutex<HashMap<u64, oneshot::Sender<InvocationResultMessage>>>>,
+    pending_invocation_modules: Arc<tokio::sync::Mutex<HashMap<u64, String>>>,
     rpc_pending: Arc<
         tokio::sync::Mutex<
             HashMap<
@@ -890,8 +981,10 @@ struct ConnectionCtx {
             >,
         >,
     >,
+    rpc_pending_modules: Arc<tokio::sync::Mutex<HashMap<u64, String>>>,
     timer_service: Option<crate::module::timers::TimerService>,
     issued_module_ids: Arc<std::sync::RwLock<HashMap<String, u32>>>,
+    issued_module_names: Arc<std::sync::RwLock<HashMap<String, String>>>,
 }
 
 impl ModuleIpcServer {
@@ -903,15 +996,31 @@ impl ModuleIpcServer {
             cli_registry: Arc::clone(&self.cli_registry),
             outgoing_tx_by_module: Arc::clone(&self.outgoing_tx_by_module),
             pending_invocations: Arc::clone(&self.pending_invocations),
+            pending_invocation_modules: Arc::clone(&self.pending_invocation_modules),
             rpc_pending: Arc::clone(&self.rpc_pending),
+            rpc_pending_modules: Arc::clone(&self.rpc_pending_modules),
             timer_service: self.timer_service.clone(),
             issued_module_ids: Arc::clone(&self.issued_module_ids),
+            issued_module_names: Arc::clone(&self.issued_module_names),
         }
     }
 }
 
 impl ConnectionCtx {
-    async fn complete_pending_invocation(&self, result: InvocationResultMessage) {
+    async fn complete_pending_invocation(&self, result: InvocationResultMessage, module_id: &str) {
+        let expected = self
+            .pending_invocation_modules
+            .lock()
+            .await
+            .get(&result.correlation_id)
+            .cloned();
+        if expected.as_deref() != Some(module_id) {
+            return;
+        }
+        self.pending_invocation_modules
+            .lock()
+            .await
+            .remove(&result.correlation_id);
         let mut pending = self.pending_invocations.lock().await;
         if let Some(tx) = pending.remove(&result.correlation_id) {
             let _ = tx.send(result);
@@ -997,6 +1106,53 @@ impl ConnectionCtx {
                                 None => expected == 0,
                                 Some(got) => got == expected,
                             };
+                            if !handshake_module_name_ok(&module_name) {
+                                let reason = "handshake module_name is not a single path component"
+                                    .to_string();
+                                let nak =
+                                    ResponseMessage::error(request.correlation_id, reason.clone());
+                                let nak_bytes = bincode::serialize(&ModuleMessage::Response(nak))
+                                    .map_err(|e| {
+                                    ModuleError::SerializationError(e.to_string())
+                                })?;
+                                writer
+                                    .send(bytes::Bytes::from(nak_bytes))
+                                    .await
+                                    .map_err(|e| {
+                                        ModuleError::IpcError(format!(
+                                            "Failed to send handshake rejection: {e}"
+                                        ))
+                                    })?;
+                                return Err(ModuleError::IpcError(reason));
+                            }
+                            let issued_name = self
+                                .issued_module_names
+                                .read()
+                                .expect("issued module names")
+                                .get(&module_id)
+                                .cloned();
+                            if let Some(issued_name) = issued_name
+                                && issued_name != module_name
+                            {
+                                let reason = format!(
+                                    "handshake module_name {module_name} does not match issued name {issued_name}"
+                                );
+                                let nak =
+                                    ResponseMessage::error(request.correlation_id, reason.clone());
+                                let nak_bytes = bincode::serialize(&ModuleMessage::Response(nak))
+                                    .map_err(|e| {
+                                    ModuleError::SerializationError(e.to_string())
+                                })?;
+                                writer
+                                    .send(bytes::Bytes::from(nak_bytes))
+                                    .await
+                                    .map_err(|e| {
+                                        ModuleError::IpcError(format!(
+                                            "Failed to send handshake rejection: {e}"
+                                        ))
+                                    })?;
+                                return Err(ModuleError::IpcError(reason));
+                            }
                             if !generation_ok {
                                 let reason = match presented {
                                     None => {
@@ -1133,12 +1289,7 @@ impl ConnectionCtx {
             }
         });
 
-        // Module name comes from the handshake. Fallback ids have no 32-hex suffix.
-
-        // Get base data directory - extract from module_id or use default
-        // Module ID format: {module_name}_{uuid}
-        // We'll derive the base directory from the module name
-        // Default module data root when ModuleManager does not supply one.
+        // Module name comes from the handshake after the issued-name check.
         let base_data_dir = std::path::PathBuf::from("data/modules");
         let module_data_dir = base_data_dir.join(&module_name);
 
@@ -1178,11 +1329,17 @@ impl ConnectionCtx {
         // Spawn task to forward RPC requests from IpcRpcHandler to module via Invocation
         let outgoing_tx_for_rpc = outgoing_tx.clone();
         let rpc_pending = Arc::clone(&self.rpc_pending);
+        let rpc_pending_modules = Arc::clone(&self.rpc_pending_modules);
+        let rpc_module_id = module_id.clone();
         tokio::spawn(async move {
             while let Some((correlation_id, method, params, response_tx)) =
                 rpc_request_rx.recv().await
             {
                 rpc_pending.lock().await.insert(correlation_id, response_tx);
+                rpc_pending_modules
+                    .lock()
+                    .await
+                    .insert(correlation_id, rpc_module_id.clone());
 
                 let invocation = InvocationMessage {
                     correlation_id,
@@ -1296,6 +1453,18 @@ impl ConnectionCtx {
             ModuleMessage::Request(request) => {
                 // Handle RegisterCliSpec: store in registry, respond, don't pass to hub
                 if let RequestPayload::RegisterCliSpec { spec } = &request.payload {
+                    if let Some(hub) = &self.api_hub {
+                        hub.lock()
+                            .await
+                            .authorize_request(&connection.module_id, &request.payload)?;
+                    }
+                    let issued_name = crate::module::module_name_from_id(&connection.module_id);
+                    if spec.name != issued_name && spec.name != connection.module_id {
+                        return Err(ModuleError::PermissionDenied(format!(
+                            "CLI spec name {} is not bound to module {}",
+                            spec.name, connection.module_id
+                        )));
+                    }
                     let module_id = connection.module_id.clone();
                     let mut registry = self.cli_registry.write().await;
                     registry.insert(module_id.clone(), spec.clone());
@@ -1317,10 +1486,30 @@ impl ConnectionCtx {
 
                 // Use API hub if available, otherwise fall back to direct node_api
                 let response = if let Some(hub) = &self.api_hub {
-                    let mut hub_guard = hub.lock().await;
-                    hub_guard
-                        .handle_request(&connection.module_id, request.clone())
-                        .await?
+                    if let RequestPayload::CallModule {
+                        target_module_id,
+                        method,
+                        params,
+                    } = &request.payload
+                    {
+                        let node_api = {
+                            let hub_guard = hub.lock().await;
+                            hub_guard.authorize_request(&connection.module_id, &request.payload)?;
+                            hub_guard.node_api()
+                        };
+                        let payload = node_api
+                            .call_module(target_module_id.as_deref(), method, params.clone())
+                            .await?;
+                        ResponseMessage::success(
+                            request.correlation_id,
+                            ResponsePayload::ModuleApiResponse(payload),
+                        )
+                    } else {
+                        let mut hub_guard = hub.lock().await;
+                        hub_guard
+                            .handle_request(&connection.module_id, request.clone())
+                            .await?
+                    }
                 } else {
                     self.process_request(&request, node_api, &connection.module_id)
                         .await?
@@ -1381,37 +1570,50 @@ impl ConnectionCtx {
             ModuleMessage::InvocationResult(result) => {
                 // Check rpc_pending first (IpcRpcHandler path)
                 {
-                    let mut rpc_pending = self.rpc_pending.lock().await;
-                    if let Some(response_tx) = rpc_pending.remove(&result.correlation_id) {
-                        let response = if result.success {
-                            result
-                                .payload
-                                .map(|p| {
-                                    if let InvocationResultPayload::Rpc(v) = p {
-                                        Ok(v)
-                                    } else {
+                    let expected = self
+                        .rpc_pending_modules
+                        .lock()
+                        .await
+                        .get(&result.correlation_id)
+                        .cloned();
+                    if expected.as_deref() == Some(connection.module_id.as_str()) {
+                        self.rpc_pending_modules
+                            .lock()
+                            .await
+                            .remove(&result.correlation_id);
+                        let mut rpc_pending = self.rpc_pending.lock().await;
+                        if let Some(response_tx) = rpc_pending.remove(&result.correlation_id) {
+                            let response = if result.success {
+                                result
+                                    .payload
+                                    .map(|p| {
+                                        if let InvocationResultPayload::Rpc(v) = p {
+                                            Ok(v)
+                                        } else {
+                                            Err(crate::rpc::errors::RpcError::internal_error(
+                                                "Wrong payload type".to_string(),
+                                            ))
+                                        }
+                                    })
+                                    .unwrap_or_else(|| {
                                         Err(crate::rpc::errors::RpcError::internal_error(
-                                            "Wrong payload type".to_string(),
+                                            "No RPC payload".to_string(),
                                         ))
-                                    }
-                                })
-                                .unwrap_or_else(|| {
-                                    Err(crate::rpc::errors::RpcError::internal_error(
-                                        "No RPC payload".to_string(),
-                                    ))
-                                })
-                        } else {
-                            Err(crate::rpc::errors::RpcError::internal_error(
-                                result.error.unwrap_or_else(|| "Unknown error".to_string()),
-                            ))
-                        };
-                        let _ = response_tx.send(response);
-                        return Ok(());
+                                    })
+                            } else {
+                                Err(crate::rpc::errors::RpcError::internal_error(
+                                    result.error.unwrap_or_else(|| "Unknown error".to_string()),
+                                ))
+                            };
+                            let _ = response_tx.send(response);
+                            return Ok(());
+                        }
                     }
                 }
                 // Fallback: pending_invocations (invoke_cli/invoke_rpc/invoke_timer).
                 // A late result whose correlation was already dropped is ignored.
-                self.complete_pending_invocation(result).await;
+                self.complete_pending_invocation(result, &connection.module_id)
+                    .await;
                 return Ok(());
             }
             ModuleMessage::Invocation(_) => {
@@ -2305,9 +2507,11 @@ mod timer_invoke_tests {
                 tx,
             )]))),
             pending_invocations: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            pending_invocation_modules: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             next_invocation_id: Arc::new(AtomicU64::new(1)),
             cli_registry: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             issued_module_ids: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            issued_module_names: Arc::new(std::sync::RwLock::new(HashMap::new())),
         };
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
         let err = handle
@@ -2323,14 +2527,17 @@ mod timer_invoke_tests {
         let server = ModuleIpcServer::new("unused-timer.sock");
         let handle = server.handle();
         server
-            .complete_pending_invocation(InvocationResultMessage {
-                correlation_id: 99,
-                success: true,
-                payload: Some(InvocationResultPayload::Timer(
-                    crate::module::timers::types::TimerAck::Continue,
-                )),
-                error: None,
-            })
+            .complete_pending_invocation(
+                InvocationResultMessage {
+                    correlation_id: 99,
+                    success: true,
+                    payload: Some(InvocationResultPayload::Timer(
+                        crate::module::timers::types::TimerAck::Continue,
+                    )),
+                    error: None,
+                },
+                "fees",
+            )
             .await;
         assert_eq!(handle.pending_invocation_count().await, 0);
     }

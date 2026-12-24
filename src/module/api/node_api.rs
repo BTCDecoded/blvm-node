@@ -32,6 +32,34 @@ fn module_service_bit_owner(module_id: &str) -> &str {
     crate::module::module_name_from_id(module_id)
 }
 
+async fn write_sandbox_file(path: &std::path::Path, data: &[u8]) -> Result<(), ModuleError> {
+    let path = path.to_path_buf();
+    let data = data.to_vec();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(all(unix, feature = "libc"))]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+                .map_err(|e| ModuleError::op_err("Failed to write file", e))?;
+            file.write_all(&data)
+                .map_err(|e| ModuleError::op_err("Failed to write file", e))?;
+            Ok(())
+        }
+        #[cfg(not(all(unix, feature = "libc")))]
+        {
+            std::fs::write(&path, data).map_err(|e| ModuleError::op_err("Failed to write file", e))
+        }
+    })
+    .await
+    .map_err(|e| ModuleError::op_err("Failed to write file", e))?
+}
+
 fn fee_spec_from_wire(
     spec: crate::module::ipc::protocol::FeeEstimatorSpecWire,
 ) -> Result<crate::node::fee_estimator::FeeEstimatorSpec, (String, String)> {
@@ -1605,9 +1633,7 @@ impl NodeAPI for NodeApiImpl {
                 .map_err(|e| ModuleError::op_err("Failed to create directory", e))?;
         }
 
-        tokio::fs::write(&full_path, data)
-            .await
-            .map_err(|e| ModuleError::op_err("Failed to write file", e))
+        write_sandbox_file(&full_path, &data).await
     }
 
     async fn delete_file(&self, path: String) -> Result<(), ModuleError> {

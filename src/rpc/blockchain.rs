@@ -197,6 +197,14 @@ pub struct BlockchainRpc {
     mempool: Option<Arc<MempoolManager>>,
 }
 
+impl BlockchainRpc {
+    pub(crate) fn chain_tip_height(&self) -> Option<u64> {
+        self.storage
+            .as_ref()
+            .and_then(|storage| storage.chain().get_height().ok().flatten())
+    }
+}
+
 impl Default for BlockchainRpc {
     fn default() -> Self {
         Self::new()
@@ -1080,8 +1088,13 @@ impl BlockchainRpc {
                     "total_amount": stats.total_amount as f64 / 100_000_000.0
                 }))
             } else {
+                let storage_for_figures = Arc::clone(storage);
                 let (txouts, total_amount, muhash, transactions) =
-                    Self::chain_txout_figures(storage)?;
+                    tokio::task::spawn_blocking(move || {
+                        Self::chain_txout_figures(&storage_for_figures)
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("gettxoutsetinfo join: {e}"))??;
                 let stats = crate::storage::chainstate::UTXOStats {
                     height,
                     txouts,
@@ -1563,27 +1576,29 @@ impl BlockchainRpc {
             let range_size = (tip_height - start_height + 1) as usize;
 
             // Use headers instead of full blocks (much faster - headers are ~80 bytes vs MB for blocks)
-            let mut timestamps = Vec::with_capacity(range_size);
-            let mut tx_counts = Vec::with_capacity(range_size);
-
-            for height in start_height..=tip_height {
-                if let Ok(Some(hash)) = storage.blocks().get_hash_by_height(height)
-                    && let Ok(Some(header)) = storage.blocks().get_header(&hash)
-                {
-                    timestamps.push(header.timestamp);
-
-                    // Try to get TX count from metadata (if available), otherwise use header-only fallback
-                    let n_tx = storage
-                        .blocks()
-                        .get_block_metadata(&hash)
-                        .ok()
-                        .flatten()
-                        .map(|m| m.n_tx as u64)
-                        .unwrap_or(0); // Fallback: 0 if metadata not available
-
-                    tx_counts.push(n_tx);
+            let storage_for_stats = Arc::clone(storage);
+            let (timestamps, tx_counts) = tokio::task::spawn_blocking(move || {
+                let mut timestamps = Vec::with_capacity(range_size);
+                let mut tx_counts = Vec::with_capacity(range_size);
+                for height in start_height..=tip_height {
+                    if let Ok(Some(hash)) = storage_for_stats.blocks().get_hash_by_height(height)
+                        && let Ok(Some(header)) = storage_for_stats.blocks().get_header(&hash)
+                    {
+                        timestamps.push(header.timestamp);
+                        let n_tx = storage_for_stats
+                            .blocks()
+                            .get_block_metadata(&hash)
+                            .ok()
+                            .flatten()
+                            .map(|m| m.n_tx as u64)
+                            .unwrap_or(0);
+                        tx_counts.push(n_tx);
+                    }
                 }
-            }
+                (timestamps, tx_counts)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("getchaintxstats join: {e}"))?;
 
             if timestamps.is_empty() {
                 return Ok(json!({
@@ -2115,6 +2130,11 @@ impl BlockchainRpc {
                 storage.chain().mark_invalid(hash)?;
             }
         }
+        if snapshot.is_some()
+            && let Some((_, tree)) = storage.open_engine_resume_snapshot()?
+        {
+            tree.remove(crate::node::reorg_executor::SNAPSHOT_REORG_ROLLBACK_KEY)?;
+        }
         Ok(chain)
     }
 
@@ -2576,11 +2596,20 @@ impl BlockchainRpc {
             .map_err(|e| RpcError::internal_error(format!("Failed to get index stats: {e}")))?;
 
         let best_block_height = storage.chain().get_height()?.unwrap_or(0);
+        let storage_for_sync = Arc::clone(storage);
+        let (tx_synced, filter_synced) = tokio::task::spawn_blocking(move || {
+            (
+                txindex_synced(&storage_for_sync, best_block_height),
+                filter_index_synced(&storage_for_sync, best_block_height),
+            )
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("getindexinfo join: {e}"))?;
 
         // Return available indexes with statistics
         Ok(json!({
             "txindex": {
-                "synced": txindex_synced(storage, best_block_height),
+                "synced": tx_synced,
                 "best_block_height": best_block_height,
                 "total_transactions": index_stats.total_transactions,
                 "address_index_enabled": index_stats.address_index_enabled,
@@ -2589,7 +2618,7 @@ impl BlockchainRpc {
                 "indexed_value_buckets": index_stats.indexed_value_buckets,
             },
             "basic block filter index": {
-                "synced": filter_index_synced(storage, best_block_height),
+                "synced": filter_synced,
                 "best_block_height": best_block_height
             }
         }))

@@ -102,12 +102,49 @@ impl NetworkManager {
         peer_addr: SocketAddr,
         message: crate::network::protocol::GetModuleByHashMessage,
     ) -> Result<()> {
+        match self
+            .bandwidth_protection()
+            .check_service_request(ServiceType::ModuleServing, peer_addr)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(anyhow::anyhow!(
+                    "Module serving bandwidth limit exceeded for peer {peer_addr}"
+                ));
+            }
+            Err(e) => {
+                warn!("Bandwidth check error for module serving: {}", e);
+                return Err(anyhow::anyhow!("Bandwidth check failed: {e}"));
+            }
+        }
+
+        self.bandwidth_protection()
+            .record_service_request(ServiceType::ModuleServing, peer_addr)
+            .await;
+
+        if let Err(e) = self
+            .replay_protection()
+            .check_request_id(message.request_id)
+            .await
+        {
+            warn!(
+                "Replay protection: Rejected duplicate GetModuleByHash request from {}: {}",
+                peer_addr, e
+            );
+            return Err(anyhow::anyhow!("Replay protection: {e}"));
+        }
+
         let registry = self.module_registry().lock().await.as_ref().map(Arc::clone);
         let response = handle_get_module_by_hash(message, registry).await?;
 
         let response_wire =
             ProtocolParser::serialize_message(&ProtocolMessage::ModuleByHash(response))?;
+        let response_bytes = response_wire.len() as u64;
         self.send_to_peer(peer_addr, response_wire).await?;
+        self.bandwidth_protection()
+            .record_service_bandwidth(ServiceType::ModuleServing, peer_addr, response_bytes)
+            .await;
 
         Ok(())
     }

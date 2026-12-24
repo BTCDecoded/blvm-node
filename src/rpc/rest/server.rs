@@ -138,10 +138,21 @@ impl RestApiServer {
         info!("REST API server listening on {}", self.addr);
 
         let server = Arc::new(self.clone());
+        const MAX_CONCURRENT_REST_CONNECTIONS: usize = 128;
+        let connection_slots =
+            Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REST_CONNECTIONS));
 
         loop {
             match listener.accept().await {
                 Ok((stream, addr)) => {
+                    let Ok(permit) = Arc::clone(&connection_slots).try_acquire_owned() else {
+                        debug!(
+                            "REST API connection rejected (concurrent cap) from {}",
+                            addr
+                        );
+                        drop(stream);
+                        continue;
+                    };
                     // Connection rate limit check
                     if let Some(ref limiter) = server.connection_limiter {
                         let mut guard = limiter.lock().await;
@@ -155,11 +166,17 @@ impl RestApiServer {
                     debug!("New REST API connection from {}", addr);
                     let server_clone = Arc::clone(&server);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let io = TokioIo::new(stream);
                         let service = service_fn(move |req| {
                             Self::handle_request(server_clone.clone(), req, addr)
                         });
-                        if let Err(e) = http1::Builder::new().serve_connection(io, service).await {
+                        if let Err(e) = http1::Builder::new()
+                            .timer(hyper_util::rt::TokioTimer::new())
+                            .header_read_timeout(std::time::Duration::from_secs(10))
+                            .serve_connection(io, service)
+                            .await
+                        {
                             debug!("REST API connection error: {}", e);
                         }
                     });
@@ -550,7 +567,9 @@ impl RestApiServer {
                 };
                 let checklevel = body.get("checklevel").and_then(|v| v.as_u64());
                 let numblocks = body.get("numblocks").and_then(|v| v.as_u64());
-                if numblocks == Some(0) && !caller_is_admin {
+                let tip = server.blockchain.chain_tip_height().unwrap_or(0);
+                if (numblocks == Some(0) || numblocks.is_some_and(|n| n > tip)) && !caller_is_admin
+                {
                     return Self::error_response_with_headers(
                         security_headers,
                         StatusCode::FORBIDDEN,

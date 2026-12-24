@@ -994,12 +994,25 @@ impl Storage {
             );
         }
 
-        let Some(max_h) = self.blockstore.highest_stored_height()? else {
+        let Some(stored_max) = self.blockstore.highest_stored_height()? else {
             return Ok(());
         };
         let current = self.chain().get_height()?.unwrap_or(0);
-        if current >= max_h && self.chain().load_chain_info()?.is_some() {
+        if self.chain().load_chain_info()?.is_some() {
+            // A stored body above the tip is not a connected block. Catch-up
+            // connects it after coins and undo exist.
             return Ok(());
+        }
+        let mut max_h = stored_max;
+        while max_h > 0 {
+            let Some(hash) = self.blockstore.get_hash_by_height(max_h)? else {
+                max_h -= 1;
+                continue;
+            };
+            if self.blockstore.has_undo_log(&hash)? {
+                break;
+            }
+            max_h -= 1;
         }
         let Some(tip_hash) = self.blockstore.get_hash_by_height(max_h)? else {
             return Ok(());
@@ -1007,22 +1020,9 @@ impl Storage {
         let Some(block) = self.blockstore.get_block(&tip_hash)? else {
             return Ok(());
         };
-        if let Some(mut info) = self.chain().load_chain_info()? {
-            if !indexed_chain_extends(&self.blockstore, &info.tip_hash, info.height, max_h)? {
-                warn!(
-                    "highest stored height {max_h} does not extend chain_info tip {current}; leaving tip"
-                );
-                return Ok(());
-            }
-            info.tip_hash = tip_hash;
-            info.tip_header = block.header.clone();
-            info.height = max_h;
-            self.chainstate.store_chain_info(&info)?;
-            info!(
-                "Advanced chain_info tip {current} → {max_h} from block index \
-                 (tip_hash prefix {:02x}{:02x}{:02x}{:02x})",
-                tip_hash[0], tip_hash[1], tip_hash[2], tip_hash[3]
-            );
+        if let Some(_info) = self.chain().load_chain_info()? {
+            let _ = current;
+            return Ok(());
         } else {
             let genesis_hash = self.blockstore.get_hash_by_height(0)?.unwrap_or_default();
             if max_h > 0 && !indexed_chain_extends(&self.blockstore, &genesis_hash, 0, max_h)? {
@@ -1207,6 +1207,44 @@ impl Storage {
         }
     }
 
+    /// True when `txid` still has an unspent output on the chain store.
+    ///
+    /// Walks keys only. The chain table also holds reorg markers such as
+    /// `blvm-reorg-rollback`, which are not outpoints.
+    pub(crate) fn chain_txid_is_unspent(&self, txid: &[u8; 32]) -> Result<bool> {
+        match self.open_engine_resume_snapshot()? {
+            Some((_, tree)) => tree_has_txid(tree.as_ref(), txid, true),
+            None => tree_has_txid(self.utxos().utxo_tree().as_ref(), txid, false),
+        }
+    }
+
+    /// BIP30 index of live coins at IBD start or resume.
+    ///
+    /// Snapshot first, then the IBD engine, then the chain table. An empty
+    /// store yields an empty index: early fixtures connect from height 1
+    /// before any coin row is written.
+    pub(crate) fn live_bip30_index(
+        &self,
+        engine: Option<&crate::storage::ibd_engine::UtxoDatabase>,
+    ) -> Result<blvm_protocol::bip_validation::Bip30Index> {
+        let mut index = blvm_protocol::bip_validation::Bip30Index::default();
+        if let Some((_, tree)) = self.open_engine_resume_snapshot()? {
+            count_tree_txids(tree.as_ref(), true, &mut index)?;
+            return Ok(index);
+        }
+        if let Some(engine) = engine {
+            let live = engine.scan_live();
+            if !live.is_empty() {
+                for entry in live {
+                    note_txid(&mut index, &entry.key);
+                }
+                return Ok(index);
+            }
+        }
+        count_tree_txids(self.utxos().utxo_tree().as_ref(), false, &mut index)?;
+        Ok(index)
+    }
+
     fn utxo_set_from_tree(&self, tree: &dyn database::Tree) -> Result<blvm_protocol::UtxoSet> {
         use database::Tree;
         use std::sync::Arc;
@@ -1226,7 +1264,56 @@ impl Storage {
         }
         Ok(set)
     }
+}
 
+fn utxo_key_txid(key: &[u8], snapshot_key: bool) -> Option<[u8; 32]> {
+    let expected = if snapshot_key {
+        key.len() == 40
+    } else {
+        key.len() == 36 || key.len() == 40
+    };
+    if !expected {
+        return None;
+    }
+    let mut txid = [0u8; 32];
+    txid.copy_from_slice(&key[..32]);
+    Some(txid)
+}
+
+fn note_txid(index: &mut blvm_protocol::bip_validation::Bip30Index, key: &[u8]) {
+    if key.len() < 32 {
+        return;
+    }
+    let mut txid = [0u8; 32];
+    txid.copy_from_slice(&key[..32]);
+    *index.entry(txid).or_insert(0) += 1;
+}
+
+fn tree_has_txid(tree: &dyn database::Tree, txid: &[u8; 32], snapshot_key: bool) -> Result<bool> {
+    for item in tree.iter() {
+        let (key, _) = item?;
+        if utxo_key_txid(&key, snapshot_key).as_ref() == Some(txid) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn count_tree_txids(
+    tree: &dyn database::Tree,
+    snapshot_key: bool,
+    index: &mut blvm_protocol::bip_validation::Bip30Index,
+) -> Result<()> {
+    for item in tree.iter() {
+        let (key, _) = item?;
+        if let Some(txid) = utxo_key_txid(&key, snapshot_key) {
+            *index.entry(txid).or_insert(0) += 1;
+        }
+    }
+    Ok(())
+}
+
+impl Storage {
     /// Ensure LMDB map headroom for Phase 3 without destroying the active checkpoint.
     ///
     /// Clears only the **inactive** ping-pong ckpt (and empty/stale `ibd_utxos` when unused)
@@ -1702,7 +1789,7 @@ mod recover_tip_tests {
     }
 
     #[test]
-    fn linked_next_height_advances_the_tip() {
+    fn linked_next_height_does_not_advance_an_uncommitted_tip() {
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::new(dir.path()).unwrap();
         let genesis = store_body(&storage, 0, [0u8; 32], 1);
@@ -1712,13 +1799,13 @@ mod recover_tip_tests {
             .unwrap();
         let tip = store_body(&storage, 1, genesis, 2);
         set_tip(&storage, tip, 1);
-        let child = store_body(&storage, 2, tip, 3);
+        let _child = store_body(&storage, 2, tip, 3);
 
         storage.recover_chain_tip_from_blockstore().unwrap();
 
         let after = storage.chain().load_chain_info().unwrap().unwrap();
-        assert_eq!(after.height, 2);
-        assert_eq!(after.tip_hash, child);
+        assert_eq!(after.height, 1);
+        assert_eq!(after.tip_hash, tip);
     }
 
     #[cfg(feature = "production")]

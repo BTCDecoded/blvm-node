@@ -1263,22 +1263,44 @@ impl RawTxRpc {
 
         if let Some(ref storage) = self.storage {
             #[cfg(test)]
-            let _view_isolation = crate::node::chain_view::share_view_for_test(
-                std::sync::Arc::as_ptr(storage) as usize,
-            );
-            let settle0 = tokio::task::spawn_blocking(crate::node::chain_view::wait_for_settle)
-                .await
-                .map_err(|error| {
-                    RpcError::internal_error(format!("chain view wait failed: {error}"))
-                })?;
-            let settled = |value: Value| -> RpcResult<Value> {
+            let storage_ptr = std::sync::Arc::as_ptr(storage) as usize;
+            #[cfg(test)]
+            let _view_isolation = crate::node::chain_view::share_view_for_test(storage_ptr);
+            #[cfg(test)]
+            let observe_view = crate::node::chain_view::view_is_marked_for_test(storage_ptr);
+            let settle0 = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if !observe_view {
+                    return 0;
+                }
+                crate::node::chain_view::wait_for_settle()
+            })
+            .await
+            .map_err(|error| {
+                RpcError::internal_error(format!("chain view wait failed: {error}"))
+            })?;
+            let settled = move |value: Value| -> RpcResult<Value> {
+                #[cfg(test)]
+                if !observe_view {
+                    return Ok(value);
+                }
                 if crate::node::chain_view::refused(settle0) {
                     Err(RpcError::chain_view_moved())
                 } else {
                     Ok(value)
                 }
             };
-            if crate::node::chain_view::refused(settle0) {
+            let view_moved = {
+                #[cfg(test)]
+                {
+                    observe_view && crate::node::chain_view::refused(settle0)
+                }
+                #[cfg(not(test))]
+                {
+                    crate::node::chain_view::refused(settle0)
+                }
+            };
+            if view_moved {
                 return Err(RpcError::chain_view_moved());
             }
             if include_mempool
@@ -1467,29 +1489,34 @@ impl RawTxRpc {
                     block = Some(b);
                 }
             } else {
-                // Search for block containing any of the txids
-                for h in 0..=tip_height {
-                    if let Ok(Some(block_hash)) = storage.blocks().get_hash_by_height(h)
-                        && let Ok(Some(b)) = storage.blocks().get_block(&block_hash)
-                    {
-                        // Check if block contains any of the requested txids
-                        use blvm_protocol::block::calculate_tx_id;
-                        for tx in &b.transactions {
-                            let txid = calculate_tx_id(tx);
-                            let txid_hex = Self::rpc_txid(&txid);
-                            if txids
-                                .iter()
-                                .any(|tid| tid.as_str() == Some(txid_hex.as_str()))
-                            {
-                                resolved_height = Some(h);
-                                block = Some(b);
-                                break;
+                let storage_for_search = Arc::clone(storage);
+                let wanted: Vec<String> = txids
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                let found = tokio::task::spawn_blocking(move || {
+                    for h in 0..=tip_height {
+                        if let Ok(Some(block_hash)) =
+                            storage_for_search.blocks().get_hash_by_height(h)
+                            && let Ok(Some(b)) = storage_for_search.blocks().get_block(&block_hash)
+                        {
+                            use blvm_protocol::block::calculate_tx_id;
+                            for tx in &b.transactions {
+                                let txid = calculate_tx_id(tx);
+                                let txid_hex = Self::rpc_txid(&txid);
+                                if wanted.iter().any(|tid| tid == &txid_hex) {
+                                    return Some((h, b));
+                                }
                             }
                         }
-                        if block.is_some() {
-                            break;
-                        }
                     }
+                    None
+                })
+                .await
+                .map_err(|e| RpcError::internal_error(format!("gettxoutproof join: {e}")))?;
+                if let Some((h, b)) = found {
+                    resolved_height = Some(h);
+                    block = Some(b);
                 }
             }
 
