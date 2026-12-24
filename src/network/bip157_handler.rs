@@ -211,8 +211,45 @@ pub fn handle_getcfilters(
     Ok(responses)
 }
 
-/// Handle GetCfheaders request
+/// Handle GetCfheaders request using the in-memory filter service.
+///
+/// The published two-argument signature stays in place. Node request handling
+/// uses [`handle_getcfheaders_for_chain`].
 pub fn handle_getcfheaders(
+    request: &GetCfheadersMessage,
+    filter_service: &BlockFilterService,
+) -> Result<ProtocolMessage> {
+    if request.filter_type != 0 {
+        return Err(anyhow!("Unsupported filter type: {}", request.filter_type));
+    }
+
+    let filter_headers =
+        filter_service.get_filter_headers_range(request.start_height, request.stop_hash)?;
+
+    let (prev_header_hash, prev_prev_header_hash) = if request.start_height == 0 {
+        ([0u8; 32], [0u8; 32])
+    } else {
+        let prev_header = filter_service
+            .get_prev_filter_header(request.start_height)
+            .ok_or_else(|| anyhow!("Previous filter header missing"))?;
+        (prev_header.header_hash(), prev_header.prev_header_hash)
+    };
+
+    let prev_header_data = FilterHeaderData {
+        filter_hash: prev_header_hash,
+        prev_header_hash: prev_prev_header_hash,
+    };
+
+    Ok(ProtocolMessage::Cfheaders(CfheadersMessage {
+        filter_type: request.filter_type,
+        stop_hash: request.stop_hash,
+        prev_header: prev_header_data,
+        filter_headers,
+    }))
+}
+
+/// Handle GetCfheaders against the active chain in storage.
+pub fn handle_getcfheaders_for_chain(
     request: &GetCfheadersMessage,
     filter_service: &BlockFilterService,
     storage: Option<&Arc<Storage>>,
@@ -287,8 +324,29 @@ pub fn handle_getcfheaders(
     })))
 }
 
-/// Handle GetCfcheckpt request
+/// Handle GetCfcheckpt request using the in-memory filter service.
+///
+/// The published two-argument signature stays in place. Node request handling
+/// uses [`handle_getcfcheckpt_for_chain`].
 pub fn handle_getcfcheckpt(
+    request: &GetCfcheckptMessage,
+    filter_service: &BlockFilterService,
+) -> Result<ProtocolMessage> {
+    if request.filter_type != 0 {
+        return Err(anyhow!("Unsupported filter type: {}", request.filter_type));
+    }
+
+    let filter_header_hashes = filter_service.get_filter_checkpoints(request.stop_hash)?;
+
+    Ok(ProtocolMessage::Cfcheckpt(CfcheckptMessage {
+        filter_type: request.filter_type,
+        stop_hash: request.stop_hash,
+        filter_header_hashes,
+    }))
+}
+
+/// Handle GetCfcheckpt against the active chain in storage.
+pub fn handle_getcfcheckpt_for_chain(
     request: &GetCfcheckptMessage,
     filter_service: &BlockFilterService,
     storage: Option<&Arc<Storage>>,

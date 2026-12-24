@@ -1,7 +1,8 @@
 //! Tests for BIP157 handler
 
 use blvm_node::network::bip157_handler::{
-    generate_cfilter_response, handle_getcfcheckpt, handle_getcfheaders, handle_getcfilters,
+    generate_cfilter_response, handle_getcfcheckpt_for_chain, handle_getcfheaders_for_chain,
+    handle_getcfilters,
 };
 use blvm_node::network::filter_service::BlockFilterService;
 use blvm_node::network::protocol::{
@@ -190,7 +191,7 @@ fn test_handle_getcfheaders_invalid_filter_type() {
     };
 
     let (_, storage) = create_test_storage();
-    let result = handle_getcfheaders(&request, &filter_service, Some(&storage));
+    let result = handle_getcfheaders_for_chain(&request, &filter_service, Some(&storage));
     assert!(result.is_err());
     assert!(
         result
@@ -211,7 +212,7 @@ fn test_handle_getcfheaders_valid_filter_type() {
         stop_hash: [0u8; 32],
     };
 
-    let result = handle_getcfheaders(&request, &filter_service, Some(&storage)).unwrap();
+    let result = handle_getcfheaders_for_chain(&request, &filter_service, Some(&storage)).unwrap();
     assert!(result.is_none(), "unknown stop hash stays silent");
 }
 
@@ -225,7 +226,7 @@ fn test_handle_getcfcheckpt_invalid_filter_type() {
     };
 
     let (_, storage) = create_test_storage();
-    let result = handle_getcfcheckpt(&request, &filter_service, Some(&storage));
+    let result = handle_getcfcheckpt_for_chain(&request, &filter_service, Some(&storage));
     assert!(result.is_err());
     assert!(
         result
@@ -245,7 +246,7 @@ fn test_handle_getcfcheckpt_valid_filter_type() {
         stop_hash: [0u8; 32],
     };
 
-    let result = handle_getcfcheckpt(&request, &filter_service, Some(&storage)).unwrap();
+    let result = handle_getcfcheckpt_for_chain(&request, &filter_service, Some(&storage)).unwrap();
     assert!(result.is_none(), "unknown stop hash stays silent");
 }
 
@@ -389,7 +390,7 @@ fn test_handle_getcfheaders_genesis_previous_header_is_zero() {
         start_height: 0,
         stop_hash: block_hash,
     };
-    let message = handle_getcfheaders(&request, &filter_service, Some(&storage))
+    let message = handle_getcfheaders_for_chain(&request, &filter_service, Some(&storage))
         .unwrap()
         .expect("known active stop");
     match message {
@@ -508,7 +509,7 @@ fn test_getcfilters_without_undo_includes_spent_scripts() {
         other => panic!("expected one cfilter, got {other:?}"),
     }
 
-    let headers = handle_getcfheaders(
+    let headers = handle_getcfheaders_for_chain(
         &GetCfheadersMessage {
             filter_type: 0,
             start_height: 1,

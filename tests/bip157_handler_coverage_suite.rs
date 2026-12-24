@@ -3,7 +3,8 @@
 use blvm_node::BlockHeader;
 use blvm_node::Hash;
 use blvm_node::network::bip157_handler::{
-    generate_cfilter_response, handle_getcfcheckpt, handle_getcfheaders, handle_getcfilters,
+    generate_cfilter_response, handle_getcfcheckpt_for_chain, handle_getcfheaders_for_chain,
+    handle_getcfilters,
 };
 use blvm_node::network::filter_service::BlockFilterService;
 use blvm_node::network::protocol::{
@@ -89,7 +90,7 @@ fn test_handle_getcfheaders_returns_header_chain() {
         start_height: 0,
         stop_hash,
     };
-    let response = handle_getcfheaders(&request, &filter_service, Some(&storage))
+    let response = handle_getcfheaders_for_chain(&request, &filter_service, Some(&storage))
         .unwrap()
         .expect("known active stop");
     match response {
@@ -115,7 +116,7 @@ fn test_handle_getcfcheckpt_returns_checkpoints() {
         filter_type: 0,
         stop_hash,
     };
-    let response = handle_getcfcheckpt(&request, &filter_service, Some(&storage))
+    let response = handle_getcfcheckpt_for_chain(&request, &filter_service, Some(&storage))
         .unwrap()
         .expect("known active stop");
     match response {

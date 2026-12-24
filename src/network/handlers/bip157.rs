@@ -3,7 +3,7 @@
 use crate::network::NetworkMessage;
 use crate::network::bandwidth_protection::ServiceType;
 use crate::network::bip157_handler::{
-    handle_getcfcheckpt, handle_getcfheaders, handle_getcfilters,
+    handle_getcfcheckpt_for_chain, handle_getcfheaders_for_chain, handle_getcfilters,
 };
 use crate::network::network_manager::NetworkManager;
 use crate::network::protocol::{ProtocolMessage, ProtocolParser};
@@ -141,7 +141,8 @@ impl NetworkManager {
         };
 
         let storage_ref = self.storage().as_ref();
-        let Some(response) = handle_getcfheaders(&request, self.filter_service(), storage_ref)?
+        let Some(response) =
+            handle_getcfheaders_for_chain(&request, self.filter_service(), storage_ref)?
         else {
             return Ok(());
         };
@@ -193,7 +194,8 @@ impl NetworkManager {
         };
 
         let storage_ref = self.storage().as_ref();
-        let Some(response) = handle_getcfcheckpt(&request, self.filter_service(), storage_ref)?
+        let Some(response) =
+            handle_getcfcheckpt_for_chain(&request, self.filter_service(), storage_ref)?
         else {
             return Ok(());
         };
