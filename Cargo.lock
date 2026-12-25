@@ -513,9 +513,9 @@ dependencies = [
 
 [[package]]
 name = "blvm-primitives"
-version = "0.1.49"
+version = "0.1.50"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a042f9da3a0594b92cbac123a4c8a38753d82890adaec556feab098cd693b1a4"
+checksum = "db88f1a6d660cbe33e70982b5cce16f5ccd1b0ee6c9c293653e37e0dedad5de9"
 dependencies = [
  "bitcoin_hashes",
  "ripemd",
