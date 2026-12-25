@@ -85,6 +85,21 @@ fn json_rpc_verifychain_numblocks(request: &Value) -> Option<u64> {
         .or_else(|| params.get("numblocks").and_then(|value| value.as_u64()))
 }
 
+fn json_rpc_verifychain_checklevel(request: &Value) -> Option<u64> {
+    if request.get("method").and_then(|m| m.as_str()) != Some("verifychain") {
+        return None;
+    }
+    let params = request.get("params").cloned().unwrap_or_else(|| json!([]));
+    crate::rpc::params::param_u64(&params, 0)
+        .or_else(|| params.get("checklevel").and_then(|value| value.as_u64()))
+}
+
+fn json_rpc_verifychain_needs_admin(request: &Value, tip: u64) -> bool {
+    json_rpc_verifychain_full_scan(request)
+        || json_rpc_verifychain_numblocks(request).is_some_and(|n| n > tip || n > 288)
+        || json_rpc_verifychain_checklevel(request).is_some_and(|level| level >= 4)
+}
+
 /// Default maximum request body size (1MB) when not configured.
 /// Matches config rpc.max_request_size_bytes default.
 pub const DEFAULT_MAX_REQUEST_SIZE: usize = 1_048_576;
@@ -1267,14 +1282,10 @@ impl RpcServer {
 
             let tip = server.blockchain.chain_tip_height().unwrap_or(0);
             let full_scan = match &parsed {
-                Some(Value::Array(requests)) => requests.iter().any(|request| {
-                    json_rpc_verifychain_full_scan(request)
-                        || json_rpc_verifychain_numblocks(request).is_some_and(|n| n > tip)
-                }),
-                Some(request) => {
-                    json_rpc_verifychain_full_scan(request)
-                        || json_rpc_verifychain_numblocks(request).is_some_and(|n| n > tip)
-                }
+                Some(Value::Array(requests)) => requests
+                    .iter()
+                    .any(|request| json_rpc_verifychain_needs_admin(request, tip)),
+                Some(request) => json_rpc_verifychain_needs_admin(request, tip),
                 None => false,
             };
             if full_scan {
@@ -1285,8 +1296,7 @@ impl RpcServer {
                 if !caller_is_admin {
                     return DispatchJsonRpcPostOutcome::Error {
                         status: StatusCode::FORBIDDEN,
-                        message: "Method 'verifychain' with numblocks=0 requires admin privileges"
-                            .to_string(),
+                        message: "Method 'verifychain' requires admin privileges".to_string(),
                     };
                 }
             }

@@ -1759,6 +1759,34 @@ impl Tree for Heed3Tree {
         ))
     }
 
+    fn range(
+        &self,
+        start: &[u8],
+        end_inclusive: &[u8],
+    ) -> Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + '_> {
+        use std::ops::Bound;
+        let _permit = self.txn_gate.enter();
+        let rtxn = match self.env.read_txn() {
+            Ok(txn) => txn,
+            Err(e) => {
+                return Box::new(std::iter::once(Err(anyhow::anyhow!(
+                    "heed3 range read txn: {e}"
+                ))));
+            }
+        };
+        let bounds = (Bound::Included(start), Bound::Included(end_inclusive));
+        let items: Vec<_> = match self.db.range(&rtxn, &bounds) {
+            Ok(iter) => iter
+                .map(|item| {
+                    item.map(|(k, v)| (k.to_vec(), v.to_vec()))
+                        .map_err(|e| anyhow::anyhow!("heed3 range: {e}"))
+                })
+                .collect(),
+            Err(e) => vec![Err(anyhow::anyhow!("heed3 range: {e}"))],
+        };
+        Box::new(items.into_iter())
+    }
+
     fn batch(&self) -> Result<Box<dyn BatchWriter + '_>> {
         Ok(Box::new(Heed3BatchWriter {
             env: Arc::clone(&self.env),

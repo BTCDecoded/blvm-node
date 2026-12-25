@@ -436,6 +436,7 @@ pub(crate) async fn start_iroh_listener(
     let dos_protection = Arc::clone(nm.dos_protection());
     let address_database = Arc::clone(nm.address_database());
     let socket_to_transport = Arc::clone(nm.socket_to_transport());
+    let inbound_slots = Arc::clone(nm.connections_per_ip());
     #[cfg(feature = "iroh")]
     let iroh_bans = Arc::clone(nm.iroh_bans());
 
@@ -467,13 +468,14 @@ pub(crate) async fn start_iroh_listener(
                         }
                     }
 
-                    let current_connections = {
+                    let (current_connections, inbound_allowed) = {
                         let pm = peer_manager.lock().await;
-                        pm.peer_count()
+                        (pm.peer_count(), pm.can_accept_inbound())
                     };
-                    if !dos_protection
-                        .check_active_connections(current_connections)
-                        .await
+                    if !inbound_allowed
+                        || !dos_protection
+                            .check_active_connections(current_connections)
+                            .await
                     {
                         warn!("Active connection limit exceeded, rejecting Iroh connection");
                         drop(conn);
@@ -491,6 +493,14 @@ pub(crate) async fn start_iroh_listener(
                     if !dos_protection.check_connection(iroh_synthetic_ip).await {
                         warn!(
                             "Iroh connection rate limit exceeded for node {:?}",
+                            iroh_addr
+                        );
+                        drop(conn);
+                        continue;
+                    }
+                    if !reserve_inbound_ip(&inbound_slots, iroh_synthetic_ip).await {
+                        warn!(
+                            "Per-identity inbound cap reached for {:?}, rejecting Iroh connection",
                             iroh_addr
                         );
                         drop(conn);

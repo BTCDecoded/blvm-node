@@ -836,6 +836,17 @@ impl SyncCoordinator {
                                 &block.header,
                                 connect_height,
                             )?;
+                            if let Err(e) =
+                                crate::network::bip157_handler::persist_connected_basic_filter(
+                                    storage,
+                                    &block_hash,
+                                    connect_height,
+                                )
+                            {
+                                tracing::warn!(
+                                    "Failed to persist compact filter at height {connect_height}: {e}"
+                                );
+                            }
                             note_snapshot_height(storage, connect_height)?;
                             if let Some(mh) = muhash.as_ref() {
                                 let bytes = mh.serialize_running_state();
@@ -870,12 +881,30 @@ impl SyncCoordinator {
                     storage
                         .chain()
                         .update_tip(&block_hash, &block.header, connect_height)?;
+                    if let Err(e) = crate::network::bip157_handler::persist_connected_basic_filter(
+                        storage,
+                        &block_hash,
+                        connect_height,
+                    ) {
+                        tracing::warn!(
+                            "Failed to persist compact filter at height {connect_height}: {e}"
+                        );
+                    }
                     *utxo_set = UtxoSet::default();
                 } else {
                     memory_set_store_before_tip(storage.utxos().store_utxo_set(&connected_utxo))?;
                     storage
                         .chain()
                         .update_tip(&block_hash, &block.header, connect_height)?;
+                    if let Err(e) = crate::network::bip157_handler::persist_connected_basic_filter(
+                        storage,
+                        &block_hash,
+                        connect_height,
+                    ) {
+                        tracing::warn!(
+                            "Failed to persist compact filter at height {connect_height}: {e}"
+                        );
+                    }
                     *utxo_set = connected_utxo;
                 }
             } else {
@@ -905,7 +934,11 @@ impl SyncCoordinator {
                     );
                     let mut side_ancestors = std::collections::HashMap::new();
                     let mut cursor = block.header.prev_block_hash;
+                    let mut walked = 0u32;
                     loop {
+                        if walked >= 2016 {
+                            break;
+                        }
                         let Some(header) = storage.blocks().get_header(&cursor).ok().flatten()
                         else {
                             break;
@@ -917,6 +950,7 @@ impl SyncCoordinator {
                             break;
                         }
                         cursor = header.prev_block_hash;
+                        walked = walked.saturating_add(1);
                     }
                     let stored_at = |height: u64| side_ancestors.get(&height).copied();
                     let ancestor =
@@ -1748,6 +1782,26 @@ pub(crate) fn bip30_created_txid_is_live(
     block: &Block,
     height: u64,
 ) -> Result<bool> {
+    bip30_created_txid_is_live_after_prefix(
+        storage,
+        protocol,
+        block,
+        height,
+        &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
+    )
+}
+
+/// Same BIP30 test, after earlier fork blocks have spent or created coins that
+/// are not yet on disk.
+pub(crate) fn bip30_created_txid_is_live_after_prefix(
+    storage: &Storage,
+    protocol: &BitcoinProtocolEngine,
+    block: &Block,
+    height: u64,
+    fork_spent: &std::collections::HashSet<([u8; 32], u32)>,
+    fork_created: &std::collections::HashSet<[u8; 32]>,
+) -> Result<bool> {
     let network = protocol.get_protocol_version().consensus_network();
     let bip34_hash_matches = match network {
         blvm_protocol::types::Network::Mainnet => storage
@@ -1781,6 +1835,10 @@ pub(crate) fn bip30_created_txid_is_live(
     if skip {
         return Ok(false);
     }
+    let block_hash = blvm_protocol::block::block_header_hash(&block.header);
+    if blvm_protocol::bip_validation::is_bip30_repeat_block(height, &block_hash) {
+        return Ok(false);
+    }
     let activation = blvm_consensus::activation::ForkActivationTable::from_network(network);
     if !blvm_consensus::activation::IsForkActive::is_fork_active(
         &activation,
@@ -1791,7 +1849,10 @@ pub(crate) fn bip30_created_txid_is_live(
     }
     for tx in &block.transactions {
         let txid = blvm_protocol::block::calculate_tx_id(tx);
-        if storage.chain_txid_is_unspent(&txid)? {
+        if fork_created.contains(&txid) {
+            return Ok(true);
+        }
+        if storage.chain_txid_is_unspent_after_spends(&txid, fork_spent)? {
             return Ok(true);
         }
     }

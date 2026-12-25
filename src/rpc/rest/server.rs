@@ -568,13 +568,16 @@ impl RestApiServer {
                 let checklevel = body.get("checklevel").and_then(|v| v.as_u64());
                 let numblocks = body.get("numblocks").and_then(|v| v.as_u64());
                 let tip = server.blockchain.chain_tip_height().unwrap_or(0);
-                if (numblocks == Some(0) || numblocks.is_some_and(|n| n > tip)) && !caller_is_admin
+                if (numblocks == Some(0)
+                    || numblocks.is_some_and(|n| n > tip || n > 288)
+                    || checklevel.is_some_and(|level| level >= 4))
+                    && !caller_is_admin
                 {
                     return Self::error_response_with_headers(
                         security_headers,
                         StatusCode::FORBIDDEN,
                         "FORBIDDEN",
-                        "verifychain with numblocks=0 requires admin privileges",
+                        "verifychain requires admin privileges",
                         None,
                         request_id,
                     );

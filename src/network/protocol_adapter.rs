@@ -427,9 +427,9 @@ impl ProtocolAdapter {
             #[cfg(feature = "utxo-commitments")]
             ConsensusNetworkMessage::UTXOSet(_) => "utxoset",
             #[cfg(feature = "utxo-commitments")]
-            ConsensusNetworkMessage::GetFilteredBlock(_) => "getfilteredblock",
+            ConsensusNetworkMessage::GetFilteredBlock(_) => "getfiltblock",
             #[cfg(feature = "utxo-commitments")]
-            ConsensusNetworkMessage::FilteredBlock(_) => "filteredblock",
+            ConsensusNetworkMessage::FilteredBlock(_) => "filtblock",
             ConsensusNetworkMessage::GetBanList(_) => "getbanlist",
             ConsensusNetworkMessage::BanList(_) => "banlist",
         }

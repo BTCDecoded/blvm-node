@@ -187,13 +187,13 @@ pub(crate) async fn handle_network_message(
             debug!("ModuleListReceived (no request matching)");
         }
         NetworkMessage::GetPaymentRequestReceived(data, peer_addr) => {
-            publish_peer_payment(nm, "getpaymentrequest", data, peer_addr).await;
+            publish_peer_payment(nm, "getpayreq", data, peer_addr).await;
         }
         NetworkMessage::PaymentReceived(data, peer_addr) => {
             publish_peer_payment(nm, "payment", data, peer_addr).await;
         }
         NetworkMessage::PaymentRequestReceived(data, peer_addr) => {
-            publish_peer_payment(nm, "paymentrequest", data, peer_addr).await;
+            publish_peer_payment(nm, "paymentreq", data, peer_addr).await;
         }
         NetworkMessage::PaymentACKReceived(data, peer_addr) => {
             publish_peer_payment(nm, "paymentack", data, peer_addr).await;
@@ -230,7 +230,7 @@ pub(crate) async fn handle_network_message(
             .await;
         }
         NetworkMessage::SettlementNotificationReceived(data, peer_addr) => {
-            publish_peer_payment(nm, "settlementnotification", data, peer_addr).await;
+            publish_peer_payment(nm, "settlenotify", data, peer_addr).await;
         }
         #[cfg(feature = "ctv")]
         NetworkMessage::PaymentProofReceived(data, peer_addr) => {

@@ -897,13 +897,45 @@ impl Storage {
         };
         let chain_info = chainstate::ChainInfo {
             tip_hash: metadata.block_hash,
-            tip_header: header,
+            tip_header: header.clone(),
             height: metadata.block_height,
-            total_work: 0, // Would need chainwork from header chain
+            total_work: 0,
             chain_params: chainstate::ChainParams::default(),
         };
         self.chainstate.store_chain_info(&chain_info)?;
+        let work = self.chainwork_through_header(&header, metadata.block_height)?;
+        self.chainstate
+            .store_chainwork(&metadata.block_hash, work)?;
         Ok(())
+    }
+
+    pub(crate) fn chainwork_through_header(
+        &self,
+        header: &blvm_protocol::BlockHeader,
+        height: u64,
+    ) -> Result<blvm_consensus::pow::U256> {
+        let mut work = blvm_consensus::pow::get_block_proof(header.bits)
+            .unwrap_or_else(|_| blvm_consensus::pow::U256::zero());
+        let mut cursor = header.prev_block_hash;
+        let mut remaining = height;
+        while remaining > 0 {
+            if let Some(prev) = self.chainstate.get_chainwork(&cursor)? {
+                return Ok(prev.saturating_add(work));
+            }
+            let Some(prev_header) = self.blockstore.get_header(&cursor)? else {
+                anyhow::bail!("AssumeUTXO chainwork needs header {}", hex::encode(cursor));
+            };
+            work = work.saturating_add(
+                blvm_consensus::pow::get_block_proof(prev_header.bits)
+                    .unwrap_or_else(|_| blvm_consensus::pow::U256::zero()),
+            );
+            if prev_header.prev_block_hash == cursor {
+                break;
+            }
+            cursor = prev_header.prev_block_hash;
+            remaining = remaining.saturating_sub(1);
+        }
+        Ok(work)
     }
 
     /// Advance `chain_info` to `target_height` when the block index already has that block
@@ -1212,9 +1244,17 @@ impl Storage {
     /// Walks keys only. The chain table also holds reorg markers such as
     /// `blvm-reorg-rollback`, which are not outpoints.
     pub(crate) fn chain_txid_is_unspent(&self, txid: &[u8; 32]) -> Result<bool> {
+        self.chain_txid_is_unspent_after_spends(txid, &std::collections::HashSet::new())
+    }
+
+    pub(crate) fn chain_txid_is_unspent_after_spends(
+        &self,
+        txid: &[u8; 32],
+        spent: &std::collections::HashSet<([u8; 32], u32)>,
+    ) -> Result<bool> {
         match self.open_engine_resume_snapshot()? {
-            Some((_, tree)) => tree_has_txid(tree.as_ref(), txid, true),
-            None => tree_has_txid(self.utxos().utxo_tree().as_ref(), txid, false),
+            Some((_, tree)) => tree_has_unspent_txid(tree.as_ref(), txid, true, spent),
+            None => tree_has_unspent_txid(self.utxos().utxo_tree().as_ref(), txid, false, spent),
         }
     }
 
@@ -1290,11 +1330,37 @@ fn note_txid(index: &mut blvm_protocol::bip_validation::Bip30Index, key: &[u8]) 
 }
 
 fn tree_has_txid(tree: &dyn database::Tree, txid: &[u8; 32], snapshot_key: bool) -> Result<bool> {
-    for item in tree.iter() {
+    tree_has_unspent_txid(tree, txid, snapshot_key, &std::collections::HashSet::new())
+}
+
+fn tree_has_unspent_txid(
+    tree: &dyn database::Tree,
+    txid: &[u8; 32],
+    snapshot_key: bool,
+    spent: &std::collections::HashSet<([u8; 32], u32)>,
+) -> Result<bool> {
+    let mut end = [0xffu8; 40];
+    end[..32].copy_from_slice(txid);
+    for item in tree.range(txid, &end) {
         let (key, _) = item?;
-        if utxo_key_txid(&key, snapshot_key).as_ref() == Some(txid) {
-            return Ok(true);
+        if utxo_key_txid(&key, snapshot_key).as_ref() != Some(txid) {
+            continue;
         }
+        let vout = if key.len() == 40 {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&key[32..40]);
+            u64::from_be_bytes(bytes) as u32
+        } else if key.len() == 36 {
+            let mut bytes = [0u8; 4];
+            bytes.copy_from_slice(&key[32..36]);
+            u32::from_be_bytes(bytes)
+        } else {
+            return Ok(true);
+        };
+        if spent.contains(&(*txid, vout)) {
+            continue;
+        }
+        return Ok(true);
     }
     Ok(false)
 }
@@ -1879,5 +1945,31 @@ mod chain_utxo_set_tests {
         let set = storage.load_chain_utxo_set().unwrap();
         assert!(set.get(&table_coin).is_none());
         assert_eq!(set.get(&snapshot_coin).unwrap().value, 50_000);
+    }
+
+    #[test]
+    fn live_txid_lookup_follows_matching_keys_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let live = OutPoint {
+            hash: [0xabu8; 32],
+            index: 1,
+        };
+        let other = OutPoint {
+            hash: [0xcdu8; 32],
+            index: 0,
+        };
+        let coin = UTXO {
+            value: 1,
+            script_pubkey: vec![OP_1].into(),
+            height: 1,
+            is_coinbase: false,
+        };
+        storage.utxos().add_utxo(&live, &coin).unwrap();
+        storage.utxos().add_utxo(&other, &coin).unwrap();
+        assert!(storage.chain_txid_is_unspent(&live.hash).unwrap());
+        assert!(!storage.chain_txid_is_unspent(&[0xefu8; 32]).unwrap());
+        storage.utxos().remove_utxo(&live).unwrap();
+        assert!(!storage.chain_txid_is_unspent(&live.hash).unwrap());
     }
 }

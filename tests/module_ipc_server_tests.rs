@@ -506,12 +506,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handshake_without_a_recorded_pid_is_rejected() {
+        let (_temp_dir, socket_path) = ipc_harness::setup_ipc_socket();
+        let node_api = Arc::new(MockNodeAPI::new());
+        let mut server_handle =
+            ipc_harness::spawn_ipc_server_with(socket_path.clone(), node_api, |server| {
+                server.issue_module_id("test-module");
+                server
+            });
+        let mut client =
+            ipc_harness::wait_bound_then_connect(&socket_path, &mut server_handle).await;
+        let correlation_id = client.next_correlation_id();
+        let handshake = RequestMessage {
+            correlation_id,
+            request_type: blvm_node::module::ipc::protocol::MessageType::Handshake,
+            payload: blvm_node::module::ipc::protocol::RequestPayload::Handshake {
+                module_id: "test-module".to_string(),
+                module_name: "Test Module".to_string(),
+                version: "1.0.0".to_string(),
+            },
+        };
+        let response = client.request(handshake).await.unwrap();
+        assert!(!response.success);
+        let error = response.error.unwrap_or_default();
+        assert!(
+            error.contains("process id is not recorded"),
+            "handshake error was {error}"
+        );
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn handshake_pid_mismatch_is_rejected() {
+        let (_temp_dir, socket_path) = ipc_harness::setup_ipc_socket();
+        let node_api = Arc::new(MockNodeAPI::new());
+        let mut server_handle =
+            ipc_harness::spawn_ipc_server_with(socket_path.clone(), node_api, |server| {
+                server.issue_module_id("test-module");
+                server.record_module_pid("test-module", std::process::id().wrapping_add(1));
+                server
+            });
+        let mut client =
+            ipc_harness::wait_bound_then_connect(&socket_path, &mut server_handle).await;
+        let correlation_id = client.next_correlation_id();
+        let handshake = RequestMessage {
+            correlation_id,
+            request_type: blvm_node::module::ipc::protocol::MessageType::Handshake,
+            payload: blvm_node::module::ipc::protocol::RequestPayload::Handshake {
+                module_id: "test-module".to_string(),
+                module_name: "Test Module".to_string(),
+                version: "1.0.0".to_string(),
+            },
+        };
+        let response = client.request(handshake).await.unwrap();
+        assert!(!response.success);
+        let error = response.error.unwrap_or_default();
+        assert!(
+            error.contains("does not match spawned pid"),
+            "handshake error was {error}"
+        );
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn second_socket_with_the_same_module_id_is_rejected() {
+        let (_temp_dir, socket_path) = ipc_harness::setup_ipc_socket();
+        let node_api = Arc::new(MockNodeAPI::new());
+        let mut server_handle =
+            ipc_harness::spawn_ipc_server_with(socket_path.clone(), node_api, |server| {
+                ipc_harness::issue_test_module(&server, "test-module");
+                server
+            });
+        let mut first =
+            ipc_harness::wait_bound_then_connect(&socket_path, &mut server_handle).await;
+        let handshake = RequestMessage {
+            correlation_id: first.next_correlation_id(),
+            request_type: blvm_node::module::ipc::protocol::MessageType::Handshake,
+            payload: blvm_node::module::ipc::protocol::RequestPayload::Handshake {
+                module_id: "test-module".to_string(),
+                module_name: "Test Module".to_string(),
+                version: "1.0.0".to_string(),
+            },
+        };
+        let first_response = first.request(handshake).await.unwrap();
+        assert!(first_response.success, "first handshake must succeed");
+
+        let mut second = blvm_node::module::ipc::client::ModuleIpcClient::connect(&socket_path)
+            .await
+            .expect("second connect");
+        let handshake = RequestMessage {
+            correlation_id: second.next_correlation_id(),
+            request_type: blvm_node::module::ipc::protocol::MessageType::Handshake,
+            payload: blvm_node::module::ipc::protocol::RequestPayload::Handshake {
+                module_id: "test-module".to_string(),
+                module_name: "Test Module".to_string(),
+                version: "1.0.0".to_string(),
+            },
+        };
+        let second_response = second.request(handshake).await.unwrap();
+        assert!(!second_response.success);
+        let error = second_response.error.unwrap_or_default();
+        assert!(
+            error.contains("already has an active IPC session"),
+            "handshake error was {error}"
+        );
+        server_handle.abort();
+    }
+
+    #[tokio::test]
     async fn generation_2_rejects_the_published_handshake() {
         let (_temp_dir, socket_path) = ipc_harness::setup_ipc_socket();
         let node_api = Arc::new(MockNodeAPI::new());
         let mut server_handle =
             ipc_harness::spawn_ipc_server_with(socket_path.clone(), node_api, |server| {
-                server.issue_module_id_with_protocol("gen2", 2);
+                ipc_harness::issue_test_module_with_protocol(&server, "gen2", 2);
                 server
             });
         let mut client =
@@ -542,7 +650,7 @@ mod tests {
         let node_api = Arc::new(MockNodeAPI::new());
         let mut server_handle =
             ipc_harness::spawn_ipc_server_with(socket_path.clone(), node_api, |server| {
-                server.issue_module_id_with_protocol("gen2", 2);
+                ipc_harness::issue_test_module_with_protocol(&server, "gen2", 2);
                 server
             });
         let mut client =
@@ -573,7 +681,7 @@ mod tests {
         let node_api = Arc::new(MockNodeAPI::new());
         let mut server_handle =
             ipc_harness::spawn_ipc_server_with(socket_path.clone(), node_api, |server| {
-                server.issue_module_id("gen0");
+                ipc_harness::issue_test_module(&server, "gen0");
                 server
             });
         let mut client =
@@ -880,7 +988,7 @@ mod tests {
         let event_mgr_clone = Arc::clone(&event_manager);
         let mut server_handle =
             ipc_harness::spawn_ipc_server_with(socket_path.clone(), node_api, move |s| {
-                s.issue_module_id("test");
+                ipc_harness::issue_test_module(&s, "test");
                 s.with_event_manager(event_mgr_clone)
             });
 

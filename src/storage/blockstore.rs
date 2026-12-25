@@ -3056,6 +3056,33 @@ impl BlockStore {
         Ok(())
     }
 
+    /// Store the basic-filter body for `hash`.
+    pub fn store_filter(&self, hash: &Hash, num_elements: u32, filter: &[u8]) -> Result<()> {
+        let mut key = Vec::with_capacity(35);
+        key.extend_from_slice(b"cf:");
+        key.extend_from_slice(hash);
+        let mut value = Vec::with_capacity(4 + filter.len());
+        value.extend_from_slice(&num_elements.to_be_bytes());
+        value.extend_from_slice(filter);
+        self.block_metadata.insert(&key, &value)?;
+        Ok(())
+    }
+
+    /// Load the basic-filter body for `hash`.
+    pub fn get_filter(&self, hash: &Hash) -> Result<Option<(u32, Vec<u8>)>> {
+        let mut key = Vec::with_capacity(35);
+        key.extend_from_slice(b"cf:");
+        key.extend_from_slice(hash);
+        match self.block_metadata.get(&key)? {
+            Some(data) if data.len() >= 4 => {
+                let mut n = [0u8; 4];
+                n.copy_from_slice(&data[..4]);
+                Ok(Some((u32::from_be_bytes(n), data[4..].to_vec())))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Load the basic-filter header for `hash`.
     pub fn get_filter_header(&self, hash: &Hash) -> Result<Option<[u8; 32]>> {
         let mut key = Vec::with_capacity(36);

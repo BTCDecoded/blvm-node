@@ -916,8 +916,19 @@ impl NetworkManager {
         violation_msg: &str,
         ban_for_violation: bool,
     ) -> Result<(), anyhow::Error> {
+        let transport = {
+            let pm = self.peer_manager.lock().await;
+            pm.find_transport_addr_by_socket(peer_addr)
+                .or_else(|| {
+                    self.socket_to_transport
+                        .try_lock()
+                        .ok()
+                        .and_then(|map| map.get(&peer_addr).cloned())
+                })
+                .unwrap_or(TransportAddr::Tcp(peer_addr))
+        };
         let mut pm = self.peer_manager.lock().await;
-        let should_disconnect = if let Some(peer) = pm.get_peer(&TransportAddr::Tcp(peer_addr)) {
+        let should_disconnect = if let Some(peer) = pm.get_peer(&transport) {
             !peer.is_manual() && !peer.has_noban_permission()
         } else {
             true
@@ -929,12 +940,25 @@ impl NetworkManager {
                 && !Self::is_local_address(&peer_addr)
                 && !Self::is_onion_address(&peer_addr)
             {
-                let ban_until = current_timestamp() + 24 * 60 * 60;
-                let mut ban_list = self.ban_list.write().await;
-                ban_list.insert(SocketAddr::new(peer_addr.ip(), 0), ban_until);
-                let snapshot = ban_list.clone();
-                drop(ban_list);
-                self.persist_process_bans(&snapshot);
+                #[cfg(feature = "iroh")]
+                if let TransportAddr::Iroh(endpoint) = &transport {
+                    self.iroh_bans
+                        .write()
+                        .await
+                        .insert(endpoint.clone(), current_timestamp() + 24 * 60 * 60);
+                }
+                #[cfg(feature = "iroh")]
+                let skip_socket_ban = matches!(transport, TransportAddr::Iroh(_));
+                #[cfg(not(feature = "iroh"))]
+                let skip_socket_ban = false;
+                if !skip_socket_ban {
+                    let ban_until = current_timestamp() + 24 * 60 * 60;
+                    let mut ban_list = self.ban_list.write().await;
+                    ban_list.insert(SocketAddr::new(peer_addr.ip(), 0), ban_until);
+                    let snapshot = ban_list.clone();
+                    drop(ban_list);
+                    self.persist_process_bans(&snapshot);
+                }
             } else if ban_for_violation {
                 warn!(
                     "Disconnecting local/onion peer {} for {} (not banning)",
@@ -943,15 +967,13 @@ impl NetworkManager {
             }
             {
                 let mut pm = self.peer_manager.lock().await;
-                if let Some(peer) = pm.get_peer_mut(&TransportAddr::Tcp(peer_addr)) {
+                if let Some(peer) = pm.get_peer_mut(&transport) {
                     peer.shutdown_connection();
                 }
             }
             let _ = self
                 .peer_tx
-                .send(NetworkMessage::PeerDisconnected(TransportAddr::Tcp(
-                    peer_addr,
-                )));
+                .send(NetworkMessage::PeerDisconnected(transport));
             Err(anyhow::anyhow!("{violation_msg}"))
         } else {
             warn!(

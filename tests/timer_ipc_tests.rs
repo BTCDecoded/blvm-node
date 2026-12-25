@@ -70,6 +70,7 @@ fn module_id(name: &str, suffix: &str) -> String {
 async fn connect(running: &Running, name: &str, suffix: &str) -> ModuleIpcClient {
     let id = module_id(name, suffix);
     running.ipc.issue_module_id(&id);
+    running.ipc.record_module_pid(&id, std::process::id());
     let mut client = ModuleIpcClient::connect(&running.socket).await.unwrap();
     let correlation_id = client.next_correlation_id();
     let response = client

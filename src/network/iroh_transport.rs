@@ -283,9 +283,20 @@ impl IrohConnection {
     }
 
     async fn prefetch_ready_streams(&self) {
+        const PREFETCH_CAP: usize = 32;
         while let Ok(Ok(stream)) =
             tokio::time::timeout(std::time::Duration::from_millis(0), self.conn.accept_uni()).await
         {
+            {
+                let queued = self
+                    .recv_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len();
+                if queued >= PREFETCH_CAP {
+                    break;
+                }
+            }
             match Self::read_message_from_stream(stream, self.max_message_length).await {
                 Ok(data) if data.is_empty() => {
                     self.connected

@@ -80,8 +80,7 @@ pub fn is_odd() -> bool {
     GATE.generation.load(Ordering::SeqCst) % 2 == 1
 }
 
-/// Open the window. A second enter while it is already open does not move the generation.
-pub fn enter() {
+fn enter_gate() {
     #[cfg(test)]
     let _excl = test_excl::exclude();
     let _wake = lock_wake();
@@ -91,9 +90,7 @@ pub fn enter() {
     }
 }
 
-/// Close the window after the mempool has caught up, or after the coins were restored.
-/// Even generations are left alone.
-pub fn clear() {
+fn clear_gate() {
     #[cfg(test)]
     let _excl = test_excl::exclude();
     let _wake = lock_wake();
@@ -101,6 +98,25 @@ pub fn clear() {
     if generation % 2 == 1 {
         GATE.generation.fetch_add(1, Ordering::SeqCst);
         GATE.settled.notify_all();
+    }
+}
+
+/// Open the window. A second enter while it is already open does not move the generation.
+pub fn enter() {
+    #[cfg(test)]
+    test_view_isolation::begin_shared_window();
+    enter_gate();
+}
+
+/// Close the window after the mempool has caught up, or after the coins were restored.
+/// Even generations are left alone.
+pub fn clear() {
+    #[cfg(test)]
+    let closed = GATE.generation.load(Ordering::SeqCst) % 2 == 1;
+    clear_gate();
+    #[cfg(test)]
+    if closed {
+        test_view_isolation::end_shared_window();
     }
 }
 
@@ -157,7 +173,41 @@ mod test_view_isolation {
     static STATE: Mutex<usize> = Mutex::new(0);
     static WRITER: AtomicBool = AtomicBool::new(false);
     static MARKED: AtomicUsize = AtomicUsize::new(0);
+    static GATE_WINDOW_HELD: AtomicBool = AtomicBool::new(false);
     static CV: Condvar = Condvar::new();
+
+    /// Reorg tests call `enter`/`clear` on the process-global gate. Wait while
+    /// an open-view test holds exclusive isolation. The exclusive holder must
+    /// not call this: tokio can resume that test on another thread.
+    pub fn wait_while_exclusive() {
+        let mut readers = STATE.lock().unwrap_or_else(|err| err.into_inner());
+        while WRITER.load(Ordering::SeqCst) {
+            readers = CV.wait(readers).unwrap_or_else(|err| err.into_inner());
+        }
+    }
+
+    /// Reorg `enter` waits out exclusive isolation, then counts as a gate user
+    /// so exclusive reset cannot land in the middle of the disconnect window.
+    pub fn begin_shared_window() {
+        let mut readers = STATE.lock().unwrap_or_else(|err| err.into_inner());
+        while WRITER.load(Ordering::SeqCst) {
+            readers = CV.wait(readers).unwrap_or_else(|err| err.into_inner());
+        }
+        if GATE_WINDOW_HELD.load(Ordering::SeqCst) {
+            return;
+        }
+        GATE_WINDOW_HELD.store(true, Ordering::SeqCst);
+        *readers += 1;
+    }
+
+    pub fn end_shared_window() {
+        if !GATE_WINDOW_HELD.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let mut readers = STATE.lock().unwrap_or_else(|err| err.into_inner());
+        *readers = readers.saturating_sub(1);
+        CV.notify_all();
+    }
 
     pub struct ShareGuard;
 
@@ -187,17 +237,27 @@ mod test_view_isolation {
         if marked(storage_ptr) {
             return None;
         }
+        // Unmarked gettxout ignores the process-global gate, so it must not
+        // wait on exclusive isolation. The open-view test itself reads another
+        // storage while holding exclusive.
         let mut readers = STATE.lock().unwrap_or_else(|err| err.into_inner());
-        while WRITER.load(Ordering::SeqCst) {
-            readers = CV.wait(readers).unwrap_or_else(|err| err.into_inner());
-        }
         *readers += 1;
         Some(ShareGuard)
     }
 
     pub fn exclusive(storage_ptr: usize) -> ExclusiveGuard {
-        WRITER.store(true, Ordering::SeqCst);
         let mut readers = STATE.lock().unwrap_or_else(|err| err.into_inner());
+        loop {
+            while WRITER.load(Ordering::SeqCst) {
+                readers = CV.wait(readers).unwrap_or_else(|err| err.into_inner());
+            }
+            if WRITER
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                break;
+            }
+        }
         while *readers > 0 {
             readers = CV.wait(readers).unwrap_or_else(|err| err.into_inner());
         }
@@ -225,13 +285,13 @@ pub(crate) fn exclusive_view_for_test(storage_ptr: usize) -> test_view_isolation
 }
 
 #[cfg(test)]
-pub(crate) fn set_wait_for_test(wait: Duration) {
+fn set_wait_gate(wait: Duration) {
     let _excl = test_excl::exclude();
     *GATE.wait_max.lock().unwrap_or_else(|err| err.into_inner()) = wait;
 }
 
 #[cfg(test)]
-pub(crate) fn reset_for_test() {
+fn reset_gate() {
     let _excl = test_excl::exclude();
     let _wake = lock_wake();
     GATE.generation.store(0, Ordering::SeqCst);
@@ -241,34 +301,70 @@ pub(crate) fn reset_for_test() {
 }
 
 #[cfg(test)]
+pub(crate) fn set_wait_for_test(wait: Duration) {
+    test_view_isolation::wait_while_exclusive();
+    set_wait_gate(wait);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_for_test() {
+    test_view_isolation::wait_while_exclusive();
+    reset_gate();
+}
+
+/// The exclusive open-view test already holds isolation. Tokio may resume it
+/// on another thread, so these helpers skip the exclusive wait.
+#[cfg(test)]
+pub(crate) fn enter_for_exclusive_test() {
+    enter_gate();
+}
+
+#[cfg(test)]
+pub(crate) fn clear_for_exclusive_test() {
+    clear_gate();
+}
+
+#[cfg(test)]
+pub(crate) fn set_wait_for_exclusive_test(wait: Duration) {
+    set_wait_gate(wait);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_for_exclusive_test() {
+    reset_gate();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            reset_for_test();
+            reset_for_exclusive_test();
         }
     }
 
     #[test]
     fn an_error_after_enter_leaves_the_generation_odd() {
-        let _guard = test_excl::guard();
+        let _exclusive = exclusive_view_for_test(0);
         let _reset = Reset;
-        enter();
-        let failed = (|| -> Result<(), ()> { Err(()) })();
+        reset_for_exclusive_test();
+        enter_for_exclusive_test();
+        let failed: Result<(), ()> = Err(());
         assert!(failed.is_err());
         assert!(is_odd());
-        clear();
+        clear_for_exclusive_test();
         assert!(!is_odd());
     }
 
     #[test]
     fn a_second_wait_on_the_same_generation_does_not_block() {
-        let _guard = test_excl::guard();
+        let _exclusive = exclusive_view_for_test(0);
         let _reset = Reset;
-        set_wait_for_test(Duration::from_millis(40));
-        enter();
+        reset_for_exclusive_test();
+        set_wait_for_exclusive_test(Duration::from_millis(40));
+        enter_for_exclusive_test();
         let started = Instant::now();
         let first = wait_for_settle();
         assert!(
