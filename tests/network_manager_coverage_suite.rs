@@ -21,12 +21,12 @@ async fn network_manager_request_register_complete_cancel() {
 
     let (req_id, mut rx) = nm.register_request_with_priority(peer, 1);
     assert_eq!(nm.get_pending_requests_for_peer(peer), vec![req_id]);
-    assert!(nm.complete_request(req_id, b"ok".to_vec()));
+    assert!(nm.complete_request(req_id, peer, b"ok".to_vec()));
     assert!(rx.try_recv().is_ok());
 
     let (cancel_id, _rx) = nm.register_request(peer);
     assert!(nm.cancel_request(cancel_id));
-    assert!(!nm.complete_request(cancel_id, vec![]));
+    assert!(!nm.complete_request(cancel_id, peer, vec![]));
 }
 
 #[tokio::test(flavor = "multi_thread")]

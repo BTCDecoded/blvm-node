@@ -286,9 +286,6 @@ pub struct NetworkManager {
     bytes_received: Arc<AtomicU64>,
     /// Mapping from SocketAddr to TransportAddr (for Iroh peers that use placeholder SocketAddr)
     socket_to_transport: Arc<Mutex<HashMap<SocketAddr, TransportAddr>>>,
-    /// Request ID counter for async request-response patterns
-    /// Optimization: Use AtomicU64 for lock-free updates (eliminates need for block_in_place)
-    request_id_counter: Arc<AtomicU64>,
     /// Pending async requests with metadata
     /// Key: request_id, Value: (sender, peer_addr, timestamp)
     pending_requests: Arc<Mutex<HashMap<u64, PendingRequest>>>,
@@ -707,7 +704,6 @@ impl NetworkManager {
             bytes_sent: Arc::new(AtomicU64::new(0)),
             bytes_received: Arc::new(AtomicU64::new(0)),
             socket_to_transport: Arc::new(Mutex::new(HashMap::new())),
-            request_id_counter: Arc::new(AtomicU64::new(0)),
             pending_requests: Arc::new(Mutex::new(HashMap::new())),
             pending_headers_requests: Arc::new(Mutex::new(HashMap::new())),
             pending_block_requests: Arc::new(Mutex::new(HashMap::new())),
@@ -1238,11 +1234,12 @@ impl NetworkManager {
         Ok(())
     }
 
-    /// Generate a new request ID for async request-response patterns
+    /// Generate a new request ID for async request-response patterns.
     ///
-    /// Optimization: Uses AtomicU64 for lock-free operation (no async locks needed)
+    /// Ids are random so a peer cannot complete another peer's request by
+    /// guessing the next sequential value.
     pub fn generate_request_id(&self) -> u64 {
-        self.request_id_counter.fetch_add(1, Ordering::Relaxed)
+        rand::random()
     }
 
     /// Register a pending request and return the response receiver
@@ -1262,26 +1259,31 @@ impl NetworkManager {
         peer_addr: SocketAddr,
         priority: u8,
     ) -> (u64, tokio::sync::oneshot::Receiver<Vec<u8>>) {
-        let request_id = self.generate_request_id();
         let (tx, rx) = tokio::sync::oneshot::channel();
 
         let timestamp = current_timestamp();
 
-        let pending_req = PendingRequest {
+        let mut pending_req = Some(PendingRequest {
             sender: tx,
             peer_addr,
             timestamp,
             priority,
             retry_count: 0,
-        };
+        });
 
         // Use block_in_place to avoid blocking async runtime
-        tokio::task::block_in_place(|| {
+        let request_id = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
-                self.pending_requests
-                    .lock()
-                    .await
-                    .insert(request_id, pending_req);
+                let mut pending = self.pending_requests.lock().await;
+                loop {
+                    let request_id = self.generate_request_id();
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        pending.entry(request_id)
+                    {
+                        slot.insert(pending_req.take().expect("pending request"));
+                        return request_id;
+                    }
+                }
             })
         });
         (request_id, rx)
@@ -1311,12 +1313,23 @@ impl NetworkManager {
         })
     }
 
-    /// Complete a pending request by sending the response
-    pub fn complete_request(&self, request_id: u64, response: Vec<u8>) -> bool {
+    /// Complete a pending request by sending the response.
+    ///
+    /// The reply is accepted only from the peer the request was sent to.
+    pub fn complete_request(
+        &self,
+        request_id: u64,
+        peer_addr: SocketAddr,
+        response: Vec<u8>,
+    ) -> bool {
         // Use block_in_place to avoid blocking async runtime
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
                 let mut pending = self.pending_requests.lock().await;
+                match pending.get(&request_id) {
+                    Some(pending_req) if pending_req.peer_addr == peer_addr => {}
+                    _ => return false,
+                }
                 if let Some(pending_req) = pending.remove(&request_id) {
                     pending_req.send_response(response);
                     true

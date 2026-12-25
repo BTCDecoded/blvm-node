@@ -144,9 +144,9 @@ pub(crate) async fn handle_network_message(
             )
             .await;
         }
-        NetworkMessage::ModuleReceived(data, _peer_addr) => {
+        NetworkMessage::ModuleReceived(data, peer_addr) => {
             if let Ok(ProtocolMessage::Module(msg)) = ProtocolParser::parse_message(&data) {
-                nm.complete_request(msg.request_id, data);
+                nm.complete_request(msg.request_id, peer_addr, data);
             }
         }
         NetworkMessage::GetModuleByHashReceived(data, peer_addr) => {
@@ -163,9 +163,9 @@ pub(crate) async fn handle_network_message(
             )
             .await;
         }
-        NetworkMessage::ModuleByHashReceived(data, _peer_addr) => {
+        NetworkMessage::ModuleByHashReceived(data, peer_addr) => {
             if let Ok(ProtocolMessage::ModuleByHash(msg)) = ProtocolParser::parse_message(&data) {
-                nm.complete_request(msg.request_id, data);
+                nm.complete_request(msg.request_id, peer_addr, data);
             }
         }
         NetworkMessage::GetModuleListReceived(data, peer_addr) => {
@@ -270,9 +270,9 @@ pub(crate) async fn handle_network_message(
             .await;
         }
         #[cfg(feature = "utxo-commitments")]
-        NetworkMessage::FilteredBlockReceived(data, _peer_addr) => {
+        NetworkMessage::FilteredBlockReceived(data, peer_addr) => {
             if let Ok(ProtocolMessage::FilteredBlock(msg)) = ProtocolParser::parse_message(&data) {
-                nm.complete_request(msg.request_id, data);
+                nm.complete_request(msg.request_id, peer_addr, data);
             }
         }
         #[cfg(feature = "utxo-commitments")]

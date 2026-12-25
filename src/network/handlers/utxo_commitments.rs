@@ -127,6 +127,27 @@ impl NetworkManager {
         data: Vec<u8>,
         peer_addr: SocketAddr,
     ) -> Result<()> {
+        match self
+            .bandwidth_protection()
+            .check_service_request(ServiceType::UtxoChunk, peer_addr)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(anyhow::anyhow!(
+                    "UTXO chunk bandwidth limit exceeded for peer {peer_addr}"
+                ));
+            }
+            Err(e) => {
+                warn!("Bandwidth check error for UTXO chunk: {}", e);
+                return Err(anyhow::anyhow!("Bandwidth check failed: {e}"));
+            }
+        }
+
+        self.bandwidth_protection()
+            .record_service_request(ServiceType::UtxoChunk, peer_addr)
+            .await;
+
         let protocol_msg = ProtocolParser::parse_message(&data)?;
         let message = match protocol_msg {
             ProtocolMessage::GetUtxoChunk(msg) => msg,
@@ -140,7 +161,12 @@ impl NetworkManager {
         let response =
             crate::network::protocol_extensions::handle_get_utxo_chunk(message, storage)?;
         let wire = ProtocolParser::serialize_message(&ProtocolMessage::UtxoChunk(response))?;
+        let response_bytes = wire.len() as u64;
         self.send_to_peer(peer_addr, wire).await?;
+
+        self.bandwidth_protection()
+            .record_service_bandwidth(ServiceType::UtxoChunk, peer_addr, response_bytes)
+            .await;
         Ok(())
     }
 
@@ -149,6 +175,27 @@ impl NetworkManager {
         data: Vec<u8>,
         peer_addr: SocketAddr,
     ) -> Result<()> {
+        match self
+            .bandwidth_protection()
+            .check_service_request(ServiceType::UtxoTip, peer_addr)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(anyhow::anyhow!(
+                    "UTXO tip bandwidth limit exceeded for peer {peer_addr}"
+                ));
+            }
+            Err(e) => {
+                warn!("Bandwidth check error for UTXO tip: {}", e);
+                return Err(anyhow::anyhow!("Bandwidth check failed: {e}"));
+            }
+        }
+
+        self.bandwidth_protection()
+            .record_service_request(ServiceType::UtxoTip, peer_addr)
+            .await;
+
         let protocol_msg = ProtocolParser::parse_message(&data)?;
         let message = match protocol_msg {
             ProtocolMessage::GetUtxoTipCheck(msg) => msg,
@@ -162,7 +209,12 @@ impl NetworkManager {
         let response =
             crate::network::protocol_extensions::handle_get_utxo_tip(message, storage).await?;
         let wire = ProtocolParser::serialize_message(&ProtocolMessage::UtxoTipCheck(response))?;
+        let response_bytes = wire.len() as u64;
         self.send_to_peer(peer_addr, wire).await?;
+
+        self.bandwidth_protection()
+            .record_service_bandwidth(ServiceType::UtxoTip, peer_addr, response_bytes)
+            .await;
         Ok(())
     }
 }

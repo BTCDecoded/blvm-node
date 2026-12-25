@@ -33,6 +33,10 @@ pub enum ServiceType {
     UtxoCommitments,
     /// UTXO Set Serving
     UtxoSet,
+    /// UTXO coin chunks (`getutxochunk`)
+    UtxoChunk,
+    /// UTXO tip commitment checks (`getutxotip`)
+    UtxoTip,
     /// Filtered Blocks
     FilteredBlocks,
     /// Package Relay (BIP331)
@@ -222,6 +226,39 @@ impl BandwidthProtectionManager {
                 max_bandwidth_per_subnet_per_day: 500 * 1024 * 1024 * 1024, // 500 GB/day
                 max_bandwidth_per_subnet_per_hour: 100 * 1024 * 1024 * 1024, // 100 GB/hour
                 max_requests_per_hour: Some(1), // Very restrictive - full UTXO set is expensive
+                cpu_time_limit_ms: None,
+            },
+        );
+
+        // Same payload class as a full UTXO set download, sliced into 1024-coin chunks.
+        // Request count stays unlimited: an honest download is `utxo_count / 1024` requests.
+        service_limits.insert(
+            ServiceType::UtxoChunk,
+            ServiceLimits {
+                max_bandwidth_per_peer_per_day: 50 * 1024 * 1024 * 1024,
+                max_bandwidth_per_peer_per_hour: 10 * 1024 * 1024 * 1024,
+                max_bandwidth_per_ip_per_day: 100 * 1024 * 1024 * 1024,
+                max_bandwidth_per_ip_per_hour: 20 * 1024 * 1024 * 1024,
+                max_bandwidth_per_subnet_per_day: 500 * 1024 * 1024 * 1024,
+                max_bandwidth_per_subnet_per_hour: 100 * 1024 * 1024 * 1024,
+                max_requests_per_hour: None,
+                cpu_time_limit_ms: None,
+            },
+        );
+
+        // Honest client (`watch_tip_commitment`): poll every 600s, up to two
+        // commitments per cycle (tip and tip-6). A 3600s window can include
+        // both endpoints, so 7 cycles × 2 = 14 requests/hour.
+        service_limits.insert(
+            ServiceType::UtxoTip,
+            ServiceLimits {
+                max_bandwidth_per_peer_per_day: 50 * 1024 * 1024 * 1024,
+                max_bandwidth_per_peer_per_hour: 10 * 1024 * 1024 * 1024,
+                max_bandwidth_per_ip_per_day: 100 * 1024 * 1024 * 1024,
+                max_bandwidth_per_ip_per_hour: 20 * 1024 * 1024 * 1024,
+                max_bandwidth_per_subnet_per_day: 500 * 1024 * 1024 * 1024,
+                max_bandwidth_per_subnet_per_hour: 100 * 1024 * 1024 * 1024,
+                max_requests_per_hour: Some(14),
                 cpu_time_limit_ms: None,
             },
         );

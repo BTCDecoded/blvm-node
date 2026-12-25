@@ -1495,6 +1495,7 @@ impl ProtocolParser {
         if command.len() > 12 {
             return Err(anyhow::anyhow!("command too long: {command}"));
         }
+        refuse_oversize_payload(payload.len())?;
         let mut message = Vec::with_capacity(24 + payload.len());
         let active_magic = ACTIVE_MAGIC.load(std::sync::atomic::Ordering::Relaxed);
         message.extend_from_slice(&active_magic.to_le_bytes());
@@ -1688,7 +1689,11 @@ impl ProtocolParser {
             ProtocolMessage::FilteredBlock(msg) => (cmd::FILTEREDBLOCK, bincode::serialize(msg)?),
             // Block Filtering (BIP157)
             ProtocolMessage::GetCfilters(msg) => (cmd::GETCFILTERS, encode_filter_request(msg)),
-            ProtocolMessage::Cfilter(msg) => return Ok(frame_cfilter(msg)),
+            ProtocolMessage::Cfilter(msg) => {
+                let framed = frame_cfilter(msg);
+                refuse_oversize_payload(framed.len().saturating_sub(24))?;
+                return Ok(framed);
+            }
             ProtocolMessage::GetCfheaders(msg) => (
                 cmd::GETCFHEADERS,
                 encode_filter_request(&GetCfiltersMessage {
@@ -1796,6 +1801,8 @@ impl ProtocolParser {
         let mut command_bytes = [0u8; 12];
         command_bytes[..command.len()].copy_from_slice(command.as_bytes());
         message.extend_from_slice(&command_bytes);
+
+        refuse_oversize_payload(payload.len())?;
 
         // Payload length
         message.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -1929,6 +1936,15 @@ fn decode_cfilter(payload: &[u8]) -> anyhow::Result<CfilterMessage> {
         filter_data: Arc::new(filter_data),
         num_elements,
     })
+}
+
+fn refuse_oversize_payload(payload_len: usize) -> Result<()> {
+    if payload_len > MAX_PROTOCOL_PAYLOAD {
+        anyhow::bail!(
+            "outbound payload {payload_len} exceeds MAX_PROTOCOL_PAYLOAD {MAX_PROTOCOL_PAYLOAD}"
+        );
+    }
+    Ok(())
 }
 
 /// One framed `cfilter`. The filter bytes are copied into the frame once.
@@ -2330,6 +2346,20 @@ mod tests {
     }
 
     #[test]
+    fn huge_tx_input_count_fails_without_reserving_the_claimed_length() {
+        let mut bogus = Vec::new();
+        bogus.extend_from_slice(&1u64.to_le_bytes());
+        bogus.extend_from_slice(&0x00ffffffffffffffu64.to_le_bytes());
+        let err = super::deserialize_bounded_bincode::<Transaction>(&bogus)
+            .expect_err("huge input count");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("Allocation error"),
+            "decode reserved the claimed input count: {msg}"
+        );
+    }
+
+    #[test]
     fn overlong_p2p_commands_fail_serialize_without_panic() {
         for name in [
             "filteredblock",
@@ -2357,5 +2387,24 @@ mod tests {
             let bytes = ProtocolParser::serialize_command_payload(name, &[]).unwrap();
             assert_eq!(&bytes[4..4 + name.len()], name.as_bytes());
         }
+    }
+
+    #[test]
+    fn outbound_payload_over_max_protocol_payload_is_refused() {
+        let too_big = vec![0u8; super::MAX_PROTOCOL_PAYLOAD + 1];
+        let err = ProtocolParser::serialize_command_payload("ping", &too_big).unwrap_err();
+        assert!(err.to_string().contains("MAX_PROTOCOL_PAYLOAD"), "{err}");
+    }
+
+    #[test]
+    fn outbound_cfilter_over_max_protocol_payload_is_refused() {
+        let reply = super::CfilterMessage {
+            filter_type: 0,
+            block_hash: [0; 32],
+            filter_data: std::sync::Arc::new(vec![0u8; super::MAX_PROTOCOL_PAYLOAD]),
+            num_elements: 1,
+        };
+        let err = ProtocolParser::serialize_message(&ProtocolMessage::Cfilter(reply)).unwrap_err();
+        assert!(err.to_string().contains("MAX_PROTOCOL_PAYLOAD"), "{err}");
     }
 }

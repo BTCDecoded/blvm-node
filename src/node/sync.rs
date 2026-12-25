@@ -1440,17 +1440,21 @@ pub fn stored_commitment_at(
     }))
 }
 #[cfg(feature = "utxo-commitments")]
-pub fn snapshot_coin_records(
-    storage: &crate::storage::Storage,
-    height: u64,
-    block_hash: [u8; 32],
-) -> Option<Vec<blvm_protocol::UtxoCoinWire>> {
+pub fn snapshot_serves(height: u64, block_hash: [u8; 32]) -> bool {
     let matches = ACCEPTED_SNAPSHOT
         .lock()
         .expect("accepted snapshot")
         .as_ref()
         .is_some_and(|snap| snap.height == height && snap.block_hash == block_hash);
-    if !matches || !SNAPSHOT_OVERLAY.load(std::sync::atomic::Ordering::Relaxed) {
+    matches && SNAPSHOT_OVERLAY.load(std::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(feature = "utxo-commitments")]
+pub fn snapshot_coin_records(
+    storage: &crate::storage::Storage,
+    height: u64,
+    block_hash: [u8; 32],
+) -> Option<Vec<blvm_protocol::UtxoCoinWire>> {
+    if !snapshot_serves(height, block_hash) {
         return None;
     }
     let tree = storage.open_tree(COMMITMENT_SNAPSHOT_TREE).ok()?;

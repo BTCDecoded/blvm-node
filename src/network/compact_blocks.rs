@@ -25,6 +25,7 @@ use blvm_protocol::segwit::Witness;
 use blvm_protocol::{Block, BlockHeader, Hash, Transaction};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 pub use blvm_protocol::bip152::{CompactBlock, ShortTxId};
@@ -190,6 +191,10 @@ pub struct CompactAssembly {
     pub started: Instant,
     /// `6 * short_ids.len()`, counted in [`assembly_retained_bytes`].
     pub short_id_bytes: usize,
+    /// Peer that sent the `cmpctblock`. Only that peer may fill or replace it.
+    pub peer_addr: SocketAddr,
+    /// Short id expected at each block index. Prefill positions are `None`.
+    pub expected_short_ids: Vec<Option<ShortTxId>>,
 }
 
 impl CompactAssembly {
@@ -321,6 +326,7 @@ pub fn begin_compact_assembly(
         by_short.entry(short_id).or_insert(pair);
     }
     let missing_set: HashSet<usize> = missing.iter().copied().collect();
+    let mut expected_short_ids = vec![None; n];
     let mut next_block_index = 0usize;
     for &short_id in &compact_block.short_ids {
         while prefilled.contains(&next_block_index) {
@@ -328,6 +334,9 @@ pub fn begin_compact_assembly(
         }
         let block_index = next_block_index;
         next_block_index = next_block_index.saturating_add(1);
+        if block_index < expected_short_ids.len() {
+            expected_short_ids[block_index] = Some(short_id);
+        }
         if missing_set.contains(&block_index) {
             continue;
         }
@@ -345,6 +354,8 @@ pub fn begin_compact_assembly(
         missing,
         started: Instant::now(),
         short_id_bytes: 6usize.saturating_mul(compact_block.short_ids.len()),
+        peer_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+        expected_short_ids,
     })
 }
 
@@ -366,6 +377,14 @@ pub fn apply_blocktxn(
             anyhow::bail!("blocktxn index {index} is past the compact block");
         }
         let witness = witnesses.and_then(|all| all.get(i).cloned());
+        let Some(expected) = assembly.expected_short_ids.get(index).copied().flatten() else {
+            anyhow::bail!("blocktxn index {index} has no compact short id");
+        };
+        let wtxid = crate::network::txhash::calculate_wtxid(&transactions[i], witness.as_deref());
+        let got = calculate_short_tx_id(&assembly.header, &wtxid, assembly.nonce);
+        if got != expected {
+            anyhow::bail!("blocktxn short id mismatch at position {index}");
+        }
         assembly.slots[index] = Some((transactions[i].clone(), witness));
     }
     assembly.missing.clear();

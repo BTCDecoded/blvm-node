@@ -176,6 +176,54 @@ async fn test_utxo_set_very_restrictive_limit() {
 }
 
 #[tokio::test]
+async fn utxo_chunk_has_limits_and_does_not_use_the_utxo_set_request_cap() {
+    let manager = create_test_manager();
+    let peer_addr: SocketAddr = "127.0.0.1:8333".parse().unwrap();
+
+    assert!(
+        manager
+            .check_service_request(ServiceType::UtxoChunk, peer_addr)
+            .await
+            .unwrap()
+    );
+    manager
+        .record_service_request(ServiceType::UtxoChunk, peer_addr)
+        .await;
+    assert!(
+        manager
+            .check_service_request(ServiceType::UtxoChunk, peer_addr)
+            .await
+            .unwrap(),
+        "chunk serving must allow more than one request per hour"
+    );
+}
+
+#[tokio::test]
+async fn utxo_tip_honors_the_derived_hourly_request_cap() {
+    let manager = create_test_manager();
+    let peer_addr: SocketAddr = "127.0.0.1:8333".parse().unwrap();
+
+    for _ in 0..14 {
+        assert!(
+            manager
+                .check_service_request(ServiceType::UtxoTip, peer_addr)
+                .await
+                .unwrap()
+        );
+        manager
+            .record_service_request(ServiceType::UtxoTip, peer_addr)
+            .await;
+    }
+    assert!(
+        !manager
+            .check_service_request(ServiceType::UtxoTip, peer_addr)
+            .await
+            .unwrap(),
+        "the 15th tip check in an hour exceeds the honest poll rate"
+    );
+}
+
+#[tokio::test]
 async fn test_cpu_time_limit() {
     let manager = create_test_manager();
 
