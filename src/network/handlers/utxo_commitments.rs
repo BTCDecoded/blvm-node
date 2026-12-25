@@ -129,7 +129,7 @@ impl NetworkManager {
     ) -> Result<()> {
         match self
             .bandwidth_protection()
-            .check_service_request(ServiceType::UtxoChunk, peer_addr)
+            .check_utxo_chunk_request(peer_addr)
             .await
         {
             Ok(true) => {}
@@ -145,7 +145,7 @@ impl NetworkManager {
         }
 
         self.bandwidth_protection()
-            .record_service_request(ServiceType::UtxoChunk, peer_addr)
+            .record_utxo_chunk_request(peer_addr)
             .await;
 
         let protocol_msg = ProtocolParser::parse_message(&data)?;
@@ -165,7 +165,7 @@ impl NetworkManager {
         self.send_to_peer(peer_addr, wire).await?;
 
         self.bandwidth_protection()
-            .record_service_bandwidth(ServiceType::UtxoChunk, peer_addr, response_bytes)
+            .record_utxo_chunk_bandwidth(peer_addr, response_bytes)
             .await;
         Ok(())
     }
@@ -177,7 +177,7 @@ impl NetworkManager {
     ) -> Result<()> {
         match self
             .bandwidth_protection()
-            .check_service_request(ServiceType::UtxoTip, peer_addr)
+            .check_utxo_tip_request(peer_addr)
             .await
         {
             Ok(true) => {}
@@ -193,7 +193,7 @@ impl NetworkManager {
         }
 
         self.bandwidth_protection()
-            .record_service_request(ServiceType::UtxoTip, peer_addr)
+            .record_utxo_tip_request(peer_addr)
             .await;
 
         let protocol_msg = ProtocolParser::parse_message(&data)?;
@@ -213,7 +213,7 @@ impl NetworkManager {
         self.send_to_peer(peer_addr, wire).await?;
 
         self.bandwidth_protection()
-            .record_service_bandwidth(ServiceType::UtxoTip, peer_addr, response_bytes)
+            .record_utxo_tip_bandwidth(peer_addr, response_bytes)
             .await;
         Ok(())
     }

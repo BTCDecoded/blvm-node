@@ -277,7 +277,7 @@ pub struct NetworkManager {
     module_service_bits: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     /// Compact blocks waiting on `blocktxn` for the positions `getblocktxn` asked for.
     pub(crate) pending_compact:
-        Arc<std::sync::Mutex<HashMap<[u8; 32], crate::network::compact_blocks::CompactAssembly>>>,
+        Arc<std::sync::Mutex<HashMap<[u8; 32], crate::network::compact_blocks::PendingCompact>>>,
     /// Per-peer transaction getdata, capped separately from the mempool.
     tx_requests: Arc<std::sync::Mutex<crate::network::tx_inflight::TxRequestTracker>>,
     /// Network statistics
@@ -1314,15 +1314,28 @@ impl NetworkManager {
     }
 
     /// Complete a pending request by sending the response.
-    ///
-    /// The reply is accepted only from the peer the request was sent to.
-    pub fn complete_request(
+    pub fn complete_request(&self, request_id: u64, response: Vec<u8>) -> bool {
+        // Use block_in_place to avoid blocking async runtime
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let mut pending = self.pending_requests.lock().await;
+                if let Some(pending_req) = pending.remove(&request_id) {
+                    pending_req.send_response(response);
+                    true
+                } else {
+                    false
+                }
+            })
+        })
+    }
+
+    /// Complete a pending request only when the reply comes from the requested peer.
+    pub fn complete_request_from_peer(
         &self,
         request_id: u64,
         peer_addr: SocketAddr,
         response: Vec<u8>,
     ) -> bool {
-        // Use block_in_place to avoid blocking async runtime
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
                 let mut pending = self.pending_requests.lock().await;

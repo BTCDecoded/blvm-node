@@ -87,7 +87,7 @@ enum StagedCompact {
         expired: Vec<(SocketAddr, [u8; 32])>,
     },
     Complete {
-        assembly: crate::network::compact_blocks::CompactAssembly,
+        pending: crate::network::compact_blocks::PendingCompact,
         expired: Vec<(SocketAddr, [u8; 32])>,
     },
     Holes {
@@ -400,10 +400,10 @@ impl NetworkManager {
                     self.send_witness_block_getdata(peer_addr, hash).await;
                 }
             }
-            StagedCompact::Complete { assembly, expired } => {
+            StagedCompact::Complete { pending, expired } => {
                 self.send_expired_compact_getdata(&expired).await;
-                if let Err(error) = self.queue_completed_compact(&assembly) {
-                    self.send_witness_block_getdata(assembly.peer_addr, block_hash)
+                if let Err(error) = self.queue_completed_compact(&pending.assembly) {
+                    self.send_witness_block_getdata(pending.peer_addr, block_hash)
                         .await;
                     return Err(error);
                 }
@@ -445,7 +445,7 @@ impl NetworkManager {
         >,
     ) -> Result<StagedCompact> {
         use crate::network::compact_blocks::{
-            CompactBudget, CompactDecision, assembly_retained_bytes, decide_compact_block,
+            CompactBudget, PendingCompactDecision, assembly_retained_bytes, decide_pending_compact,
         };
         use std::time::Instant;
 
@@ -460,9 +460,9 @@ impl NetworkManager {
         };
         let now = Instant::now();
         let mut expired = Vec::new();
-        pending.retain(|hash, assembly| {
-            if assembly.expired_at(now) {
-                expired.push((assembly.peer_addr, *hash));
+        pending.retain(|hash, pending_compact| {
+            if pending_compact.expired_at(now) {
+                expired.push((pending_compact.peer_addr, *hash));
                 false
             } else {
                 true
@@ -481,9 +481,9 @@ impl NetworkManager {
         let retained_bytes = pending
             .iter()
             .filter(|(hash, _)| **hash != block_hash)
-            .map(|(_, assembly)| assembly_retained_bytes(assembly))
+            .map(|(_, pending_compact)| assembly_retained_bytes(&pending_compact.assembly))
             .sum();
-        let staged = match decide_compact_block(
+        let staged = match decide_pending_compact(
             compact,
             matches,
             CompactBudget {
@@ -492,38 +492,42 @@ impl NetworkManager {
                 same_hash,
             },
         )? {
-            CompactDecision::FullBlock => {
+            PendingCompactDecision::FullBlock => {
                 pending.remove(&block_hash);
                 StagedCompact::Fetch {
                     current: Some(block_hash),
                     expired,
                 }
             }
-            CompactDecision::KeepCurrent => StagedCompact::Fetch {
+            PendingCompactDecision::KeepCurrent => StagedCompact::Fetch {
                 current: None,
                 expired,
             },
-            CompactDecision::Hold(mut assembly) if assembly.missing.is_empty() => {
-                assembly.peer_addr = peer_addr;
+            PendingCompactDecision::Hold(mut held) if held.assembly.missing.is_empty() => {
+                held.peer_addr = peer_addr;
                 if same_hash && let Some(previous) = pending.get(&block_hash) {
-                    assembly.started = previous.started;
+                    held.assembly.started = previous.assembly.started;
                 }
                 pending.remove(&block_hash);
-                StagedCompact::Complete { assembly, expired }
-            }
-            CompactDecision::Hold(mut assembly) => {
-                assembly.peer_addr = peer_addr;
-                if same_hash && let Some(previous) = pending.get(&block_hash) {
-                    assembly.started = previous.started;
+                StagedCompact::Complete {
+                    pending: held,
+                    expired,
                 }
-                let indices = assembly
+            }
+            PendingCompactDecision::Hold(mut held) => {
+                held.peer_addr = peer_addr;
+                if same_hash && let Some(previous) = pending.get(&block_hash) {
+                    held.assembly.started = previous.assembly.started;
+                }
+                let indices = held
+                    .assembly
                     .missing
                     .iter()
                     .map(|index| {
                         u16::try_from(*index).expect("decide_compact_block rejects a non-u16 index")
                     })
                     .collect::<Vec<_>>();
-                pending.insert(block_hash, assembly);
+                pending.insert(block_hash, held);
                 StagedCompact::Holes { indices, expired }
             }
         };
@@ -550,10 +554,10 @@ impl NetworkManager {
         peer_addr: SocketAddr,
         msg: &crate::network::protocol::BlockTxnMessage,
     ) -> Result<()> {
-        use crate::network::compact_blocks::apply_blocktxn;
+        use crate::network::compact_blocks::apply_pending_blocktxn;
         enum Fill {
             Ignore,
-            Complete(crate::network::compact_blocks::CompactAssembly),
+            Complete(crate::network::compact_blocks::PendingCompact),
             Fallback {
                 peer: SocketAddr,
                 hash: [u8; 32],
@@ -571,13 +575,14 @@ impl NetworkManager {
             if existing.peer_addr != peer_addr {
                 Fill::Ignore
             } else {
-                let mut assembly = pending
+                let mut held = pending
                     .remove(&msg.block_hash)
                     .expect("pending compact assembly");
-                match apply_blocktxn(&mut assembly, &msg.transactions, msg.witnesses.as_deref()) {
-                    Ok(()) => Fill::Complete(assembly),
+                match apply_pending_blocktxn(&mut held, &msg.transactions, msg.witnesses.as_deref())
+                {
+                    Ok(()) => Fill::Complete(held),
                     Err(error) => Fill::Fallback {
-                        peer: assembly.peer_addr,
+                        peer: held.peer_addr,
                         hash: msg.block_hash,
                         error,
                     },
@@ -586,9 +591,9 @@ impl NetworkManager {
         };
         match action {
             Fill::Ignore => Ok(()),
-            Fill::Complete(assembly) => {
-                if let Err(error) = self.queue_completed_compact(&assembly) {
-                    self.send_witness_block_getdata(assembly.peer_addr, msg.block_hash)
+            Fill::Complete(held) => {
+                if let Err(error) = self.queue_completed_compact(&held.assembly) {
+                    self.send_witness_block_getdata(held.peer_addr, msg.block_hash)
                         .await;
                     return Err(error);
                 }
@@ -1771,9 +1776,9 @@ mod compact_peer_locks {
         .unwrap();
 
         let pending = nm.pending_compact.lock().unwrap();
-        let assembly = pending.get(&hash).expect("owner assembly stays");
-        assert_eq!(assembly.peer_addr, owner);
-        assert_eq!(assembly.missing, vec![1]);
+        let held = pending.get(&hash).expect("owner assembly stays");
+        assert_eq!(held.peer_addr, owner);
+        assert_eq!(held.assembly.missing, vec![1]);
     }
 
     #[tokio::test]
@@ -1792,14 +1797,15 @@ mod compact_peer_locks {
             .unwrap()
             .get(&hash)
             .unwrap()
+            .assembly
             .started;
 
         nm.handle_cmpctblock(other, &compact).await.unwrap();
 
         let pending = nm.pending_compact.lock().unwrap();
-        let assembly = pending.get(&hash).expect("owner assembly stays");
-        assert_eq!(assembly.peer_addr, owner);
-        assert_eq!(assembly.started, started);
+        let held = pending.get(&hash).expect("owner assembly stays");
+        assert_eq!(held.peer_addr, owner);
+        assert_eq!(held.assembly.started, started);
     }
 
     #[tokio::test]

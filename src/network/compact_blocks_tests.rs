@@ -416,8 +416,8 @@ fn blocktxn_rejects_a_transaction_whose_short_id_does_not_match() {
         transactions: vec![tx(1), tx(2)].into_boxed_slice(),
     };
     let compact = create_compact_block(&block, 7, &HashSet::from([0]));
-    let mut assembly = begin_compact_assembly(&compact, &HashMap::new()).unwrap();
-    let err = apply_blocktxn(&mut assembly, &[tx(9)], None).unwrap_err();
+    let mut pending = begin_pending_compact(&compact, &HashMap::new()).unwrap();
+    let err = apply_pending_blocktxn(&mut pending, &[tx(9)], None).unwrap_err();
     assert!(err.to_string().contains("short id mismatch"), "{err}");
 }
 
