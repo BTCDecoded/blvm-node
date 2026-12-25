@@ -15,14 +15,11 @@ use crate::module::traits::ModuleError;
 pub struct ModuleLoader;
 
 impl ModuleLoader {
-    /// Load a discovered module
-    pub async fn load_discovered_module(
-        manager: &mut ModuleManager,
+    /// Integrity checks that `load_discovered_module` runs before spawn.
+    pub async fn verify_discovered_module(
+        manager: &ModuleManager,
         discovered: &DiscoveredModule,
-        config: HashMap<String, String>,
     ) -> Result<(), ModuleError> {
-        info!("Loading module: {}", discovered.manifest.name);
-
         #[cfg(feature = "module-bootstrap")]
         {
             let is_wasm =
@@ -53,10 +50,6 @@ impl ModuleLoader {
                                     discovered.manifest.name, expected_sha, actual
                                 )));
                             }
-                            info!(
-                                "Module {} binary verified against GitHub release checksums",
-                                discovered.manifest.name
-                            );
                         }
                         Err(e) => {
                             if let Some(h) = discovered
@@ -70,10 +63,6 @@ impl ModuleLoader {
                                     &discovered.binary_path,
                                     h,
                                 )?;
-                                warn!(
-                                    "Module {}: could not fetch GitHub release checksums ({}); verified against module.toml [binary].hash",
-                                    discovered.manifest.name, e
-                                );
                             } else {
                                 return Err(e);
                             }
@@ -101,31 +90,29 @@ impl ModuleLoader {
             )?;
         }
 
-        // Verify signatures if present. Unsigned modules load only when the
-        // operator set `modules.allow_unsigned_modules`.
         if discovered.manifest.has_signatures() {
-            debug!(
-                "Module {} has signatures, verifying...",
-                discovered.manifest.name
-            );
             crate::module::validation::verify_module_signatures(
                 &discovered.manifest,
                 &discovered.binary_path,
             )?;
-            info!("Module {} signatures verified", discovered.manifest.name);
         } else if !manager.allow_unsigned_modules() {
             return Err(ModuleError::OperationError(format!(
                 "Module {} has no signatures; set modules.allow_unsigned_modules to load it",
                 discovered.manifest.name
             )));
-        } else {
-            warn!(
-                "Module {} has no signatures; loading because allow_unsigned_modules is set",
-                discovered.manifest.name
-            );
         }
-
         manager.check_requires_apis(&discovered.manifest).await?;
+        Ok(())
+    }
+
+    /// Load a discovered module
+    pub async fn load_discovered_module(
+        manager: &mut ModuleManager,
+        discovered: &DiscoveredModule,
+        config: HashMap<String, String>,
+    ) -> Result<(), ModuleError> {
+        info!("Loading module: {}", discovered.manifest.name);
+        Self::verify_discovered_module(manager, discovered).await?;
         manager.adopt_replaced_data(&discovered.manifest)?;
 
         let metadata = discovered.manifest.to_metadata();

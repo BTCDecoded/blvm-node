@@ -2563,8 +2563,37 @@ impl MempoolManager {
         Ok(true)
     }
 
-    /// Update dependency graph when a transaction is added
+    /// Update dependency graph when a transaction is added.
+    ///
+    /// Parents already in the pool are recorded from this transaction's inputs.
+    /// Children already in the pool are recorded from the spender index, so a
+    /// parent re-admitted after a reorg still owns descendants that stayed pooled.
     fn update_dependency_graph(&self, tx: &Transaction, tx_hash: &Hash) {
+        let (parents, children) = {
+            let pool = self.pool_lock();
+            let mut parents = Vec::new();
+            for input in &tx.inputs {
+                let parent_hash = input.prevout.hash;
+                if pool.transactions.contains_key(&parent_hash) {
+                    parents.push(parent_hash);
+                }
+            }
+            let mut children = Vec::new();
+            for index in 0..tx.outputs.len() {
+                let outpoint = OutPoint {
+                    hash: *tx_hash,
+                    index: index as u32,
+                };
+                if let Some(child_hash) = pool.spenders.get(&outpoint).copied()
+                    && pool.transactions.contains_key(&child_hash)
+                    && child_hash != *tx_hash
+                {
+                    children.push(child_hash);
+                }
+            }
+            (parents, children)
+        };
+
         let mut dependencies = self
             .tx_dependencies
             .write()
@@ -2574,20 +2603,19 @@ impl MempoolManager {
             .write()
             .unwrap_or_else(|e| e.into_inner());
 
-        // Initialize empty sets for this transaction
         dependencies.entry(*tx_hash).or_default();
         descendants.entry(*tx_hash).or_default();
 
-        // The parent is the transaction id stored on the input.
-        for input in &tx.inputs {
-            let parent_hash = input.prevout.hash;
-            if self.pool_lock().transactions.contains_key(&parent_hash) {
-                dependencies
-                    .entry(*tx_hash)
-                    .or_default()
-                    .insert(parent_hash);
-                descendants.entry(parent_hash).or_default().insert(*tx_hash);
-            }
+        for parent_hash in parents {
+            dependencies
+                .entry(*tx_hash)
+                .or_default()
+                .insert(parent_hash);
+            descendants.entry(parent_hash).or_default().insert(*tx_hash);
+        }
+        for child_hash in children {
+            descendants.entry(*tx_hash).or_default().insert(child_hash);
+            dependencies.entry(child_hash).or_default().insert(*tx_hash);
         }
     }
 
@@ -3353,14 +3381,7 @@ impl MempoolManager {
         }
 
         let incoming = accounted_tx_bytes(&tx, witnesses.as_deref());
-        let cap_bytes = self
-            .policy_config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|policy| policy.max_mempool_mb)
-            .unwrap_or(300)
-            .saturating_mul(1_048_576);
+        let cap_bytes = self.max_mempool_bytes();
         if incoming > cap_bytes {
             warn!(
                 "Transaction {} rejected: mempool byte cap ({} > {})",
@@ -4010,6 +4031,18 @@ impl MempoolManager {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(tx_hash, tracking);
+        }
+
+        let cap_bytes = self.max_mempool_bytes();
+        if self.mempool_size_bytes() > cap_bytes {
+            self.evict_ordered(
+                self.hashes_by_ascending_fee(),
+                cap_bytes,
+                self.max_mempool_txs(),
+            );
+            if !self.pool_lock().transactions.contains_key(&tx_hash) {
+                return Ok(false);
+            }
         }
 
         let from_reload = self.loading_from_disk.load(Ordering::Acquire);
@@ -4839,6 +4872,19 @@ impl MempoolManager {
                 let _ = self.add_transaction_with_witness(tx.clone(), witnesses);
             }
         }
+    }
+
+    /// Re-admit disconnected transactions, then drop any whose inputs are gone.
+    pub fn apply_reorg_and_evict_missing(
+        &self,
+        disconnected: &[Block],
+        disconnected_witnesses: &[Vec<Vec<Witness>>],
+        connected: &[Block],
+        utxo_set: &UtxoSet,
+        storage: &crate::storage::Storage,
+    ) {
+        self.apply_reorg(disconnected, disconnected_witnesses, connected, utxo_set);
+        self.evict_transactions_missing_inputs(storage);
     }
 
     /// Drop pool transactions whose inputs are gone from both the pool and the chain.

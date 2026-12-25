@@ -5,7 +5,7 @@
 //! Unix: Unix domain sockets. Windows: named pipes.
 
 use futures::{SinkExt, StreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -112,6 +112,10 @@ pub struct ModuleIpcServer {
     issued_module_ids: Arc<std::sync::RwLock<HashMap<String, u32>>>,
     /// Names issued with those ids. Handshake must present the same name.
     issued_module_names: Arc<std::sync::RwLock<HashMap<String, String>>>,
+    /// PIDs recorded after spawn. Handshake waits until the PID is stored.
+    issued_module_pids: Arc<std::sync::RwLock<HashMap<String, u32>>>,
+    /// Module ids with a handshake in progress or an open IPC session.
+    ipc_sessions_claimed: Arc<tokio::sync::Mutex<HashSet<String>>>,
 }
 
 /// Active connection to a module (generic over stream read half)
@@ -181,6 +185,7 @@ pub struct ModuleIpcHandle {
     /// Module ids the node minted, with the manifest `ipc_protocol`.
     pub(crate) issued_module_ids: Arc<std::sync::RwLock<HashMap<String, u32>>>,
     pub(crate) issued_module_names: Arc<std::sync::RwLock<HashMap<String, String>>>,
+    pub(crate) issued_module_pids: Arc<std::sync::RwLock<HashMap<String, u32>>>,
 }
 
 impl ModuleIpcHandle {
@@ -193,6 +198,18 @@ impl ModuleIpcHandle {
             .write()
             .expect("issued module names")
             .remove(module_id);
+        self.issued_module_pids
+            .write()
+            .expect("issued module pids")
+            .remove(module_id);
+    }
+
+    /// Record the spawned process id. Handshake refuses until this is stored.
+    pub fn record_module_pid(&self, module_id: &str, pid: u32) {
+        self.issued_module_pids
+            .write()
+            .expect("issued module pids")
+            .insert(module_id.to_string(), pid);
     }
 
     pub(crate) async fn unregister_cli_spec(&self, module_id: &str) {
@@ -513,6 +530,7 @@ impl ModuleIpcServer {
             cli_registry: Arc::clone(&self.cli_registry),
             issued_module_ids: Arc::clone(&self.issued_module_ids),
             issued_module_names: Arc::clone(&self.issued_module_names),
+            issued_module_pids: Arc::clone(&self.issued_module_pids),
         }
     }
 
@@ -535,7 +553,17 @@ impl ModuleIpcServer {
             timer_service: None,
             issued_module_ids: Arc::new(std::sync::RwLock::new(HashMap::new())),
             issued_module_names: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            issued_module_pids: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            ipc_sessions_claimed: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
         }
+    }
+
+    /// Record the spawned process id. See [`ModuleIpcHandle::record_module_pid`].
+    pub fn record_module_pid(&self, module_id: &str, pid: u32) {
+        self.issued_module_pids
+            .write()
+            .expect("issued module pids")
+            .insert(module_id.to_string(), pid);
     }
 
     /// Record an id this node minted. See [`ModuleIpcHandle::issue_module_id`].
@@ -899,10 +927,11 @@ impl ModuleIpcServer {
             match listener.accept().await {
                 Ok((stream, _)) => {
                     debug!("New module connection");
+                    let peer_pid = unix_peer_pid(&stream);
                     let ctx = ctx.clone();
                     let node_api = Arc::clone(&node_api);
                     connections.0.push(tokio::spawn(async move {
-                        if let Err(e) = ctx.handle_connection(stream, node_api).await {
+                        if let Err(e) = ctx.handle_connection(stream, node_api, peer_pid).await {
                             error!("Module connection closed: {e}");
                         }
                     }));
@@ -941,7 +970,7 @@ impl ModuleIpcServer {
             let ctx = ctx.clone();
             let node_api = Arc::clone(&node_api);
             connections.0.push(tokio::spawn(async move {
-                if let Err(e) = ctx.handle_connection(server, node_api).await {
+                if let Err(e) = ctx.handle_connection(server, node_api, None).await {
                     error!("Module connection closed: {e}");
                 }
             }));
@@ -985,6 +1014,8 @@ struct ConnectionCtx {
     timer_service: Option<crate::module::timers::TimerService>,
     issued_module_ids: Arc<std::sync::RwLock<HashMap<String, u32>>>,
     issued_module_names: Arc<std::sync::RwLock<HashMap<String, String>>>,
+    issued_module_pids: Arc<std::sync::RwLock<HashMap<String, u32>>>,
+    ipc_sessions_claimed: Arc<tokio::sync::Mutex<HashSet<String>>>,
 }
 
 impl ModuleIpcServer {
@@ -1002,8 +1033,41 @@ impl ModuleIpcServer {
             timer_service: self.timer_service.clone(),
             issued_module_ids: Arc::clone(&self.issued_module_ids),
             issued_module_names: Arc::clone(&self.issued_module_names),
+            issued_module_pids: Arc::clone(&self.issued_module_pids),
+            ipc_sessions_claimed: Arc::clone(&self.ipc_sessions_claimed),
         }
     }
+}
+
+#[cfg(all(unix, feature = "libc"))]
+fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut libc::ucred as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc == 0 && cred.pid > 0 {
+        Some(cred.pid as u32)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(unix, not(feature = "libc")))]
+fn unix_peer_pid(_stream: &tokio::net::UnixStream) -> Option<u32> {
+    None
 }
 
 impl ConnectionCtx {
@@ -1028,7 +1092,12 @@ impl ConnectionCtx {
     }
 
     /// Handle a new module connection (generic over stream type)
-    async fn handle_connection<S, A>(&self, stream: S, node_api: Arc<A>) -> Result<(), ModuleError>
+    async fn handle_connection<S, A>(
+        &self,
+        stream: S,
+        node_api: Arc<A>,
+        peer_pid: Option<u32>,
+    ) -> Result<(), ModuleError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         A: NodeAPI + Send + Sync,
@@ -1153,7 +1222,95 @@ impl ConnectionCtx {
                                     })?;
                                 return Err(ModuleError::IpcError(reason));
                             }
+                            #[cfg(all(unix, feature = "libc"))]
+                            if peer_pid.is_none() {
+                                let reason =
+                                    "module handshake refused: peer process id is unavailable"
+                                        .to_string();
+                                let nak =
+                                    ResponseMessage::error(request.correlation_id, reason.clone());
+                                let nak_bytes = bincode::serialize(&ModuleMessage::Response(nak))
+                                    .map_err(|e| {
+                                    ModuleError::SerializationError(e.to_string())
+                                })?;
+                                writer
+                                    .send(bytes::Bytes::from(nak_bytes))
+                                    .await
+                                    .map_err(|e| {
+                                        ModuleError::IpcError(format!(
+                                            "Failed to send handshake rejection: {e}"
+                                        ))
+                                    })?;
+                                return Err(ModuleError::IpcError(reason));
+                            }
+                            if let Some(peer_pid) = peer_pid {
+                                let mut recorded = None;
+                                for _ in 0..50 {
+                                    recorded = self
+                                        .issued_module_pids
+                                        .read()
+                                        .expect("issued module pids")
+                                        .get(&module_id)
+                                        .copied();
+                                    if recorded.is_some() {
+                                        break;
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                }
+                                if recorded != Some(peer_pid) {
+                                    let reason = match recorded {
+                                        None => {
+                                            "module handshake refused: process id is not recorded"
+                                                .to_string()
+                                        }
+                                        Some(expected) => format!(
+                                            "module handshake pid {peer_pid} does not match spawned pid {expected}"
+                                        ),
+                                    };
+                                    let nak = ResponseMessage::error(
+                                        request.correlation_id,
+                                        reason.clone(),
+                                    );
+                                    let nak_bytes = bincode::serialize(&ModuleMessage::Response(
+                                        nak,
+                                    ))
+                                    .map_err(|e| ModuleError::SerializationError(e.to_string()))?;
+                                    writer.send(bytes::Bytes::from(nak_bytes)).await.map_err(
+                                        |e| {
+                                            ModuleError::IpcError(format!(
+                                                "Failed to send handshake rejection: {e}"
+                                            ))
+                                        },
+                                    )?;
+                                    return Err(ModuleError::IpcError(reason));
+                                }
+                            }
+                            let session_taken = {
+                                let outgoing = self.outgoing_tx_by_module.read().await;
+                                let mut claimed = self.ipc_sessions_claimed.lock().await;
+                                outgoing.contains_key(&module_id)
+                                    || !claimed.insert(module_id.clone())
+                            };
+                            if session_taken {
+                                let reason = "module already has an active IPC session".to_string();
+                                let nak =
+                                    ResponseMessage::error(request.correlation_id, reason.clone());
+                                let nak_bytes = bincode::serialize(&ModuleMessage::Response(nak))
+                                    .map_err(|e| {
+                                    ModuleError::SerializationError(e.to_string())
+                                })?;
+                                writer
+                                    .send(bytes::Bytes::from(nak_bytes))
+                                    .await
+                                    .map_err(|e| {
+                                        ModuleError::IpcError(format!(
+                                            "Failed to send handshake rejection: {e}"
+                                        ))
+                                    })?;
+                                return Err(ModuleError::IpcError(reason));
+                            }
                             if !generation_ok {
+                                self.ipc_sessions_claimed.lock().await.remove(&module_id);
                                 let reason = match presented {
                                     None => {
                                         "module ipc_protocol 2 requires HandshakeV2".to_string()
@@ -1186,16 +1343,20 @@ impl ConnectionCtx {
                                 }),
                                 error: None,
                             };
-                            let ack_bytes = bincode::serialize(&ModuleMessage::Response(ack))
-                                .map_err(|e| ModuleError::SerializationError(e.to_string()))?;
-                            writer
-                                .send(bytes::Bytes::from(ack_bytes))
-                                .await
-                                .map_err(|e| {
-                                    ModuleError::IpcError(format!(
-                                        "Failed to send handshake ack: {e}"
-                                    ))
-                                })?;
+                            let ack_bytes = match bincode::serialize(&ModuleMessage::Response(ack))
+                            {
+                                Ok(bytes) => bytes,
+                                Err(e) => {
+                                    self.ipc_sessions_claimed.lock().await.remove(&module_id);
+                                    return Err(ModuleError::SerializationError(e.to_string()));
+                                }
+                            };
+                            if let Err(e) = writer.send(bytes::Bytes::from(ack_bytes)).await {
+                                self.ipc_sessions_claimed.lock().await.remove(&module_id);
+                                return Err(ModuleError::IpcError(format!(
+                                    "Failed to send handshake ack: {e}"
+                                )));
+                            }
                             (module_id, module_name)
                         } else {
                             return Err(ModuleError::IpcError(
@@ -1398,6 +1559,9 @@ impl ConnectionCtx {
         {
             let mut by_module = self.outgoing_tx_by_module.write().await;
             by_module.remove(&module_id);
+        }
+        {
+            self.ipc_sessions_claimed.lock().await.remove(&module_id);
         }
         {
             let mut channels = self.rpc_channels.write().await;
@@ -2512,6 +2676,7 @@ mod timer_invoke_tests {
             cli_registry: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             issued_module_ids: Arc::new(std::sync::RwLock::new(HashMap::new())),
             issued_module_names: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            issued_module_pids: Arc::new(std::sync::RwLock::new(HashMap::new())),
         };
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
         let err = handle

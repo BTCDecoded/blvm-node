@@ -136,7 +136,17 @@ async fn run_background_validation(
     let parallel_ibd = Arc::new(parallel_ibd);
 
     let mut utxo_set = blvm_protocol::UtxoSet::default();
-    parallel_ibd
+    struct RestoreMarkLive;
+    impl Drop for RestoreMarkLive {
+        fn drop(&mut self) {
+            crate::node::parallel_ibd::PARALLEL_IBD_MARK_LIVE
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    crate::node::parallel_ibd::PARALLEL_IBD_MARK_LIVE
+        .store(false, std::sync::atomic::Ordering::Release);
+    let restore_mark_live = RestoreMarkLive;
+    let sync_result = parallel_ibd
         .sync_parallel(
             0,
             base_height,
@@ -148,7 +158,9 @@ async fn run_background_validation(
             Some(network_manager),
             None, // EventPublisher not available in background validation
         )
-        .await?;
+        .await;
+    drop(restore_mark_live);
+    sync_result?;
 
     info!(
         "AssumeUTXO background validation: IBD complete at height {}, verifying UTXO hash",

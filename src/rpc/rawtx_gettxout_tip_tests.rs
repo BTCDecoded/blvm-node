@@ -10,7 +10,7 @@ async fn an_open_chain_view_does_not_return_the_coin() {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            crate::node::chain_view::reset_for_test();
+            crate::node::chain_view::reset_for_exclusive_test();
         }
     }
     let temp = tempfile::TempDir::new().unwrap();
@@ -19,8 +19,8 @@ async fn an_open_chain_view_does_not_return_the_coin() {
         crate::node::chain_view::exclusive_view_for_test(Arc::as_ptr(&storage) as usize);
     // Drop reset before exclusive so waiters do not observe the odd generation.
     let _reset = Reset;
-    crate::node::chain_view::reset_for_test();
-    crate::node::chain_view::set_wait_for_test(std::time::Duration::from_millis(1));
+    crate::node::chain_view::reset_for_exclusive_test();
+    crate::node::chain_view::set_wait_for_exclusive_test(std::time::Duration::from_millis(1));
     let hash = [8u8; 32];
     storage
         .utxos()
@@ -40,7 +40,7 @@ async fn an_open_chain_view_does_not_return_the_coin() {
         None,
         None,
     );
-    crate::node::chain_view::enter();
+    crate::node::chain_view::enter_for_exclusive_test();
     let txid = crate::storage::hashing::hash_to_rpc_hex(&hash);
     let err = rpc.gettxout(&json!([txid, 0, false])).await.unwrap_err();
     let text = err.to_string();
@@ -62,20 +62,19 @@ async fn gettxout_on_another_storage_ignores_an_open_chain_view() {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            crate::node::chain_view::clear();
-            crate::node::chain_view::reset_for_test();
+            crate::node::chain_view::clear_for_exclusive_test();
+            crate::node::chain_view::reset_for_exclusive_test();
         }
     }
     let marked_dir = tempfile::TempDir::new().unwrap();
     let marked = Arc::new(Storage::new(marked_dir.path()).unwrap());
+    let _exclusive =
+        crate::node::chain_view::exclusive_view_for_test(Arc::as_ptr(&marked) as usize);
+    // Drop reset before exclusive so waiters do not observe the odd generation.
     let _reset = Reset;
-    {
-        let _exclusive =
-            crate::node::chain_view::exclusive_view_for_test(Arc::as_ptr(&marked) as usize);
-        crate::node::chain_view::reset_for_test();
-        crate::node::chain_view::set_wait_for_test(std::time::Duration::from_millis(1));
-        crate::node::chain_view::enter();
-    }
+    crate::node::chain_view::reset_for_exclusive_test();
+    crate::node::chain_view::set_wait_for_exclusive_test(std::time::Duration::from_millis(1));
+    crate::node::chain_view::enter_for_exclusive_test();
 
     let temp = tempfile::TempDir::new().unwrap();
     let storage = Arc::new(Storage::new(temp.path()).unwrap());

@@ -150,6 +150,25 @@ pub trait Tree: Send + Sync {
     /// Iterate over all key-value pairs
     fn iter(&self) -> Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + '_>;
 
+    /// Inclusive key range. Default walks `iter`; backends override with a seek.
+    fn range(
+        &self,
+        start: &[u8],
+        end_inclusive: &[u8],
+    ) -> Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + '_> {
+        let start = start.to_vec();
+        let end = end_inclusive.to_vec();
+        Box::new(self.iter().filter_map(move |item| match item {
+            Ok((key, value))
+                if key.as_slice() >= start.as_slice() && key.as_slice() <= end.as_slice() =>
+            {
+                Some(Ok((key, value)))
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        }))
+    }
+
     /// Bulk-load pre-sorted key-value pairs in a single operation.
     ///
     /// `sorted_kv` **must** be in lexicographically ascending key order (same comparator as the
@@ -1187,6 +1206,50 @@ pub(crate) mod redb_impl {
             let read_txn = self.db.begin_read()?;
             let table = read_txn.open_table(*self.table_def)?;
             Ok(table.len()? as usize)
+        }
+
+        fn range(
+            &self,
+            start: &[u8],
+            end_inclusive: &[u8],
+        ) -> Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + '_> {
+            let read_txn = match self.db.begin_read() {
+                Ok(txn) => txn,
+                Err(e) => {
+                    return Box::new(std::iter::once(Err(anyhow::anyhow!(
+                        "Failed to begin read transaction: {}",
+                        e
+                    ))));
+                }
+            };
+            let table = match read_txn.open_table(*self.table_def) {
+                Ok(tbl) => tbl,
+                Err(e) => {
+                    return Box::new(std::iter::once(Err(anyhow::anyhow!(
+                        "Failed to open table: {}",
+                        e
+                    ))));
+                }
+            };
+            let mut items = Vec::new();
+            match table.range::<&[u8]>(start..=end_inclusive) {
+                Ok(range_iter) => {
+                    for item_result in range_iter {
+                        match item_result {
+                            Ok((key, value)) => {
+                                items.push(Ok((key.value().to_vec(), value.value().to_vec())));
+                            }
+                            Err(e) => {
+                                items.push(Err(anyhow::anyhow!("Redb iteration error: {}", e)));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    items.push(Err(anyhow::anyhow!("Redb range error: {}", e)));
+                }
+            }
+            Box::new(items.into_iter())
         }
 
         fn iter(&self) -> Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + '_> {
@@ -2257,6 +2320,34 @@ pub mod rocksdb_impl {
                 count += 1;
             }
             Ok(count)
+        }
+
+        fn range(
+            &self,
+            start: &[u8],
+            end_inclusive: &[u8],
+        ) -> Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + '_> {
+            let cf = match self.cf() {
+                Ok(c) => c,
+                Err(e) => return Box::new(std::iter::once(Err(e))),
+            };
+            let iter = self.db.iterator_cf(
+                cf,
+                rocksdb::IteratorMode::From(start, rocksdb::Direction::Forward),
+            );
+            let mut items = Vec::new();
+            for item in iter {
+                match item {
+                    Ok((k, v)) => {
+                        if k.as_ref() > end_inclusive {
+                            break;
+                        }
+                        items.push(Ok((k.to_vec(), v.to_vec())));
+                    }
+                    Err(e) => items.push(Err(anyhow::anyhow!("RocksDB iteration error: {}", e))),
+                }
+            }
+            Box::new(items.into_iter())
         }
 
         fn iter(&self) -> Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + '_> {

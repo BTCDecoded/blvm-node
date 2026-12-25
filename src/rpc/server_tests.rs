@@ -717,7 +717,7 @@ async fn test_dispatch_verifychain_full_scan_forbidden_for_read_only_token() {
     {
         DispatchJsonRpcPostOutcome::Error { status, message } => {
             assert_eq!(status, StatusCode::FORBIDDEN);
-            assert!(message.contains("numblocks=0"));
+            assert!(message.contains("admin privileges"));
         }
         DispatchJsonRpcPostOutcome::Success { .. } => {
             panic!("verifychain with numblocks=0 must be admin-gated");
@@ -732,5 +732,31 @@ async fn test_dispatch_verifychain_full_scan_forbidden_for_read_only_token() {
             panic!("default verifychain must stay callable, got HTTP {status}: {message}");
         }
         DispatchJsonRpcPostOutcome::Success { .. } => {}
+    }
+
+    let deep_scan = r#"{"jsonrpc":"2.0","method":"verifychain","params":[4,288],"id":3}"#;
+    match RpcServer::dispatch_json_rpc_post_body(Arc::clone(&server), &headers, addr, deep_scan)
+        .await
+    {
+        DispatchJsonRpcPostOutcome::Error { status, message } => {
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(message.contains("admin privileges"));
+        }
+        DispatchJsonRpcPostOutcome::Success { .. } => {
+            panic!("verifychain checklevel 4 must be admin-gated");
+        }
+    }
+
+    let wide_scan = r#"{"jsonrpc":"2.0","method":"verifychain","params":[3,289],"id":4}"#;
+    match RpcServer::dispatch_json_rpc_post_body(Arc::clone(&server), &headers, addr, wide_scan)
+        .await
+    {
+        DispatchJsonRpcPostOutcome::Error { status, message } => {
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(message.contains("admin privileges"));
+        }
+        DispatchJsonRpcPostOutcome::Success { .. } => {
+            panic!("verifychain numblocks>288 must be admin-gated");
+        }
     }
 }

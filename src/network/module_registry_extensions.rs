@@ -23,6 +23,9 @@ use std::sync::Arc;
 async fn payment_is_released(
     api: &dyn crate::module::traits::NodeAPI,
     payment_id: &str,
+    module_name: &str,
+    module_hash: &[u8],
+    price_sats: Option<u64>,
 ) -> Result<bool> {
     let params = serde_json::to_vec(&serde_json::json!([payment_id]))?;
     let response = api
@@ -35,7 +38,47 @@ async fn payment_is_released(
         .get("state")
         .and_then(|item| item.as_str())
         .unwrap_or("");
-    Ok(state == "settled" || state == "in_mempool")
+    payment_state_releases(&value, module_name, module_hash, price_sats)
+}
+
+fn payment_state_releases(
+    value: &serde_json::Value,
+    module_name: &str,
+    module_hash: &[u8],
+    price_sats: Option<u64>,
+) -> Result<bool> {
+    let state = value
+        .get("state")
+        .and_then(|item| item.as_str())
+        .unwrap_or("");
+    if state != "settled" && state != "in_mempool" {
+        return Ok(false);
+    }
+    let bound_name = value
+        .get("module_name")
+        .and_then(|item| item.as_str())
+        .ok_or_else(|| anyhow::anyhow!("paid GetModule payment is missing module_name"))?;
+    let bound_hash = value
+        .get("module_hash")
+        .and_then(|item| item.as_str())
+        .ok_or_else(|| anyhow::anyhow!("paid GetModule payment is missing module_hash"))?;
+    let bound_amount = value
+        .get("amount")
+        .or_else(|| value.get("amount_sats"))
+        .and_then(|item| item.as_u64())
+        .ok_or_else(|| anyhow::anyhow!("paid GetModule payment is missing amount"))?;
+    if bound_name != module_name {
+        return Ok(false);
+    }
+    if bound_hash != hex::encode(module_hash) {
+        return Ok(false);
+    }
+    if let Some(price) = price_sats
+        && bound_amount != price
+    {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Handle GetModule message
@@ -97,7 +140,16 @@ pub async fn handle_get_module(
         if let Some(ref payment_id) = message.payment_id {
             // Payment ID provided - verify payment and decrypt if confirmed
             let payment_confirmed = match node_api.as_ref() {
-                Some(api) => payment_is_released(api.as_ref(), payment_id).await?,
+                Some(api) => {
+                    payment_is_released(
+                        api.as_ref(),
+                        payment_id,
+                        &message.name,
+                        &entry.hash,
+                        payment_section.price_sats,
+                    )
+                    .await?
+                }
                 None => {
                     return Err(anyhow::anyhow!(
                         "blvm-payment is not available: cannot verify payment for module {}",
@@ -107,6 +159,13 @@ pub async fn handle_get_module(
             };
 
             // If payment confirmed, decrypt module; otherwise serve encrypted
+            #[cfg(not(feature = "module-encryption"))]
+            if payment_confirmed {
+                return Err(anyhow::anyhow!(
+                    "Paid module {} cannot be served without module encryption",
+                    message.name
+                ));
+            }
             #[cfg(feature = "module-encryption")]
             if payment_confirmed {
                 // Payment confirmed - decrypt module
@@ -160,10 +219,17 @@ pub async fn handle_get_module(
                             }
                         }
                         Err(_) => {
-                            // Encrypted module not found - may not be encrypted yet
-                            // Use original binary if available
+                            return Err(anyhow::anyhow!(
+                                "Paid module {} has no encrypted binary to decrypt",
+                                message.name
+                            ));
                         }
                     }
+                } else {
+                    return Err(anyhow::anyhow!(
+                        "Paid module {} cannot be served without module encryption",
+                        message.name
+                    ));
                 }
             } else {
                 // Payment pending - serve encrypted version
@@ -444,5 +510,25 @@ mod tests {
             include_binary: true,
         };
         assert!(handle_get_module_by_hash(msg, None).await.is_err());
+    }
+
+    #[test]
+    fn settled_payment_for_module_a_does_not_unlock_module_b() {
+        let hash_a = [0x11u8; 32];
+        let hash_b = [0x22u8; 32];
+        let settled_a = serde_json::json!({
+            "state": "settled",
+            "module_name": "mod-a",
+            "module_hash": hex::encode(hash_a),
+            "amount": 1000,
+        });
+        assert!(payment_state_releases(&settled_a, "mod-a", &hash_a, Some(1000)).unwrap());
+        assert!(!payment_state_releases(&settled_a, "mod-b", &hash_b, Some(1000)).unwrap());
+        let unbound = serde_json::json!({
+            "state": "settled",
+            "request_id": "pay-a",
+        });
+        let err = payment_state_releases(&unbound, "mod-a", &hash_a, Some(1000)).unwrap_err();
+        assert!(err.to_string().contains("module_name"), "{err}");
     }
 }

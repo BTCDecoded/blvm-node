@@ -1213,6 +1213,16 @@ impl BlockchainRpc {
             metadata.block_height,
             &tip_header,
         )?;
+        if storage
+            .chain()
+            .get_chainwork(&metadata.block_hash)?
+            .is_none()
+        {
+            let work = storage.chainwork_through_header(&tip_header, metadata.block_height)?;
+            storage
+                .chain()
+                .store_chainwork(&metadata.block_hash, work)?;
+        }
         storage
             .chain()
             .force_set_ibd_utxo_watermark(metadata.block_height)?;

@@ -226,7 +226,11 @@ impl ChainState {
         info.tip_hash = *block_hash;
         info.tip_header = tip_header.clone();
         info.height = height;
-        self.store_chain_info(&info)
+        self.store_chain_info(&info)?;
+        if let Ok(work) = self.chainwork_for_header(tip_header, height) {
+            self.store_chainwork(block_hash, work)?;
+        }
+        Ok(())
     }
 
     /// Store chain information

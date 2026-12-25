@@ -1282,6 +1282,10 @@ impl ModuleManager {
         };
         process.set_chain_tip_heartbeat(chain_tip_heartbeat);
         let process_id = process.id();
+        #[cfg(unix)]
+        if let (Some(handle), Some(pid)) = (&self.ipc_handle, process_id) {
+            handle.record_module_pid(&module_id, pid);
+        }
         let shared_process = Arc::new(tokio::sync::Mutex::new(process));
         let monitor = ModuleProcessMonitor::new(self.crash_tx.clone());
         let module_name_clone = module_name.to_string();
@@ -1567,6 +1571,10 @@ impl ModuleManager {
     ) -> Result<(), ModuleError> {
         info!("Reloading module: {}", module_name);
 
+        let discovery = crate::module::registry::discovery::ModuleDiscovery::new(&self.modules_dir);
+        let discovered = discovery.discover_module(module_name)?;
+        crate::module::loader::ModuleLoader::verify_discovered_module(self, &discovered).await?;
+
         // Get old version and dependent modules BEFORE unloading
         let (old_version, dependents_to_reload) = {
             let modules = self.modules.lock().await;
@@ -1604,10 +1612,14 @@ impl ModuleManager {
         // Small delay to ensure cleanup
         tokio::time::sleep(MODULE_RELOAD_CLEANUP_DELAY).await;
 
-        // Reload the module
-        let reload_result = self
-            .load_module(module_name, binary_path, metadata.clone(), config.clone())
-            .await;
+        // Reload the module through the same integrity path as first load.
+        let reload_result = crate::module::loader::ModuleLoader::load_discovered_module(
+            self,
+            &discovered,
+            config.clone(),
+        )
+        .await;
+        let _ = binary_path;
 
         // Publish ModuleReloaded and ModuleUpdated events
         use crate::module::ipc::protocol::EventPayload;
@@ -1800,15 +1812,12 @@ impl ModuleManager {
 
                 // Reload the dependent module
                 info!("Reloading dependent module: {}", dependent_name);
-                let dependent_metadata = discovered.manifest.to_metadata();
-                match self
-                    .load_module(
-                        &dependent_name,
-                        &discovered.binary_path,
-                        dependent_metadata,
-                        dependent_config,
-                    )
-                    .await
+                match crate::module::loader::ModuleLoader::load_discovered_module(
+                    self,
+                    &discovered,
+                    dependent_config,
+                )
+                .await
                 {
                     Ok(()) => {
                         info!("Successfully reloaded dependent module: {}", dependent_name);

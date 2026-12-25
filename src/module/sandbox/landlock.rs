@@ -194,6 +194,7 @@ pub fn restrict_fd(fd: RawFd, allow_inet_stream: bool) -> io::Result<()> {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
+        install_io_uring_deny()?;
         install_socket_filter(allow_inet_stream)?;
         // Drop inherited sockets after the Landlock fd has been used.
         // The glibc wrapper is `close_range@GLIBC_2.34`. The aarch64 release
@@ -301,6 +302,97 @@ fn prepare_linux(
     )?;
 
     Ok(ruleset)
+}
+
+#[cfg(all(target_os = "linux", feature = "libc"))]
+fn install_io_uring_deny() -> io::Result<()> {
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "module io_uring filter is implemented for x86_64 and aarch64",
+        ));
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        const AUDIT_ARCH: u32 = 0xC000_003E;
+        #[cfg(target_arch = "aarch64")]
+        const AUDIT_ARCH: u32 = 0xC000_00B7;
+        const LD: u16 = 0x20;
+        const JEQ: u16 = 0x15;
+        const RET: u16 = 0x06;
+        const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
+        const DENY: u32 = libc::SECCOMP_RET_ERRNO | (libc::EPERM as u32);
+        // io_uring_setup/enter/register are 425/426/427 on both arches.
+        let filter = [
+            libc::sock_filter {
+                code: LD,
+                jt: 0,
+                jf: 0,
+                k: 4,
+            },
+            libc::sock_filter {
+                code: JEQ,
+                jt: 0,
+                jf: 5,
+                k: AUDIT_ARCH,
+            },
+            libc::sock_filter {
+                code: LD,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            libc::sock_filter {
+                code: JEQ,
+                jt: 3,
+                jf: 0,
+                k: 425,
+            },
+            libc::sock_filter {
+                code: JEQ,
+                jt: 2,
+                jf: 0,
+                k: 426,
+            },
+            libc::sock_filter {
+                code: JEQ,
+                jt: 1,
+                jf: 0,
+                k: 427,
+            },
+            libc::sock_filter {
+                code: RET,
+                jt: 0,
+                jf: 0,
+                k: ALLOW,
+            },
+            libc::sock_filter {
+                code: RET,
+                jt: 0,
+                jf: 0,
+                k: DENY,
+            },
+        ];
+        let mut prog = libc::sock_fprog {
+            len: filter.len() as libc::c_ushort,
+            filter: filter.as_ptr() as *mut libc::sock_filter,
+        };
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_seccomp,
+                libc::SECCOMP_SET_MODE_FILTER,
+                0,
+                &mut prog,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
 }
 
 #[cfg(all(target_os = "linux", feature = "libc"))]

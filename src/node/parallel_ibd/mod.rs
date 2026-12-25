@@ -102,6 +102,9 @@ pub static IBD_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// True while `ParallelIBD::sync_parallel` is running (startup IBD or run-loop catch-up).
 pub static PARALLEL_IBD_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// When false, `sync_parallel` does not mark the live IBD session.
+pub static PARALLEL_IBD_MARK_LIVE: AtomicBool = AtomicBool::new(true);
+
 /// Set when a session returns before the checkpoint export thread has finished.
 pub(crate) static CHECKPOINT_EXPORT_STOP: AtomicBool = AtomicBool::new(false);
 
@@ -1404,11 +1407,14 @@ pub(crate) fn export_start_gate_allows_at(vh: i32, last_exported: i32, interval:
 
 struct ParallelIbdSessionGuard {
     network: Option<Arc<NetworkManager>>,
+    marked_live: bool,
 }
 
 impl Drop for ParallelIbdSessionGuard {
     fn drop(&mut self) {
-        PARALLEL_IBD_SESSION_ACTIVE.store(false, Ordering::Release);
+        if self.marked_live {
+            PARALLEL_IBD_SESSION_ACTIVE.store(false, Ordering::Release);
+        }
         memory::reset_ibd_pressure_on_session_end();
         wire_txids::clear_wire_tx_ids();
         if let Some(network) = self.network.take() {
@@ -8677,7 +8683,10 @@ impl ParallelIBD {
             }
         }
 
-        PARALLEL_IBD_SESSION_ACTIVE.store(true, Ordering::Release);
+        let marked_live = PARALLEL_IBD_MARK_LIVE.load(Ordering::Acquire);
+        if marked_live {
+            PARALLEL_IBD_SESSION_ACTIVE.store(true, Ordering::Release);
+        }
 
         // R-346: roster top-up. Connections were made once at startup (`Need 64 more peers`
         // → `Connected to 64`) and never replaced during IBD; evicted / gone / never-ready
@@ -8736,6 +8745,7 @@ impl ParallelIBD {
         }
         let _ibd_session_guard = ParallelIbdSessionGuard {
             network: network.clone(),
+            marked_live,
         };
         let coord_session_id = PARALLEL_IBD_SESSION_ID.fetch_add(1, Ordering::AcqRel) + 1;
 

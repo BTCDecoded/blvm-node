@@ -682,6 +682,7 @@ mod tests {
             cli_registry: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             issued_module_ids: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             issued_module_names: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            issued_module_pids: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
         };
         let pending_reply = Arc::clone(&pending);
         let reply = tokio::spawn(async move {

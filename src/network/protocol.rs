@@ -127,7 +127,7 @@ pub mod cmd {
     pub const CFILTER: &str = "cfilter";
     pub const CMPCTBLOCK: &str = "cmpctblock";
     pub const FEEFILTER: &str = "feefilter";
-    pub const FILTEREDBLOCK: &str = "filteredblock";
+    pub const FILTEREDBLOCK: &str = "filtblock";
     pub const GETADDR: &str = "getaddr";
     pub const GETBANLIST: &str = "getbanlist";
     pub const GETBLOCKTXN: &str = "getblocktxn";
@@ -135,12 +135,12 @@ pub mod cmd {
     pub const GETCFHEADERS: &str = "getcfheaders";
     pub const GETCFILTERS: &str = "getcfilters";
     pub const GETDATA: &str = "getdata";
-    pub const GETFILTEREDBLOCK: &str = "getfilteredblock";
+    pub const GETFILTEREDBLOCK: &str = "getfiltblock";
     pub const GETHEADERS: &str = "getheaders";
     pub const GETMODULE: &str = "getmodule";
-    pub const GETMODULEBYHASH: &str = "getmodulebyhash";
-    pub const GETMODULELIST: &str = "getmodulelist";
-    pub const GETPAYMENTREQUEST: &str = "getpaymentrequest";
+    pub const GETMODULEBYHASH: &str = "getmodbyhash";
+    pub const GETMODULELIST: &str = "getmodlist";
+    pub const GETPAYMENTREQUEST: &str = "getpayreq";
     pub const GETUTXOPROOF: &str = "getutxoproof";
     pub const GETUTXOSET: &str = "getutxoset";
     pub const GETUTXOCHUNK: &str = "getutxochunk";
@@ -157,7 +157,7 @@ pub mod cmd {
     pub const PAYMENT: &str = "payment";
     pub const PAYMENTACK: &str = "paymentack";
     pub const PAYMENTPROOF: &str = "paymentproof";
-    pub const PAYMENTREQUEST: &str = "paymentrequest";
+    pub const PAYMENTREQUEST: &str = "paymentreq";
     pub const PING: &str = "ping";
     pub const PKGTXN: &str = "pkgtxn";
     pub const PKGTXNREJECT: &str = "pkgtxnreject";
@@ -167,7 +167,7 @@ pub mod cmd {
     pub const SENDCMPCT: &str = "sendcmpct";
     pub const SENDPKGTXN: &str = "sendpkgtxn";
     pub const SENDTXRCNCL: &str = "sendtxrcncl";
-    pub const SETTLEMENTNOTIFICATION: &str = "settlementnotification";
+    pub const SETTLEMENTNOTIFICATION: &str = "settlenotify";
     pub const SKETCH: &str = "sketch";
     pub const TX: &str = "tx";
     pub const UTXOPROOF: &str = "utxoproof";
@@ -1790,6 +1790,9 @@ impl ProtocolParser {
         message.extend_from_slice(&active_magic.to_le_bytes());
 
         // Command (12 bytes, null-padded)
+        if command.len() > 12 {
+            return Err(anyhow::anyhow!("command too long: {command}"));
+        }
         let mut command_bytes = [0u8; 12];
         command_bytes[..command.len()].copy_from_slice(command.as_bytes());
         message.extend_from_slice(&command_bytes);
@@ -2324,5 +2327,35 @@ mod tests {
         let mut bogus = Vec::new();
         bogus.extend_from_slice(&((super::MAX_PROTOCOL_PAYLOAD as u64) + 1).to_le_bytes());
         assert!(super::deserialize_bounded_bincode::<Vec<u8>>(&bogus).is_err());
+    }
+
+    #[test]
+    fn overlong_p2p_commands_fail_serialize_without_panic() {
+        for name in [
+            "filteredblock",
+            "getfilteredblock",
+            "getmodulebyhash",
+            "getmodulelist",
+            "getpaymentrequest",
+            "paymentrequest",
+            "settlementnotification",
+        ] {
+            assert!(name.len() > 12, "{name}");
+            let err = ProtocolParser::serialize_command_payload(name, &[]).unwrap_err();
+            assert!(err.to_string().contains("too long"), "{err}");
+        }
+        for name in [
+            super::cmd::FILTEREDBLOCK,
+            super::cmd::GETFILTEREDBLOCK,
+            super::cmd::GETMODULEBYHASH,
+            super::cmd::GETMODULELIST,
+            super::cmd::GETPAYMENTREQUEST,
+            super::cmd::PAYMENTREQUEST,
+            super::cmd::SETTLEMENTNOTIFICATION,
+        ] {
+            assert!(name.len() <= 12, "{name}");
+            let bytes = ProtocolParser::serialize_command_payload(name, &[]).unwrap();
+            assert_eq!(&bytes[4..4 + name.len()], name.as_bytes());
+        }
     }
 }

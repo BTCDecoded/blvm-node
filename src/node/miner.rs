@@ -1224,7 +1224,7 @@ impl MiningCoordinator {
         let version = blvm_protocol::mining::template_block_version(network, template_height);
 
         // Build block template
-        let template = Block {
+        let mut template = Block {
             header: BlockHeader {
                 version,
                 prev_block_hash,
@@ -1235,13 +1235,52 @@ impl MiningCoordinator {
             },
             transactions: all_transactions.into_boxed_slice(),
         };
+        loop {
+            let nested = self
+                .build_witnesses_for_block(&template, &utxo_set)
+                .map_err(|e| anyhow::anyhow!("mempool witnesses unavailable: {e}"))?;
+            let weight =
+                blvm_consensus::segwit::calculate_block_weight_from_nested(&template, &nested)
+                    .map_err(|e| anyhow::anyhow!("template weight: {e}"))?;
+            let max_weight = self.transaction_selector.max_block_weight();
+            if weight <= max_weight {
+                break;
+            }
+            if template.transactions.len() <= 1 {
+                anyhow::bail!("template weight {weight} exceeds {max_weight}");
+            }
+            let mut kept = template.transactions.to_vec();
+            kept.pop();
+            let tx_ids: Vec<_> = kept.iter().map(calculate_tx_id).collect();
+            template.header.merkle_root = calculate_merkle_root_from_tx_ids(&tx_ids)
+                .map_err(|e| anyhow::anyhow!("Failed to calculate merkle root: {e}"))?;
+            template.transactions = kept.into_boxed_slice();
+            let mut coinbase = template.transactions[0].clone();
+            let mut rebuilt = template.transactions.to_vec();
+            let nested = self
+                .build_witnesses_for_block(
+                    &Block {
+                        header: template.header.clone(),
+                        transactions: rebuilt.clone().into_boxed_slice(),
+                    },
+                    &utxo_set,
+                )
+                .map_err(|e| anyhow::anyhow!("mempool witnesses unavailable: {e}"))?;
+            append_witness_commitment_from_nested(&mut coinbase, &mut rebuilt, Some(&nested))
+                .map_err(|e| anyhow::anyhow!("Failed to append witness commitment: {e}"))?;
+            rebuilt[0] = coinbase;
+            let tx_ids: Vec<_> = rebuilt.iter().map(calculate_tx_id).collect();
+            template.header.merkle_root = calculate_merkle_root_from_tx_ids(&tx_ids)
+                .map_err(|e| anyhow::anyhow!("Failed to calculate merkle root: {e}"))?;
+            template.transactions = rebuilt.into_boxed_slice();
+        }
 
         debug!(
             "Generated block template: height={}, prev_hash={:?}, {} transactions, merkle_root={:?}",
             height + 1,
             prev_block_hash,
             template.transactions.len(),
-            merkle_root
+            template.header.merkle_root
         );
 
         Ok(template)

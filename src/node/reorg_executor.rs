@@ -107,16 +107,22 @@ fn abort_disconnected_reorg(
     tree: &dyn Tree,
     codec: ValueCodec,
     disconnected_undos: &[BlockUndoLog],
-    live_muhash: Option<&mut blvm_muhash::MuHash3072>,
+    mut live_muhash: Option<&mut blvm_muhash::MuHash3072>,
     chain_view_held: bool,
 ) -> Result<()> {
-    restore_disconnected_coins(tree, codec, disconnected_undos, live_muhash)?;
+    restore_disconnected_coins(tree, codec, disconnected_undos, live_muhash.as_deref_mut())?;
     if chain_view_held {
         crate::node::chain_view::clear();
     }
     let restored: Vec<&BlockUndoLog> = disconnected_undos.iter().rev().collect();
     record_snapshot_coin_delta(storage, snapshot_batch_coin_delta(&[], &restored), None)?;
     storage.chain().clear_export_count_before_reorg()?;
+    if let Some(mh) = live_muhash {
+        storage
+            .chain()
+            .persist_ibd_utxo_muhash_running_only(&mh.serialize_running_state())?;
+    }
+    let _ = tree.remove(SNAPSHOT_REORG_ROLLBACK_KEY);
     Ok(())
 }
 
@@ -680,8 +686,18 @@ pub(crate) fn recover_snapshot_commit(storage: &Storage, blockstore: &BlockStore
             .get_header(&hash)?
             .with_context(|| format!("reorg journal tip {} has no header", hex::encode(hash)))?;
         storage.chain().update_tip(&hash, &header, height)?;
-        refresh_active_height_index(storage, blockstore, &hash, None)?;
         info!("[REORG] finished committed snapshot journal at height {height}");
+    }
+    // The journal stores only the new tip. Always rewrite height_index from
+    // that tip, including a crash after update_tip and before the index write.
+    refresh_active_height_index(storage, blockstore, &hash, None)?;
+    let mut stale = height.saturating_add(1);
+    while blockstore.get_hash_by_height(stale)?.is_some() {
+        blockstore.clear_height_index(stale)?;
+        stale = stale.saturating_add(1);
+        if stale == 0 {
+            break;
+        }
     }
     include_unrecorded_connects(storage, height)?;
     let _ = storage.chain().clear_export_count_before_reorg();
@@ -1176,7 +1192,7 @@ pub fn try_activate_heavier_fork(
     } else {
         None
     };
-    let mut live_muhash = if live_tree.is_some() && snapshot.is_some() {
+    let mut live_muhash = if live_tree.is_some() {
         running_hash_from_read(storage.chain().get_ibd_utxo_muhash_running())?
             .map(|bytes| blvm_muhash::MuHash3072::deserialize_running_state(&bytes))
     } else {
@@ -1371,7 +1387,7 @@ pub fn try_activate_heavier_fork(
     let mut new_witnesses = match witnesses_for_chain(blockstore, storage, &new_chain, protocol) {
         Ok(witnesses) => witnesses,
         Err(error) => {
-            if let Some((_, tree)) = &snapshot {
+            if let Some(tree) = &live_tree {
                 abort_disconnected_reorg(
                     storage,
                     tree.as_ref(),
@@ -1427,10 +1443,37 @@ pub fn try_activate_heavier_fork(
     }
     let network = protocol_network(protocol);
     if snapshot.is_some() || utxo_set.is_empty() {
+        let mut fork_spent: std::collections::HashSet<([u8; 32], u32)> =
+            std::collections::HashSet::new();
+        let mut fork_created: std::collections::HashSet<[u8; 32]> =
+            std::collections::HashSet::new();
         for (offset, block) in new_chain.iter().enumerate().skip(1) {
             let height = consensus_height.saturating_add(offset as u64);
-            if crate::node::sync::bip30_created_txid_is_live(storage, protocol, block, height)? {
-                if let Some((_, tree)) = &snapshot {
+            let live = match crate::node::sync::bip30_created_txid_is_live_after_prefix(
+                storage,
+                protocol,
+                block,
+                height,
+                &fork_spent,
+                &fork_created,
+            ) {
+                Ok(live) => live,
+                Err(error) => {
+                    if let Some(tree) = &live_tree {
+                        abort_disconnected_reorg(
+                            storage,
+                            tree.as_ref(),
+                            storage.utxo_value_codec(),
+                            &disconnected_undos,
+                            live_muhash.as_mut(),
+                            chain_view_held,
+                        )?;
+                    }
+                    return Err(error);
+                }
+            };
+            if live {
+                if let Some(tree) = &live_tree {
                     abort_disconnected_reorg(
                         storage,
                         tree.as_ref(),
@@ -1441,6 +1484,14 @@ pub fn try_activate_heavier_fork(
                     )?;
                 }
                 anyhow::bail!("reorg refused: BIP30 duplicate txid at height {height}");
+            }
+            for tx in &block.transactions {
+                for input in &tx.inputs {
+                    if input.prevout.index != 0xffffffff {
+                        fork_spent.insert((input.prevout.hash, input.prevout.index));
+                    }
+                }
+                fork_created.insert(blvm_protocol::block::calculate_tx_id(tx));
             }
         }
     }
@@ -1616,6 +1667,17 @@ pub fn try_activate_heavier_fork(
         storage
             .chain()
             .update_tip(&new_tip_hash, &new_tip_block.header, new_height)?;
+        for (offset, block) in result.connected_blocks.iter().enumerate() {
+            let hash = blockstore.get_block_hash(block);
+            let height = consensus_height
+                .saturating_add(offset as u64)
+                .saturating_add(1);
+            if let Err(e) = crate::network::bip157_handler::persist_connected_basic_filter(
+                storage, &hash, height,
+            ) {
+                tracing::warn!("Failed to persist compact filter at height {height}: {e}");
+            }
+        }
         Ok((new_tip_hash, new_height, new_tip_block))
     })();
     let (new_tip_hash, new_height, new_tip_block) = match finish {
@@ -1686,11 +1748,12 @@ pub fn try_activate_heavier_fork(
     if let Some(pool) = mempool {
         let disconnected_witnesses =
             witnesses_for_chain_best_effort(blockstore, storage, disconnected, protocol);
-        pool.apply_reorg(
+        pool.apply_reorg_and_evict_missing(
             disconnected,
             &disconnected_witnesses,
             &result.connected_blocks,
             utxo_set,
+            storage,
         );
     }
     if chain_view_held {
@@ -2364,6 +2427,201 @@ mod snapshot_delta_tests {
         assert_eq!(blocks.get_hash_by_height(1).unwrap(), Some(parent_hash));
         assert_eq!(blocks.get_hash_by_height(2).unwrap(), Some(winner_hash));
         assert_eq!(blocks.get_hash_by_height(3).unwrap(), Some(child_hash));
+    }
+
+    #[test]
+    fn recover_after_same_height_tip_rewrites_height_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        storage
+            .chain()
+            .set_ibd_utxo_canonical_tree("ibd_utxos")
+            .unwrap();
+        let tree = storage.open_tree("ibd_utxos").unwrap();
+        let genesis = BlockHeader {
+            version: 1,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [1u8; 32],
+            timestamp: 1_700_000_000,
+            bits: 0x207fffff,
+            nonce: 0,
+        };
+        let genesis_hash = blvm_consensus::block::block_header_hash(&genesis);
+        let stale = BlockHeader {
+            version: 1,
+            prev_block_hash: genesis_hash,
+            merkle_root: [2u8; 32],
+            timestamp: 1_700_000_001,
+            bits: 0x207fffff,
+            nonce: 1,
+        };
+        let stale_hash = blvm_consensus::block::block_header_hash(&stale);
+        let winner = BlockHeader {
+            version: 1,
+            prev_block_hash: genesis_hash,
+            merkle_root: [3u8; 32],
+            timestamp: 1_700_000_002,
+            bits: 0x207fffff,
+            nonce: 2,
+        };
+        let winner_hash = blvm_consensus::block::block_header_hash(&winner);
+        let blocks = storage.blocks();
+        blocks.store_header(&genesis_hash, &genesis).unwrap();
+        blocks.store_header(&stale_hash, &stale).unwrap();
+        blocks.store_header(&winner_hash, &winner).unwrap();
+        blocks.store_height(0, &genesis_hash).unwrap();
+        blocks.store_height(1, &stale_hash).unwrap();
+        storage
+            .chain()
+            .record_connected_block(&genesis_hash, 0, &genesis.prev_block_hash)
+            .unwrap();
+        storage
+            .chain()
+            .record_connected_block(&winner_hash, 1, &genesis_hash)
+            .unwrap();
+        storage
+            .chain()
+            .update_tip(&genesis_hash, &genesis, 0)
+            .unwrap();
+        storage
+            .chain()
+            .update_tip(&winner_hash, &winner, 1)
+            .unwrap();
+        // Crash after update_tip: tip is the winner, height 1 still names the stale sibling.
+        blocks.store_height(1, &stale_hash).unwrap();
+        commit_utxo_snapshot_delta(
+            tree.as_ref(),
+            storage.utxo_value_codec(),
+            &[],
+            &[],
+            Some((1, winner_hash)),
+            None,
+        )
+        .unwrap();
+
+        recover_snapshot_commit(&storage, blocks.as_ref()).unwrap();
+
+        assert_eq!(blocks.get_hash_by_height(1).unwrap(), Some(winner_hash));
+        let (tip, height) = storage.chain().get_tip_hash_and_height().unwrap();
+        assert_eq!(tip, winner_hash);
+        assert_eq!(height, 1);
+    }
+
+    #[test]
+    fn recover_shorter_fork_clears_stale_rows_above_the_new_tip() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        storage
+            .chain()
+            .set_ibd_utxo_canonical_tree("ibd_utxos")
+            .unwrap();
+        let tree = storage.open_tree("ibd_utxos").unwrap();
+        let genesis = BlockHeader {
+            version: 1,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [1u8; 32],
+            timestamp: 1_700_000_000,
+            bits: 0x207fffff,
+            nonce: 0,
+        };
+        let genesis_hash = blvm_consensus::block::block_header_hash(&genesis);
+        let old1 = BlockHeader {
+            version: 1,
+            prev_block_hash: genesis_hash,
+            merkle_root: [2u8; 32],
+            timestamp: 1_700_000_001,
+            bits: 0x207fffff,
+            nonce: 1,
+        };
+        let old1_hash = blvm_consensus::block::block_header_hash(&old1);
+        let old2 = BlockHeader {
+            version: 1,
+            prev_block_hash: old1_hash,
+            merkle_root: [3u8; 32],
+            timestamp: 1_700_000_002,
+            bits: 0x207fffff,
+            nonce: 2,
+        };
+        let old2_hash = blvm_consensus::block::block_header_hash(&old2);
+        let old3 = BlockHeader {
+            version: 1,
+            prev_block_hash: old2_hash,
+            merkle_root: [4u8; 32],
+            timestamp: 1_700_000_003,
+            bits: 0x207fffff,
+            nonce: 3,
+        };
+        let old3_hash = blvm_consensus::block::block_header_hash(&old3);
+        let new1 = BlockHeader {
+            version: 1,
+            prev_block_hash: genesis_hash,
+            merkle_root: [5u8; 32],
+            timestamp: 1_700_000_011,
+            bits: 0x207fffff,
+            nonce: 11,
+        };
+        let new1_hash = blvm_consensus::block::block_header_hash(&new1);
+        let new2 = BlockHeader {
+            version: 1,
+            prev_block_hash: new1_hash,
+            merkle_root: [6u8; 32],
+            timestamp: 1_700_000_012,
+            bits: 0x207fffff,
+            nonce: 12,
+        };
+        let new2_hash = blvm_consensus::block::block_header_hash(&new2);
+        let blocks = storage.blocks();
+        for (hash, header) in [
+            (genesis_hash, &genesis),
+            (old1_hash, &old1),
+            (old2_hash, &old2),
+            (old3_hash, &old3),
+            (new1_hash, &new1),
+            (new2_hash, &new2),
+        ] {
+            blocks.store_header(&hash, header).unwrap();
+        }
+        blocks.store_height(0, &genesis_hash).unwrap();
+        blocks.store_height(1, &old1_hash).unwrap();
+        blocks.store_height(2, &old2_hash).unwrap();
+        blocks.store_height(3, &old3_hash).unwrap();
+        storage
+            .chain()
+            .record_connected_block(&genesis_hash, 0, &genesis.prev_block_hash)
+            .unwrap();
+        storage
+            .chain()
+            .record_connected_block(&new1_hash, 1, &genesis_hash)
+            .unwrap();
+        storage
+            .chain()
+            .record_connected_block(&new2_hash, 2, &new1_hash)
+            .unwrap();
+        storage
+            .chain()
+            .update_tip(&genesis_hash, &genesis, 0)
+            .unwrap();
+        storage.chain().update_tip(&new1_hash, &new1, 1).unwrap();
+        storage.chain().update_tip(&new2_hash, &new2, 2).unwrap();
+        // Crash after update_tip: tip is the shorter fork, height index still names the old chain.
+        blocks.store_height(1, &old1_hash).unwrap();
+        blocks.store_height(2, &old2_hash).unwrap();
+        blocks.store_height(3, &old3_hash).unwrap();
+        commit_utxo_snapshot_delta(
+            tree.as_ref(),
+            storage.utxo_value_codec(),
+            &[],
+            &[],
+            Some((2, new2_hash)),
+            None,
+        )
+        .unwrap();
+
+        recover_snapshot_commit(&storage, blocks.as_ref()).unwrap();
+
+        assert_eq!(blocks.get_hash_by_height(1).unwrap(), Some(new1_hash));
+        assert_eq!(blocks.get_hash_by_height(2).unwrap(), Some(new2_hash));
+        assert_eq!(blocks.get_hash_by_height(3).unwrap(), None);
     }
 
     #[test]

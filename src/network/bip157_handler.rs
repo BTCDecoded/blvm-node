@@ -48,6 +48,45 @@ fn persist_filter_header(
     Ok(())
 }
 
+fn persist_filter_body(
+    storage: &Storage,
+    hash: &Hash,
+    filter: &blvm_protocol::bip158::CompactBlockFilter,
+) -> Result<()> {
+    storage
+        .blocks()
+        .store_filter(hash, filter.num_elements, filter.filter_data.as_slice())?;
+    Ok(())
+}
+
+fn stored_basic_filter(
+    storage: &Storage,
+    hash: &Hash,
+) -> Result<Option<blvm_protocol::bip158::CompactBlockFilter>> {
+    let Some((num_elements, filter_data)) = storage.blocks().get_filter(hash)? else {
+        return Ok(None);
+    };
+    Ok(Some(blvm_protocol::bip158::CompactBlockFilter {
+        filter_data: std::sync::Arc::new(filter_data),
+        num_elements,
+    }))
+}
+
+/// Persist the basic filter and header for one connected block.
+pub fn persist_connected_basic_filter(storage: &Storage, hash: &Hash, height: u64) -> Result<()> {
+    let filter_service = BlockFilterService::new();
+    let height = u32::try_from(height).unwrap_or(u32::MAX);
+    let filter = load_or_build_basic_filter(storage, &filter_service, hash, height)?;
+    persist_filter_body(storage, hash, &filter)?;
+    Ok(())
+}
+
+/// Persist stored filters through `stop_height` when the node serves them.
+pub fn persist_filters_through(storage: &Storage, stop_height: u32) -> Result<()> {
+    let filter_service = BlockFilterService::new();
+    ensure_filter_headers_through(storage, &filter_service, stop_height)
+}
+
 fn load_or_build_basic_filter(
     storage: &Storage,
     filter_service: &BlockFilterService,
@@ -69,6 +108,7 @@ fn load_or_build_basic_filter(
         &outputs.prev_hash,
         filter.filter_data.as_slice(),
     )?;
+    persist_filter_body(storage, hash, &filter)?;
     Ok(filter)
 }
 
@@ -159,6 +199,7 @@ pub(crate) fn persist_ibd_flushed_basic_filters(
             &outputs.prev_hash,
             filter.filter_data.as_slice(),
         )?;
+        persist_filter_body(storage, hash, &filter)?;
         if storage.blocks().get_filter_header(hash)?.is_none() {
             return Err(anyhow!("filter header was not stored"));
         }
@@ -194,11 +235,11 @@ pub fn handle_getcfilters(
         let Some(block_hash) = storage.blocks().get_hash_by_height(u64::from(height))? else {
             return Ok(Vec::new());
         };
-        let filter = match load_or_build_basic_filter(storage, filter_service, &block_hash, height)
-        {
-            Ok(filter) => filter,
-            Err(_) => return Ok(Vec::new()),
+        let filter = match stored_basic_filter(storage, &block_hash)? {
+            Some(filter) => filter,
+            None => return Ok(Vec::new()),
         };
+        let _ = (filter_service, height);
 
         responses.push(ProtocolMessage::Cfilter(CfilterMessage {
             filter_type: 0,
@@ -268,19 +309,19 @@ pub fn handle_getcfheaders_for_chain(
     if request.start_height > stop_height || stop_height - request.start_height >= 2000 {
         return Ok(None);
     }
-    if ensure_filter_headers_through(storage, filter_service, stop_height).is_err() {
-        return Ok(None);
-    }
-
+    let _ = filter_service;
     let mut filter_headers = Vec::new();
     for height in request.start_height..=stop_height {
         let Some(hash) = storage.blocks().get_hash_by_height(u64::from(height))? else {
             return Ok(None);
         };
-        let filter = match load_or_build_basic_filter(storage, filter_service, &hash, height) {
-            Ok(filter) => filter,
-            Err(_) => return Ok(None),
+        let filter = match stored_basic_filter(storage, &hash)? {
+            Some(filter) => filter,
+            None => return Ok(None),
         };
+        if storage.blocks().get_filter_header(&hash)?.is_none() {
+            return Ok(None);
+        }
         filter_headers.push(blvm_protocol::bip157::hash256(
             filter.filter_data.as_slice(),
         ));
@@ -362,10 +403,7 @@ pub fn handle_getcfcheckpt_for_chain(
     let Some(stop_height) = resolve_active_stop(storage, &request.stop_hash)? else {
         return Ok(None);
     };
-    if ensure_filter_headers_through(storage, filter_service, stop_height).is_err() {
-        return Ok(None);
-    }
-
+    let _ = filter_service;
     let mut filter_header_hashes = Vec::new();
     let checkpoint_interval = 1000u32;
     for height in (checkpoint_interval..=stop_height).step_by(checkpoint_interval as usize) {

@@ -19,6 +19,19 @@ pub fn setup_ipc_socket() -> (TempDir, PathBuf) {
     (temp_dir, socket_path)
 }
 
+/// Issue an id and record this process as the peer. Handshake checks `SO_PEERCRED`.
+pub fn issue_test_module(server: &ModuleIpcServer, id: &str) {
+    server.issue_module_id(id);
+    server.record_module_pid(id, std::process::id());
+}
+
+/// Same as [`issue_test_module`], with a manifest IPC generation.
+#[allow(dead_code)]
+pub fn issue_test_module_with_protocol(server: &ModuleIpcServer, id: &str, ipc_protocol: u32) {
+    server.issue_module_id_with_protocol(id, ipc_protocol);
+    server.record_module_pid(id, std::process::id());
+}
+
 pub fn spawn_ipc_server<A: NodeAPI + Send + Sync + 'static>(
     server_path: PathBuf,
     node_api: Arc<A>,
@@ -27,7 +40,7 @@ pub fn spawn_ipc_server<A: NodeAPI + Send + Sync + 'static>(
     // rejection path starts a server without issuing its id.
     spawn_ipc_server_with(server_path, node_api, |server| {
         for id in ["test", "test-module", "cov-test", "cov-wrap", "cov-int"] {
-            server.issue_module_id(id);
+            issue_test_module(&server, id);
         }
         server
     })

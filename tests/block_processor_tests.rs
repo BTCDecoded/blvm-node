@@ -185,9 +185,13 @@ fn test_load_witnesses_missing_post_segwit_fails_closed() {
 fn test_validate_block_with_context() {
     let (_temp_dir, storage) = create_test_storage();
     let protocol = BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap();
-    let block = create_test_block();
+    let block = protocol.get_network_params().genesis_block.clone();
     let mut utxo_set = UtxoSet::default();
-    let witnesses = create_empty_witnesses();
+    let witnesses: Vec<Vec<Witness>> = block
+        .transactions
+        .iter()
+        .map(|tx| tx.inputs.iter().map(|_| Witness::default()).collect())
+        .collect();
 
     // Store block first
     store_block_with_context(&storage.blocks(), &block, &witnesses, 0).unwrap();
@@ -202,8 +206,8 @@ fn test_validate_block_with_context() {
         0,
     );
 
-    // Validation should succeed for a valid empty block in regtest
-    assert!(result.is_ok());
+    // Validation should succeed for the regtest genesis block
+    assert!(result.is_ok(), "{result:?}");
 }
 
 #[test]

@@ -399,6 +399,14 @@ impl Node {
         self.network = network;
         self.mempool_manager
             .set_utxo_set_arc(self.network.utxo_set_arc());
+        if config.serve_compact_filters
+            && let Ok(Some(height)) = self.storage.chain().get_height()
+            && let Ok(stop) = u32::try_from(height)
+            && let Err(e) =
+                crate::network::bip157_handler::persist_filters_through(&self.storage, stop)
+        {
+            warn!("Failed to persist compact filters through height {height}: {e}");
+        }
         self.config = Some(config.clone());
 
         // Apply RPC config (max request size, request timeouts, connection limits).

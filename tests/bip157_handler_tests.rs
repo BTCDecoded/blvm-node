@@ -103,6 +103,8 @@ fn test_handle_getcfilters_uses_height_index_hash() {
     let block_hash = storage.blocks().get_block_hash(&block);
     storage.blocks().store_block(&block).unwrap();
     storage.blocks().store_height(0, &block_hash).unwrap();
+    blvm_node::network::bip157_handler::persist_connected_basic_filter(&storage, &block_hash, 0)
+        .unwrap();
 
     let request = GetCfiltersMessage {
         filter_type: 0,
@@ -117,7 +119,7 @@ fn test_handle_getcfilters_uses_height_index_hash() {
         }
         other => panic!("expected one cfilter, got {other:?}"),
     }
-    assert!(filter_service.has_filter(&block_hash));
+    assert!(storage.blocks().get_filter(&block_hash).unwrap().is_some());
 
     let again = handle_getcfilters(&request, &filter_service, Some(&storage)).unwrap();
     match again.as_slice() {
@@ -157,6 +159,8 @@ fn test_handle_getcfilters_reads_wire_output_scripts() {
         .store_block_wire_bytes(&block, 0, &payload)
         .unwrap();
     storage.blocks().store_height(0, &block_hash).unwrap();
+    blvm_node::network::bip157_handler::persist_connected_basic_filter(&storage, &block_hash, 0)
+        .unwrap();
     let expected =
         blvm_protocol::bip158::build_block_filter(&block_hash, block.transactions.as_ref(), &[])
             .unwrap();
@@ -385,6 +389,8 @@ fn test_handle_getcfheaders_genesis_previous_header_is_zero() {
     let block_hash = storage.blocks().get_block_hash(&block);
     storage.blocks().store_block(&block).unwrap();
     storage.blocks().store_height(0, &block_hash).unwrap();
+    blvm_node::network::bip157_handler::persist_connected_basic_filter(&storage, &block_hash, 0)
+        .unwrap();
     let request = GetCfheadersMessage {
         filter_type: 0,
         start_height: 0,
@@ -399,7 +405,15 @@ fn test_handle_getcfheaders_genesis_previous_header_is_zero() {
             assert_eq!(cfheaders.filter_headers.len(), 1);
             assert_eq!(
                 cfheaders.filter_headers[0],
-                filter_service.get_filter_header(0).unwrap().filter_hash
+                blvm_protocol::bip157::hash256(
+                    storage
+                        .blocks()
+                        .get_filter(&block_hash)
+                        .unwrap()
+                        .unwrap()
+                        .1
+                        .as_slice()
+                )
             );
         }
         other => panic!("expected cfheaders, got {other:?}"),
@@ -436,6 +450,8 @@ fn test_getcfilters_without_undo_includes_spent_scripts() {
     storage.blocks().store_block(&genesis).unwrap();
     storage.blocks().store_height(0, &genesis_hash).unwrap();
     storage.index_block(&genesis, &genesis_hash, 0).unwrap();
+    blvm_node::network::bip157_handler::persist_connected_basic_filter(&storage, &genesis_hash, 0)
+        .unwrap();
 
     let spend = Block {
         header: BlockHeader {
@@ -478,6 +494,8 @@ fn test_getcfilters_without_undo_includes_spent_scripts() {
     let spend_hash = storage.blocks().get_block_hash(&spend);
     storage.blocks().store_block(&spend).unwrap();
     storage.blocks().store_height(1, &spend_hash).unwrap();
+    blvm_node::network::bip157_handler::persist_connected_basic_filter(&storage, &spend_hash, 1)
+        .unwrap();
 
     let expected = blvm_protocol::bip158::build_block_filter(
         &spend_hash,
@@ -561,6 +579,8 @@ fn test_getcfilters_without_undo_or_txindex_walks_ancestors() {
     let genesis_txid = blvm_protocol::block::calculate_tx_id(&genesis.transactions[0]);
     storage.blocks().store_block(&genesis).unwrap();
     storage.blocks().store_height(0, &genesis_hash).unwrap();
+    blvm_node::network::bip157_handler::persist_connected_basic_filter(&storage, &genesis_hash, 0)
+        .unwrap();
 
     let spend = Block {
         header: BlockHeader {
@@ -603,6 +623,8 @@ fn test_getcfilters_without_undo_or_txindex_walks_ancestors() {
     let spend_hash = storage.blocks().get_block_hash(&spend);
     storage.blocks().store_block(&spend).unwrap();
     storage.blocks().store_height(1, &spend_hash).unwrap();
+    blvm_node::network::bip157_handler::persist_connected_basic_filter(&storage, &spend_hash, 1)
+        .unwrap();
 
     let expected = blvm_protocol::bip158::build_block_filter(
         &spend_hash,
