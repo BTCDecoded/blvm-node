@@ -156,3 +156,17 @@ async fn test_request_priority() {
     let pending = manager.get_pending_requests_for_peer(peer_addr);
     assert_eq!(pending.len(), 3);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn complete_request_rejects_a_reply_from_another_peer() {
+    let listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let manager =
+        NetworkManager::with_transport_preference(listen_addr, 100, TransportPreference::TCP_ONLY);
+    let owner: SocketAddr = "127.0.0.1:8333".parse().unwrap();
+    let other: SocketAddr = "127.0.0.1:8334".parse().unwrap();
+
+    let (request_id, rx) = manager.register_request(owner);
+    assert!(!manager.complete_request_from_peer(request_id, other, vec![9, 9, 9]));
+    assert!(manager.complete_request_from_peer(request_id, owner, vec![1, 2, 3]));
+    assert_eq!(rx.await.unwrap(), vec![1, 2, 3]);
+}

@@ -6580,3 +6580,49 @@ async fn mempool_expiry_overflow_keeps_a_young_transaction() {
     mempool.process_once().await.unwrap();
     assert!(mempool.get_transaction(&calculate_tx_id(&young)).is_some());
 }
+
+#[test]
+fn public_admit_waits_while_waiver_session_is_held() {
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    let mempool = Arc::new(MempoolManager::new());
+    let guard = mempool.lock_waiver_session();
+    let worker = {
+        let mempool = Arc::clone(&mempool);
+        thread::spawn(move || {
+            let _ = mempool.add_transaction(legacy_empty_script());
+        })
+    };
+    thread::sleep(Duration::from_millis(80));
+    assert!(
+        !worker.is_finished(),
+        "single-tx admit must wait for the waiver session"
+    );
+    drop(guard);
+    worker.join().expect("admit thread");
+}
+
+#[test]
+fn package_admit_waits_while_waiver_session_is_held() {
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    let mempool = Arc::new(MempoolManager::new());
+    let guard = mempool.lock_waiver_session();
+    let worker = {
+        let mempool = Arc::clone(&mempool);
+        thread::spawn(move || {
+            let _ = mempool.add_package(vec![legacy_empty_script()]);
+        })
+    };
+    thread::sleep(Duration::from_millis(80));
+    assert!(
+        !worker.is_finished(),
+        "package admit must wait for the waiver session"
+    );
+    drop(guard);
+    worker.join().expect("package admit thread");
+}

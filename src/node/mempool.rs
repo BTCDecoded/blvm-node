@@ -3122,7 +3122,7 @@ impl MempoolManager {
         let mut outcome = Ok(());
         let _package = FlagHold::enter(&self.admitting_package);
         for (tx, witnesses) in txs {
-            match self.add_transaction_with_witness(tx, witnesses) {
+            match self.admit_transaction_with_witness(tx, witnesses) {
                 Ok(admitted) => flags.push(admitted),
                 Err(error) => {
                     outcome = Err(error);
@@ -3332,17 +3332,19 @@ impl MempoolManager {
         tx: Transaction,
         witnesses: Option<Vec<Witness>>,
     ) -> Result<bool> {
-        // Package admission already holds `waiver_session`. The mutex is not
-        // reentrant, so the inner admit must not take it again.
-        let _waiver = if self.admitting_package.load(Ordering::Acquire) {
-            None
-        } else {
-            Some(
-                self.waiver_session
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-            )
-        };
+        let _waiver = self
+            .waiver_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.admit_transaction_with_witness(tx, witnesses)
+    }
+
+    /// Admit one transaction. The caller holds [`Self::waiver_session`].
+    fn admit_transaction_with_witness(
+        &self,
+        tx: Transaction,
+        witnesses: Option<Vec<Witness>>,
+    ) -> Result<bool> {
         debug!("Adding transaction to mempool");
 
         use blvm_protocol::block::calculate_tx_id;

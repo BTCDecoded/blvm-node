@@ -356,17 +356,69 @@ fn blocktxn_witness_fills_the_short_id_after_a_prefilled_coinbase() {
         header,
         transactions: vec![tx(1), tx(2)].into_boxed_slice(),
     };
-    let compact = create_compact_block(&block, 7, &HashSet::from([0]));
+    let witness = vec![vec![vec![OP_1]]];
+    let compact = create_compact_block_with_witnesses(
+        &block,
+        7,
+        &HashSet::from([0]),
+        &[None, Some(witness.clone())],
+    );
     let mut assembly = begin_compact_assembly(&compact, &HashMap::new()).unwrap();
     assert_eq!(assembly.missing, vec![1]);
-    let witness = vec![vec![vec![OP_1]]];
-    apply_blocktxn(&mut assembly, &[tx(2)], Some(&[witness.clone()])).unwrap();
+    apply_blocktxn(
+        &mut assembly,
+        &[tx(2)],
+        Some(std::slice::from_ref(&witness)),
+    )
+    .unwrap();
     let (reconstructed, witnesses) = completed_compact_block(&assembly).unwrap();
     assert_eq!(witnesses[1], witness);
     assert_eq!(
         reconstructed.transactions[1].outputs[0].script_pubkey,
         vec![OP_1]
     );
+}
+
+#[test]
+fn blocktxn_rejects_a_transaction_whose_short_id_does_not_match() {
+    use blvm_protocol::constants::SEQUENCE_FINAL;
+    use blvm_protocol::opcodes::OP_1;
+    use blvm_protocol::{OutPoint, TransactionInput, TransactionOutput};
+
+    let tx = |prev: u8| Transaction {
+        version: 1,
+        inputs: vec![TransactionInput {
+            prevout: OutPoint {
+                hash: [prev; 32],
+                index: 0,
+            },
+            script_sig: Vec::new(),
+            sequence: SEQUENCE_FINAL as u64,
+        }]
+        .into(),
+        outputs: vec![TransactionOutput {
+            value: 50_000,
+            script_pubkey: vec![OP_1],
+        }]
+        .into(),
+        lock_time: 0,
+    };
+    let header = BlockHeader {
+        version: 1,
+        prev_block_hash: [0; 32],
+        merkle_root: [0; 32],
+        timestamp: 0,
+        bits: 0,
+        nonce: 0,
+    };
+    let block = Block {
+        header,
+        transactions: vec![tx(1), tx(2)].into_boxed_slice(),
+    };
+    let compact = create_compact_block(&block, 7, &HashSet::from([0]));
+    let mut pending = begin_pending_compact(&compact, &HashMap::new()).unwrap();
+    let err = apply_pending_blocktxn(&mut pending, &[tx(9)], None).unwrap_err();
+    assert!(err.to_string().contains("short id mismatch"), "{err}");
 }
 
 fn bare_compact(short_ids: Vec<ShortTxId>) -> CompactBlock {

@@ -399,9 +399,9 @@ dependencies = [
 
 [[package]]
 name = "blvm-consensus"
-version = "0.1.108"
+version = "0.1.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e23cadb8e739c0d4da9092c74e39b0deab8771e91ab8f4017f9c6c1576d75f4"
+checksum = "d5597d594de040a0d87e0952126a77d7da63d245e98eae757f3f300e9728620c"
 dependencies = [
  "bitcoin_hashes",
  "blvm-primitives",
@@ -513,9 +513,9 @@ dependencies = [
 
 [[package]]
 name = "blvm-primitives"
-version = "0.1.49"
+version = "0.1.50"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a042f9da3a0594b92cbac123a4c8a38753d82890adaec556feab098cd693b1a4"
+checksum = "db88f1a6d660cbe33e70982b5cce16f5ccd1b0ee6c9c293653e37e0dedad5de9"
 dependencies = [
  "bitcoin_hashes",
  "ripemd",
@@ -529,9 +529,9 @@ dependencies = [
 
 [[package]]
 name = "blvm-protocol"
-version = "0.1.68"
+version = "0.1.70"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c3ea51f5a0443628cd75776495844d8446393b387ad8022acd8aaaa1af46895"
+checksum = "292df6cfaf248538a1a8a12bd2002862744f13c20a93d2c34f7ac6bf4026d0ac"
 dependencies = [
  "aead 0.5.2",
  "anyhow",
@@ -1439,7 +1439,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2512,7 +2512,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3296,7 +3296,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3962,7 +3962,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4332,7 +4332,7 @@ dependencies = [
  "errno 0.3.15",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4390,7 +4390,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4712,7 +4712,7 @@ version = "1.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
 dependencies = [
- "errno 0.3.15",
+ "errno 0.2.8",
  "libc",
 ]
 

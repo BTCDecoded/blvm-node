@@ -82,14 +82,17 @@ pub(crate) fn split_ibd_refused_inventory(
 }
 
 enum StagedCompact {
-    Fetch(Vec<[u8; 32]>),
+    Fetch {
+        current: Option<[u8; 32]>,
+        expired: Vec<(SocketAddr, [u8; 32])>,
+    },
     Complete {
-        assembly: crate::network::compact_blocks::CompactAssembly,
-        expired: Vec<[u8; 32]>,
+        pending: crate::network::compact_blocks::PendingCompact,
+        expired: Vec<(SocketAddr, [u8; 32])>,
     },
     Holes {
         indices: Vec<u16>,
-        expired: Vec<[u8; 32]>,
+        expired: Vec<(SocketAddr, [u8; 32])>,
     },
 }
 
@@ -347,6 +350,16 @@ impl NetworkManager {
             return Ok(());
         }
         let (block, witnesses) = completed_compact_block(assembly)?;
+        let tx_ids: Vec<_> = block
+            .transactions
+            .iter()
+            .map(blvm_protocol::block::calculate_tx_id)
+            .collect();
+        let merkle = blvm_protocol::mining::calculate_merkle_root_from_tx_ids(&tx_ids)
+            .map_err(|e| anyhow::anyhow!("compact block merkle root: {e}"))?;
+        if merkle != assembly.header.merkle_root {
+            anyhow::bail!("compact block merkle root does not match the header");
+        }
         let bytes =
             blvm_protocol::serialization::serialize_block_with_witnesses(&block, &witnesses, true);
         self.queue_block(bytes);
@@ -379,23 +392,24 @@ impl NetworkManager {
             })
             .unwrap_or_default();
 
-        let staged = self.stage_compact_block(block_hash, compact, &matches)?;
+        let staged = self.stage_compact_block(peer_addr, block_hash, compact, &matches)?;
         match staged {
-            StagedCompact::Fetch(hashes) => {
-                for hash in hashes {
+            StagedCompact::Fetch { current, expired } => {
+                self.send_expired_compact_getdata(&expired).await;
+                if let Some(hash) = current {
                     self.send_witness_block_getdata(peer_addr, hash).await;
                 }
             }
-            StagedCompact::Complete { assembly, expired } => {
-                for hash in expired {
-                    self.send_witness_block_getdata(peer_addr, hash).await;
+            StagedCompact::Complete { pending, expired } => {
+                self.send_expired_compact_getdata(&expired).await;
+                if let Err(error) = self.queue_completed_compact(&pending.assembly) {
+                    self.send_witness_block_getdata(pending.peer_addr, block_hash)
+                        .await;
+                    return Err(error);
                 }
-                self.queue_completed_compact(&assembly)?;
             }
             StagedCompact::Holes { indices, expired } => {
-                for hash in expired {
-                    self.send_witness_block_getdata(peer_addr, hash).await;
-                }
+                self.send_expired_compact_getdata(&expired).await;
                 let msg =
                     ProtocolMessage::GetBlockTxn(crate::network::protocol::GetBlockTxnMessage {
                         block_hash,
@@ -409,10 +423,17 @@ impl NetworkManager {
         Ok(())
     }
 
+    async fn send_expired_compact_getdata(&self, expired: &[(SocketAddr, [u8; 32])]) {
+        for (owner, hash) in expired {
+            self.send_witness_block_getdata(*owner, *hash).await;
+        }
+    }
+
     /// Lock the pending table, expire old assemblies, and record this one.
     /// The lock is released before the caller writes to the peer.
     fn stage_compact_block(
         &self,
+        peer_addr: SocketAddr,
         block_hash: [u8; 32],
         compact: &blvm_protocol::bip152::CompactBlock,
         matches: &std::collections::HashMap<
@@ -424,32 +445,45 @@ impl NetworkManager {
         >,
     ) -> Result<StagedCompact> {
         use crate::network::compact_blocks::{
-            CompactBudget, CompactDecision, assembly_retained_bytes, decide_compact_block,
+            CompactBudget, PendingCompactDecision, assembly_retained_bytes, decide_pending_compact,
         };
         use std::time::Instant;
 
         let mut pending = match self.pending_compact.lock() {
             Ok(pending) => pending,
-            Err(_) => return Ok(StagedCompact::Fetch(vec![block_hash])),
+            Err(_) => {
+                return Ok(StagedCompact::Fetch {
+                    current: Some(block_hash),
+                    expired: Vec::new(),
+                });
+            }
         };
         let now = Instant::now();
         let mut expired = Vec::new();
-        pending.retain(|hash, assembly| {
-            if assembly.expired_at(now) {
-                expired.push(*hash);
+        pending.retain(|hash, pending_compact| {
+            if pending_compact.expired_at(now) {
+                expired.push((pending_compact.peer_addr, *hash));
                 false
             } else {
                 true
             }
         });
+        if let Some(existing) = pending.get(&block_hash)
+            && existing.peer_addr != peer_addr
+        {
+            return Ok(StagedCompact::Fetch {
+                current: None,
+                expired,
+            });
+        }
         let same_hash = pending.contains_key(&block_hash);
         let assemblies = pending.len() - usize::from(same_hash);
         let retained_bytes = pending
             .iter()
             .filter(|(hash, _)| **hash != block_hash)
-            .map(|(_, assembly)| assembly_retained_bytes(assembly))
+            .map(|(_, pending_compact)| assembly_retained_bytes(&pending_compact.assembly))
             .sum();
-        let staged = match decide_compact_block(
+        let staged = match decide_pending_compact(
             compact,
             matches,
             CompactBudget {
@@ -458,29 +492,42 @@ impl NetworkManager {
                 same_hash,
             },
         )? {
-            CompactDecision::FullBlock => {
-                expired.push(block_hash);
-                StagedCompact::Fetch(expired)
-            }
-            CompactDecision::KeepCurrent => StagedCompact::Fetch(expired),
-            CompactDecision::Hold(mut assembly) if assembly.missing.is_empty() => {
-                if same_hash && let Some(previous) = pending.get(&block_hash) {
-                    assembly.started = previous.started;
+            PendingCompactDecision::FullBlock => {
+                pending.remove(&block_hash);
+                StagedCompact::Fetch {
+                    current: Some(block_hash),
+                    expired,
                 }
-                StagedCompact::Complete { assembly, expired }
             }
-            CompactDecision::Hold(mut assembly) => {
+            PendingCompactDecision::KeepCurrent => StagedCompact::Fetch {
+                current: None,
+                expired,
+            },
+            PendingCompactDecision::Hold(mut held) if held.assembly.missing.is_empty() => {
+                held.peer_addr = peer_addr;
                 if same_hash && let Some(previous) = pending.get(&block_hash) {
-                    assembly.started = previous.started;
+                    held.assembly.started = previous.assembly.started;
                 }
-                let indices = assembly
+                pending.remove(&block_hash);
+                StagedCompact::Complete {
+                    pending: held,
+                    expired,
+                }
+            }
+            PendingCompactDecision::Hold(mut held) => {
+                held.peer_addr = peer_addr;
+                if same_hash && let Some(previous) = pending.get(&block_hash) {
+                    held.assembly.started = previous.assembly.started;
+                }
+                let indices = held
+                    .assembly
                     .missing
                     .iter()
                     .map(|index| {
                         u16::try_from(*index).expect("decide_compact_block rejects a non-u16 index")
                     })
                     .collect::<Vec<_>>();
-                pending.insert(block_hash, assembly);
+                pending.insert(block_hash, held);
                 StagedCompact::Holes { indices, expired }
             }
         };
@@ -502,21 +549,61 @@ impl NetworkManager {
     }
 
     /// Fill a pending compact block from `blocktxn`, including witness stacks.
-    pub(crate) fn handle_blocktxn_fill(
+    pub(crate) async fn handle_blocktxn_fill(
         &self,
+        peer_addr: SocketAddr,
         msg: &crate::network::protocol::BlockTxnMessage,
     ) -> Result<()> {
-        use crate::network::compact_blocks::apply_blocktxn;
-        let Some(mut assembly) = self
-            .pending_compact
-            .lock()
-            .ok()
-            .and_then(|mut pending| pending.remove(&msg.block_hash))
-        else {
-            return Ok(());
+        use crate::network::compact_blocks::apply_pending_blocktxn;
+        enum Fill {
+            Ignore,
+            Complete(crate::network::compact_blocks::PendingCompact),
+            Fallback {
+                peer: SocketAddr,
+                hash: [u8; 32],
+                error: anyhow::Error,
+            },
+        }
+        let action = {
+            let mut pending = match self.pending_compact.lock() {
+                Ok(pending) => pending,
+                Err(_) => return Ok(()),
+            };
+            let Some(existing) = pending.get(&msg.block_hash) else {
+                return Ok(());
+            };
+            if existing.peer_addr != peer_addr {
+                Fill::Ignore
+            } else {
+                let mut held = pending
+                    .remove(&msg.block_hash)
+                    .expect("pending compact assembly");
+                match apply_pending_blocktxn(&mut held, &msg.transactions, msg.witnesses.as_deref())
+                {
+                    Ok(()) => Fill::Complete(held),
+                    Err(error) => Fill::Fallback {
+                        peer: held.peer_addr,
+                        hash: msg.block_hash,
+                        error,
+                    },
+                }
+            }
         };
-        apply_blocktxn(&mut assembly, &msg.transactions, msg.witnesses.as_deref())?;
-        self.queue_completed_compact(&assembly)
+        match action {
+            Fill::Ignore => Ok(()),
+            Fill::Complete(held) => {
+                if let Err(error) = self.queue_completed_compact(&held.assembly) {
+                    self.send_witness_block_getdata(held.peer_addr, msg.block_hash)
+                        .await;
+                    return Err(error);
+                }
+                Ok(())
+            }
+            Fill::Fallback { peer, hash, error } => {
+                self.send_witness_block_getdata(peer, hash).await;
+                Err(error)
+            }
+        }
     }
 
     /// Answer `getblocktxn`. An index past the block is an error and sends nothing.
@@ -1230,7 +1317,7 @@ impl NetworkManager {
                             )));
                     return Err(anyhow::anyhow!("BlockTxn with too many transactions"));
                 }
-                self.handle_blocktxn_fill(blocktxn_msg)?;
+                self.handle_blocktxn_fill(peer_addr, blocktxn_msg).await?;
                 return Ok(());
             }
             #[cfg(feature = "utxo-commitments")]
@@ -1591,5 +1678,182 @@ mod ibd_refusal_tests {
         assert!(!super::block_getdata_is_historical_download(1));
         assert!(!super::block_getdata_is_historical_download(16));
         assert!(super::block_getdata_is_historical_download(17));
+    }
+}
+
+#[cfg(test)]
+mod compact_peer_locks {
+    use super::block_hash_from_header;
+    use crate::network::compact_blocks::create_compact_block;
+    use crate::network::network_manager::NetworkManager;
+    use crate::network::protocol::BlockTxnMessage;
+    use blvm_protocol::block::calculate_tx_id;
+    use blvm_protocol::constants::SEQUENCE_FINAL;
+    use blvm_protocol::opcodes::OP_1;
+    use blvm_protocol::{
+        Block, BlockHeader, OutPoint, Transaction, TransactionInput, TransactionOutput,
+    };
+    use std::collections::HashSet;
+    use std::net::SocketAddr;
+
+    fn tx(prev: u8) -> Transaction {
+        Transaction {
+            version: 1,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: [prev; 32],
+                    index: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: SEQUENCE_FINAL as u64,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 50_000,
+                script_pubkey: vec![OP_1],
+            }]
+            .into(),
+            lock_time: 0,
+        }
+    }
+
+    fn header_with_merkle(merkle_root: [u8; 32]) -> BlockHeader {
+        BlockHeader {
+            version: 1,
+            prev_block_hash: [0; 32],
+            merkle_root,
+            timestamp: 0,
+            bits: 0,
+            nonce: 0,
+        }
+    }
+
+    fn two_tx_block(merkle_root: [u8; 32]) -> Block {
+        Block {
+            header: header_with_merkle(merkle_root),
+            transactions: vec![tx(1), tx(2)].into_boxed_slice(),
+        }
+    }
+
+    fn merkle_of(block: &Block) -> [u8; 32] {
+        let ids: Vec<_> = block.transactions.iter().map(calculate_tx_id).collect();
+        blvm_protocol::mining::calculate_merkle_root_from_tx_ids(&ids).unwrap()
+    }
+
+    fn manager() -> NetworkManager {
+        NetworkManager::new("127.0.0.1:18471".parse().unwrap())
+    }
+
+    #[tokio::test]
+    async fn foreign_blocktxn_leaves_the_owners_assembly() {
+        let nm = manager();
+        let owner: SocketAddr = "127.0.0.1:8333".parse().unwrap();
+        let other: SocketAddr = "127.0.0.1:8334".parse().unwrap();
+        let block = two_tx_block([0; 32]);
+        let compact = create_compact_block(&block, 7, &HashSet::from([0]));
+        let hash = block_hash_from_header(&compact.header);
+
+        nm.handle_cmpctblock(owner, &compact).await.unwrap();
+        assert_eq!(
+            nm.pending_compact
+                .lock()
+                .unwrap()
+                .get(&hash)
+                .unwrap()
+                .peer_addr,
+            owner
+        );
+
+        nm.handle_blocktxn_fill(
+            other,
+            &BlockTxnMessage {
+                block_hash: hash,
+                transactions: Vec::new(),
+                witnesses: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let pending = nm.pending_compact.lock().unwrap();
+        let held = pending.get(&hash).expect("owner assembly stays");
+        assert_eq!(held.peer_addr, owner);
+        assert_eq!(held.assembly.missing, vec![1]);
+    }
+
+    #[tokio::test]
+    async fn foreign_cmpctblock_does_not_replace_the_owners_assembly() {
+        let nm = manager();
+        let owner: SocketAddr = "127.0.0.1:8333".parse().unwrap();
+        let other: SocketAddr = "127.0.0.1:8334".parse().unwrap();
+        let block = two_tx_block([0; 32]);
+        let compact = create_compact_block(&block, 7, &HashSet::from([0]));
+        let hash = block_hash_from_header(&compact.header);
+
+        nm.handle_cmpctblock(owner, &compact).await.unwrap();
+        let started = nm
+            .pending_compact
+            .lock()
+            .unwrap()
+            .get(&hash)
+            .unwrap()
+            .assembly
+            .started;
+
+        nm.handle_cmpctblock(other, &compact).await.unwrap();
+
+        let pending = nm.pending_compact.lock().unwrap();
+        let held = pending.get(&hash).expect("owner assembly stays");
+        assert_eq!(held.peer_addr, owner);
+        assert_eq!(held.assembly.started, started);
+    }
+
+    #[tokio::test]
+    async fn owner_blocktxn_with_a_wrong_short_id_clears_pending() {
+        let nm = manager();
+        let owner: SocketAddr = "127.0.0.1:8333".parse().unwrap();
+        let block = two_tx_block([0; 32]);
+        let compact = create_compact_block(&block, 7, &HashSet::from([0]));
+        let hash = block_hash_from_header(&compact.header);
+
+        nm.handle_cmpctblock(owner, &compact).await.unwrap();
+        let err = nm
+            .handle_blocktxn_fill(
+                owner,
+                &BlockTxnMessage {
+                    block_hash: hash,
+                    transactions: vec![tx(9)],
+                    witnesses: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("short id mismatch"), "{err}");
+        assert!(!nm.pending_compact.lock().unwrap().contains_key(&hash));
+    }
+
+    #[tokio::test]
+    async fn completed_compact_rejects_a_merkle_mismatch() {
+        let nm = manager();
+        let owner: SocketAddr = "127.0.0.1:8333".parse().unwrap();
+        let block = two_tx_block([0; 32]);
+        let compact = create_compact_block(&block, 7, &HashSet::from([0, 1]));
+
+        let err = nm.handle_cmpctblock(owner, &compact).await.unwrap_err();
+        assert!(err.to_string().contains("merkle root"), "{err}");
+        assert_eq!(nm.pending_block_queue_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn completed_compact_queues_when_the_merkle_root_matches() {
+        let nm = manager();
+        let owner: SocketAddr = "127.0.0.1:8333".parse().unwrap();
+        let mut block = two_tx_block([0; 32]);
+        block.header.merkle_root = merkle_of(&block);
+        let compact = create_compact_block(&block, 7, &HashSet::from([0, 1]));
+
+        nm.handle_cmpctblock(owner, &compact).await.unwrap();
+        assert_eq!(nm.pending_block_queue_len(), 1);
+        assert!(nm.pending_compact.lock().unwrap().is_empty());
     }
 }

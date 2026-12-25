@@ -25,6 +25,7 @@ use blvm_protocol::segwit::Witness;
 use blvm_protocol::{Block, BlockHeader, Hash, Transaction};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 pub use blvm_protocol::bip152::{CompactBlock, ShortTxId};
@@ -192,6 +193,22 @@ pub struct CompactAssembly {
     pub short_id_bytes: usize,
 }
 
+/// In-flight compact reconstruction with the peer and short ids that must match.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingCompact {
+    pub assembly: CompactAssembly,
+    /// Peer that sent the `cmpctblock`. Only that peer may fill or replace it.
+    pub peer_addr: SocketAddr,
+    /// Short id expected at each block index. Prefill positions are `None`.
+    pub expected_short_ids: Vec<Option<ShortTxId>>,
+}
+
+impl PendingCompact {
+    pub fn expired_at(&self, now: Instant) -> bool {
+        self.assembly.expired_at(now)
+    }
+}
+
 impl CompactAssembly {
     pub fn expired_at(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.started) >= COMPACT_ASSEMBLY_DEADLINE
@@ -250,42 +267,61 @@ pub enum CompactDecision {
     KeepCurrent,
 }
 
+pub(crate) enum PendingCompactDecision {
+    Hold(PendingCompact),
+    FullBlock,
+    KeepCurrent,
+}
+
 /// Caps from the compact-block budget. A `FullBlock` result must be fetched with `getdata`.
 pub fn decide_compact_block(
     compact: &CompactBlock,
     matches: &HashMap<Hash, (Transaction, Option<Vec<Witness>>)>,
     budget: CompactBudget,
 ) -> Result<CompactDecision> {
+    Ok(match decide_pending_compact(compact, matches, budget)? {
+        PendingCompactDecision::Hold(pending) => CompactDecision::Hold(pending.assembly),
+        PendingCompactDecision::FullBlock => CompactDecision::FullBlock,
+        PendingCompactDecision::KeepCurrent => CompactDecision::KeepCurrent,
+    })
+}
+
+pub(crate) fn decide_pending_compact(
+    compact: &CompactBlock,
+    matches: &HashMap<Hash, (Transaction, Option<Vec<Witness>>)>,
+    budget: CompactBudget,
+) -> Result<PendingCompactDecision> {
     let total = compact
         .short_ids
         .len()
         .saturating_add(compact.prefilled_txs.len());
     if total > MAX_COMPACT_BLOCK_TXS {
-        return Ok(CompactDecision::FullBlock);
+        return Ok(PendingCompactDecision::FullBlock);
     }
-    let assembly = begin_compact_assembly(compact, matches)?;
-    if assembly.missing.len() > MAX_COMPACT_MISSING
-        || assembly
+    let pending = begin_pending_compact(compact, matches)?;
+    if pending.assembly.missing.len() > MAX_COMPACT_MISSING
+        || pending
+            .assembly
             .missing
             .iter()
             .any(|index| u16::try_from(*index).is_err())
     {
-        return Ok(CompactDecision::FullBlock);
+        return Ok(PendingCompactDecision::FullBlock);
     }
     let adding = if budget.same_hash { 0 } else { 1 };
     if budget.assemblies.saturating_add(adding) > MAX_PENDING_COMPACT {
-        return Ok(CompactDecision::FullBlock);
+        return Ok(PendingCompactDecision::FullBlock);
     }
     let next_bytes = budget
         .retained_bytes
-        .saturating_add(assembly_retained_bytes(&assembly));
+        .saturating_add(assembly_retained_bytes(&pending.assembly));
     if next_bytes > MAX_PENDING_COMPACT_BYTES {
         if budget.same_hash {
-            return Ok(CompactDecision::KeepCurrent);
+            return Ok(PendingCompactDecision::KeepCurrent);
         }
-        return Ok(CompactDecision::FullBlock);
+        return Ok(PendingCompactDecision::FullBlock);
     }
-    Ok(CompactDecision::Hold(assembly))
+    Ok(PendingCompactDecision::Hold(pending))
 }
 
 /// Place prefilled transactions and unique, non-conflicting pool matches.
@@ -295,6 +331,13 @@ pub fn begin_compact_assembly(
     compact_block: &CompactBlock,
     mempool_txs: &HashMap<Hash, (Transaction, Option<Vec<blvm_protocol::segwit::Witness>>)>,
 ) -> Result<CompactAssembly> {
+    Ok(begin_pending_compact(compact_block, mempool_txs)?.assembly)
+}
+
+pub(crate) fn begin_pending_compact(
+    compact_block: &CompactBlock,
+    mempool_txs: &HashMap<Hash, (Transaction, Option<Vec<blvm_protocol::segwit::Witness>>)>,
+) -> Result<PendingCompact> {
     let tx_only: HashMap<Hash, Transaction> = mempool_txs
         .iter()
         .map(|(hash, (tx, _))| (*hash, tx.clone()))
@@ -321,6 +364,7 @@ pub fn begin_compact_assembly(
         by_short.entry(short_id).or_insert(pair);
     }
     let missing_set: HashSet<usize> = missing.iter().copied().collect();
+    let mut expected_short_ids = vec![None; n];
     let mut next_block_index = 0usize;
     for &short_id in &compact_block.short_ids {
         while prefilled.contains(&next_block_index) {
@@ -328,6 +372,9 @@ pub fn begin_compact_assembly(
         }
         let block_index = next_block_index;
         next_block_index = next_block_index.saturating_add(1);
+        if block_index < expected_short_ids.len() {
+            expected_short_ids[block_index] = Some(short_id);
+        }
         if missing_set.contains(&block_index) {
             continue;
         }
@@ -338,13 +385,17 @@ pub fn begin_compact_assembly(
             slots[block_index] = Some(filled);
         }
     }
-    Ok(CompactAssembly {
-        header: compact_block.header.clone(),
-        nonce: compact_block.nonce,
-        slots,
-        missing,
-        started: Instant::now(),
-        short_id_bytes: 6usize.saturating_mul(compact_block.short_ids.len()),
+    Ok(PendingCompact {
+        assembly: CompactAssembly {
+            header: compact_block.header.clone(),
+            nonce: compact_block.nonce,
+            slots,
+            missing,
+            started: Instant::now(),
+            short_id_bytes: 6usize.saturating_mul(compact_block.short_ids.len()),
+        },
+        peer_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+        expected_short_ids,
     })
 }
 
@@ -369,6 +420,38 @@ pub fn apply_blocktxn(
         assembly.slots[index] = Some((transactions[i].clone(), witness));
     }
     assembly.missing.clear();
+    Ok(())
+}
+
+/// Fill a pending compact block and reject a `blocktxn` whose short ids do not match.
+pub(crate) fn apply_pending_blocktxn(
+    pending: &mut PendingCompact,
+    transactions: &[Transaction],
+    witnesses: Option<&[Vec<blvm_protocol::segwit::Witness>]>,
+) -> Result<()> {
+    if transactions.len() != pending.assembly.missing.len() {
+        anyhow::bail!(
+            "blocktxn count {} does not match {} missing positions",
+            transactions.len(),
+            pending.assembly.missing.len()
+        );
+    }
+    for (i, &index) in pending.assembly.missing.iter().enumerate() {
+        if index >= pending.assembly.slots.len() {
+            anyhow::bail!("blocktxn index {index} is past the compact block");
+        }
+        let witness = witnesses.and_then(|all| all.get(i).cloned());
+        let Some(expected) = pending.expected_short_ids.get(index).copied().flatten() else {
+            anyhow::bail!("blocktxn index {index} has no compact short id");
+        };
+        let wtxid = crate::network::txhash::calculate_wtxid(&transactions[i], witness.as_deref());
+        let got = calculate_short_tx_id(&pending.assembly.header, &wtxid, pending.assembly.nonce);
+        if got != expected {
+            anyhow::bail!("blocktxn short id mismatch at position {index}");
+        }
+        pending.assembly.slots[index] = Some((transactions[i].clone(), witness));
+    }
+    pending.assembly.missing.clear();
     Ok(())
 }
 

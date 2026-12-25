@@ -43,6 +43,20 @@ pub enum ServiceType {
     ModuleServing,
 }
 
+/// Internal bandwidth key. Chunk and tip serving stay off the public enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TrackedService {
+    Public(ServiceType),
+    UtxoChunk,
+    UtxoTip,
+}
+
+impl From<ServiceType> for TrackedService {
+    fn from(service_type: ServiceType) -> Self {
+        Self::Public(service_type)
+    }
+}
+
 /// Service-specific bandwidth limits
 #[derive(Debug, Clone)]
 pub struct ServiceLimits {
@@ -165,17 +179,18 @@ pub struct BandwidthProtectionManager {
     /// IBD protection (reused for backward compatibility)
     ibd_protection: Arc<IbdProtectionManager>,
     /// Service-specific limits
-    service_limits: HashMap<ServiceType, ServiceLimits>,
+    service_limits: HashMap<TrackedService, ServiceLimits>,
     /// Per-peer service bandwidth tracking
-    peer_service_bandwidth: Arc<Mutex<HashMap<(SocketAddr, ServiceType), ServiceBandwidthTracker>>>,
+    peer_service_bandwidth:
+        Arc<Mutex<HashMap<(SocketAddr, TrackedService), ServiceBandwidthTracker>>>,
     /// Per-IP service bandwidth tracking
-    ip_service_bandwidth: Arc<Mutex<HashMap<(IpAddr, ServiceType), ServiceBandwidthTracker>>>,
+    ip_service_bandwidth: Arc<Mutex<HashMap<(IpAddr, TrackedService), ServiceBandwidthTracker>>>,
     /// Per-subnet service bandwidth tracking (IPv4 /24)
     ipv4_subnet_service_bandwidth:
-        Arc<Mutex<HashMap<([u8; 3], ServiceType), ServiceBandwidthTracker>>>,
+        Arc<Mutex<HashMap<([u8; 3], TrackedService), ServiceBandwidthTracker>>>,
     /// Per-subnet service bandwidth tracking (IPv6 /64)
     ipv6_subnet_service_bandwidth:
-        Arc<Mutex<HashMap<([u8; 8], ServiceType), ServiceBandwidthTracker>>>,
+        Arc<Mutex<HashMap<([u8; 8], TrackedService), ServiceBandwidthTracker>>>,
 }
 
 impl BandwidthProtectionManager {
@@ -185,7 +200,7 @@ impl BandwidthProtectionManager {
 
         // Set default limits for each service
         service_limits.insert(
-            ServiceType::Filters,
+            TrackedService::Public(ServiceType::Filters),
             ServiceLimits {
                 max_bandwidth_per_peer_per_day: 5 * 1024 * 1024 * 1024, // 5 GB/day
                 max_bandwidth_per_peer_per_hour: 1024 * 1024 * 1024,    // 1 GB/hour
@@ -199,7 +214,7 @@ impl BandwidthProtectionManager {
         );
 
         service_limits.insert(
-            ServiceType::PackageRelay,
+            TrackedService::Public(ServiceType::PackageRelay),
             ServiceLimits {
                 max_bandwidth_per_peer_per_day: 10 * 1024 * 1024 * 1024, // 10 GB/day
                 max_bandwidth_per_peer_per_hour: 2 * 1024 * 1024 * 1024, // 2 GB/hour
@@ -213,7 +228,7 @@ impl BandwidthProtectionManager {
         );
 
         service_limits.insert(
-            ServiceType::UtxoSet,
+            TrackedService::Public(ServiceType::UtxoSet),
             ServiceLimits {
                 max_bandwidth_per_peer_per_day: 50 * 1024 * 1024 * 1024, // 50 GB/day (full UTXO set is huge)
                 max_bandwidth_per_peer_per_hour: 10 * 1024 * 1024 * 1024, // 10 GB/hour
@@ -226,8 +241,41 @@ impl BandwidthProtectionManager {
             },
         );
 
+        // Same payload class as a full UTXO set download, sliced into 1024-coin chunks.
+        // Request count stays unlimited: an honest download is `utxo_count / 1024` requests.
         service_limits.insert(
-            ServiceType::FilteredBlocks,
+            TrackedService::UtxoChunk,
+            ServiceLimits {
+                max_bandwidth_per_peer_per_day: 50 * 1024 * 1024 * 1024,
+                max_bandwidth_per_peer_per_hour: 10 * 1024 * 1024 * 1024,
+                max_bandwidth_per_ip_per_day: 100 * 1024 * 1024 * 1024,
+                max_bandwidth_per_ip_per_hour: 20 * 1024 * 1024 * 1024,
+                max_bandwidth_per_subnet_per_day: 500 * 1024 * 1024 * 1024,
+                max_bandwidth_per_subnet_per_hour: 100 * 1024 * 1024 * 1024,
+                max_requests_per_hour: None,
+                cpu_time_limit_ms: None,
+            },
+        );
+
+        // Honest client (`watch_tip_commitment`): poll every 600s, up to two
+        // commitments per cycle (tip and tip-6). A 3600s window can include
+        // both endpoints, so 7 cycles × 2 = 14 requests/hour.
+        service_limits.insert(
+            TrackedService::UtxoTip,
+            ServiceLimits {
+                max_bandwidth_per_peer_per_day: 50 * 1024 * 1024 * 1024,
+                max_bandwidth_per_peer_per_hour: 10 * 1024 * 1024 * 1024,
+                max_bandwidth_per_ip_per_day: 100 * 1024 * 1024 * 1024,
+                max_bandwidth_per_ip_per_hour: 20 * 1024 * 1024 * 1024,
+                max_bandwidth_per_subnet_per_day: 500 * 1024 * 1024 * 1024,
+                max_bandwidth_per_subnet_per_hour: 100 * 1024 * 1024 * 1024,
+                max_requests_per_hour: Some(14),
+                cpu_time_limit_ms: None,
+            },
+        );
+
+        service_limits.insert(
+            TrackedService::Public(ServiceType::FilteredBlocks),
             ServiceLimits {
                 max_bandwidth_per_peer_per_day: 20 * 1024 * 1024 * 1024, // 20 GB/day
                 max_bandwidth_per_peer_per_hour: 5 * 1024 * 1024 * 1024, // 5 GB/hour
@@ -241,7 +289,7 @@ impl BandwidthProtectionManager {
         );
 
         service_limits.insert(
-            ServiceType::ModuleServing,
+            TrackedService::Public(ServiceType::ModuleServing),
             ServiceLimits {
                 max_bandwidth_per_peer_per_day: 100 * 1024 * 1024 * 1024, // 100 GB/day (modules can be large)
                 max_bandwidth_per_peer_per_hour: 20 * 1024 * 1024 * 1024, // 20 GB/hour
@@ -255,7 +303,7 @@ impl BandwidthProtectionManager {
         );
 
         service_limits.insert(
-            ServiceType::TransactionRelay,
+            TrackedService::Public(ServiceType::TransactionRelay),
             ServiceLimits {
                 max_bandwidth_per_peer_per_day: 50 * 1024 * 1024 * 1024, // 50 GB/day
                 max_bandwidth_per_peer_per_hour: 10 * 1024 * 1024 * 1024, // 10 GB/hour
@@ -282,6 +330,31 @@ impl BandwidthProtectionManager {
     pub async fn check_service_request(
         &self,
         service_type: ServiceType,
+        peer_addr: SocketAddr,
+    ) -> Result<bool, String> {
+        self.check_tracked_request(service_type.into(), peer_addr)
+            .await
+    }
+
+    pub(crate) async fn check_utxo_chunk_request(
+        &self,
+        peer_addr: SocketAddr,
+    ) -> Result<bool, String> {
+        self.check_tracked_request(TrackedService::UtxoChunk, peer_addr)
+            .await
+    }
+
+    pub(crate) async fn check_utxo_tip_request(
+        &self,
+        peer_addr: SocketAddr,
+    ) -> Result<bool, String> {
+        self.check_tracked_request(TrackedService::UtxoTip, peer_addr)
+            .await
+    }
+
+    async fn check_tracked_request(
+        &self,
+        service_type: TrackedService,
         peer_addr: SocketAddr,
     ) -> Result<bool, String> {
         let limits = match self.service_limits.get(&service_type) {
@@ -440,6 +513,26 @@ impl BandwidthProtectionManager {
         peer_addr: SocketAddr,
         bytes: u64,
     ) {
+        self.record_tracked_bandwidth(service_type.into(), peer_addr, bytes)
+            .await;
+    }
+
+    pub(crate) async fn record_utxo_chunk_bandwidth(&self, peer_addr: SocketAddr, bytes: u64) {
+        self.record_tracked_bandwidth(TrackedService::UtxoChunk, peer_addr, bytes)
+            .await;
+    }
+
+    pub(crate) async fn record_utxo_tip_bandwidth(&self, peer_addr: SocketAddr, bytes: u64) {
+        self.record_tracked_bandwidth(TrackedService::UtxoTip, peer_addr, bytes)
+            .await;
+    }
+
+    async fn record_tracked_bandwidth(
+        &self,
+        service_type: TrackedService,
+        peer_addr: SocketAddr,
+        bytes: u64,
+    ) {
         let ip = peer_addr.ip();
 
         // Record per-peer bandwidth
@@ -487,6 +580,21 @@ impl BandwidthProtectionManager {
 
     /// Record a service request (for rate limiting)
     pub async fn record_service_request(&self, service_type: ServiceType, peer_addr: SocketAddr) {
+        self.record_tracked_request(service_type.into(), peer_addr)
+            .await;
+    }
+
+    pub(crate) async fn record_utxo_chunk_request(&self, peer_addr: SocketAddr) {
+        self.record_tracked_request(TrackedService::UtxoChunk, peer_addr)
+            .await;
+    }
+
+    pub(crate) async fn record_utxo_tip_request(&self, peer_addr: SocketAddr) {
+        self.record_tracked_request(TrackedService::UtxoTip, peer_addr)
+            .await;
+    }
+
+    async fn record_tracked_request(&self, service_type: TrackedService, peer_addr: SocketAddr) {
         let ip = peer_addr.ip();
 
         // Record per-peer request
@@ -512,7 +620,10 @@ impl BandwidthProtectionManager {
 
     /// Check CPU time limit (for CPU-intensive services like filter generation)
     pub fn check_cpu_time_limit(&self, service_type: ServiceType, cpu_time_ms: u64) -> bool {
-        let limits = match self.service_limits.get(&service_type) {
+        let limits = match self
+            .service_limits
+            .get(&TrackedService::Public(service_type))
+        {
             Some(l) => l,
             None => return true, // No limit = allow
         };
@@ -562,7 +673,8 @@ impl BandwidthProtectionManager {
 
     /// Update service limits (for configuration updates)
     pub fn update_service_limits(&mut self, service_type: ServiceType, limits: ServiceLimits) {
-        self.service_limits.insert(service_type, limits);
+        self.service_limits
+            .insert(TrackedService::Public(service_type), limits);
     }
 }
 

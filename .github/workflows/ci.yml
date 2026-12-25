@@ -1200,10 +1200,16 @@ jobs:
           RUNSCRIPT=$(mktemp /tmp/fuzz-run-XXXXXX.sh)
           cat > "$RUNSCRIPT" << 'SCRIPT'
           #!/usr/bin/env bash
+          set -o pipefail
           t=$1
           bin="$PWD/target/x86_64-unknown-linux-gnu/release/$t"
           echo "▶ $t"
           timeout 210 "$bin" "corpus/$t" -- -max_total_time=60 -timeout=10 -max_len=100000 2>&1 | tail -3
+          status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "❌ $t failed: $status"
+            exit "$status"
+          fi
           echo "✓ $t"
           SCRIPT
           chmod +x "$RUNSCRIPT"
