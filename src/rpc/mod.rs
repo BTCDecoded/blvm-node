@@ -583,6 +583,16 @@ impl RpcManager {
                      to explicitly opt out of this safety check."
             ));
         }
+        #[cfg(feature = "quinn")]
+        if let Some(quinn_addr) = self.quinn_addr
+            && self.public_bind_without_auth(quinn_addr)
+        {
+            return Err(anyhow::anyhow!(
+                "QUIC RPC server would bind to public address {quinn_addr} without authentication. \
+                     Configure rpc.auth (add tokens) or call .allow_unauthenticated_rpc(true) \
+                     to explicitly opt out of this safety check."
+            ));
+        }
 
         info!("Starting TCP RPC server on {}", self.server_addr);
 

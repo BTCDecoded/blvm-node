@@ -572,8 +572,7 @@ impl AssumeUtxoManager {
                 "snapshot UTXO count {utxo_count} exceeds {MAX_SNAPSHOT_UTXOS}"
             ));
         }
-        let mut utxo_set =
-            UtxoSet::with_capacity_and_hasher(utxo_count as usize, Default::default());
+        let mut utxo_set = UtxoSet::default();
         for i in 0..utxo_count {
             reader.read_exact(&mut buf4)?;
             let entry_len = u32::from_le_bytes(buf4) as usize;
@@ -750,6 +749,26 @@ mod tests {
         let err = AssumeUtxoManager::read_snapshot_from_reader(&mut std::io::Cursor::new(bytes))
             .expect_err("an oversized entry must fail before it is read");
         assert!(err.to_string().contains("exceeds 4000000"), "{err}");
+    }
+
+    #[test]
+    fn snapshot_header_with_huge_count_fails_on_the_first_missing_entry() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 32]);
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 32]);
+        bytes.extend_from_slice(&500_000_000u64.to_le_bytes());
+        assert_eq!(bytes.len(), 84);
+        let err = AssumeUtxoManager::read_snapshot_from_reader(&mut std::io::Cursor::new(bytes))
+            .expect_err("a short snapshot must fail on the first missing entry");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("failed to fill whole buffer")
+                || msg.contains("UnexpectedEof")
+                || msg.contains("failed to fill"),
+            "{msg}"
+        );
     }
 
     #[test]

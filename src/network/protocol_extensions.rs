@@ -9,11 +9,11 @@
 //! - FilteredBlock: Response with filtered transactions
 
 use crate::network::protocol::*;
-use crate::network::txhash::calculate_txid;
 use crate::node::mempool::MempoolManager;
 use crate::storage::Storage;
 use crate::utils::option_to_result;
 use anyhow::Result;
+use blvm_protocol::block::calculate_tx_id;
 #[cfg(feature = "utxo-commitments")]
 use blvm_protocol::spam_filter::SpamFilter;
 #[cfg(feature = "utxo-commitments")]
@@ -46,30 +46,91 @@ pub async fn handle_get_utxo_set(
 
     let (block_height, block_hash) =
         chain_utxo_position(&storage, message.height, message.block_hash)?;
+
+    #[cfg(feature = "utxo-commitments")]
+    if let Some(commitment) =
+        crate::node::sync::stored_commitment_at(&storage, block_height, block_hash)?
+    {
+        return Ok(utxo_set_message_from_commitment(UTXOCommitment {
+            merkle_root: commitment.merkle_root,
+            total_supply: commitment.total_supply,
+            utxo_count: commitment.utxo_count,
+            block_height: commitment.block_height,
+            block_hash: commitment.block_hash,
+        }));
+    }
+    #[cfg(feature = "utxo-commitments")]
+    if let Some(cached) = cached_tip_commitment(block_height, &block_hash) {
+        return Ok(utxo_set_message_from_commitment(UTXOCommitment {
+            merkle_root: cached.merkle_root,
+            total_supply: cached.total_supply,
+            utxo_count: cached.utxo_count,
+            block_height: cached.block_height,
+            block_hash: cached.block_hash,
+        }));
+    }
+
+    let storage_for_build = Arc::clone(&storage);
+    let commitment = tokio::task::spawn_blocking(move || {
+        build_tip_utxo_commitment(&storage_for_build, block_height, block_hash)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("GetUTXOSet join: {e}"))??;
+
+    #[cfg(feature = "utxo-commitments")]
+    store_tip_commitment(blvm_protocol::UTXOCommitment {
+        merkle_root: commitment.merkle_root,
+        total_supply: commitment.total_supply,
+        utxo_count: commitment.utxo_count,
+        block_height: commitment.block_height,
+        block_hash: commitment.block_hash,
+    });
+
+    Ok(utxo_set_message_from_commitment(commitment))
+}
+
+fn utxo_set_message_from_commitment(commitment: UTXOCommitment) -> UTXOSetMessage {
+    let request_id: u64 = rand::random();
+    UTXOSetMessage {
+        request_id,
+        utxo_count: commitment.utxo_count,
+        commitment,
+        is_complete: true,
+        chunk_id: None,
+    }
+}
+
+fn build_tip_utxo_commitment(
+    storage: &Storage,
+    block_height: u64,
+    block_hash: [u8; 32],
+) -> Result<UTXOCommitment> {
     let utxo_set = storage.load_chain_utxo_set()?;
     let utxo_count = utxo_set.len() as u64;
 
-    // Build Merkle tree from UTXO set
     #[cfg(feature = "utxo-commitments")]
-    let mut utxo_tree = UtxoMerkleTree::new()
-        .map_err(|e| anyhow::anyhow!("Failed to create UTXO Merkle tree: {e:?}"))?;
-
-    #[cfg(feature = "utxo-commitments")]
-    for (outpoint, utxo) in &utxo_set {
-        utxo_tree
-            .insert(*outpoint, utxo.as_ref().clone())
-            .map_err(|e| anyhow::anyhow!("Failed to insert UTXO into tree: {e:?}"))?;
-    }
-
-    // Generate commitment
-    #[cfg(feature = "utxo-commitments")]
-    let commitment = utxo_tree.generate_commitment(block_hash, block_height);
+    let commitment = {
+        let mut utxo_tree = UtxoMerkleTree::new()
+            .map_err(|e| anyhow::anyhow!("Failed to create UTXO Merkle tree: {e:?}"))?;
+        for (outpoint, utxo) in &utxo_set {
+            utxo_tree
+                .insert(*outpoint, utxo.as_ref().clone())
+                .map_err(|e| anyhow::anyhow!("Failed to insert UTXO into tree: {e:?}"))?;
+        }
+        let built = utxo_tree.generate_commitment(block_hash, block_height);
+        UTXOCommitment {
+            merkle_root: built.merkle_root,
+            total_supply: built.total_supply,
+            utxo_count: built.utxo_count,
+            block_height: built.block_height,
+            block_hash: built.block_hash,
+        }
+    };
 
     #[cfg(not(feature = "utxo-commitments"))]
     let commitment = {
-        // Calculate total supply (only needed when utxo-commitments feature is disabled)
         let total_supply: u64 = utxo_set.values().map(|utxo| utxo.value as u64).sum();
-        crate::network::protocol::UTXOCommitment {
+        UTXOCommitment {
             merkle_root: [0; 32],
             total_supply,
             utxo_count,
@@ -78,22 +139,7 @@ pub async fn handle_get_utxo_set(
         }
     };
 
-    // Generate a cryptographically random request_id to avoid collisions in the pending map.
-    let request_id: u64 = rand::random();
-
-    Ok(UTXOSetMessage {
-        request_id, // Generate ID from message content
-        commitment: UTXOCommitment {
-            merkle_root: commitment.merkle_root,
-            total_supply: commitment.total_supply,
-            utxo_count: commitment.utxo_count,
-            block_height: commitment.block_height,
-            block_hash: commitment.block_hash,
-        },
-        utxo_count,
-        is_complete: true,
-        chunk_id: None,
-    })
+    Ok(commitment)
 }
 
 fn chain_utxo_position(
@@ -450,9 +496,9 @@ pub async fn handle_get_filtered_block(
     // Generate transaction indices (positions of filtered transactions in original block)
     let mut transaction_indices = Vec::new();
     let filtered_txids: std::collections::HashSet<_> =
-        filtered_txs.iter().map(calculate_txid).collect();
+        filtered_txs.iter().map(calculate_tx_id).collect();
     for (original_idx, tx) in block.transactions.iter().enumerate() {
-        let txid = calculate_txid(tx);
+        let txid = calculate_tx_id(tx);
         if filtered_txids.contains(&txid) {
             transaction_indices.push(original_idx as u32);
         }
@@ -466,7 +512,7 @@ pub async fn handle_get_filtered_block(
     #[cfg(feature = "utxo-commitments")]
     // Add outputs from filtered transactions
     for (tx_idx, tx) in filtered_txs.iter().enumerate() {
-        let txid = calculate_txid(tx);
+        let txid = calculate_tx_id(tx);
         let is_coinbase_tx = transaction_indices.get(tx_idx) == Some(&0);
         for (output_idx, output) in tx.outputs.iter().enumerate() {
             use blvm_protocol::OutPoint;
@@ -770,8 +816,8 @@ pub fn deserialize_filtered_block(data: &[u8]) -> Result<FilteredBlockMessage> {
 #[cfg(all(test, feature = "utxo-commitments"))]
 mod tests {
     use super::{
-        ChunkCacheSource, handle_get_utxo_chunk, handle_get_utxo_proof, handle_get_utxo_tip,
-        store_chunk_coins, store_tip_commitment,
+        ChunkCacheSource, handle_get_filtered_block, handle_get_utxo_chunk, handle_get_utxo_proof,
+        handle_get_utxo_set, handle_get_utxo_tip, store_chunk_coins, store_tip_commitment,
     };
     use crate::network::protocol::GetUTXOProofMessage;
     use crate::storage::Storage;
@@ -949,5 +995,151 @@ mod tests {
         )
         .await;
         assert!(proof.is_ok(), "{proof:?}");
+    }
+
+    fn genesis_block() -> blvm_protocol::Block {
+        let tx = blvm_protocol::Transaction {
+            version: 1,
+            inputs: blvm_protocol::tx_inputs![blvm_protocol::TransactionInput {
+                prevout: blvm_protocol::OutPoint {
+                    hash: [0u8; 32],
+                    index: 0xffffffff,
+                },
+                script_sig: vec![0x51],
+                sequence: 0xffffffff,
+            }],
+            outputs: blvm_protocol::tx_outputs![blvm_protocol::TransactionOutput {
+                value: 50_000,
+                script_pubkey: vec![OP_1],
+            }],
+            lock_time: 0,
+        };
+        let txid = blvm_protocol::block::calculate_tx_id(&tx);
+        blvm_protocol::Block {
+            header: blvm_protocol::BlockHeader {
+                version: 1,
+                prev_block_hash: [0u8; 32],
+                merkle_root: txid,
+                timestamp: 1_700_000_000,
+                bits: 0x1d00ffff,
+                nonce: 1,
+            },
+            transactions: vec![tx].into(),
+        }
+    }
+
+    fn store_genesis(storage: &Storage) -> [u8; 32] {
+        let block = genesis_block();
+        let hash = storage.blocks().get_block_hash(&block);
+        storage.blocks().store_block(&block).unwrap();
+        storage.blocks().store_height(0, &hash).unwrap();
+        storage.chain().initialize(&block.header).unwrap();
+        hash
+    }
+
+    #[tokio::test]
+    async fn filtered_block_commitment_uses_the_consensus_txid() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Storage::new(dir.path()).unwrap());
+        let hash = store_genesis(&storage);
+        let block = storage.blocks().get_block(&hash).unwrap().unwrap();
+        let tx = &block.transactions[0];
+        let txid = blvm_protocol::block::calculate_tx_id(tx);
+        let response = handle_get_filtered_block(
+            crate::network::protocol::GetFilteredBlockMessage {
+                request_id: 1,
+                block_hash: hash,
+                filter_preferences: crate::network::protocol::FilterPreferences {
+                    filter_ordinals: false,
+                    filter_dust: false,
+                    filter_brc20: false,
+                    min_output_value: 0,
+                },
+                include_bip158_filter: false,
+            },
+            Some(Arc::clone(&storage)),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut tree = blvm_protocol::utxo_commitments::merkle_tree::UtxoMerkleTree::new().unwrap();
+        tree.insert(
+            blvm_protocol::OutPoint {
+                hash: txid,
+                index: 0,
+            },
+            UTXO {
+                value: tx.outputs[0].value,
+                script_pubkey: tx.outputs[0].script_pubkey.as_slice().into(),
+                height: 0,
+                is_coinbase: true,
+            },
+        )
+        .unwrap();
+        let expected = tree.generate_commitment(hash, 0);
+        assert_eq!(response.commitment.merkle_root, expected.merkle_root);
+        assert_ne!(
+            txid,
+            crate::network::txhash::calculate_txid(tx),
+            "the lock is only meaningful when the two hashers disagree"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_tip_utxo_set_requests_keep_the_first_commitment() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Storage::new(dir.path()).unwrap());
+        let hash = store_genesis(&storage);
+        storage
+            .utxos()
+            .add_utxo(
+                &blvm_protocol::OutPoint {
+                    hash: [1u8; 32],
+                    index: 0,
+                },
+                &UTXO {
+                    value: 1,
+                    script_pubkey: vec![OP_1].into(),
+                    height: 0,
+                    is_coinbase: false,
+                },
+            )
+            .unwrap();
+        let first = handle_get_utxo_set(
+            crate::network::protocol::GetUTXOSetMessage {
+                height: 0,
+                block_hash: hash,
+            },
+            Some(Arc::clone(&storage)),
+        )
+        .await
+        .unwrap();
+        storage
+            .utxos()
+            .add_utxo(
+                &blvm_protocol::OutPoint {
+                    hash: [2u8; 32],
+                    index: 0,
+                },
+                &UTXO {
+                    value: 2,
+                    script_pubkey: vec![OP_1].into(),
+                    height: 0,
+                    is_coinbase: false,
+                },
+            )
+            .unwrap();
+        let second = handle_get_utxo_set(
+            crate::network::protocol::GetUTXOSetMessage {
+                height: 0,
+                block_hash: hash,
+            },
+            Some(storage),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.commitment.merkle_root, second.commitment.merkle_root);
+        assert_eq!(first.commitment.utxo_count, second.commitment.utxo_count);
     }
 }

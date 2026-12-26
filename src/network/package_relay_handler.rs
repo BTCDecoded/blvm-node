@@ -21,8 +21,7 @@ pub fn handle_sendpkgtxn(_relay: &PackageRelay, msg: &SendPkgTxnMessage) -> Resu
     Ok(())
 }
 
-/// A package transaction is either a full wire encoding, witness included,
-/// or the older bincode `Transaction`, which has no witness.
+/// A package transaction is a full wire encoding, witness included.
 pub(crate) fn decode_package_transaction(
     raw: &[u8],
 ) -> Result<(Transaction, Option<Vec<blvm_protocol::segwit::Witness>>), ()> {
@@ -32,24 +31,7 @@ pub(crate) fn decode_package_transaction(
     {
         return Ok((tx, Some(witnesses)));
     }
-    match crate::network::protocol::deserialize_bounded_bincode::<Transaction>(raw) {
-        Ok(tx) => Ok((tx, None)),
-        Err(_) => Err(()),
-    }
-}
-
-fn package_witness_stack(
-    witnesses: &Option<Vec<blvm_protocol::segwit::Witness>>,
-) -> Option<Vec<Vec<u8>>> {
-    let stacks = witnesses.as_ref()?;
-    if stacks.iter().all(|stack| stack.is_empty()) {
-        return None;
-    }
-    let mut flat = Vec::new();
-    for stack in stacks {
-        flat.extend(stack.iter().cloned());
-    }
-    Some(flat)
+    Err(())
 }
 
 /// Handle pkgtxn: validate package and return optional rejection.
@@ -72,7 +54,7 @@ pub fn handle_pkgtxn(
     for raw in &msg.transactions {
         match decode_package_transaction(raw) {
             Ok((tx, witnesses)) => {
-                package_witnesses.push(package_witness_stack(&witnesses));
+                package_witnesses.push(witnesses);
                 txs.push(tx);
             }
             Err(()) => {
@@ -100,6 +82,14 @@ pub fn handle_pkgtxn(
             }));
         }
     };
+
+    if msg.package_id.as_slice() != pkg.package_id.0 {
+        return Ok(Some(PkgTxnRejectMessage {
+            package_id: msg.package_id.clone(),
+            reason: PackageRejectReason::InvalidStructure as u8,
+            reason_text: Some("package id does not match transactions".to_string()),
+        }));
+    }
 
     // Validate against limits
     if let Err(reason) = relay.validate_package(&pkg) {
@@ -170,13 +160,85 @@ mod tests {
     fn test_pkgtxn_happy_single_minimal_tx() {
         let mut relay = PackageRelay::new();
         let tx = minimal_tx();
-        let raw = bincode::serialize(&tx).unwrap();
+        let raw = blvm_protocol::serialization::serialize_transaction(&tx);
+        let pkg = TransactionPackage::new(vec![tx]).unwrap();
         let msg = PkgTxnMessage {
-            package_id: vec![1u8; 32],
+            package_id: pkg.package_id.0.to_vec(),
             transactions: vec![raw],
         };
 
         let result = handle_pkgtxn(&mut relay, &msg, None).unwrap();
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn bincode_package_blob_is_rejected() {
+        let mut relay = PackageRelay::new();
+        let tx = minimal_tx();
+        let raw = bincode::serialize(&tx).unwrap();
+        let msg = PkgTxnMessage {
+            package_id: vec![0u8; 32],
+            transactions: vec![raw],
+        };
+        let reject = handle_pkgtxn(&mut relay, &msg, None).unwrap().unwrap();
+        assert_eq!(reject.reason, PackageRejectReason::InvalidStructure as u8);
+    }
+
+    #[test]
+    fn mismatched_package_id_is_rejected() {
+        let mut relay = PackageRelay::new();
+        let tx = minimal_tx();
+        let raw = blvm_protocol::serialization::serialize_transaction(&tx);
+        let msg = PkgTxnMessage {
+            package_id: vec![1u8; 32],
+            transactions: vec![raw],
+        };
+        let reject = handle_pkgtxn(&mut relay, &msg, None).unwrap().unwrap();
+        assert_eq!(reject.reason, PackageRejectReason::InvalidStructure as u8);
+    }
+
+    #[test]
+    fn two_input_wire_package_id_matches_nested_wtxids() {
+        let tx = Transaction {
+            version: 2,
+            inputs: blvm_protocol::tx_inputs![
+                blvm_protocol::TransactionInput {
+                    prevout: blvm_protocol::OutPoint {
+                        hash: [8u8; 32],
+                        index: 0,
+                    },
+                    script_sig: vec![],
+                    sequence: 0xffffffff,
+                },
+                blvm_protocol::TransactionInput {
+                    prevout: blvm_protocol::OutPoint {
+                        hash: [9u8; 32],
+                        index: 1,
+                    },
+                    script_sig: vec![],
+                    sequence: 0xffffffff,
+                }
+            ],
+            outputs: blvm_protocol::tx_outputs![TransactionOutput {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+        };
+        let stacks = vec![vec![vec![0xaau8; 4]], vec![vec![0xbbu8; 6]]];
+        let raw =
+            blvm_protocol::serialization::serialize_transaction_with_witness(&tx, &stacks).unwrap();
+        let pkg = TransactionPackage::new_with_utxo_set_and_witnesses(
+            vec![tx],
+            None,
+            Some(&[Some(stacks)]),
+        )
+        .unwrap();
+        let mut relay = PackageRelay::new();
+        let msg = PkgTxnMessage {
+            package_id: pkg.package_id.0.to_vec(),
+            transactions: vec![raw],
+        };
+        assert!(handle_pkgtxn(&mut relay, &msg, None).unwrap().is_none());
     }
 }

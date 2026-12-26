@@ -21,11 +21,26 @@ pub fn commons_gbt_outputs(v: &Value) -> Result<Option<Vec<(i64, Vec<u8>)>>, Mod
     }
     let mut outs = Vec::with_capacity(arr.len());
     for o in arr {
-        let value = o
+        let raw = o
             .get("value_sats")
             .or_else(|| o.get("value"))
-            .and_then(|x| x.as_u64().or_else(|| x.as_i64().map(|n| n.max(0) as u64)))
             .ok_or_else(|| ModuleError::OperationError("commons output missing value".into()))?;
+        let value = if let Some(n) = raw.as_i64() {
+            n
+        } else if raw.as_u64().is_some() {
+            return Err(ModuleError::OperationError(
+                "commons output value is outside the money range".into(),
+            ));
+        } else {
+            return Err(ModuleError::OperationError(
+                "commons output missing value".into(),
+            ));
+        };
+        if !(0..=blvm_protocol::constants::MAX_MONEY).contains(&value) {
+            return Err(ModuleError::OperationError(
+                "commons output value is outside the money range".into(),
+            ));
+        }
         let script = hex::decode(
             o.get("script")
                 .or_else(|| o.get("script_pubkey"))
@@ -35,7 +50,41 @@ pub fn commons_gbt_outputs(v: &Value) -> Result<Option<Vec<(i64, Vec<u8>)>>, Mod
                 })?,
         )
         .map_err(|e| ModuleError::OperationError(format!("commons script: {e}")))?;
-        outs.push((value as i64, script));
+        outs.push((value, script));
     }
     Ok(Some(outs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commons_outputs_reject_negative_and_overflow_values() {
+        let negative = serde_json::json!({
+            "issue_work": true,
+            "outputs": [{"script": "51", "value_sats": -1}]
+        });
+        assert!(commons_gbt_outputs(&negative).is_err());
+
+        let overflow = serde_json::json!({
+            "issue_work": true,
+            "outputs": [{"script": "51", "value_sats": u64::MAX}]
+        });
+        assert!(commons_gbt_outputs(&overflow).is_err());
+
+        let zero = serde_json::json!({
+            "issue_work": true,
+            "outputs": [{"script": "51", "value_sats": 0}]
+        });
+        let outs = commons_gbt_outputs(&zero).unwrap().unwrap();
+        assert_eq!(outs[0].0, 0);
+
+        let ok = serde_json::json!({
+            "issue_work": true,
+            "outputs": [{"script": "51", "value_sats": 50_000}]
+        });
+        let outs = commons_gbt_outputs(&ok).unwrap().unwrap();
+        assert_eq!(outs[0].0, 50_000);
+    }
 }
