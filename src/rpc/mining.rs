@@ -16,9 +16,6 @@ use crate::utils::{CACHE_REFRESH_TIP, current_timestamp};
 use async_trait::async_trait;
 use blvm_protocol::mining::BlockTemplate;
 use blvm_protocol::mining::MiningResult;
-use blvm_protocol::opcodes::{
-    OP_CHECKMULTISIG, OP_CHECKMULTISIGVERIFY, OP_CHECKSIG, OP_CHECKSIGVERIFY,
-};
 use blvm_protocol::segwit::Witness;
 use blvm_protocol::serialization::deserialize_block_with_witnesses;
 use blvm_protocol::serialization::serialize_block_with_witnesses;
@@ -408,8 +405,7 @@ impl MiningRpc {
             .ok_or_else(|| RpcError::internal_error("No chain tip"))?;
         let prev_headers = self.headers_for_work(template_block_height.saturating_sub(1))?;
 
-        // One table scan when the table is the chain. A checkpoint is priced
-        // from the inputs the pool actually spends.
+        // Price the template from the prevouts the pool actually spends.
         let pooled = self.pooled_transactions();
         let utxo_set = self.template_utxos(&pooled)?;
         let mempool_txs: Vec<Transaction> = self.mempool_transactions_priced(&utxo_set)?;
@@ -632,15 +628,13 @@ impl MiningRpc {
             .unwrap_or_default()
     }
 
-    /// Coins the template needs. The full table when that table is the chain.
-    /// Otherwise only the prevouts of `txs`, read from the checkpoint.
+    /// Coins the template needs: the prevouts of `txs`.
     fn template_utxos(&self, txs: &[Transaction]) -> RpcResult<UtxoSet> {
         let Some(storage) = self.storage.as_ref() else {
             return Ok(UtxoSet::default());
         };
         match storage.open_engine_resume_snapshot() {
-            Ok(Some(_)) => Ok(self.utxos_for_prevouts(txs)),
-            Ok(None) => self.get_utxo_set(),
+            Ok(_) => Ok(self.utxos_for_prevouts(txs)),
             Err(err) => Err(RpcError::internal_error(format!(
                 "Failed to open UTXO snapshot: {err}"
             ))),
@@ -900,15 +894,16 @@ impl MiningRpc {
             let _ = witnesses;
             let mut count = 0u32;
             for output in &tx.outputs {
-                for &byte in &output.script_pubkey {
-                    match byte {
-                        OP_CHECKSIG => count += 1,
-                        OP_CHECKSIGVERIFY => count += 1,
-                        OP_CHECKMULTISIG => count += 1,
-                        OP_CHECKMULTISIGVERIFY => count += 20,
-                        _ => {}
-                    }
-                }
+                count = count.saturating_add(blvm_protocol::sigop::count_sigops_in_script(
+                    &output.script_pubkey,
+                    false,
+                ));
+            }
+            for input in &tx.inputs {
+                count = count.saturating_add(blvm_protocol::sigop::count_sigops_in_script(
+                    &input.script_sig,
+                    false,
+                ));
             }
             count
         }

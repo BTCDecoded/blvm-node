@@ -3,7 +3,9 @@
 //! Used by `blvm migrate core` and the standalone migrate-bitcoin-core binary.
 
 use super::assumeutxo::AssumeUtxoManager;
-use super::bitcoin_core_blocks::{BitcoinCoreBlockReader, read_block_at_file_pos};
+use super::bitcoin_core_blocks::{
+    BitcoinCoreBlockReader, read_block_at_file_pos, read_block_at_file_pos_with_witnesses,
+};
 use super::bitcoin_core_format::{
     BLOCK_HAVE_DATA, BitcoinCoreCoin, core_utxo_key_to_outpoint_key, get_key_prefix,
     legacy_outpoint_key, parse_best_block_value, parse_block_index_key, parse_coin,
@@ -150,14 +152,19 @@ fn read_block_for_job(
     network: CoreDataNetwork,
     job: &BlockImportJob,
     fallback_reader: Option<&Arc<std::sync::Mutex<BitcoinCoreBlockReader>>>,
-) -> Result<Option<blvm_protocol::Block>> {
+) -> Result<
+    Option<(
+        blvm_protocol::Block,
+        Vec<Vec<blvm_protocol::segwit::Witness>>,
+    )>,
+> {
     if let Some((n_file, n_data_pos)) = job.file_loc {
-        read_block_at_file_pos(blocks_dir, n_file, n_data_pos, network)
+        read_block_at_file_pos_with_witnesses(blocks_dir, n_file, n_data_pos, network)
     } else if let Some(reader) = fallback_reader {
         reader
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .read_block(&job.hash)
+            .read_block_with_witnesses(&job.hash)
     } else {
         Ok(None)
     }
@@ -757,7 +764,14 @@ impl Migrator {
         let action = if store_blocks { "Migrated" } else { "Indexed" };
 
         for batch in jobs.chunks(batch_size) {
-            let read_results: Vec<Result<Option<blvm_protocol::Block>>> = if workers > 1 {
+            let read_results: Vec<
+                Result<
+                    Option<(
+                        blvm_protocol::Block,
+                        Vec<Vec<blvm_protocol::segwit::Witness>>,
+                    )>,
+                >,
+            > = if workers > 1 {
                 #[cfg(feature = "rayon")]
                 {
                     use rayon::prelude::*;
@@ -801,9 +815,11 @@ impl Migrator {
                 let hash = job.hash;
 
                 match block_result {
-                    Ok(Some(block)) => {
+                    Ok(Some((block, witnesses))) => {
                         let ok = if let Some(ref blockstore) = blockstore {
-                            blockstore.store_block(&block).is_ok()
+                            blockstore
+                                .store_block_with_witness(&block, &witnesses, height)
+                                .is_ok()
                         } else {
                             true
                         };
@@ -812,6 +828,10 @@ impl Migrator {
                                 warn!(
                                     "[CORE_IMPORT] Failed to index transactions at height {height}: {e}"
                                 );
+                            }
+                            for (i, tx) in block.transactions.iter().enumerate() {
+                                let wits = witnesses.get(i).map(Vec::as_slice);
+                                let _ = txindex.index_wtxid(tx, wits);
                             }
                             count += 1;
                             cp.blocks_migrated = count;

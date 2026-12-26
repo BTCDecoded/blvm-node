@@ -1280,6 +1280,9 @@ pub async fn run_utxo_commitments_initial_sync(
     if let Some(protocol) = network_manager.protocol_engine() {
         initial_sync = initial_sync.with_protocol_engine(protocol);
     }
+    initial_sync = initial_sync
+        .with_sequence_prev_mtp(storage.blocks().sequence_prev_mtp_lookup())
+        .with_difficulty_ancestor(storage.blocks().difficulty_ancestor_lookup());
     crate::network::utxo_commitments_client::begin_snapshot_capture(std::sync::Arc::clone(
         &storage,
     ))?;

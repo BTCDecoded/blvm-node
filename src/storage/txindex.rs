@@ -258,17 +258,11 @@ impl TxIndex {
         let metadata_data = bincode::serialize(&metadata)?;
         let block_key = self.block_tx_key(block_hash, tx_index);
 
-        let wtxid = crate::network::txhash::calculate_wtxid(tx, None);
         crate::storage::database::commit_keyed(&[
             (
                 self.tx_by_hash.as_ref(),
                 tx_hash.as_slice(),
                 Some(tx_data.as_slice()),
-            ),
-            (
-                self.tx_by_wtxid.as_ref(),
-                wtxid.as_slice(),
-                Some(tx_hash.as_slice()),
             ),
             (
                 self.tx_metadata.as_ref(),
@@ -654,8 +648,44 @@ impl TxIndex {
                 .collect()
         });
         let wtxid = crate::network::txhash::calculate_wtxid(tx, converted.as_deref());
+        if wtxid != txid
+            && let Some(existing) = self.tx_by_wtxid.get(txid.as_slice())?
+            && existing.as_slice() == txid.as_slice()
+        {
+            let _ = self.tx_by_wtxid.remove(txid.as_slice());
+        }
         self.tx_by_wtxid.insert(wtxid.as_slice(), txid.as_slice())?;
+        if let Some(mut metadata) = self.get_metadata(&txid)? {
+            metadata.size = Self::witness_tx_size(tx, witnesses);
+            metadata.weight = Self::witness_tx_weight(tx, witnesses);
+            let metadata_data = bincode::serialize(&metadata)?;
+            self.tx_metadata
+                .insert(txid.as_slice(), metadata_data.as_slice())?;
+        }
         Ok(())
+    }
+
+    fn witness_tx_size(
+        tx: &Transaction,
+        witnesses: Option<&[blvm_protocol::segwit::Witness]>,
+    ) -> u32 {
+        match witnesses {
+            Some(stacks) => {
+                blvm_protocol::serialization::serialize_transaction_with_witness(tx, stacks)
+                    .map(|bytes| bytes.len() as u32)
+                    .unwrap_or_else(|_| self_stripped_size(tx))
+            }
+            None => self_stripped_size(tx),
+        }
+    }
+
+    fn witness_tx_weight(
+        tx: &Transaction,
+        witnesses: Option<&[blvm_protocol::segwit::Witness]>,
+    ) -> u32 {
+        let weight = blvm_protocol::segwit::transaction_weight_from_stacks(tx, witnesses)
+            .unwrap_or_else(|_| u64::from(Self::witness_tx_size(tx, witnesses)).saturating_mul(4));
+        u32::try_from(weight).unwrap_or(u32::MAX)
     }
 
     /// Get transaction metadata
@@ -779,10 +809,11 @@ impl TxIndex {
             return Ok(());
         }
         let mut spends = self.spend_entries(&address_hash)?;
-        if spends.iter().any(|(hash, _)| hash == tx_hash) {
-            return Ok(());
+        if let Some((_, recorded)) = spends.iter_mut().find(|(hash, _)| hash == tx_hash) {
+            *recorded = recorded.saturating_add(value);
+        } else {
+            spends.push((*tx_hash, value));
         }
-        spends.push((*tx_hash, value));
         let data = bincode::serialize(&spends)?;
         self.tree_insert_encoded(&self.address_input_index, &address_hash, &data)?;
         let mut txs = self.get_address_transactions(&address_hash)?;
@@ -841,7 +872,7 @@ impl TxIndex {
         let max_bucket = value_to_bucket(max_value);
         let mut tx_hashes = HashSet::new();
 
-        for bucket in min_bucket..=max_bucket {
+        for bucket in (min_bucket..=max_bucket).step_by(1000) {
             let entries = self.get_value_entries(&bucket)?;
             for entry in entries {
                 if entry.value >= min_value && entry.value <= max_value {
@@ -866,6 +897,8 @@ impl TxIndex {
             self.tx_by_block.remove(&block_key)?;
         }
         if let Some(tx) = self.get_transaction(tx_hash)? {
+            self.drop_output_indexes(&tx, tx_hash)?;
+            self.drop_spend_indexes(&tx, tx_hash)?;
             let wtxid = crate::network::txhash::calculate_wtxid(&tx, None);
             let _ = self.tx_by_wtxid.remove(wtxid.as_slice());
         }
@@ -886,11 +919,111 @@ impl TxIndex {
         Ok(())
     }
 
+    fn drop_output_indexes(&self, tx: &Transaction, tx_hash: &Hash) -> Result<()> {
+        if self.enable_address_index {
+            for output in &tx.outputs {
+                let address_hash = sha256(&output.script_pubkey);
+                let mut txs = self.get_address_transactions(&address_hash)?;
+                txs.retain(|hash| hash != tx_hash);
+                if txs.is_empty() {
+                    let _ = self.address_tx_index.remove(&address_hash);
+                } else {
+                    let tx_list = bincode::serialize(&txs)?;
+                    self.tree_insert_encoded(&self.address_tx_index, &address_hash, &tx_list)?;
+                }
+                let mut outputs = self.get_address_outputs(&address_hash)?;
+                outputs.retain(|entry| entry.tx_hash != *tx_hash);
+                if outputs.is_empty() {
+                    let _ = self.address_output_index.remove(&address_hash);
+                } else {
+                    #[derive(Serialize, Deserialize)]
+                    struct AddressOutputSer {
+                        tx_hash: Hash,
+                        output_index: u32,
+                    }
+                    let output_list: Vec<AddressOutputSer> = outputs
+                        .iter()
+                        .map(|o| AddressOutputSer {
+                            tx_hash: o.tx_hash,
+                            output_index: o.output_index,
+                        })
+                        .collect();
+                    let data = bincode::serialize(&output_list)?;
+                    self.tree_insert_encoded(&self.address_output_index, &address_hash, &data)?;
+                }
+            }
+        }
+        if self.enable_value_index {
+            for (output_index, output) in tx.outputs.iter().enumerate() {
+                let Some(value) = indexed_output_sats(output.value) else {
+                    continue;
+                };
+                let bucket = if value == 0 {
+                    0
+                } else {
+                    let log10 = (value as f64).log10().floor() as u64;
+                    (log10 + 1) * 1000
+                };
+                let mut entries = self.get_value_entries(&bucket)?;
+                entries.retain(|entry| {
+                    !(entry.tx_hash == *tx_hash && entry.output_index == output_index as u32)
+                });
+                let bucket_key = bucket.to_be_bytes();
+                if entries.is_empty() {
+                    let _ = self.value_index.remove(&bucket_key);
+                } else {
+                    #[derive(Serialize)]
+                    struct ValueEntrySer {
+                        tx_hash: Hash,
+                        output_index: u32,
+                        value: u64,
+                    }
+                    let serialized: Vec<ValueEntrySer> = entries
+                        .iter()
+                        .map(|e| ValueEntrySer {
+                            tx_hash: e.tx_hash,
+                            output_index: e.output_index,
+                            value: e.value,
+                        })
+                        .collect();
+                    let data = bincode::serialize(&serialized)?;
+                    self.tree_insert_encoded(&self.value_index, &bucket_key, &data)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn drop_spend_indexes(&self, tx: &Transaction, tx_hash: &Hash) -> Result<()> {
+        if !self.enable_address_index {
+            return Ok(());
+        }
+        for input in &tx.inputs {
+            let Some(parent) = self.get_transaction(&input.prevout.hash)? else {
+                continue;
+            };
+            let Some(prev) = parent.outputs.get(input.prevout.index as usize) else {
+                continue;
+            };
+            let address_hash = sha256(&prev.script_pubkey);
+            let mut spends = self.spend_entries(&address_hash)?;
+            spends.retain(|(hash, _)| hash != tx_hash);
+            if spends.is_empty() {
+                let _ = self.address_input_index.remove(&address_hash);
+            } else {
+                let data = bincode::serialize(&spends)?;
+                self.tree_insert_encoded(&self.address_input_index, &address_hash, &data)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Clear all transactions
     pub fn clear(&self) -> Result<()> {
         self.tx_by_hash.clear()?;
         self.tx_by_block.clear()?;
         self.tx_metadata.clear()?;
+        self.tx_by_wtxid.clear()?;
 
         if self.enable_address_index {
             self.address_tx_index.clear()?;
@@ -910,7 +1043,7 @@ impl TxIndex {
     }
 
     fn calculate_tx_size(&self, tx: &Transaction) -> u32 {
-        blvm_protocol::serialization::serialize_transaction(tx).len() as u32
+        self_stripped_size(tx)
     }
 
     fn calculate_tx_weight(&self, tx: &Transaction) -> u32 {
@@ -923,6 +1056,10 @@ impl TxIndex {
         key.extend_from_slice(&tx_index.to_be_bytes());
         key
     }
+}
+
+fn self_stripped_size(tx: &Transaction) -> u32 {
+    blvm_protocol::serialization::serialize_transaction(tx).len() as u32
 }
 
 /// Output value inside the money range. A value outside that range is not indexed.
@@ -1108,7 +1245,84 @@ mod tests {
         let script = vec![0x51];
         let tx_hash = [0x44u8; 32];
         index.note_spend(&script, 50_000, &tx_hash).unwrap();
-        index.note_spend(&script, 50_000, &tx_hash).unwrap();
+        index.note_spend(&script, 25_000, &tx_hash).unwrap();
+        assert_eq!(index.spent_value_for_script(&script).unwrap(), 75_000);
+    }
+
+    #[test]
+    fn clear_drops_the_wtxid_map() {
+        let (_dir, index) = open_index(IndexingConfig::default());
+        let tx = sample_tx(&[0x51], 50_000);
+        let block_hash = [6u8; 32];
+        index.index_transaction(&tx, &block_hash, 1, 0).unwrap();
+        index.index_wtxid(&tx, None).unwrap();
+        let txid = blvm_protocol::block::calculate_tx_id(&tx);
+        assert!(index.get_transaction_by_wtxid(&txid).unwrap().is_some());
+        index.clear().unwrap();
+        assert!(index.tx_by_wtxid.iter().next().is_none());
+        assert!(index.get_transaction_by_wtxid(&txid).unwrap().is_none());
+    }
+
+    #[test]
+    fn index_wtxid_stores_the_witness_hash_and_weight() {
+        let (_dir, index) = open_index(IndexingConfig::default());
+        let tx = sample_tx(&[0x51], 50_000);
+        let block_hash = [7u8; 32];
+        index.index_transaction(&tx, &block_hash, 1, 0).unwrap();
+        let witnesses = vec![vec![vec![0x01, 0x02]]];
+        index.index_wtxid(&tx, Some(&witnesses)).unwrap();
+        let converted: Vec<Vec<Vec<u8>>> = witnesses
+            .iter()
+            .map(|stack| stack.iter().map(|item| item.to_vec()).collect())
+            .collect();
+        let wtxid = crate::network::txhash::calculate_wtxid(&tx, Some(&converted));
+        let txid = blvm_protocol::block::calculate_tx_id(&tx);
+        assert_ne!(wtxid, txid);
+        let (found_txid, _) = index.get_transaction_by_wtxid(&wtxid).unwrap().unwrap();
+        assert_eq!(found_txid, txid);
+        let metadata = index.get_metadata(&txid).unwrap().unwrap();
+        assert_eq!(
+            metadata.weight,
+            TxIndex::witness_tx_weight(&tx, Some(&witnesses))
+        );
+    }
+
+    #[test]
+    fn remove_transaction_drops_the_spend_row() {
+        let (_dir, index) = open_index(IndexingConfig {
+            enable_address_index: true,
+            strategy: IndexingStrategy::Eager,
+            ..Default::default()
+        });
+        let script = vec![0x51];
+        let parent = sample_tx(&script, 50_000);
+        let parent_txid = blvm_protocol::block::calculate_tx_id(&parent);
+        index.index_transaction(&parent, &[8u8; 32], 1, 0).unwrap();
+        let spend = Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: parent_txid,
+                    index: 0,
+                },
+                script_sig: vec![],
+                sequence: 0xffffffff,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 49_000,
+                script_pubkey: vec![0x52],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let spend_txid = blvm_protocol::block::calculate_tx_id(&spend);
+        index.index_transaction(&spend, &[9u8; 32], 2, 0).unwrap();
+        index.note_spend(&script, 50_000, &spend_txid).unwrap();
         assert_eq!(index.spent_value_for_script(&script).unwrap(), 50_000);
+        index.remove_transaction(&spend_txid).unwrap();
+        assert_eq!(index.spent_value_for_script(&script).unwrap(), 0);
+        assert!(index.get_transaction(&spend_txid).unwrap().is_none());
+        assert!(index.get_transaction(&parent_txid).unwrap().is_some());
     }
 }

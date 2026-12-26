@@ -14,6 +14,18 @@
 
 pub mod api;
 
+/// True when `name` is one path component: no separators, `.` or `..`.
+pub fn module_name_is_single_component(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    if name.contains('/') || name.contains('\\') {
+        return false;
+    }
+    let path = std::path::Path::new(name);
+    !path.is_absolute() && path.components().count() == 1
+}
+
 /// Module ids are `{name}_{32 hex}`. Names may contain underscores.
 /// A suffix that is not 32 hex characters is part of the name.
 pub fn module_name_from_id(module_id: &str) -> &str {

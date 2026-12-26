@@ -96,7 +96,7 @@ pub fn sha256_from_checksums(content: &str, filename: &str) -> Result<String, Mo
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(path_field);
-        if base == wanted || path_field == wanted || path_field.ends_with(wanted) {
+        if base == wanted || path_field == wanted {
             return Ok(hash.to_ascii_lowercase());
         }
     }
@@ -113,12 +113,73 @@ pub fn validate_github_repo(repo: &str) -> Result<(), ModuleError> {
             "Registry entry missing non-empty `repo` (expected owner/repo)".to_string(),
         ));
     }
-    let parts: Vec<&str> = repo.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() != 2 {
+    let mut parts = repo.split('/');
+    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
         return Err(ModuleError::OperationError(format!(
             "Registry `repo` must be `owner/name`, got: {repo}"
         )));
+    };
+    let owner_ok = !owner.is_empty()
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let name_ok = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-');
+    if !owner_ok || !name_ok {
+        return Err(ModuleError::OperationError(format!(
+            "Registry `repo` must be `owner/name` with a GitHub owner and [A-Za-z0-9._-] name, got: {repo}"
+        )));
     }
+    Ok(())
+}
+
+/// Checksums files stay small. Release artifacts are capped separately.
+pub const MAX_CHECKSUM_BODY_BYTES: usize = 1024 * 1024;
+/// Upper bound for one GitHub HTTPS body during module bootstrap.
+pub const MAX_MODULE_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+
+fn https_host(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let host = rest.split('/').next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    if host.is_empty() { None } else { Some(host) }
+}
+
+fn github_https_host_ok(url: &str) -> bool {
+    let Some(host) = https_host(url) else {
+        return false;
+    };
+    matches!(
+        host,
+        "github.com"
+            | "api.github.com"
+            | "raw.githubusercontent.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    )
+}
+
+/// A bootstrap redirect must stay on HTTPS and either keep the original host
+/// or land on a GitHub release host.
+fn redirect_target_allowed(origin_url: &str, next: &str) -> bool {
+    if !next.starts_with("https://") {
+        return false;
+    }
+    let origin_host = https_host(origin_url);
+    let next_host = https_host(next);
+    let same_origin = origin_host.is_some() && next_host == origin_host;
+    same_origin || github_https_host_ok(next)
+}
+
+fn append_capped(body: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> Result<(), ModuleError> {
+    if body.len().saturating_add(chunk.len()) > max_bytes {
+        return Err(ModuleError::OperationError(format!(
+            "HTTPS body exceeds {max_bytes} bytes"
+        )));
+    }
+    body.extend_from_slice(chunk);
     Ok(())
 }
 
@@ -152,11 +213,26 @@ impl ReleaseClient {
         url: &str,
         accept: Option<&str>,
     ) -> Result<(u16, Vec<u8>), ModuleError> {
+        self.get_limited(url, accept, MAX_MODULE_ARTIFACT_BYTES)
+            .await
+    }
+
+    pub async fn get_limited(
+        &self,
+        url: &str,
+        accept: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<(u16, Vec<u8>), ModuleError> {
+        if !url.starts_with("https://") {
+            return Err(ModuleError::OperationError(format!(
+                "GET {url} is not HTTPS"
+            )));
+        }
         let mut current = url.to_string();
         for _ in 0..5 {
             let (status, location, body) = tokio::time::timeout(
                 std::time::Duration::from_secs(60),
-                self.once(&current, accept),
+                self.once(&current, accept, max_bytes),
             )
             .await
             .map_err(|_| {
@@ -173,6 +249,11 @@ impl ReleaseClient {
                         "GET {current} redirected to a non-https URL"
                     )));
                 }
+                if !redirect_target_allowed(url, &next) {
+                    return Err(ModuleError::OperationError(format!(
+                        "GET {current} redirected to a host that is not GitHub"
+                    )));
+                }
                 current = next;
                 continue;
             }
@@ -187,6 +268,7 @@ impl ReleaseClient {
         &self,
         url: &str,
         accept: Option<&str>,
+        max_bytes: usize,
     ) -> Result<(u16, Option<String>, Vec<u8>), ModuleError> {
         let mut builder = hyper::Request::builder()
             .method(hyper::Method::GET)
@@ -212,11 +294,16 @@ impl ReleaseClient {
             .get(hyper::header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let body = http_body_util::BodyExt::collect(response.into_body())
-            .await
-            .map_err(|e| ModuleError::op_err("Reading HTTPS body", e))?
-            .to_bytes()
-            .to_vec();
+        let mut body = Vec::new();
+        let mut incoming = response.into_body();
+        while let Some(frame) = http_body_util::BodyExt::frame(&mut incoming).await {
+            let frame = frame.map_err(|e| ModuleError::op_err("Reading HTTPS body", e))?;
+            if let Some(chunk) = frame.data_ref() {
+                append_capped(&mut body, chunk, max_bytes).map_err(|_| {
+                    ModuleError::OperationError(format!("GET {url} body exceeds {max_bytes} bytes"))
+                })?;
+            }
+        }
         Ok((status, location, body))
     }
 }
@@ -364,7 +451,9 @@ pub async fn fetch_release_checksums_text(
 ) -> Result<String, ModuleError> {
     for cf in CHECKSUM_FILENAMES {
         let url = release_download_url(github_repo, tag, cf);
-        let (status, bytes) = client.get(&url, None).await?;
+        let (status, bytes) = client
+            .get_limited(&url, None, MAX_CHECKSUM_BODY_BYTES)
+            .await?;
         if status == 404 {
             continue;
         }
@@ -436,6 +525,76 @@ mod tests {
             sha256_from_checksums(&content, "foo-x86_64-linux").unwrap(),
             h
         );
+    }
+
+    #[test]
+    fn sha256_from_checksums_rejects_suffix_only_match() {
+        let h = "b".repeat(64);
+        let content = format!("{h}  evil-foo-x86_64-linux\n");
+        assert!(sha256_from_checksums(&content, "foo-x86_64-linux").is_err());
+    }
+
+    #[test]
+    fn validate_github_repo_rejects_path_and_query() {
+        assert!(validate_github_repo("BTCDecoded/blvm-zmq").is_ok());
+        assert!(validate_github_repo("evil.com/x").is_err());
+        assert!(validate_github_repo("owner/name?foo=1").is_err());
+        assert!(validate_github_repo("../evil").is_err());
+    }
+
+    #[test]
+    fn github_redirect_hosts_are_the_named_allowlist() {
+        assert!(github_https_host_ok("https://github.com/BTCDecoded/blvm"));
+        assert!(github_https_host_ok(
+            "https://objects.githubusercontent.com/foo"
+        ));
+        assert!(github_https_host_ok(
+            "https://release-assets.githubusercontent.com/foo"
+        ));
+        assert!(!github_https_host_ok("https://evil.github.com/foo"));
+        assert!(!github_https_host_ok("https://example.com/foo"));
+    }
+
+    #[test]
+    fn https_body_over_the_cap_errors() {
+        let mut body = vec![0u8; 8];
+        assert!(append_capped(&mut body, &[1, 2, 3], 10).is_err());
+        assert_eq!(body.len(), 8);
+        append_capped(&mut body, &[1, 2], 10).unwrap();
+        assert_eq!(body.len(), 10);
+    }
+
+    #[cfg(feature = "module-bootstrap")]
+    #[tokio::test]
+    async fn release_client_rejects_a_non_https_url() {
+        let client = ReleaseClient::new().unwrap();
+        let err = client
+            .get("http://example.com/module", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not HTTPS"), "{err}");
+    }
+
+    #[test]
+    fn custom_registry_redirect_allows_same_origin_or_github() {
+        let origin = "https://registry.example/mod";
+        assert!(redirect_target_allowed(
+            origin,
+            "https://registry.example/other"
+        ));
+        assert!(redirect_target_allowed(
+            origin,
+            "https://objects.githubusercontent.com/foo"
+        ));
+        assert!(!redirect_target_allowed(origin, "https://evil.example/foo"));
+        assert!(!redirect_target_allowed(
+            origin,
+            "http://registry.example/other"
+        ));
+        assert!(!redirect_target_allowed(
+            "https://github.com/BTCDecoded/blvm-zmq/releases/download/v0.1.0/mod",
+            "https://evil.example/foo"
+        ));
     }
 
     #[test]

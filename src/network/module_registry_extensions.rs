@@ -104,6 +104,9 @@ pub async fn handle_get_module(
     _node_script: Option<Vec<u8>>, // Reserved: node payment address for 10% payment split when implemented
 ) -> Result<ModuleMessage> {
     let request_id = message.request_id; // Store for response
+    if !crate::module::module_name_is_single_component(&message.name) {
+        return Err(anyhow::anyhow!("Invalid module name {}", message.name));
+    }
     let registry = match registry {
         Some(r) => r,
         None => {
@@ -118,6 +121,13 @@ pub async fn handle_get_module(
         .fetch_module(&message.name)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to fetch module {}: {}", message.name, e))?;
+    if entry.name != message.name {
+        return Err(anyhow::anyhow!(
+            "Module name mismatch: requested {}, got {}",
+            message.name,
+            entry.name
+        ));
+    }
 
     // Check version if specified
     if let Some(ref requested_version) = message.version
@@ -477,6 +487,30 @@ mod tests {
             max_count: None,
         };
         assert!(handle_get_module_list(msg, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn get_module_rejects_a_parent_path() {
+        let msg = GetModuleMessage {
+            request_id: 1,
+            name: "../x".into(),
+            version: None,
+            payment_id: None,
+        };
+        let err = handle_get_module(
+            msg,
+            None,
+            None,
+            #[cfg(feature = "module-encryption")]
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("Invalid module name"), "{text}");
+        assert!(!text.contains("registry not available"), "{text}");
     }
 
     #[tokio::test]

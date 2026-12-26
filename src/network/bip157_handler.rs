@@ -98,10 +98,13 @@ fn load_or_build_basic_filter(
         return Err(anyhow!("block body missing for filter"));
     };
     let spent_refs: Vec<&[u8]> = spent.iter().map(Vec::as_slice).collect();
-    let mut scripts = outputs.scripts.slices();
-    scripts.extend(spent_refs);
-    let filter =
-        filter_service.generate_and_cache_filter_for_scripts(scripts, &[], *hash, height)?;
+    let scripts = outputs.scripts.slices();
+    let filter = filter_service.generate_and_cache_filter_for_scripts(
+        scripts,
+        &spent_refs,
+        *hash,
+        height,
+    )?;
     persist_filter_header(
         storage,
         hash,
@@ -189,10 +192,13 @@ pub(crate) fn persist_ibd_flushed_basic_filters(
             return Err(anyhow!("block body missing for filter"));
         };
         let spent_refs: Vec<&[u8]> = spent.iter().map(Vec::as_slice).collect();
-        let mut scripts = outputs.scripts.slices();
-        scripts.extend(spent_refs);
-        let filter =
-            filter_service.generate_and_cache_filter_for_scripts(scripts, &[], *hash, height)?;
+        let scripts = outputs.scripts.slices();
+        let filter = filter_service.generate_and_cache_filter_for_scripts(
+            scripts,
+            &spent_refs,
+            *hash,
+            height,
+        )?;
         persist_filter_header(
             storage,
             hash,

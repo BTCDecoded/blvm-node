@@ -198,6 +198,12 @@ pub async fn store_encrypted_module(
     use std::fs;
     use tokio::io::AsyncWriteExt;
 
+    if !crate::module::module_name_is_single_component(module_name) {
+        return Err(ModuleError::OperationError(format!(
+            "Invalid module name '{module_name}'"
+        )));
+    }
+
     // Create encrypted modules directory
     let encrypted_dir = modules_dir.join("encrypted");
     fs::create_dir_all(&encrypted_dir)
@@ -239,6 +245,12 @@ pub async fn load_encrypted_module(
 ) -> Result<(Vec<u8>, EncryptedModuleMetadata), ModuleError> {
     use std::fs;
 
+    if !crate::module::module_name_is_single_component(module_name) {
+        return Err(ModuleError::OperationError(format!(
+            "Invalid module name '{module_name}'"
+        )));
+    }
+
     let module_dir = modules_dir.join("encrypted").join(module_name);
 
     // Load metadata
@@ -254,6 +266,20 @@ pub async fn load_encrypted_module(
         .map_err(|e| ModuleError::op_err("Failed to read encrypted binary", e))?;
 
     Ok((encrypted_binary, metadata))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn load_encrypted_module_rejects_a_parent_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = load_encrypted_module(dir.path(), "../x").await.unwrap_err();
+        assert!(err.to_string().contains("Invalid module name"), "{err}");
+        assert!(!dir.path().join("x").exists());
+        assert!(!dir.path().join("encrypted").join("..").join("x").exists());
+    }
 }
 
 /// Store decrypted module to disk
