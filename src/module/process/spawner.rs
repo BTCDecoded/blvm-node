@@ -30,6 +30,8 @@ pub struct ModuleProcessSpawner {
     filesystem_sandbox: Option<FileSystemSandbox>,
     /// Module resource limits configuration
     resource_limits_config: Option<crate::config::ModuleResourceLimitsConfig>,
+    /// Node IPC handle used to bind the child PID and wait for its session
+    ipc_handle: std::sync::Mutex<Option<ModuleIpcHandle>>,
 }
 
 impl ModuleProcessSpawner {
@@ -64,7 +66,13 @@ impl ModuleProcessSpawner {
             process_sandbox,
             filesystem_sandbox,
             resource_limits_config: Some(limits_config),
+            ipc_handle: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Bind the node IPC handle used by native spawn.
+    pub(crate) fn set_ipc_handle(&self, handle: ModuleIpcHandle) {
+        *self.ipc_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
 
     /// Shared sandbox so the process monitor can sample the CPU limit.
@@ -79,8 +87,12 @@ impl ModuleProcessSpawner {
         binary_path: &Path,
         context: ModuleContext,
         ipc_protocol: u32,
-        ipc_handle: Option<ModuleIpcHandle>,
     ) -> Result<ModuleProcess, ModuleError> {
+        let ipc_handle = self
+            .ipc_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         #[cfg(not(unix))]
         let _ = &ipc_handle;
         info!("Spawning module process: {}", module_name);
@@ -280,6 +292,7 @@ impl ModuleProcessSpawner {
             module_id: context.module_id,
             process: child,
             socket_path,
+            client: None,
             ipc_handle,
         })
     }
@@ -402,6 +415,8 @@ pub struct ModuleProcess {
     pub process: Child,
     /// IPC socket path
     pub socket_path: PathBuf,
+    /// IPC client connection (optional, may be dropped for cleanup)
+    client: Option<ModuleIpcClient>,
     /// Node IPC handle used to observe the child's session
     ipc_handle: Option<ModuleIpcHandle>,
 }
@@ -451,6 +466,16 @@ impl ModuleProcess {
         // leaves the listener alive for modules that already connected, and
         // every later load waits for a path that no longer exists.
         Ok(())
+    }
+
+    /// Get IPC client (mutable)
+    pub fn client_mut(&mut self) -> Option<&mut ModuleIpcClient> {
+        self.client.as_mut()
+    }
+
+    /// Take IPC client (for cleanup)
+    pub fn take_client(&mut self) -> Option<ModuleIpcClient> {
+        self.client.take()
     }
 }
 

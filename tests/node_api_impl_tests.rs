@@ -807,6 +807,22 @@ async fn task_local_module_id_does_not_leak_across_tasks() {
 }
 
 #[tokio::test]
+async fn restored_identity_setters_do_not_bind_caller_id() {
+    let (_dir, storage) = empty_storage();
+    let api = NodeApiImpl::new(storage);
+    NodeApiImpl::set_current_module_id("spoof".into());
+    let err = api
+        .report_module_health(blvm_node::module::process::monitor::ModuleHealth::Healthy)
+        .await
+        .unwrap_err();
+    NodeApiImpl::clear_current_module_id();
+    assert!(
+        err.to_string().contains("Module ID not available"),
+        "published setters must not bind caller identity: {err}"
+    );
+}
+
+#[tokio::test]
 async fn identity_survives_filesystem_await_and_does_not_cross_to_another_task() {
     let temp_dir = TempDir::new().unwrap();
     let db_dir = temp_dir.path().join("db");

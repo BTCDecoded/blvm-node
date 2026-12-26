@@ -1,6 +1,7 @@
 //! RpcServer request dispatch and module endpoint registration.
 
 use async_trait::async_trait;
+use blvm_node::module::api::node_api::with_current_module_id;
 use blvm_node::module::rpc::handler::ModuleRpcHandler;
 use blvm_node::rpc::errors::RpcError;
 use blvm_node::rpc::server::RpcServer;
@@ -53,15 +54,19 @@ async fn rpc_server_module_endpoint_register_and_unregister() {
         .await
         .unwrap();
 
-    server
-        .unregister_module_endpoint("covmod_ping", "covmod")
-        .await
-        .unwrap();
+    with_current_module_id(
+        "covmod".into(),
+        server.unregister_module_endpoint("covmod_ping"),
+    )
+    .await
+    .unwrap();
     assert!(
-        server
-            .unregister_module_endpoint("missing_method", "covmod")
-            .await
-            .is_err()
+        with_current_module_id(
+            "covmod".into(),
+            server.unregister_module_endpoint("missing_method"),
+        )
+        .await
+        .is_err()
     );
     assert!(
         server
@@ -84,10 +89,12 @@ async fn rpc_server_core_override_register_and_cleanup() {
         .await
         .unwrap();
 
-    server
-        .unregister_core_rpc_override("getdescriptorinfo", "covmod")
-        .await
-        .unwrap();
+    with_current_module_id(
+        "covmod".into(),
+        server.unregister_core_rpc_override("getdescriptorinfo"),
+    )
+    .await
+    .unwrap();
     server.unregister_all_for_module("covmod").await;
     assert!(
         server
@@ -115,15 +122,19 @@ async fn rpc_server_rejects_cross_module_endpoint_overwrite_and_unregister() {
             .is_err()
     );
     assert!(
-        server
-            .unregister_module_endpoint("alpha_ping", "beta_id")
-            .await
-            .is_err()
-    );
-    server
-        .unregister_module_endpoint("alpha_ping", "alpha_id")
+        with_current_module_id(
+            "beta_id".into(),
+            server.unregister_module_endpoint("alpha_ping"),
+        )
         .await
-        .unwrap();
+        .is_err()
+    );
+    with_current_module_id(
+        "alpha_id".into(),
+        server.unregister_module_endpoint("alpha_ping"),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -154,10 +165,12 @@ async fn rpc_server_unload_clears_endpoints_owned_by_module_id() {
 
     server.unregister_all_for_module(module_id).await;
     assert!(
-        server
-            .unregister_module_endpoint("alpha_ping", module_id)
-            .await
-            .is_err()
+        with_current_module_id(
+            module_id.into(),
+            server.unregister_module_endpoint("alpha_ping"),
+        )
+        .await
+        .is_err()
     );
     server
         .register_core_rpc_override(
@@ -181,10 +194,12 @@ async fn rpc_server_rejects_cross_module_core_override_unregister() {
         .await
         .unwrap();
     assert!(
-        server
-            .unregister_core_rpc_override("analyzepsbt", "beta_id")
-            .await
-            .is_err()
+        with_current_module_id(
+            "beta_id".into(),
+            server.unregister_core_rpc_override("analyzepsbt"),
+        )
+        .await
+        .is_err()
     );
     server
         .register_core_rpc_override(
@@ -194,10 +209,12 @@ async fn rpc_server_rejects_cross_module_core_override_unregister() {
         )
         .await
         .expect_err("first owner still holds analyzepsbt");
-    server
-        .unregister_core_rpc_override("analyzepsbt", "alpha_id")
-        .await
-        .unwrap();
+    with_current_module_id(
+        "alpha_id".into(),
+        server.unregister_core_rpc_override("analyzepsbt"),
+    )
+    .await
+    .unwrap();
     server
         .register_core_rpc_override(
             "analyzepsbt".into(),

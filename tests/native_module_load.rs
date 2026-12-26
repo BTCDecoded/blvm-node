@@ -1,6 +1,7 @@
 //! End-to-end native module load: the child handshakes, registers RPC, and unload/crash clean up.
 
 use blvm_node::module::api::NodeApiImpl;
+use blvm_node::module::api::node_api::with_current_module_id;
 use blvm_node::module::integration::ModuleIntegration;
 use blvm_node::module::manager::ModuleManager;
 use blvm_node::module::traits::{ModuleMetadata, ModuleState};
@@ -213,10 +214,18 @@ fn read_module_id(data_dir: &Path, name: &str) -> String {
     }
 }
 
+async fn probe_unregister_endpoint(rpc: &RpcServer, method: &str) -> Result<(), String> {
+    with_current_module_id("probe".into(), rpc.unregister_module_endpoint(method)).await
+}
+
+async fn probe_unregister_override(rpc: &RpcServer, method: &str) -> Result<(), String> {
+    with_current_module_id("probe".into(), rpc.unregister_core_rpc_override(method)).await
+}
+
 async fn wait_until_endpoint_gone(rpc: &RpcServer, method: &str, timeout: Duration) {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        match rpc.unregister_module_endpoint(method, "probe").await {
+        match probe_unregister_endpoint(rpc, method).await {
             Err(err) if err.contains("not found") => return,
             Err(_) => {}
             Ok(()) => panic!("{method} was unowned"),
@@ -231,7 +240,7 @@ async fn wait_until_endpoint_gone(rpc: &RpcServer, method: &str, timeout: Durati
 async fn wait_until_override_gone(rpc: &RpcServer, method: &str, timeout: Duration) {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        match rpc.unregister_core_rpc_override(method, "probe").await {
+        match probe_unregister_override(rpc, method).await {
             Err(err) if err.contains("No core RPC override") => return,
             Err(_) => {}
             Ok(()) => panic!("{method} override was unowned"),
@@ -290,11 +299,7 @@ async fn native_rpc_registration_survives_until_unload() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        match fixture
-            .rpc
-            .unregister_module_endpoint("rpcmod_ping", "probe")
-            .await
-        {
+        match probe_unregister_endpoint(&fixture.rpc, "rpcmod_ping").await {
             Err(err) if err.contains(&module_id) => break,
             Err(err) if err.contains("not found") => {}
             other => panic!("unexpected rpcmod_ping probe: {other:?}"),
@@ -325,11 +330,7 @@ async fn native_crash_clears_rpc_endpoints() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        match fixture
-            .rpc
-            .unregister_module_endpoint("crashmod_ping", "probe")
-            .await
-        {
+        match probe_unregister_endpoint(&fixture.rpc, "crashmod_ping").await {
             Err(err) if err.contains(&module_id) => break,
             Err(err) if err.contains("not found") => {}
             other => panic!("unexpected crashmod_ping probe: {other:?}"),
@@ -370,11 +371,7 @@ async fn native_crash_clears_core_rpc_override() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        match fixture
-            .rpc
-            .unregister_core_rpc_override("analyzepsbt", "probe")
-            .await
-        {
+        match probe_unregister_override(&fixture.rpc, "analyzepsbt").await {
             Err(err) if err.contains(&module_id) => break,
             Err(err) if err.contains("No core RPC override") => {}
             other => panic!("unexpected crashov analyzepsbt probe: {other:?}"),
@@ -415,11 +412,7 @@ async fn declared_override_registers_and_unload_clears_it() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        match fixture
-            .rpc
-            .unregister_core_rpc_override("analyzepsbt", "probe")
-            .await
-        {
+        match probe_unregister_override(&fixture.rpc, "analyzepsbt").await {
             Err(err) if err.contains(&module_id) => break,
             Err(err) if err.contains("No core RPC override") => {}
             other => panic!("unexpected analyzepsbt probe: {other:?}"),
@@ -453,9 +446,7 @@ async fn undeclared_override_is_rejected_after_native_load() {
         "undeclared override should fail in the helper"
     );
     assert!(
-        fixture
-            .rpc
-            .unregister_core_rpc_override("analyzepsbt", "probe")
+        probe_unregister_override(&fixture.rpc, "analyzepsbt")
             .await
             .unwrap_err()
             .contains("No core RPC override")
@@ -486,11 +477,7 @@ async fn second_module_cannot_unregister_first_override() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        match fixture
-            .rpc
-            .unregister_core_rpc_override("analyzepsbt", "probe")
-            .await
-        {
+        match probe_unregister_override(&fixture.rpc, "analyzepsbt").await {
             Err(err) if err.contains(&alpha_id) => break,
             Err(err) if err.contains("No core RPC override") => {}
             other => panic!("unexpected alpha analyzepsbt probe: {other:?}"),
@@ -504,9 +491,7 @@ async fn second_module_cannot_unregister_first_override() {
     load_helper(&fixture, "beta", 0, config, vec!["analyzepsbt".to_string()]).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(
-        fixture
-            .rpc
-            .unregister_core_rpc_override("analyzepsbt", "probe")
+        probe_unregister_override(&fixture.rpc, "analyzepsbt")
             .await
             .unwrap_err()
             .contains(&alpha_id)
@@ -530,11 +515,7 @@ async fn second_module_unregister_rpc_cannot_drop_first_override() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        match fixture
-            .rpc
-            .unregister_core_rpc_override("analyzepsbt", "probe")
-            .await
-        {
+        match probe_unregister_override(&fixture.rpc, "analyzepsbt").await {
             Err(err) if err.contains(&alpha_id) => break,
             Err(err) if err.contains("No core RPC override") => {}
             other => panic!("unexpected alpha analyzepsbt probe: {other:?}"),
@@ -572,9 +553,7 @@ async fn second_module_unregister_rpc_cannot_drop_first_override() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
-        fixture
-            .rpc
-            .unregister_core_rpc_override("analyzepsbt", "probe")
+        probe_unregister_override(&fixture.rpc, "analyzepsbt")
             .await
             .unwrap_err()
             .contains(&alpha_id)

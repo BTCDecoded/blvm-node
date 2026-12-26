@@ -7,6 +7,7 @@ mod ipc_harness;
 use async_trait::async_trait;
 use blvm_node::module::api::NodeApiImpl;
 use blvm_node::module::api::hub::ModuleApiHub;
+use blvm_node::module::api::node_api::with_current_module_id;
 use blvm_node::module::inter_module::api::ModuleAPI;
 use blvm_node::module::inter_module::registry::ModuleApiRegistry;
 use blvm_node::module::inter_module::router::ModuleRouter;
@@ -174,9 +175,11 @@ async fn hub_unregister_core_rpc_override_cannot_drop_another_modules_override()
             "unexpected unregister error: {err}"
         ),
     }
-    match rpc
-        .unregister_core_rpc_override("analyzepsbt", "probe")
-        .await
+    match with_current_module_id(
+        "probe".into(),
+        rpc.unregister_core_rpc_override("analyzepsbt"),
+    )
+    .await
     {
         Err(err) if err.contains("alpha-id") => {}
         other => panic!("alpha should still own analyzepsbt: {other:?}"),

@@ -805,6 +805,7 @@ impl ModuleManager {
             }
             let ipc_server = Arc::new(tokio::sync::Mutex::new(ipc_server));
             self.ipc_server = Some(Arc::clone(&ipc_server));
+            self.spawner.set_ipc_handle(ipc_handle.clone());
             self.ipc_handle = Some(ipc_handle);
             self.node_socket_path = Some(socket_path.as_ref().to_path_buf());
             let node_api_clone = Arc::clone(&node_api);
@@ -1281,19 +1282,9 @@ impl ModuleManager {
                 module_name,
             );
         }
-        #[cfg(unix)]
-        let ipc_handle = self.ipc_handle.clone();
-        #[cfg(not(unix))]
-        let ipc_handle = None;
         let started = self
             .spawner
-            .spawn(
-                module_name,
-                binary_path,
-                context,
-                metadata.ipc_protocol,
-                ipc_handle,
-            )
+            .spawn(module_name, binary_path, context, metadata.ipc_protocol)
             .await;
         let mut process = match started {
             Ok(process) => process,

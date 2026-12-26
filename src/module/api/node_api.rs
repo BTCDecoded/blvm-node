@@ -19,6 +19,11 @@ where
     CURRENT_MODULE_ID.scope(module_id, fut).await
 }
 
+/// Module id bound to this task, if the hub or IPC server scoped one.
+pub fn try_current_module_id() -> Option<String> {
+    CURRENT_MODULE_ID.try_with(|id| id.clone()).ok()
+}
+
 use crate::module::api::events::EventManager;
 use crate::module::ipc::protocol::EventPayload;
 use crate::module::ipc::protocol::ModuleMessage;
@@ -418,11 +423,22 @@ impl NodeApiImpl {
     /// Get module ID from context (for filesystem/storage operations)
     /// First tries the task-local set by the API hub, then falls back to instance module_id
     fn get_module_id(&self) -> Option<String> {
-        CURRENT_MODULE_ID
-            .try_with(|id| id.clone())
-            .ok()
-            .or_else(|| self.module_id.clone())
+        try_current_module_id().or_else(|| self.module_id.clone())
     }
+
+    /// Set current module ID in thread-local (for API hub to use)
+    ///
+    /// Caller identity now comes from the task-local scoped by the hub and IPC
+    /// server. This keeps the published signature and does not bind identity.
+    pub fn set_current_module_id(module_id: String) {
+        let _ = module_id;
+    }
+
+    /// Clear current module ID from thread-local
+    ///
+    /// Caller identity now comes from the task-local scoped by the hub and IPC
+    /// server. This keeps the published signature and does not bind identity.
+    pub fn clear_current_module_id() {}
 
     /// RPC dispatch channel for a connected module.
     ///
@@ -1347,10 +1363,13 @@ impl NodeAPI for NodeApiImpl {
             ModuleError::OperationError(module_error_msg::MODULE_ID_NOT_SET.to_string())
         })?;
 
-        rpc_server
-            .unregister_module_endpoint(method, &module_id)
-            .await
-            .map_err(ModuleError::OperationError)
+        with_current_module_id(module_id, async {
+            rpc_server
+                .unregister_module_endpoint(method)
+                .await
+                .map_err(ModuleError::OperationError)
+        })
+        .await
     }
 
     async fn register_core_rpc_override(
@@ -1393,10 +1412,13 @@ impl NodeAPI for NodeApiImpl {
             ModuleError::OperationError(module_error_msg::MODULE_ID_NOT_SET.to_string())
         })?;
 
-        rpc_server
-            .unregister_core_rpc_override(method, &module_id)
-            .await
-            .map_err(ModuleError::OperationError)
+        with_current_module_id(module_id, async {
+            rpc_server
+                .unregister_core_rpc_override(method)
+                .await
+                .map_err(ModuleError::OperationError)
+        })
+        .await
     }
 
     async fn register_timer(

@@ -1786,15 +1786,18 @@ impl RpcServer {
         Ok(())
     }
 
-    /// Unregister a module extension RPC endpoint owned by `module_id`.
-    pub async fn unregister_module_endpoint(
-        &self,
-        method: &str,
-        module_id: &str,
-    ) -> Result<(), String> {
+    /// Unregister a module extension RPC endpoint.
+    ///
+    /// The caller identity is the task-local module id. A different owner is rejected.
+    pub async fn unregister_module_endpoint(&self, method: &str) -> Result<(), String> {
+        let Some(module_id) = crate::module::api::node_api::try_current_module_id() else {
+            return Err(
+                "module id is required to unregister an extension RPC endpoint".to_string(),
+            );
+        };
         let mut endpoints = self.module_endpoints.write().await;
         match endpoints.get(method) {
-            Some((owner, _)) if owner == module_id => {
+            Some((owner, _)) if owner == &module_id => {
                 endpoints.remove(method);
                 tracing::info!(
                     "Unregistered extension RPC endpoint '{}' (module: '{}')",
@@ -1847,15 +1850,16 @@ impl RpcServer {
         Ok(())
     }
 
-    /// Unregister a core RPC method override owned by `module_id`.
-    pub async fn unregister_core_rpc_override(
-        &self,
-        method: &str,
-        module_id: &str,
-    ) -> Result<(), String> {
+    /// Unregister a core RPC method override.
+    ///
+    /// The caller identity is the task-local module id. A different owner is rejected.
+    pub async fn unregister_core_rpc_override(&self, method: &str) -> Result<(), String> {
+        let Some(module_id) = crate::module::api::node_api::try_current_module_id() else {
+            return Err("module id is required to unregister a core RPC override".to_string());
+        };
         let mut overrides = self.rpc_core_overrides.write().await;
         match overrides.get(method) {
-            Some((owner, _)) if owner == module_id => {
+            Some((owner, _)) if owner == &module_id => {
                 overrides.remove(method);
                 tracing::info!(
                     "Unregistered core RPC override for '{}' (module: '{}')",
