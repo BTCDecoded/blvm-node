@@ -1770,6 +1770,13 @@ impl RpcServer {
             );
         }
         let mut endpoints = self.module_endpoints.write().await;
+        if let Some((existing_module, _)) = endpoints.get(&method)
+            && existing_module != &module_name
+        {
+            return Err(format!(
+                "Extension RPC endpoint '{method}' is already registered by module '{existing_module}'"
+            ));
+        }
         endpoints.insert(method.clone(), (module_name.clone(), handler));
         tracing::info!(
             "Registered extension RPC endpoint '{}' for module '{}'",
@@ -1780,17 +1787,29 @@ impl RpcServer {
     }
 
     /// Unregister a module extension RPC endpoint.
+    ///
+    /// The caller identity is the task-local module id. A different owner is rejected.
     pub async fn unregister_module_endpoint(&self, method: &str) -> Result<(), String> {
-        let mut endpoints = self.module_endpoints.write().await;
-        if let Some((module_name, _)) = endpoints.remove(method) {
-            tracing::info!(
-                "Unregistered extension RPC endpoint '{}' (module: '{}')",
-                method,
-                module_name
+        let Some(module_id) = crate::module::api::node_api::try_current_module_id() else {
+            return Err(
+                "module id is required to unregister an extension RPC endpoint".to_string(),
             );
-            Ok(())
-        } else {
-            Err(format!("Extension RPC endpoint '{method}' not found"))
+        };
+        let mut endpoints = self.module_endpoints.write().await;
+        match endpoints.get(method) {
+            Some((owner, _)) if owner == &module_id => {
+                endpoints.remove(method);
+                tracing::info!(
+                    "Unregistered extension RPC endpoint '{}' (module: '{}')",
+                    method,
+                    module_id
+                );
+                Ok(())
+            }
+            Some((owner, _)) => Err(format!(
+                "Extension RPC endpoint '{method}' is owned by module '{owner}'"
+            )),
+            None => Err(format!("Extension RPC endpoint '{method}' not found")),
         }
     }
 
@@ -1832,17 +1851,27 @@ impl RpcServer {
     }
 
     /// Unregister a core RPC method override.
+    ///
+    /// The caller identity is the task-local module id. A different owner is rejected.
     pub async fn unregister_core_rpc_override(&self, method: &str) -> Result<(), String> {
+        let Some(module_id) = crate::module::api::node_api::try_current_module_id() else {
+            return Err("module id is required to unregister a core RPC override".to_string());
+        };
         let mut overrides = self.rpc_core_overrides.write().await;
-        if let Some((module_name, _)) = overrides.remove(method) {
-            tracing::info!(
-                "Unregistered core RPC override for '{}' (module: '{}')",
-                method,
-                module_name
-            );
-            Ok(())
-        } else {
-            Err(format!("No core RPC override registered for '{method}'"))
+        match overrides.get(method) {
+            Some((owner, _)) if owner == &module_id => {
+                overrides.remove(method);
+                tracing::info!(
+                    "Unregistered core RPC override for '{}' (module: '{}')",
+                    method,
+                    module_id
+                );
+                Ok(())
+            }
+            Some((owner, _)) => Err(format!(
+                "Core RPC override for '{method}' is owned by module '{owner}'"
+            )),
+            None => Err(format!("No core RPC override registered for '{method}'")),
         }
     }
 

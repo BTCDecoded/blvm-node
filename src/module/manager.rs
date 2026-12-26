@@ -805,6 +805,7 @@ impl ModuleManager {
             }
             let ipc_server = Arc::new(tokio::sync::Mutex::new(ipc_server));
             self.ipc_server = Some(Arc::clone(&ipc_server));
+            self.spawner.set_ipc_handle(ipc_handle.clone());
             self.ipc_handle = Some(ipc_handle);
             self.node_socket_path = Some(socket_path.as_ref().to_path_buf());
             let node_api_clone = Arc::clone(&node_api);
@@ -821,6 +822,7 @@ impl ModuleManager {
         let metrics_manager = self.metrics_manager.clone();
         let service_host = self.service_host.clone();
         let fee_estimator = self.fee_estimator.clone();
+        let rpc_server = self.rpc_server.clone();
         #[cfg(unix)]
         let ipc_handle = self.ipc_handle.clone();
         if let Some(mut crash_rx) = self.crash_rx.take() {
@@ -882,6 +884,11 @@ impl ModuleManager {
                             estimator.drop_module_estimates(module_id);
                         }
                         estimator.drop_module_estimates_named(&module_name);
+                    }
+                    if let (Some(rpc_server), Some(module_id)) =
+                        (&rpc_server, crashed_module_id.as_deref())
+                    {
+                        rpc_server.unregister_all_for_module(module_id).await;
                     }
                     if let Some(ref hub) = api_hub {
                         let mut h = hub.lock().await;
@@ -1004,6 +1011,9 @@ impl ModuleManager {
                             if let Some(ref ipc) = ipc_handle {
                                 ipc.revoke_module_id(&module_id);
                                 ipc.unregister_cli_spec_by_name(&dependent).await;
+                            }
+                            if let Some(rpc_server) = &rpc_server {
+                                rpc_server.unregister_all_for_module(&module_id).await;
                             }
                             if let Some(ref hub) = api_hub {
                                 let mut h = hub.lock().await;
@@ -1159,6 +1169,7 @@ impl ModuleManager {
                     let permissions = Self::parse_permissions_from_metadata(&metadata);
                     let mut hub_guard = api_hub.lock().await;
                     hub_guard.register_module_permissions(module_name.to_string(), permissions);
+                    hub_guard.register_rpc_overrides(module_name, metadata.rpc_overrides.clone());
                     drop(hub_guard);
                     let hub = Arc::clone(api_hub);
                     let call_name = module_name.to_string();
@@ -1255,6 +1266,14 @@ impl ModuleManager {
         // node minted; the accept loop rejects every other id. The handle is
         // unix-only; Windows has no module IPC server to register it with.
         let chain_tip_heartbeat = self.bind_native_grants(&module_id, &metadata).await;
+        // Store declared overrides before spawn. The child can handshake and
+        // call RegisterCoreRpcOverride as soon as its session is up.
+        if let Some(ref api_hub) = self.api_hub {
+            api_hub
+                .lock()
+                .await
+                .register_rpc_overrides(&module_id, metadata.rpc_overrides.clone());
+        }
         #[cfg(unix)]
         if let Some(handle) = &self.ipc_handle {
             handle.issue_module_id_with_protocol_and_name(
@@ -1470,7 +1489,7 @@ impl ModuleManager {
 
             // Unregister all RPC extension endpoints and core overrides owned by this module.
             if let Some(ref rpc_server) = self.rpc_server {
-                rpc_server.unregister_all_for_module(module_name).await;
+                rpc_server.unregister_all_for_module(&metrics_id).await;
             }
 
             // Remove from loaded_modules (event manager)

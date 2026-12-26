@@ -476,6 +476,12 @@ required-features = ["rocksdb"]
 
 # secp256k1 now direct path dep above; no patch needed
 
+# Native load helper re-execs this binary when MODULE_ID is set.
+[[test]]
+name = "native_module_load"
+path = "tests/native_module_load.rs"
+harness = false
+
 # Broker acceptance tests need the opt-in `module-http` feature.
 [[test]]
 name = "module_http_broker_tests"

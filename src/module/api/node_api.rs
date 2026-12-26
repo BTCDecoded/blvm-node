@@ -7,9 +7,21 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::debug;
 
-/// Thread-local storage for current module ID during API calls
-thread_local! {
-    static CURRENT_MODULE_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+tokio::task_local! {
+    static CURRENT_MODULE_ID: String;
+}
+
+/// Run `fut` with `module_id` bound to this task, including across `.await`.
+pub async fn with_current_module_id<F, T>(module_id: String, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    CURRENT_MODULE_ID.scope(module_id, fut).await
+}
+
+/// Module id bound to this task, if the hub or IPC server scoped one.
+pub fn try_current_module_id() -> Option<String> {
+    CURRENT_MODULE_ID.try_with(|id| id.clone()).ok()
 }
 
 use crate::module::api::events::EventManager;
@@ -409,25 +421,62 @@ impl NodeApiImpl {
     }
 
     /// Get module ID from context (for filesystem/storage operations)
-    /// First tries thread-local (set by API hub), then falls back to instance module_id
+    /// First tries the task-local set by the API hub, then falls back to instance module_id
     fn get_module_id(&self) -> Option<String> {
-        CURRENT_MODULE_ID
-            .with(|id| id.borrow().clone())
-            .or_else(|| self.module_id.clone())
+        try_current_module_id().or_else(|| self.module_id.clone())
     }
 
     /// Set current module ID in thread-local (for API hub to use)
+    ///
+    /// Caller identity now comes from the task-local scoped by the hub and IPC
+    /// server. This keeps the published signature and does not bind identity.
     pub fn set_current_module_id(module_id: String) {
-        CURRENT_MODULE_ID.with(|id| {
-            *id.borrow_mut() = Some(module_id);
-        });
+        let _ = module_id;
     }
 
     /// Clear current module ID from thread-local
-    pub fn clear_current_module_id() {
-        CURRENT_MODULE_ID.with(|id| {
-            *id.borrow_mut() = None;
-        });
+    ///
+    /// Caller identity now comes from the task-local scoped by the hub and IPC
+    /// server. This keeps the published signature and does not bind identity.
+    pub fn clear_current_module_id() {}
+
+    /// RPC dispatch channel for a connected module.
+    ///
+    /// `start()` holds the IPC server mutex for the life of the accept loop, so
+    /// this uses the lock-free handle on the module manager.
+    async fn module_rpc_channel(
+        &self,
+        module_id: &str,
+    ) -> Result<
+        tokio::sync::mpsc::UnboundedSender<(
+            u64,
+            String,
+            serde_json::Value,
+            tokio::sync::mpsc::UnboundedSender<
+                Result<serde_json::Value, crate::rpc::errors::RpcError>,
+            >,
+        )>,
+        ModuleError,
+    > {
+        #[cfg(unix)]
+        {
+            let module_manager = self.module_manager.as_ref().ok_or_else(|| {
+                ModuleError::OperationError(module_error_msg::IPC_SERVER_NOT_AVAILABLE.to_string())
+            })?;
+            let handle = module_manager.lock().await.ipc_handle().ok_or_else(|| {
+                ModuleError::OperationError(module_error_msg::IPC_SERVER_NOT_AVAILABLE.to_string())
+            })?;
+            return handle.get_rpc_channel(module_id).await.ok_or_else(|| {
+                ModuleError::OperationError(format!("RPC channel not found for module {module_id}"))
+            });
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = module_id;
+            Err(ModuleError::OperationError(
+                module_error_msg::IPC_SERVER_NOT_AVAILABLE.to_string(),
+            ))
+        }
     }
 
     /// Set filesystem sandbox and module data directory (for late initialization - deprecated, use initialize_module)
@@ -1283,23 +1332,11 @@ impl NodeAPI for NodeApiImpl {
             ModuleError::OperationError(module_error_msg::RPC_SERVER_NOT_AVAILABLE.to_string())
         })?;
 
-        let ipc_server = self.ipc_server.as_ref().ok_or_else(|| {
-            ModuleError::OperationError(module_error_msg::IPC_SERVER_NOT_AVAILABLE.to_string())
-        })?;
-
         let module_id = self.get_module_id().ok_or_else(|| {
             ModuleError::OperationError(module_error_msg::MODULE_ID_NOT_SET.to_string())
         })?;
 
-        // Get RPC request channel for this module
-        let ipc_server_guard = ipc_server.lock().await;
-        let rpc_channel = ipc_server_guard
-            .get_rpc_channel(&module_id)
-            .await
-            .ok_or_else(|| {
-                ModuleError::OperationError(format!("RPC channel not found for module {module_id}"))
-            })?;
-        drop(ipc_server_guard);
+        let rpc_channel = self.module_rpc_channel(&module_id).await?;
 
         // Create IPC-based RPC handler
         let handler = Arc::new(crate::module::rpc::ipc_handler::IpcRpcHandler::new(
@@ -1322,10 +1359,17 @@ impl NodeAPI for NodeApiImpl {
             ModuleError::OperationError(module_error_msg::RPC_SERVER_NOT_AVAILABLE.to_string())
         })?;
 
-        rpc_server
-            .unregister_module_endpoint(method)
-            .await
-            .map_err(ModuleError::OperationError)
+        let module_id = self.get_module_id().ok_or_else(|| {
+            ModuleError::OperationError(module_error_msg::MODULE_ID_NOT_SET.to_string())
+        })?;
+
+        with_current_module_id(module_id, async {
+            rpc_server
+                .unregister_module_endpoint(method)
+                .await
+                .map_err(ModuleError::OperationError)
+        })
+        .await
     }
 
     async fn register_core_rpc_override(
@@ -1337,22 +1381,11 @@ impl NodeAPI for NodeApiImpl {
             ModuleError::OperationError(module_error_msg::RPC_SERVER_NOT_AVAILABLE.to_string())
         })?;
 
-        let ipc_server = self.ipc_server.as_ref().ok_or_else(|| {
-            ModuleError::OperationError(module_error_msg::IPC_SERVER_NOT_AVAILABLE.to_string())
-        })?;
-
         let module_id = self.get_module_id().ok_or_else(|| {
             ModuleError::OperationError(module_error_msg::MODULE_ID_NOT_SET.to_string())
         })?;
 
-        let ipc_server_guard = ipc_server.lock().await;
-        let rpc_channel = ipc_server_guard
-            .get_rpc_channel(&module_id)
-            .await
-            .ok_or_else(|| {
-                ModuleError::OperationError(format!("RPC channel not found for module {module_id}"))
-            })?;
-        drop(ipc_server_guard);
+        let rpc_channel = self.module_rpc_channel(&module_id).await?;
 
         let handler = Arc::new(crate::module::rpc::ipc_handler::IpcRpcHandler::new(
             module_id.clone(),
@@ -1375,10 +1408,17 @@ impl NodeAPI for NodeApiImpl {
             ModuleError::OperationError(module_error_msg::RPC_SERVER_NOT_AVAILABLE.to_string())
         })?;
 
-        rpc_server
-            .unregister_core_rpc_override(method)
-            .await
-            .map_err(ModuleError::OperationError)
+        let module_id = self.get_module_id().ok_or_else(|| {
+            ModuleError::OperationError(module_error_msg::MODULE_ID_NOT_SET.to_string())
+        })?;
+
+        with_current_module_id(module_id, async {
+            rpc_server
+                .unregister_core_rpc_override(method)
+                .await
+                .map_err(ModuleError::OperationError)
+        })
+        .await
     }
 
     async fn register_timer(
@@ -1992,13 +2032,9 @@ impl NodeAPI for NodeApiImpl {
             ModuleError::OperationError(module_error_msg::MODULE_ROUTER_NOT_AVAILABLE.to_string())
         })?;
 
-        // Get caller module ID from instance
-        let caller_module_id = self
-            .module_id
-            .as_ref()
-            .or_else(|| self.current_module_id_for_api.as_ref())
-            .cloned()
-            .unwrap_or_else(|| "blvm".to_string());
+        let caller_module_id = self.get_module_id().ok_or_else(|| {
+            ModuleError::OperationError("Module ID not set for inter-module call".to_string())
+        })?;
 
         router
             .route_call(&caller_module_id, target_module_id, method, &params)
@@ -2015,16 +2051,9 @@ impl NodeAPI for NodeApiImpl {
             )
         })?;
 
-        let module_id = self
-            .current_module_id_for_api
-            .as_ref()
-            .or_else(|| self.module_id.as_ref())
-            .ok_or_else(|| {
-                ModuleError::OperationError(
-                    "Module ID not available for API registration".to_string(),
-                )
-            })?
-            .clone();
+        let module_id = self.get_module_id().ok_or_else(|| {
+            ModuleError::OperationError("Module ID not available for API registration".to_string())
+        })?;
 
         registry.register_api(module_id.clone(), api).await
     }
@@ -2036,16 +2065,11 @@ impl NodeAPI for NodeApiImpl {
             )
         })?;
 
-        let module_id = self
-            .current_module_id_for_api
-            .as_ref()
-            .or_else(|| self.module_id.as_ref())
-            .ok_or_else(|| {
-                ModuleError::OperationError(
-                    "Module ID not available for API unregistration".to_string(),
-                )
-            })?
-            .clone();
+        let module_id = self.get_module_id().ok_or_else(|| {
+            ModuleError::OperationError(
+                "Module ID not available for API unregistration".to_string(),
+            )
+        })?;
 
         registry.unregister_api(&module_id).await
     }
@@ -2635,17 +2659,9 @@ impl NodeAPI for NodeApiImpl {
         &self,
         health: crate::module::process::monitor::ModuleHealth,
     ) -> Result<(), ModuleError> {
-        // Get current module ID
-        let module_id = self
-            .current_module_id_for_api
-            .as_ref()
-            .or_else(|| self.module_id.as_ref())
-            .ok_or_else(|| {
-                ModuleError::OperationError(
-                    "Module ID not available for health reporting".to_string(),
-                )
-            })?
-            .clone();
+        let module_id = self.get_module_id().ok_or_else(|| {
+            ModuleError::OperationError("Module ID not available for health reporting".to_string())
+        })?;
 
         // Health reporting is handled by ModuleProcessMonitor automatically
         // This method allows modules to self-report additional health information

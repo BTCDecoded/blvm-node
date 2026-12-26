@@ -86,6 +86,21 @@ async fn test_spawn_nonexistent_binary() {
     assert!(result.is_err());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn spawn_requires_an_ipc_handle_on_unix() {
+    let (_temp_dir, spawner) = create_test_spawner();
+    let context = create_test_context();
+    let result = spawner
+        .spawn("test-module", &PathBuf::from("/bin/true"), context, 0)
+        .await;
+    let text = match result {
+        Err(err) => format!("{err}"),
+        Ok(_) => panic!("unix spawn must not proceed without an IPC handle"),
+    };
+    assert!(text.contains("IPC handle is required"), "{text}");
+}
+
 #[tokio::test]
 async fn spawn_rejects_an_unknown_ipc_protocol_before_launch() {
     let (_temp_dir, spawner) = create_test_spawner();
