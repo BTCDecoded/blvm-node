@@ -1770,6 +1770,13 @@ impl RpcServer {
             );
         }
         let mut endpoints = self.module_endpoints.write().await;
+        if let Some((existing_module, _)) = endpoints.get(&method)
+            && existing_module != &module_name
+        {
+            return Err(format!(
+                "Extension RPC endpoint '{method}' is already registered by module '{existing_module}'"
+            ));
+        }
         endpoints.insert(method.clone(), (module_name.clone(), handler));
         tracing::info!(
             "Registered extension RPC endpoint '{}' for module '{}'",
@@ -1779,18 +1786,27 @@ impl RpcServer {
         Ok(())
     }
 
-    /// Unregister a module extension RPC endpoint.
-    pub async fn unregister_module_endpoint(&self, method: &str) -> Result<(), String> {
+    /// Unregister a module extension RPC endpoint owned by `module_id`.
+    pub async fn unregister_module_endpoint(
+        &self,
+        method: &str,
+        module_id: &str,
+    ) -> Result<(), String> {
         let mut endpoints = self.module_endpoints.write().await;
-        if let Some((module_name, _)) = endpoints.remove(method) {
-            tracing::info!(
-                "Unregistered extension RPC endpoint '{}' (module: '{}')",
-                method,
-                module_name
-            );
-            Ok(())
-        } else {
-            Err(format!("Extension RPC endpoint '{method}' not found"))
+        match endpoints.get(method) {
+            Some((owner, _)) if owner == module_id => {
+                endpoints.remove(method);
+                tracing::info!(
+                    "Unregistered extension RPC endpoint '{}' (module: '{}')",
+                    method,
+                    module_id
+                );
+                Ok(())
+            }
+            Some((owner, _)) => Err(format!(
+                "Extension RPC endpoint '{method}' is owned by module '{owner}'"
+            )),
+            None => Err(format!("Extension RPC endpoint '{method}' not found")),
         }
     }
 
@@ -1831,18 +1847,27 @@ impl RpcServer {
         Ok(())
     }
 
-    /// Unregister a core RPC method override.
-    pub async fn unregister_core_rpc_override(&self, method: &str) -> Result<(), String> {
+    /// Unregister a core RPC method override owned by `module_id`.
+    pub async fn unregister_core_rpc_override(
+        &self,
+        method: &str,
+        module_id: &str,
+    ) -> Result<(), String> {
         let mut overrides = self.rpc_core_overrides.write().await;
-        if let Some((module_name, _)) = overrides.remove(method) {
-            tracing::info!(
-                "Unregistered core RPC override for '{}' (module: '{}')",
-                method,
-                module_name
-            );
-            Ok(())
-        } else {
-            Err(format!("No core RPC override registered for '{method}'"))
+        match overrides.get(method) {
+            Some((owner, _)) if owner == module_id => {
+                overrides.remove(method);
+                tracing::info!(
+                    "Unregistered core RPC override for '{}' (module: '{}')",
+                    method,
+                    module_id
+                );
+                Ok(())
+            }
+            Some((owner, _)) => Err(format!(
+                "Core RPC override for '{method}' is owned by module '{owner}'"
+            )),
+            None => Err(format!("No core RPC override registered for '{method}'")),
         }
     }
 

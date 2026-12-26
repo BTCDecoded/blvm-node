@@ -429,3 +429,41 @@ async fn test_module_api_hub_audit_log_limit() {
     let audit_log = hub.get_audit_log(2000);
     assert!(audit_log.len() <= 1000); // Should be limited to max_audit_entries
 }
+
+#[tokio::test]
+async fn hub_rejects_core_rpc_override_missing_from_manifest() {
+    let node_api = Arc::new(MockNodeAPI);
+    let mut hub = ModuleApiHub::new(node_api);
+
+    let mut permissions = PermissionSet::new();
+    permissions.add(Permission::RegisterRpcEndpoint);
+    hub.register_module_permissions("test-module".to_string(), permissions);
+
+    use blvm_node::module::ipc::protocol::MessageType;
+    let request = RequestMessage {
+        correlation_id: 1,
+        request_type: MessageType::RegisterCoreRpcOverride,
+        payload: RequestPayload::RegisterCoreRpcOverride {
+            method: "analyzepsbt".to_string(),
+            description: "probe".to_string(),
+        },
+    };
+
+    let undeclared = hub
+        .handle_request("test-module", request.clone())
+        .await
+        .unwrap();
+    assert!(!undeclared.success);
+    assert!(
+        undeclared
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("did not declare rpc_override"),
+        "{undeclared:?}"
+    );
+
+    hub.register_rpc_overrides("test-module", vec!["analyzepsbt".to_string()]);
+    let declared = hub.handle_request("test-module", request).await.unwrap();
+    assert!(declared.success, "{declared:?}");
+}

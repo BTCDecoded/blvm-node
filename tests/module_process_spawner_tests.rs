@@ -80,10 +80,27 @@ async fn test_spawn_nonexistent_binary() {
     let context = create_test_context();
     let fake_binary = PathBuf::from("/nonexistent/binary");
 
-    let result = spawner.spawn("test-module", &fake_binary, context, 0).await;
+    let result = spawner
+        .spawn("test-module", &fake_binary, context, 0, None)
+        .await;
 
     // Should fail with an error
     assert!(result.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spawn_requires_an_ipc_handle_on_unix() {
+    let (_temp_dir, spawner) = create_test_spawner();
+    let context = create_test_context();
+    let result = spawner
+        .spawn("test-module", &PathBuf::from("/bin/true"), context, 0, None)
+        .await;
+    let text = match result {
+        Err(err) => format!("{err}"),
+        Ok(_) => panic!("unix spawn must not proceed without an IPC handle"),
+    };
+    assert!(text.contains("IPC handle is required"), "{text}");
 }
 
 #[tokio::test]
@@ -91,7 +108,7 @@ async fn spawn_rejects_an_unknown_ipc_protocol_before_launch() {
     let (_temp_dir, spawner) = create_test_spawner();
     let context = create_test_context();
     let result = spawner
-        .spawn("test-module", &PathBuf::from("/bin/true"), context, 1)
+        .spawn("test-module", &PathBuf::from("/bin/true"), context, 1, None)
         .await;
     let text = match result {
         Err(err) => format!("{err}"),
@@ -129,7 +146,7 @@ async fn spawn_error_omits_module_config() {
         .config
         .insert("api_key".to_string(), "super-secret-value".to_string());
     let result = spawner
-        .spawn("test-module", &PathBuf::from("/bin/true"), context, 0)
+        .spawn("test-module", &PathBuf::from("/bin/true"), context, 0, None)
         .await;
     let text = match result {
         Err(err) => format!("{err}"),

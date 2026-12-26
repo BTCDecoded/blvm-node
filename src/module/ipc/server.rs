@@ -186,6 +186,20 @@ pub struct ModuleIpcHandle {
     pub(crate) issued_module_ids: Arc<std::sync::RwLock<HashMap<String, u32>>>,
     pub(crate) issued_module_names: Arc<std::sync::RwLock<HashMap<String, String>>>,
     pub(crate) issued_module_pids: Arc<std::sync::RwLock<HashMap<String, u32>>>,
+    /// RPC dispatch channels keyed by module id. Shared with the accept loop.
+    pub(crate) rpc_channels: Arc<
+        tokio::sync::RwLock<
+            HashMap<
+                String,
+                mpsc::UnboundedSender<(
+                    u64,
+                    String,
+                    serde_json::Value,
+                    mpsc::UnboundedSender<Result<serde_json::Value, crate::rpc::errors::RpcError>>,
+                )>,
+            >,
+        >,
+    >,
 }
 
 impl ModuleIpcHandle {
@@ -254,6 +268,30 @@ impl ModuleIpcHandle {
             .write()
             .expect("issued module names")
             .insert(module_id.to_string(), module_name.to_string());
+    }
+
+    /// True when this module id has completed handshake and holds an IPC session.
+    pub async fn has_session(&self, module_id: &str) -> bool {
+        self.outgoing_tx_by_module
+            .read()
+            .await
+            .contains_key(module_id)
+    }
+
+    /// RPC request channel for a connected module. Safe while `start` holds the server mutex.
+    pub async fn get_rpc_channel(
+        &self,
+        module_id: &str,
+    ) -> Option<
+        mpsc::UnboundedSender<(
+            u64,
+            String,
+            serde_json::Value,
+            mpsc::UnboundedSender<Result<serde_json::Value, crate::rpc::errors::RpcError>>,
+        )>,
+    > {
+        let channels = self.rpc_channels.read().await;
+        channels.get(module_id).cloned()
     }
 
     /// Invoke a subprocess module's registered ModuleAPI method (node → module).
@@ -531,6 +569,7 @@ impl ModuleIpcServer {
             issued_module_ids: Arc::clone(&self.issued_module_ids),
             issued_module_names: Arc::clone(&self.issued_module_names),
             issued_module_pids: Arc::clone(&self.issued_module_pids),
+            rpc_channels: Arc::clone(&self.rpc_channels),
         }
     }
 
@@ -1661,9 +1700,15 @@ impl ConnectionCtx {
                             hub_guard.authorize_request(&connection.module_id, &request.payload)?;
                             hub_guard.node_api()
                         };
-                        let payload = node_api
-                            .call_module(target_module_id.as_deref(), method, params.clone())
-                            .await?;
+                        let payload = crate::module::api::node_api::with_current_module_id(
+                            connection.module_id.clone(),
+                            node_api.call_module(
+                                target_module_id.as_deref(),
+                                method,
+                                params.clone(),
+                            ),
+                        )
+                        .await?;
                         ResponseMessage::success(
                             request.correlation_id,
                             ResponsePayload::ModuleApiResponse(payload),
@@ -1845,14 +1890,20 @@ impl ConnectionCtx {
     ) -> Result<ResponseMessage, ModuleError> {
         use crate::module::ipc::protocol::{RequestPayload, ResponsePayload};
 
-        struct ClearModuleId;
-        impl Drop for ClearModuleId {
-            fn drop(&mut self) {
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
-            }
-        }
-        crate::module::api::node_api::NodeApiImpl::set_current_module_id(module_id.to_string());
-        let _module_id_guard = ClearModuleId;
+        crate::module::api::node_api::with_current_module_id(
+            module_id.to_string(),
+            self.process_request_scoped(request, node_api, module_id),
+        )
+        .await
+    }
+
+    async fn process_request_scoped<A: NodeAPI + Send + Sync>(
+        &self,
+        request: &RequestMessage,
+        node_api: Arc<A>,
+        module_id: &str,
+    ) -> Result<ResponseMessage, ModuleError> {
+        use crate::module::ipc::protocol::{RequestPayload, ResponsePayload};
 
         match &request.payload {
             RequestPayload::Handshake { .. } => {
@@ -2034,11 +2085,7 @@ impl ConnectionCtx {
             }
             // Filesystem API
             RequestPayload::ReadFile { path } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let data = node_api.read_file(path.clone()).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 match data {
                     Ok(data) => Ok(ResponseMessage::success(
                         request.correlation_id,
@@ -2051,11 +2098,7 @@ impl ConnectionCtx {
                 }
             }
             RequestPayload::WriteFile { path, data } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = node_api.write_file(path.clone(), data.clone()).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 result?;
                 Ok(ResponseMessage::success(
                     request.correlation_id,
@@ -2063,11 +2106,7 @@ impl ConnectionCtx {
                 ))
             }
             RequestPayload::DeleteFile { path } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = node_api.delete_file(path.clone()).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 result?;
                 Ok(ResponseMessage::success(
                     request.correlation_id,
@@ -2075,11 +2114,7 @@ impl ConnectionCtx {
                 ))
             }
             RequestPayload::ListDirectory { path } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let entries = node_api.list_directory(path.clone()).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 let entries = entries?;
                 Ok(ResponseMessage::success(
                     request.correlation_id,
@@ -2087,11 +2122,7 @@ impl ConnectionCtx {
                 ))
             }
             RequestPayload::CreateDirectory { path } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = node_api.create_directory(path.clone()).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 result?;
                 Ok(ResponseMessage::success(
                     request.correlation_id,
@@ -2099,11 +2130,7 @@ impl ConnectionCtx {
                 ))
             }
             RequestPayload::GetFileMetadata { path } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let metadata = node_api.get_file_metadata(path.clone()).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 let metadata = metadata?;
                 Ok(ResponseMessage::success(
                     request.correlation_id,
@@ -2283,11 +2310,7 @@ impl ConnectionCtx {
                 ))
             }
             RequestPayload::SetAdvertisedServiceBits { bits } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = node_api.set_advertised_service_bits(*bits).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 match result {
                     Ok(()) => Ok(ResponseMessage::success(
                         request.correlation_id,
@@ -2677,6 +2700,7 @@ mod timer_invoke_tests {
             issued_module_ids: Arc::new(std::sync::RwLock::new(HashMap::new())),
             issued_module_names: Arc::new(std::sync::RwLock::new(HashMap::new())),
             issued_module_pids: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            rpc_channels: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         };
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
         let err = handle

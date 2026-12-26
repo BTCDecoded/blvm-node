@@ -36,6 +36,8 @@ pub struct ModuleApiHub {
     http_broker: crate::module::http::HttpBroker,
     /// Inbound listeners. `start` installs the manager's host.
     service_host: crate::module::services::ServiceHost,
+    /// Manifest `rpc_overrides` keyed by the id the hub sees on requests.
+    rpc_overrides: HashMap<String, Vec<String>>,
 }
 
 /// Audit entry for tracking module API usage
@@ -117,7 +119,13 @@ impl ModuleApiHub {
             default_rate_limit_rate: 100,   // 100 req/sec per module
             http_broker: crate::module::http::HttpBroker::default(),
             service_host: crate::module::services::ServiceHost::new(),
+            rpc_overrides: HashMap::new(),
         }
+    }
+
+    /// Record the core RPC methods this module declared in its manifest.
+    pub fn register_rpc_overrides(&mut self, module_id: &str, methods: Vec<String>) {
+        self.rpc_overrides.insert(module_id.to_string(), methods);
     }
 
     /// Operator allow-list and optional proxy for the HTTP broker.
@@ -203,6 +211,7 @@ impl ModuleApiHub {
     pub async fn unregister_module(&mut self, module_name: &str) {
         self.permission_checker
             .unregister_module_permissions(module_name);
+        self.rpc_overrides.remove(module_name);
         let mut limiters = self.rate_limiters.lock().await;
         limiters.retain(|id, _| id != module_name && !id.starts_with(&format!("{module_name}_")));
     }
@@ -232,6 +241,18 @@ impl ModuleApiHub {
 
     /// Handle a request from a module
     pub async fn handle_request(
+        &mut self,
+        module_id: &str,
+        request: RequestMessage,
+    ) -> Result<ResponseMessage, ModuleError> {
+        crate::module::api::node_api::with_current_module_id(
+            module_id.to_string(),
+            self.handle_request_scoped(module_id, request),
+        )
+        .await
+    }
+
+    async fn handle_request_scoped(
         &mut self,
         module_id: &str,
         request: RequestMessage,
@@ -408,66 +429,38 @@ impl ModuleApiHub {
             // Filesystem API
             RequestPayload::ReadFile { path } => {
                 // Set module_id in thread-local for this call
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = self.node_api.read_file(path.clone()).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 let data = result?;
                 ResponsePayload::FileData(data)
             }
             RequestPayload::WriteFile { path, data } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = self.node_api.write_file(path.clone(), data.clone()).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 result?;
                 ResponsePayload::Bool(true)
             }
             RequestPayload::DeleteFile { path } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = self.node_api.delete_file(path.clone()).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 result?;
                 ResponsePayload::Bool(true)
             }
             RequestPayload::ListDirectory { path } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = self.node_api.list_directory(path.clone()).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 let entries = result?;
                 ResponsePayload::DirectoryListing(entries)
             }
             RequestPayload::CreateDirectory { path } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = self.node_api.create_directory(path.clone()).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 result?;
                 ResponsePayload::Bool(true)
             }
             RequestPayload::GetFileMetadata { path } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = self.node_api.get_file_metadata(path.clone()).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 let metadata = result?;
                 ResponsePayload::FileMetadata(metadata)
             }
             // Metrics and Telemetry
             RequestPayload::ReportMetric { metric } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = self.node_api.report_metric(metric.clone()).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 result?;
                 ResponsePayload::MetricReported
             }
@@ -501,14 +494,10 @@ impl ModuleApiHub {
                 event_type,
                 payload,
             } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = self
                     .node_api
                     .publish_event(*event_type, payload.clone())
                     .await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 if let Err(err) = result {
                     return Ok(ResponseMessage::error(
                         request.correlation_id,
@@ -641,11 +630,7 @@ impl ModuleApiHub {
                 ResponsePayload::ReceivedBlockQueued
             }
             RequestPayload::SetAdvertisedServiceBits { bits } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = self.node_api.set_advertised_service_bits(*bits).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 result?;
                 ResponsePayload::AdvertisedServiceBitsSet
             }
@@ -721,27 +706,72 @@ impl ModuleApiHub {
                 method,
                 description,
             } => {
-                self.node_api
+                match self
+                    .node_api
                     .register_rpc_endpoint(method.clone(), description.clone())
-                    .await?;
-                ResponsePayload::RpcEndpointRegistered
+                    .await
+                {
+                    Ok(()) => ResponsePayload::RpcEndpointRegistered,
+                    Err(err) => {
+                        return Ok(ResponseMessage::error(
+                            request.correlation_id,
+                            err.to_string(),
+                        ));
+                    }
+                }
             }
             RequestPayload::UnregisterRpcEndpoint { method } => {
-                self.node_api.unregister_rpc_endpoint(method).await?;
-                ResponsePayload::RpcEndpointUnregistered
+                match self.node_api.unregister_rpc_endpoint(method).await {
+                    Ok(()) => ResponsePayload::RpcEndpointUnregistered,
+                    Err(err) => {
+                        return Ok(ResponseMessage::error(
+                            request.correlation_id,
+                            err.to_string(),
+                        ));
+                    }
+                }
             }
             RequestPayload::RegisterCoreRpcOverride {
                 method,
                 description,
             } => {
-                self.node_api
+                let declared = self
+                    .rpc_overrides
+                    .get(module_id)
+                    .map(|methods| methods.iter().any(|declared| declared == method))
+                    .unwrap_or(false);
+                if !declared {
+                    return Ok(ResponseMessage::error(
+                        request.correlation_id,
+                        format!(
+                            "module '{module_id}' did not declare rpc_override '{method}' in its manifest"
+                        ),
+                    ));
+                }
+                match self
+                    .node_api
                     .register_core_rpc_override(method.clone(), description.clone())
-                    .await?;
-                ResponsePayload::CoreRpcOverrideRegistered
+                    .await
+                {
+                    Ok(()) => ResponsePayload::CoreRpcOverrideRegistered,
+                    Err(err) => {
+                        return Ok(ResponseMessage::error(
+                            request.correlation_id,
+                            err.to_string(),
+                        ));
+                    }
+                }
             }
             RequestPayload::UnregisterCoreRpcOverride { method } => {
-                self.node_api.unregister_core_rpc_override(method).await?;
-                ResponsePayload::CoreRpcOverrideUnregistered
+                match self.node_api.unregister_core_rpc_override(method).await {
+                    Ok(()) => ResponsePayload::CoreRpcOverrideUnregistered,
+                    Err(err) => {
+                        return Ok(ResponseMessage::error(
+                            request.correlation_id,
+                            err.to_string(),
+                        ));
+                    }
+                }
             }
             RequestPayload::RegisterTimer { .. }
             | RequestPayload::CancelTimer { .. }
@@ -752,63 +782,35 @@ impl ModuleApiHub {
                 ));
             }
             RequestPayload::TimerCreate { spec, mode } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = self.node_api.timer_create(spec.clone(), *mode).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 ResponsePayload::TimerCreated(result?)
             }
             RequestPayload::TimerCancel { target } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = self.node_api.timer_cancel(target.clone()).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 result?;
                 ResponsePayload::Bool(true)
             }
             RequestPayload::TimerPause { target } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = self.node_api.timer_pause(target.clone()).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 result?;
                 ResponsePayload::Bool(true)
             }
             RequestPayload::TimerResume { target } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = self.node_api.timer_resume(target.clone()).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 result?;
                 ResponsePayload::Bool(true)
             }
             RequestPayload::TimerTrigger { target } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = self.node_api.timer_trigger(target.clone()).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 result?;
                 ResponsePayload::Bool(true)
             }
             RequestPayload::TimerGet { target } => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = self.node_api.timer_get(target.clone()).await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 ResponsePayload::TimerInfo(result?)
             }
             RequestPayload::TimerList => {
-                crate::module::api::node_api::NodeApiImpl::set_current_module_id(
-                    module_id.to_string(),
-                );
                 let result = self.node_api.timer_list().await;
-                crate::module::api::node_api::NodeApiImpl::clear_current_module_id();
                 ResponsePayload::TimerList(result?)
             }
             RequestPayload::HandshakeV2 { .. } => {

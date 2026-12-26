@@ -54,12 +54,12 @@ async fn rpc_server_module_endpoint_register_and_unregister() {
         .unwrap();
 
     server
-        .unregister_module_endpoint("covmod_ping")
+        .unregister_module_endpoint("covmod_ping", "covmod")
         .await
         .unwrap();
     assert!(
         server
-            .unregister_module_endpoint("missing_method")
+            .unregister_module_endpoint("missing_method", "covmod")
             .await
             .is_err()
     );
@@ -85,7 +85,7 @@ async fn rpc_server_core_override_register_and_cleanup() {
         .unwrap();
 
     server
-        .unregister_core_rpc_override("getdescriptorinfo")
+        .unregister_core_rpc_override("getdescriptorinfo", "covmod")
         .await
         .unwrap();
     server.unregister_all_for_module("covmod").await;
@@ -95,4 +95,115 @@ async fn rpc_server_core_override_register_and_cleanup() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn rpc_server_rejects_cross_module_endpoint_overwrite_and_unregister() {
+    let server = Arc::new(RpcServer::new(localhost()));
+    server
+        .register_module_endpoint(
+            "alpha_ping".into(),
+            "alpha_id".into(),
+            Arc::new(EchoHandler),
+        )
+        .await
+        .unwrap();
+    assert!(
+        server
+            .register_module_endpoint("alpha_ping".into(), "beta_id".into(), Arc::new(EchoHandler))
+            .await
+            .is_err()
+    );
+    assert!(
+        server
+            .unregister_module_endpoint("alpha_ping", "beta_id")
+            .await
+            .is_err()
+    );
+    server
+        .unregister_module_endpoint("alpha_ping", "alpha_id")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn rpc_server_unload_clears_endpoints_owned_by_module_id() {
+    let server = Arc::new(RpcServer::new(localhost()));
+    let module_id = "alpha_0123456789abcdef0123456789abcdef";
+    server
+        .register_module_endpoint("alpha_ping".into(), module_id.into(), Arc::new(EchoHandler))
+        .await
+        .unwrap();
+    server
+        .register_core_rpc_override(
+            "analyzepsbt".into(),
+            module_id.into(),
+            Arc::new(EchoHandler),
+        )
+        .await
+        .unwrap();
+
+    // Unload used to key cleanup by module name, which left `{name}_{hex}` owners behind.
+    server.unregister_all_for_module("alpha").await;
+    assert!(
+        server
+            .register_module_endpoint("alpha_ping".into(), "beta_id".into(), Arc::new(EchoHandler))
+            .await
+            .is_err()
+    );
+
+    server.unregister_all_for_module(module_id).await;
+    assert!(
+        server
+            .unregister_module_endpoint("alpha_ping", module_id)
+            .await
+            .is_err()
+    );
+    server
+        .register_core_rpc_override(
+            "analyzepsbt".into(),
+            "beta_0123456789abcdef0123456789abcdef".into(),
+            Arc::new(EchoHandler),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn rpc_server_rejects_cross_module_core_override_unregister() {
+    let server = Arc::new(RpcServer::new(localhost()));
+    server
+        .register_core_rpc_override(
+            "analyzepsbt".into(),
+            "alpha_id".into(),
+            Arc::new(EchoHandler),
+        )
+        .await
+        .unwrap();
+    assert!(
+        server
+            .unregister_core_rpc_override("analyzepsbt", "beta_id")
+            .await
+            .is_err()
+    );
+    server
+        .register_core_rpc_override(
+            "analyzepsbt".into(),
+            "beta_id".into(),
+            Arc::new(EchoHandler),
+        )
+        .await
+        .expect_err("first owner still holds analyzepsbt");
+    server
+        .unregister_core_rpc_override("analyzepsbt", "alpha_id")
+        .await
+        .unwrap();
+    server
+        .register_core_rpc_override(
+            "analyzepsbt".into(),
+            "beta_id".into(),
+            Arc::new(EchoHandler),
+        )
+        .await
+        .unwrap();
 }

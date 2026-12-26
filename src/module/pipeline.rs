@@ -199,13 +199,14 @@ pub fn try_filter_block_before_store(
     let Some(response_bytes) = route_bytes(FILTER_BLOCK_BEFORE_STORE, params) else {
         return (block, witnesses);
     };
-    let response: FilterBlockResponse = match bincode::deserialize(&response_bytes) {
-        Ok(response) => response,
-        Err(e) => {
-            warn!("filter_block_before_store bad response at height {height}: {e}");
-            return (block, witnesses);
-        }
-    };
+    let response: FilterBlockResponse =
+        match crate::module::ipc::deserialize_module_ipc(&response_bytes) {
+            Ok(response) => response,
+            Err(e) => {
+                warn!("filter_block_before_store bad response at height {height}: {e}");
+                return (block, witnesses);
+            }
+        };
     if response.filtered {
         debug!(
             "filter_block_before_store height={height} stripped {} tx(s)",
@@ -231,7 +232,8 @@ pub fn try_rehydrate_block_for_consensus(
         };
         if let Ok(params) = bincode::serialize(&request)
             && let Some(bytes) = route_bytes(REHYDRATE_BLOCK_FOR_CONSENSUS, params)
-            && let Ok(response) = bincode::deserialize::<RehydrateResponse>(&bytes)
+            && let Ok(response) =
+                crate::module::ipc::deserialize_module_ipc::<RehydrateResponse>(&bytes)
             && response.found
         {
             return (response.block, response.witnesses);
@@ -264,7 +266,8 @@ pub fn try_get_canonical_txids(height: u64, block_hash: Hash) -> Option<Vec<Hash
         let request = CanonicalTxidsRequest { height, block_hash };
         if let Ok(params) = bincode::serialize(&request)
             && let Some(bytes) = route_bytes(GET_CANONICAL_TXIDS, params)
-            && let Ok(response) = bincode::deserialize::<CanonicalTxidsResponse>(&bytes)
+            && let Ok(response) =
+                crate::module::ipc::deserialize_module_ipc::<CanonicalTxidsResponse>(&bytes)
             && response.found
         {
             let mut out = Vec::with_capacity(response.canonical_txids.len());
@@ -298,7 +301,7 @@ pub fn try_lookup_block_for_txids(txids: &[String]) -> Option<(Hash, u64)> {
     };
     let params = bincode::serialize(&request).ok()?;
     let bytes = route_bytes(LOOKUP_BLOCK_FOR_TXIDS, params)?;
-    let response: LookupBlockResponse = bincode::deserialize(&bytes).ok()?;
+    let response: LookupBlockResponse = crate::module::ipc::deserialize_module_ipc(&bytes).ok()?;
     if response.found {
         Some((response.block_hash?, response.height?))
     } else {
@@ -322,7 +325,7 @@ pub fn try_filter_block_download_policy(height: u64, block_hash: Hash, merkle_ro
     let Some(bytes) = route_bytes(FILTER_BLOCK_DOWNLOAD_POLICY, params) else {
         return false;
     };
-    bincode::deserialize::<DownloadPolicyResponse>(&bytes)
+    crate::module::ipc::deserialize_module_ipc::<DownloadPolicyResponse>(&bytes)
         .ok()
         .map(|r| r.skip_witness)
         .unwrap_or(false)
@@ -365,5 +368,17 @@ mod tests {
             );
         });
         reset_block_pipeline_for_tests();
+    }
+
+    #[test]
+    fn pipeline_decode_rejects_a_length_prefix_above_the_ipc_cap() {
+        // Fixint `Vec<u8>` length prefix larger than the 40 MiB IPC frame cap.
+        let mut bytes = Vec::from(((40 * 1024 * 1024) as u64 + 1).to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 8]);
+        let capped = crate::module::ipc::deserialize_module_ipc::<Vec<u8>>(&bytes);
+        assert!(
+            capped.is_err(),
+            "capped decoder must reject the oversized prefix"
+        );
     }
 }

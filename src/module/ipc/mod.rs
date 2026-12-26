@@ -41,4 +41,4 @@ pub use client_windows::ModuleIpcClient;
 pub use protocol::{
     EventMessage, EventPayload, MessageType, ModuleMessage, RequestMessage, ResponseMessage,
 };
-pub use server::ModuleIpcServer;
+pub use server::{ModuleIpcHandle, ModuleIpcServer};

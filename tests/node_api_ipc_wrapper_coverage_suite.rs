@@ -277,7 +277,6 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn wrapper_filesystem_round_trip() {
-        blvm_node::module::api::node_api::NodeApiImpl::clear_current_module_id();
         let h = wrapper_harness().await;
         let read = h.api.read_file("note.txt".into()).await.unwrap();
         assert_eq!(read, b"seed");

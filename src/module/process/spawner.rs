@@ -12,8 +12,7 @@ use tracing::{debug, info, warn};
 use crate::utils::retry::{RetryConfig, retry_async_with_backoff};
 
 use crate::module::ipc::ModuleIpcClient;
-#[cfg(unix)]
-use crate::module::ipc::protocol::{MessageType, RequestMessage, RequestPayload};
+use crate::module::ipc::server::ModuleIpcHandle;
 use crate::module::sandbox::{FileSystemSandbox, ProcessSandbox, SandboxConfig};
 use crate::module::traits::{ModuleContext, ModuleError};
 
@@ -80,7 +79,10 @@ impl ModuleProcessSpawner {
         binary_path: &Path,
         context: ModuleContext,
         ipc_protocol: u32,
+        ipc_handle: Option<ModuleIpcHandle>,
     ) -> Result<ModuleProcess, ModuleError> {
+        #[cfg(not(unix))]
+        let _ = &ipc_handle;
         info!("Spawning module process: {}", module_name);
 
         // Verify binary exists
@@ -161,6 +163,24 @@ impl ModuleProcessSpawner {
         let mut child = command.spawn().map_err(|e| {
             ModuleError::InitializationError(format!("Failed to spawn module process: {e}"))
         })?;
+        // Record the child PID before the startup wait. The child handshakes on
+        // its own, and handshake refuses until this PID is stored.
+        #[cfg(unix)]
+        {
+            let Some(handle) = ipc_handle.as_ref() else {
+                let _ = child.kill().await;
+                return Err(ModuleError::InitializationError(
+                    "module IPC handle is required to spawn a native module".to_string(),
+                ));
+            };
+            let Some(pid) = child.id() else {
+                let _ = child.kill().await;
+                return Err(ModuleError::InitializationError(format!(
+                    "Module {module_name} spawned without a process id"
+                )));
+            };
+            handle.record_module_pid(&context.module_id, pid);
+        }
         let stderr_tail = drain_module_stderr(module_name, child.stderr.take());
 
         // Apply resource limits if sandbox is configured. A failure kills the child.
@@ -217,42 +237,32 @@ impl ModuleProcessSpawner {
             }
         }
 
-        // Connect to the node IPC (modules connect to node; spawner connects for heartbeat)
-        let mut ipc_client = ModuleIpcClient::connect(&socket_path).await.map_err(|e| {
-            let _ = child.start_kill();
-            ModuleError::IpcError(format!("Failed to connect to node IPC: {e}"))
-        })?;
-
-        // Send handshake so node registers this connection (for heartbeat)
+        // The child opens the node socket and handshakes with its own PID.
+        // Wait until that session is registered; the node does not open a
+        // second client as this module id.
         #[cfg(unix)]
         {
-            let version = context
-                .config
-                .get("version")
-                .cloned()
-                .unwrap_or_else(|| "0.1.0".to_string());
-            let handshake = RequestMessage {
-                correlation_id: 1,
-                request_type: MessageType::Handshake,
-                payload: RequestPayload::Handshake {
-                    module_id: context.module_id.clone(),
-                    module_name: module_name.to_string(),
-                    version,
-                },
-            };
-            let response = ipc_client.request(handshake).await.map_err(|e| {
-                let _ = child.start_kill();
-                ModuleError::IpcError(format!("Failed to send handshake: {e}"))
-            })?;
-            if !response.success {
-                let _ = child.start_kill();
-                return Err(ModuleError::IpcError(
-                    response
-                        .error
-                        .unwrap_or_else(|| "Handshake failed".to_string()),
-                ));
+            let handle = ipc_handle.as_ref().expect("unix spawn requires IPC handle");
+            let session_ready = timeout(Duration::from_secs(socket_timeout), async {
+                loop {
+                    if handle.has_session(&context.module_id).await {
+                        return;
+                    }
+                    if let Ok(Some(_)) = child.try_wait() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await;
+            if session_ready.is_err() || !handle.has_session(&context.module_id).await {
+                let _ = child.kill().await;
+                return Err(ModuleError::InitializationError(format!(
+                    "Module {module_name} did not complete IPC handshake{}",
+                    stderr_suffix(&stderr_tail)
+                )));
             }
-        } // end #[cfg(unix)] handshake block
+        }
 
         // Handshake can succeed and the process can still die a moment later.
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -265,14 +275,12 @@ impl ModuleProcessSpawner {
             )));
         }
 
-        let client = Some(ipc_client);
-
         Ok(ModuleProcess {
             module_name: module_name.to_string(),
+            module_id: context.module_id,
             process: child,
             socket_path,
-            client,
-            chain_tip_heartbeat: true,
+            ipc_handle,
         })
     }
 
@@ -388,25 +396,24 @@ impl std::fmt::Display for SocketNotReady {
 pub struct ModuleProcess {
     /// Module name
     pub module_name: String,
+    /// Handshake id `{name}_{32 hex}`
+    module_id: String,
     /// Child process handle
     pub process: Child,
     /// IPC socket path
     pub socket_path: PathBuf,
-    /// IPC client connection (optional, may be dropped for cleanup)
-    client: Option<ModuleIpcClient>,
-    chain_tip_heartbeat: bool,
+    /// Node IPC handle used to observe the child's session
+    ipc_handle: Option<ModuleIpcHandle>,
 }
 
 impl ModuleProcess {
-    pub(crate) fn set_chain_tip_heartbeat(&mut self, enabled: bool) {
-        self.chain_tip_heartbeat = enabled;
-    }
+    pub(crate) fn set_chain_tip_heartbeat(&mut self, _enabled: bool) {}
 
-    pub(crate) fn heartbeat_client_mut(&mut self) -> Option<&mut ModuleIpcClient> {
-        if self.chain_tip_heartbeat {
-            self.client_mut()
-        } else {
-            None
+    /// True when the child still holds its IPC session.
+    pub(crate) async fn ipc_session_alive(&self) -> bool {
+        match &self.ipc_handle {
+            Some(handle) => handle.has_session(&self.module_id).await,
+            None => false,
         }
     }
 
@@ -444,16 +451,6 @@ impl ModuleProcess {
         // leaves the listener alive for modules that already connected, and
         // every later load waits for a path that no longer exists.
         Ok(())
-    }
-
-    /// Get IPC client (mutable)
-    pub fn client_mut(&mut self) -> Option<&mut ModuleIpcClient> {
-        self.client.as_mut()
-    }
-
-    /// Take IPC client (for cleanup)
-    pub fn take_client(&mut self) -> Option<ModuleIpcClient> {
-        self.client.take()
     }
 }
 

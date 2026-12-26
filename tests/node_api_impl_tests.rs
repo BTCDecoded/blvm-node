@@ -1,6 +1,7 @@
 //! Real `NodeApiImpl` backed by storage fixtures (not MockNodeAPI).
 
 use blvm_node::module::api::NodeApiImpl;
+use blvm_node::module::api::node_api::with_current_module_id;
 use blvm_node::module::traits::NodeAPI;
 use blvm_node::network::NetworkManager;
 use blvm_node::node::mempool::MempoolManager;
@@ -242,17 +243,18 @@ async fn test_node_api_module_filesystem_round_trip() {
         .await
         .unwrap();
     std::fs::write(module_data.join("note.txt"), b"seed").unwrap();
-    NodeApiImpl::set_current_module_id("cov-mod".into());
-    let read = api.read_file("note.txt".into()).await.unwrap();
-    assert_eq!(read, b"seed");
-    api.write_file("note.txt".into(), b"payload".to_vec())
-        .await
-        .unwrap();
-    let updated = api.read_file("note.txt".into()).await.unwrap();
-    assert_eq!(updated, b"payload");
-    let entries = api.list_directory(String::new()).await.unwrap();
-    assert!(entries.iter().any(|e| e.contains("note.txt")));
-    NodeApiImpl::clear_current_module_id();
+    with_current_module_id("cov-mod".into(), async {
+        let read = api.read_file("note.txt".into()).await.unwrap();
+        assert_eq!(read, b"seed");
+        api.write_file("note.txt".into(), b"payload".to_vec())
+            .await
+            .unwrap();
+        let updated = api.read_file("note.txt".into()).await.unwrap();
+        assert_eq!(updated, b"payload");
+        let entries = api.list_directory(String::new()).await.unwrap();
+        assert!(entries.iter().any(|e| e.contains("note.txt")));
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -272,23 +274,24 @@ async fn test_node_api_filesystem_blocks_cross_module_traversal() {
         .await
         .unwrap();
 
-    NodeApiImpl::set_current_module_id("mod-a".into());
-    // Relative traversal into sibling module must be denied.
-    assert!(api.read_file("../mod-b/secret.txt".into()).await.is_err());
-    assert!(
-        api.write_file("../mod-b/pwned.txt".into(), b"bad".to_vec())
+    with_current_module_id("mod-a".into(), async {
+        // Relative traversal into sibling module must be denied.
+        assert!(api.read_file("../mod-b/secret.txt".into()).await.is_err());
+        assert!(
+            api.write_file("../mod-b/pwned.txt".into(), b"bad".to_vec())
+                .await
+                .is_err()
+        );
+        // Absolute path into sibling module must also be denied.
+        let sibling_abs = mod_b_dir.join("secret.txt").to_string_lossy().into_owned();
+        assert!(api.read_file(sibling_abs).await.is_err());
+        // Own directory still works.
+        api.write_file("own.txt".into(), b"ok".to_vec())
             .await
-            .is_err()
-    );
-    // Absolute path into sibling module must also be denied.
-    let sibling_abs = mod_b_dir.join("secret.txt").to_string_lossy().into_owned();
-    assert!(api.read_file(sibling_abs).await.is_err());
-    // Own directory still works.
-    api.write_file("own.txt".into(), b"ok".to_vec())
-        .await
-        .unwrap();
-    assert_eq!(api.read_file("own.txt".into()).await.unwrap(), b"ok");
-    NodeApiImpl::clear_current_module_id();
+            .unwrap();
+        assert_eq!(api.read_file("own.txt".into()).await.unwrap(), b"ok");
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -408,11 +411,12 @@ async fn test_node_api_filesystem_delete_smoke() {
         .await
         .unwrap();
     std::fs::write(module_data.join("drop.me"), b"x").unwrap();
-    NodeApiImpl::set_current_module_id("cov-mod".into());
-    api.delete_file("drop.me".into()).await.unwrap();
-    let entries = api.list_directory(String::new()).await.unwrap();
-    assert!(!entries.iter().any(|e| e == "drop.me"));
-    NodeApiImpl::clear_current_module_id();
+    with_current_module_id("cov-mod".into(), async {
+        api.delete_file("drop.me".into()).await.unwrap();
+        let entries = api.list_directory(String::new()).await.unwrap();
+        assert!(!entries.iter().any(|e| e == "drop.me"));
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -444,16 +448,17 @@ async fn test_node_api_report_metric_uses_the_calling_module() {
     let mut api = NodeApiImpl::new(storage);
     let manager = Arc::new(MetricsManager::new());
     api.attach_metrics_manager(Arc::clone(&manager));
-    NodeApiImpl::set_current_module_id("fees_0123456789abcdef0123456789abcdef".into());
-    api.report_metric(Metric {
-        name: "depth".into(),
-        value: MetricValue::Gauge(3.0),
-        labels: HashMap::new(),
-        timestamp: 1,
+    with_current_module_id("fees_0123456789abcdef0123456789abcdef".into(), async {
+        api.report_metric(Metric {
+            name: "depth".into(),
+            value: MetricValue::Gauge(3.0),
+            labels: HashMap::new(),
+            timestamp: 1,
+        })
+        .await
+        .unwrap();
     })
-    .await
-    .unwrap();
-    NodeApiImpl::clear_current_module_id();
+    .await;
     let metrics = api
         .get_module_metrics("fees_0123456789abcdef0123456789abcdef")
         .await
@@ -477,28 +482,29 @@ async fn module_publish_rejects_core_events_and_stamps_the_session() {
         .subscribe_module("listener".into(), vec![EventType::ModuleEvent], tx)
         .await
         .unwrap();
-    NodeApiImpl::set_current_module_id("fees_0123456789abcdef0123456789abcdef".into());
-    let denied = api
-        .publish_event(
-            EventType::NewBlock,
-            EventPayload::NewBlock {
-                block_hash: [0; 32],
-                height: 1,
+    with_current_module_id("fees_0123456789abcdef0123456789abcdef".into(), async {
+        let denied = api
+            .publish_event(
+                EventType::NewBlock,
+                EventPayload::NewBlock {
+                    block_hash: [0; 32],
+                    height: 1,
+                },
+            )
+            .await;
+        assert!(denied.is_err());
+        api.publish_event(
+            EventType::ModuleEvent,
+            EventPayload::ModuleEvent {
+                source_module: "forged".into(),
+                name: "fee".into(),
+                data: b"{}".to_vec(),
             },
         )
-        .await;
-    assert!(denied.is_err());
-    api.publish_event(
-        EventType::ModuleEvent,
-        EventPayload::ModuleEvent {
-            source_module: "forged".into(),
-            name: "fee".into(),
-            data: b"{}".to_vec(),
-        },
-    )
-    .await
-    .unwrap();
-    NodeApiImpl::clear_current_module_id();
+        .await
+        .unwrap();
+    })
+    .await;
     let ModuleMessage::Event(message) = rx.recv().await.unwrap() else {
         panic!("expected an event");
     };
@@ -576,10 +582,11 @@ async fn test_node_api_get_file_metadata() {
     api.initialize_module("cov-mod".into(), module_data, base_data)
         .await
         .unwrap();
-    NodeApiImpl::set_current_module_id("cov-mod".into());
-    let meta = api.get_file_metadata("meta.txt".into()).await.unwrap();
-    assert_eq!(meta.size, 5);
-    NodeApiImpl::clear_current_module_id();
+    with_current_module_id("cov-mod".into(), async {
+        let meta = api.get_file_metadata("meta.txt".into()).await.unwrap();
+        assert_eq!(meta.size, 5);
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -594,11 +601,12 @@ async fn test_node_api_create_directory_smoke() {
     api.initialize_module("cov-mod".into(), module_data, base_data)
         .await
         .unwrap();
-    NodeApiImpl::set_current_module_id("cov-mod".into());
-    api.create_directory("existing".into()).await.unwrap();
-    let entries = api.list_directory(String::new()).await.unwrap();
-    assert!(entries.iter().any(|e| e.contains("existing")));
-    NodeApiImpl::clear_current_module_id();
+    with_current_module_id("cov-mod".into(), async {
+        api.create_directory("existing".into()).await.unwrap();
+        let entries = api.list_directory(String::new()).await.unwrap();
+        assert!(entries.iter().any(|e| e.contains("existing")));
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -697,11 +705,13 @@ async fn test_node_api_report_module_health_smoke() {
     use blvm_node::module::process::monitor::ModuleHealth;
 
     let (_dir, storage) = empty_storage();
-    let mut api = NodeApiImpl::new(storage);
-    api.set_current_module_id_for_api("cov-mod".into());
-    api.report_module_health(ModuleHealth::Healthy)
-        .await
-        .unwrap();
+    let api = NodeApiImpl::new(storage);
+    with_current_module_id(
+        "cov-mod".into(),
+        api.report_module_health(ModuleHealth::Healthy),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -742,6 +752,101 @@ async fn test_node_api_call_module_without_router() {
     let (_dir, storage) = empty_storage();
     let api = NodeApiImpl::new(storage);
     assert!(api.call_module(None, "ping", vec![]).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn task_local_module_id_does_not_leak_across_tasks() {
+    use blvm_node::module::process::monitor::ModuleHealth;
+
+    let (_dir, storage) = empty_storage();
+    let api = Arc::new(NodeApiImpl::new(storage));
+
+    let unset = api
+        .report_module_health(ModuleHealth::Healthy)
+        .await
+        .unwrap_err();
+    assert!(
+        unset.to_string().contains("Module ID not available"),
+        "{unset}"
+    );
+
+    with_current_module_id(
+        "alpha".into(),
+        api.report_module_health(ModuleHealth::Healthy),
+    )
+    .await
+    .unwrap();
+
+    let after = api
+        .report_module_health(ModuleHealth::Healthy)
+        .await
+        .unwrap_err();
+    assert!(
+        after.to_string().contains("Module ID not available"),
+        "{after}"
+    );
+
+    let api_hold = Arc::clone(&api);
+    let held = tokio::spawn(async move {
+        with_current_module_id("alpha".into(), async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            api_hold.report_module_health(ModuleHealth::Healthy).await
+        })
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let other = api
+        .report_module_health(ModuleHealth::Healthy)
+        .await
+        .unwrap_err();
+    assert!(
+        other.to_string().contains("Module ID not available"),
+        "identity leaked onto another task: {other}"
+    );
+    held.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn identity_survives_filesystem_await_and_does_not_cross_to_another_task() {
+    let temp_dir = TempDir::new().unwrap();
+    let db_dir = temp_dir.path().join("db");
+    let base_data = temp_dir.path().join("base");
+    let module_data = base_data.join("mod-a");
+    std::fs::create_dir_all(&module_data).unwrap();
+    std::fs::write(module_data.join("note.txt"), b"seed").unwrap();
+
+    let storage = Arc::new(Storage::new(&db_dir).unwrap());
+    let mut api = NodeApiImpl::new(storage);
+    api.initialize_module("mod-a".into(), module_data, base_data)
+        .await
+        .unwrap();
+    api.set_rpc_server(Arc::new(blvm_node::rpc::server::RpcServer::new(
+        "127.0.0.1:0".parse().unwrap(),
+    )));
+    let api = Arc::new(api);
+
+    let api_hold = Arc::clone(&api);
+    let held = tokio::spawn(async move {
+        with_current_module_id("mod-a".into(), async move {
+            let read = api_hold.read_file("note.txt".into()).await.unwrap();
+            assert_eq!(read, b"seed");
+            api_hold
+                .report_module_health(blvm_node::module::process::monitor::ModuleHealth::Healthy)
+                .await
+        })
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let other = api
+        .register_rpc_endpoint("beta_ping".into(), "beta".into())
+        .await
+        .unwrap_err();
+    assert!(
+        other.to_string().contains("Module ID not set")
+            || other.to_string().contains("Module ID not available"),
+        "identity leaked onto another task: {other}"
+    );
+    held.await.unwrap().unwrap();
 }
 
 #[tokio::test]
