@@ -319,3 +319,185 @@ fn side_block_does_not_replace_the_active_height() {
         side_hash
     );
 }
+
+#[cfg(feature = "production")]
+fn build_valid_regtest_block(
+    prev_block_hash: [u8; 32],
+    height: u64,
+    timestamp: u64,
+) -> (Block, Vec<Vec<Witness>>) {
+    use blvm_protocol::mining::{
+        append_witness_commitment_from_nested, calculate_merkle_root_from_tx_ids,
+    };
+    use blvm_protocol::{OutPoint, Transaction, TransactionInput, TransactionOutput};
+
+    let mut coinbase = Transaction {
+        version: 1,
+        inputs: vec![TransactionInput {
+            prevout: OutPoint {
+                hash: [0u8; 32],
+                index: 0xffffffff,
+            },
+            script_sig: blvm_protocol::bip_validation::encode_bip34_coinbase_script(height),
+            sequence: 0xfffffffe,
+        }]
+        .into(),
+        outputs: vec![TransactionOutput {
+            value: 5_000_000_000,
+            script_pubkey: vec![0x51],
+        }]
+        .into(),
+        lock_time: height.saturating_sub(1),
+    };
+    let witnesses = vec![vec![vec![vec![0u8; 32]]]];
+    let mut txs = vec![coinbase.clone()];
+    append_witness_commitment_from_nested(&mut coinbase, &mut txs, Some(&witnesses)).unwrap();
+    let tx_ids: Vec<_> = txs
+        .iter()
+        .map(blvm_protocol::block::calculate_tx_id)
+        .collect();
+    let merkle_root = calculate_merkle_root_from_tx_ids(&tx_ids).unwrap();
+    let mut header = BlockHeader {
+        version: 4,
+        prev_block_hash,
+        merkle_root,
+        timestamp,
+        bits: 0x207fffff,
+        nonce: 0,
+    };
+    blvm_protocol::pow::meet_regtest_proof_of_work(&mut header);
+    (
+        Block {
+            header,
+            transactions: txs.into_boxed_slice(),
+        },
+        witnesses,
+    )
+}
+
+#[cfg(feature = "production")]
+#[test]
+fn validate_block_protocol_only_rejects_future_timestamp() {
+    use blvm_node::node::block_processor::validate_block_protocol_only;
+
+    let (_temp_dir, storage) = create_test_storage();
+    let protocol = BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap();
+    let genesis = protocol.get_network_params().genesis_block.clone();
+    let genesis_witnesses: Vec<Vec<Witness>> = genesis
+        .transactions
+        .iter()
+        .map(|tx| tx.inputs.iter().map(|_| Witness::default()).collect())
+        .collect();
+    store_block_with_context(&storage.blocks(), &genesis, &genesis_witnesses, 0).unwrap();
+    let genesis_hash = storage.blocks().get_block_hash(&genesis);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let too_far = now + blvm_consensus::constants::MAX_FUTURE_BLOCK_TIME + 600;
+    let (block, witnesses) = build_valid_regtest_block(genesis_hash, 1, too_far);
+
+    let err = validate_block_protocol_only(
+        &storage.blocks(),
+        &protocol,
+        &block,
+        &witnesses,
+        1,
+        &UtxoSet::default(),
+    )
+    .expect_err("side-chain block > +2h in the future must be rejected");
+    assert!(
+        err.to_string().contains("too far in the future"),
+        "unexpected error: {err}"
+    );
+}
+
+#[cfg(feature = "production")]
+#[test]
+fn validate_block_protocol_only_uses_side_chain_ancestry_mtp() {
+    use blvm_node::node::block_processor::validate_block_protocol_only;
+    use blvm_protocol::ValidationResult;
+
+    let (_temp_dir, storage) = create_test_storage();
+    let protocol = BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap();
+    let genesis = protocol.get_network_params().genesis_block.clone();
+    let genesis_ts = genesis.header.timestamp;
+    let genesis_witnesses: Vec<Vec<Witness>> = genesis
+        .transactions
+        .iter()
+        .map(|tx| tx.inputs.iter().map(|_| Witness::default()).collect())
+        .collect();
+    store_block_with_context(&storage.blocks(), &genesis, &genesis_witnesses, 0).unwrap();
+    let genesis_hash = storage.blocks().get_block_hash(&genesis);
+
+    // Active chain at height 1 has a high timestamp; side chain A has a low timestamp.
+    let (main1, main1_w) = build_valid_regtest_block(genesis_hash, 1, genesis_ts + 5_000);
+    store_block_with_context_and_index(
+        &storage.blocks(),
+        Some(&storage),
+        &main1,
+        &main1_w,
+        1,
+        true,
+    )
+    .unwrap();
+
+    let (side_low, side_low_w) = build_valid_regtest_block(genesis_hash, 1, genesis_ts + 100);
+    let side_low_hash = storage.blocks().get_block_hash(&side_low);
+    store_block_with_context_and_index(
+        &storage.blocks(),
+        Some(&storage),
+        &side_low,
+        &side_low_w,
+        1,
+        false,
+    )
+    .unwrap();
+
+    // Child of side_low with timestamp between side_low MTP (T0+100) and main1 MTP (T0+5000):
+    // must be accepted using side_low's own ancestry.
+    let (valid_side_child, valid_side_child_w) =
+        build_valid_regtest_block(side_low_hash, 2, genesis_ts + 2_000);
+    let valid_res = validate_block_protocol_only(
+        &storage.blocks(),
+        &protocol,
+        &valid_side_child,
+        &valid_side_child_w,
+        2,
+        &UtxoSet::default(),
+    )
+    .expect("side-chain block above its own ancestry MTP must be valid");
+    assert!(matches!(valid_res, ValidationResult::Valid));
+
+    // Side chain B at height 1 has an even higher timestamp than active main1 (T0+8000 > T0+5000).
+    let (side_high, side_high_w) = build_valid_regtest_block(genesis_hash, 1, genesis_ts + 8_000);
+    let side_high_hash = storage.blocks().get_block_hash(&side_high);
+    store_block_with_context_and_index(
+        &storage.blocks(),
+        Some(&storage),
+        &side_high,
+        &side_high_w,
+        1,
+        false,
+    )
+    .unwrap();
+
+    // Child of side_high with timestamp above main1 MTP (T0+5000) but <= side_high MTP (T0+8000):
+    // must be rejected using side_high's own ancestry.
+    let (stale_side_child, stale_side_child_w) =
+        build_valid_regtest_block(side_high_hash, 2, genesis_ts + 6_000);
+    let err = validate_block_protocol_only(
+        &storage.blocks(),
+        &protocol,
+        &stale_side_child,
+        &stale_side_child_w,
+        2,
+        &UtxoSet::default(),
+    )
+    .expect_err("side-chain block at or below its own ancestry MTP must be rejected");
+    assert!(
+        err.to_string().contains("median time-past"),
+        "unexpected error: {err}"
+    );
+}

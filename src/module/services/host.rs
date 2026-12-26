@@ -42,6 +42,9 @@ use crate::rpc::server::DEFAULT_MAX_REQUEST_SIZE;
 /// Same timeout as `IpcRpcHandler`.
 pub const SERVICE_INVOCATION_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Same HTTP/1 header read timeout as the REST server (`rpc/rest/server.rs`).
+pub const SERVICE_HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// `[services.*] max_connections` when the operator leaves it unset.
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 256;
 
@@ -111,7 +114,11 @@ struct LiveConn {
 
 struct Bindings {
     shutdown: watch::Sender<bool>,
+    /// Long-lived listener accept tasks (one per bound service).
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// In-flight connection tasks, reaped automatically when each connection exits.
+    conn_tasks: Arc<std::sync::Mutex<HashMap<u64, JoinHandle<()>>>>,
+    next_task_id: AtomicU64,
     addrs: Mutex<Vec<SocketAddr>>,
 }
 
@@ -168,6 +175,8 @@ impl ServiceHost {
         let bindings = Arc::new(Bindings {
             shutdown,
             tasks: Mutex::new(Vec::new()),
+            conn_tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_task_id: AtomicU64::new(1),
             addrs: Mutex::new(Vec::new()),
         });
         self.inner
@@ -247,18 +256,31 @@ impl ServiceHost {
                         let module = module.clone();
                         let name = name.clone();
                         let shutdown = task_slot.shutdown.subscribe();
+                        let task_id = task_slot.next_task_id.fetch_add(1, Ordering::Relaxed);
+                        let conn_tasks_for_task = Arc::clone(&task_slot.conn_tasks);
+                        // Hold the sync mutex across spawn + insert so ConnTaskGuard::drop
+                        // cannot remove `task_id` before it is inserted.
+                        let mut conn_tasks = task_slot
+                            .conn_tasks
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         let conn = tokio::spawn(async move {
                             let _guard = guard;
+                            let _task_guard = ConnTaskGuard {
+                                tasks: conn_tasks_for_task,
+                                id: task_id,
+                            };
                             match kind {
                                 ServiceKind::Http => {
-                                    serve_http(host, module, name, stream, handler).await;
+                                    serve_http(host, module, name, stream, handler, shutdown).await;
                                 }
                                 ServiceKind::Stream => {
                                     serve_stream(host, module, peer, stream, handler, shutdown).await;
                                 }
                             }
                         });
-                        task_slot.tasks.lock().await.push(conn);
+                        conn_tasks.insert(task_id, conn);
+                        drop(conn_tasks);
                     }
                 }
             }
@@ -274,6 +296,16 @@ impl ServiceHost {
             let _ = bindings.shutdown.send(true);
             let tasks: Vec<_> = bindings.tasks.lock().await.drain(..).collect();
             for task in tasks {
+                task.abort();
+            }
+            let conn_tasks: Vec<_> = bindings
+                .conn_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .map(|(_, task)| task)
+                .collect();
+            for task in conn_tasks {
                 task.abort();
             }
             info!(module = %module, "hosted service listeners closed");
@@ -349,6 +381,19 @@ impl ServiceHost {
             .values()
             .any(|apis| apis.iter().any(|name| name == api))
     }
+
+    #[cfg(test)]
+    async fn live_connection_task_count(&self, module: &str) -> usize {
+        let modules = self.inner.modules.lock().await;
+        match modules.get(module) {
+            Some(bindings) => bindings
+                .conn_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            None => 0,
+        }
+    }
 }
 
 struct InflightGuard(Arc<AtomicUsize>);
@@ -359,26 +404,85 @@ impl Drop for InflightGuard {
     }
 }
 
+struct ConnTaskGuard {
+    tasks: Arc<std::sync::Mutex<HashMap<u64, JoinHandle<()>>>>,
+    id: u64,
+}
+
+impl Drop for ConnTaskGuard {
+    fn drop(&mut self) {
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
 async fn serve_http(
+    host: ServiceHost,
+    module: String,
+    service: String,
+    stream: TcpStream,
+    handler: Arc<dyn HostedModule>,
+    shutdown: watch::Receiver<bool>,
+) {
+    serve_http_with_timeouts(
+        host,
+        module,
+        service,
+        stream,
+        handler,
+        shutdown,
+        SERVICE_HTTP_HEADER_TIMEOUT,
+        SERVICE_INVOCATION_TIMEOUT,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_http_with_timeouts(
     _host: ServiceHost,
     _module: String,
     service: String,
     stream: TcpStream,
     handler: Arc<dyn HostedModule>,
+    mut shutdown: watch::Receiver<bool>,
+    header_timeout: Duration,
+    body_timeout: Duration,
 ) {
     let io = TokioIo::new(stream);
     let service_fn = service_fn(move |req: Request<Incoming>| {
         let handler = Arc::clone(&handler);
         let service = service.clone();
-        async move { Ok::<_, std::convert::Infallible>(dispatch_http(handler, service, req).await) }
+        async move {
+            Ok::<_, std::convert::Infallible>(
+                dispatch_http(handler, service, req, body_timeout).await,
+            )
+        }
     });
-    let _ = http1::Builder::new().serve_connection(io, service_fn).await;
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(header_timeout)
+        .keep_alive(false);
+    let conn = builder.serve_connection(io, service_fn);
+    tokio::select! {
+        _ = conn => {}
+        _ = async {
+            while !*shutdown.borrow() {
+                if shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => {}
+    }
 }
 
 async fn dispatch_http(
     handler: Arc<dyn HostedModule>,
     service: String,
     req: Request<Incoming>,
+    body_timeout: Duration,
 ) -> Response<Full<Bytes>> {
     let method = req.method().to_string();
     let path_and_query = req
@@ -397,13 +501,16 @@ async fn dispatch_http(
         })
         .collect();
     let limited = Limited::new(req.into_body(), DEFAULT_MAX_REQUEST_SIZE);
-    let body = match limited.collect().await {
-        Ok(collected) => collected.to_bytes().to_vec(),
-        Err(_) => {
+    let body = match tokio::time::timeout(body_timeout, limited.collect()).await {
+        Ok(Ok(collected)) => collected.to_bytes().to_vec(),
+        Ok(Err(_)) => {
             return plain(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 b"request body exceeds size limit",
             );
+        }
+        Err(_) => {
+            return plain(StatusCode::REQUEST_TIMEOUT, b"request body read timed out");
         }
     };
     let call = handler.http(ServiceHttpRequest {
@@ -742,5 +849,145 @@ mod tests {
         assert_eq!(&buf[..n], line);
         host.unbind("blvm-index").await;
         reply.abort();
+    }
+
+    struct OkHttpModule;
+
+    #[async_trait]
+    impl HostedModule for OkHttpModule {
+        async fn http(&self, _req: ServiceHttpRequest) -> Result<ServiceHttpResponse, String> {
+            Ok(ServiceHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"ok".to_vec(),
+            })
+        }
+
+        async fn stream(&self, _event: StreamEvent) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_connection_tasks_are_reaped() {
+        let host = ServiceHost::new();
+        let addrs = host
+            .bind(
+                "http-mod",
+                vec![BindRequest {
+                    name: "api".to_string(),
+                    kind: ServiceKind::Http,
+                    listen: "127.0.0.1:0".parse().unwrap(),
+                    max_connections: 8,
+                    tls_cert: None,
+                }],
+                Arc::new(OkHttpModule),
+            )
+            .await
+            .unwrap();
+
+        for _ in 0..5 {
+            let mut socket = TcpStream::connect(addrs[0]).await.unwrap();
+            socket
+                .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut resp))
+                .await
+                .expect("http response + close")
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&resp).contains("200"),
+                "unexpected response: {}",
+                String::from_utf8_lossy(&resp)
+            );
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while host.live_connection_task_count("http-mod").await != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "connection task handles leaked: {} remaining",
+                host.live_connection_task_count("http-mod").await
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        host.unbind("http-mod").await;
+    }
+
+    #[tokio::test]
+    async fn http_slowloris_incomplete_headers_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let host = ServiceHost::new();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve_http_with_timeouts(
+                host,
+                "slow".to_string(),
+                "api".to_string(),
+                stream,
+                Arc::new(OkHttpModule),
+                shutdown_rx,
+                Duration::from_millis(80),
+                Duration::from_millis(80),
+            )
+            .await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("slowloris header connection must time out instead of hanging")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_slowloris_stalled_body_returns_408_and_closes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let host = ServiceHost::new();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve_http_with_timeouts(
+                host,
+                "slow".to_string(),
+                "api".to_string(),
+                stream,
+                Arc::new(OkHttpModule),
+                shutdown_rx,
+                Duration::from_millis(200),
+                Duration::from_millis(80),
+            )
+            .await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut resp))
+            .await
+            .expect("stalled body must time out and close")
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.contains("408"), "expected 408 Request Timeout: {text}");
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("server task should exit")
+            .unwrap();
     }
 }

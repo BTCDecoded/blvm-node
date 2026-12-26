@@ -1443,13 +1443,8 @@ impl BlockchainRpc {
                                         break;
                                     }
                                 };
-                            context.context_data.insert(
-                                "median_time_past".to_string(),
-                                median_time_past.to_string(),
-                            );
-                            context
-                                .context_data
-                                .insert("network_time".to_string(), network_time.to_string());
+                            context.median_time_past = median_time_past;
+                            context.network_time = network_time;
 
                             // Validate and connect block
                             let owned_utxo = std::mem::take(utxo_set);

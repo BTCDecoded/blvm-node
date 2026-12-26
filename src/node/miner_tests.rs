@@ -1889,3 +1889,256 @@ fn a_mined_block_stops_at_the_witness_sigop_limit() {
     assert_eq!(many.0, 25);
     assert!(many.1 <= 80_000);
 }
+
+#[tokio::test]
+async fn generate_template_weight_trim_recomputes_coinbase_and_connects() {
+    use blvm_protocol::{
+        BitcoinProtocolEngine, OutPoint, ProtocolVersion, TransactionInput, TransactionOutput, UTXO,
+    };
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    struct CountingMultiOutputCommons {
+        outputs: Vec<(i64, Vec<u8>)>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::rpc::mining::CommonsGbtCaller for CountingMultiOutputCommons {
+        async fn fetch_commons_gbt_outputs(
+            &self,
+        ) -> crate::rpc::errors::RpcResult<Option<Vec<(i64, Vec<u8>)>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(self.outputs.clone()))
+        }
+    }
+
+    let temp_dir = TempDir::new().unwrap();
+    let storage = Arc::new(crate::storage::Storage::new(temp_dir.path()).unwrap());
+    let protocol = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap());
+    let genesis = protocol.get_network_params().genesis_block.header.clone();
+    storage.chain().initialize(&genesis).unwrap();
+    let genesis_hash = storage.chain().get_tip_hash().unwrap().unwrap();
+    storage
+        .blocks()
+        .store_header(&genesis_hash, &genesis)
+        .unwrap();
+    storage.blocks().store_height(0, &genesis_hash).unwrap();
+
+    let witness_script = vec![0x51]; // OP_TRUE
+    let p2wsh_spk = {
+        let hash = Sha256::digest(&witness_script);
+        let mut spk = vec![blvm_protocol::opcodes::OP_0, 0x20];
+        spk.extend_from_slice(&hash);
+        spk
+    };
+
+    let mut mempool_manager = crate::node::mempool::MempoolManager::new();
+    let fees = [30_000i64, 20_000, 10_000];
+    let mut tx_by_fee = Vec::new();
+    for (idx, &fee) in fees.iter().enumerate() {
+        let outpoint = OutPoint {
+            hash: [0x10 + idx as u8; 32],
+            index: 0,
+        };
+        let input_value = 100_000i64;
+        storage
+            .utxos()
+            .add_utxo(
+                &outpoint,
+                &UTXO {
+                    value: input_value,
+                    script_pubkey: p2wsh_spk.clone().into(),
+                    height: 0,
+                    is_coinbase: false,
+                },
+            )
+            .unwrap();
+        let mut out_spk = vec![0x00, 0x14];
+        out_spk.extend_from_slice(&[idx as u8; 20]);
+        let tx = Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout: outpoint,
+                script_sig: vec![],
+                sequence: 0xfffffffe,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: input_value - fee,
+                script_pubkey: out_spk,
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        assert!(
+            mempool_manager
+                .add_transaction_with_witness(tx.clone(), Some(vec![vec![witness_script.clone()]]))
+                .unwrap(),
+            "segwit tx {idx} must enter mempool"
+        );
+        tx_by_fee.push((fee, tx));
+    }
+
+    // 60 P2WPKH payout outputs (~7,440 WU) exceed TEMPLATE_RESERVE_WEIGHT (4,000 WU),
+    // so select_transactions admits all 3 txs while the real block weight forces 2 pops.
+    let num_payouts = 60usize;
+    let commons_outputs: Vec<(i64, Vec<u8>)> = (0..num_payouts)
+        .map(|i| {
+            let mut spk = vec![0x00, 0x14];
+            spk.extend_from_slice(&[(i as u8).wrapping_add(1); 20]);
+            (1_000i64, spk)
+        })
+        .collect();
+    let fetch_calls = Arc::new(AtomicUsize::new(0));
+    let slot = crate::rpc::mining::CommonsGbtSlot::default();
+    slot.set(Arc::new(CountingMultiOutputCommons {
+        outputs: commons_outputs,
+        calls: Arc::clone(&fetch_calls),
+    }));
+
+    let max_block_weight = 8_750u64;
+    let mempool = Arc::new(mempool_manager);
+    let mut coordinator = MiningCoordinator::with_params(
+        Arc::clone(&mempool),
+        Some(Arc::clone(&storage)),
+        1,
+        1_000_000,
+        max_block_weight,
+        1,
+    );
+    coordinator.set_protocol_engine(Arc::clone(&protocol));
+    coordinator.set_commons_gbt_slot(slot);
+
+    let utxo_set = storage.utxos().get_all_utxos().unwrap();
+    let pre_selected = coordinator
+        .transaction_selector()
+        .select_transactions(&*mempool as &dyn MempoolProvider, &utxo_set);
+    assert_eq!(
+        pre_selected.len(),
+        3,
+        "precondition: selector must pick all 3 txs so the weight trim loop runs"
+    );
+
+    let template = coordinator
+        .generate_block_template()
+        .await
+        .expect("trimmed block template");
+
+    assert_eq!(
+        fetch_calls.load(Ordering::SeqCst),
+        1,
+        "Commons payouts should be fetched once even across multiple trim iterations"
+    );
+    assert_eq!(
+        template.transactions.len(),
+        2,
+        "weight trim loop must pop 2 of the 3 transactions"
+    );
+
+    let kept_tx = &template.transactions[1];
+    let kept_fee = mempool.calculate_transaction_fee(kept_tx, &utxo_set) as i64;
+    assert_eq!(kept_fee, 30_000, "highest-fee tx should remain after pop");
+
+    let cb = &template.transactions[0];
+    let op_returns: Vec<_> = cb
+        .outputs
+        .iter()
+        .filter(|o| o.script_pubkey.first() == Some(&0x6a))
+        .collect();
+    assert_eq!(
+        op_returns.len(),
+        1,
+        "trimmed coinbase must carry exactly one BIP141 witness commitment"
+    );
+    assert_eq!(
+        cb.outputs.len(),
+        num_payouts + 1,
+        "no duplicate witness commitment outputs may accumulate across trim passes"
+    );
+
+    let subsidy = blvm_protocol::ConsensusProof::new()
+        .get_block_subsidy_for_network(1, blvm_protocol::types::Network::Regtest);
+    let cb_value: i64 = cb.outputs.iter().map(|o| o.value).sum();
+    assert_eq!(
+        cb_value,
+        subsidy + kept_fee,
+        "coinbase value must match subsidy + kept tx fees only (not popped tx fees)"
+    );
+
+    let nested = coordinator
+        .build_witnesses_for_block(&template, &utxo_set)
+        .unwrap();
+    let final_weight =
+        blvm_consensus::segwit::calculate_block_weight_from_nested(&template, &nested).unwrap();
+    assert!(
+        final_weight <= max_block_weight,
+        "trimmed template weight {final_weight} must be <= {max_block_weight}"
+    );
+    let expected_root =
+        blvm_consensus::segwit::compute_witness_merkle_root_from_nested(&template, &nested, None)
+            .unwrap();
+    let expected_commitment =
+        blvm_consensus::segwit::witness_commitment_script(&expected_root, &[0u8; 32]);
+    assert_eq!(
+        cb.outputs.last().unwrap().script_pubkey,
+        expected_commitment,
+        "witness commitment must commit to the final trimmed transaction list"
+    );
+
+    let mined = coordinator
+        .mining_engine_mut()
+        .mine_template(template)
+        .await
+        .expect("regtest PoW should succeed");
+    coordinator
+        .submit_block(mined)
+        .await
+        .expect("trimmed mined block must pass full consensus connection");
+    assert_eq!(storage.chain().get_height().unwrap(), Some(1));
+}
+
+#[tokio::test]
+async fn generate_template_weight_trim_bails_when_coinbase_alone_exceeds_max_weight() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct HeavyCommons(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl crate::rpc::mining::CommonsGbtCaller for HeavyCommons {
+        async fn fetch_commons_gbt_outputs(
+            &self,
+        ) -> crate::rpc::errors::RpcResult<Option<Vec<(i64, Vec<u8>)>>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let outs = (0..60)
+                .map(|i| {
+                    let mut spk = vec![0x00, 0x14];
+                    spk.extend_from_slice(&[(i as u8).wrapping_add(1); 20]);
+                    (1_000i64, spk)
+                })
+                .collect();
+            Ok(Some(outs))
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let slot = crate::rpc::mining::CommonsGbtSlot::default();
+    slot.set(Arc::new(HeavyCommons(Arc::clone(&calls))));
+
+    let mempool = Arc::new(crate::node::mempool::MempoolManager::new());
+    let mut coordinator = MiningCoordinator::with_params(mempool, None, 1, 1_000_000, 5_000, 1);
+    coordinator.set_commons_gbt_slot(slot);
+
+    let err = coordinator
+        .generate_block_template()
+        .await
+        .expect_err("overweight coinbase-only template must fail");
+    assert!(
+        err.to_string().contains("exceeds 5000"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

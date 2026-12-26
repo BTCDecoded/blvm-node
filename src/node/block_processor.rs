@@ -204,6 +204,50 @@ pub(crate) fn mtp_headers_before(blockstore: &BlockStore, height: u64) -> Option
         .filter(|headers| !headers.is_empty())
 }
 
+/// Up to 11 ancestor headers ending at `prev_block_hash` (oldest-to-newest).
+///
+/// Walks `prev_block_hash` links so side-chain blocks compute BIP113 MTP from
+/// their own fork ancestry rather than the active main chain at `height - 1`.
+pub(crate) fn mtp_headers_before_ancestry(
+    blockstore: &BlockStore,
+    prev_block_hash: &blvm_protocol::Hash,
+    height: u64,
+) -> Option<Vec<BlockHeader>> {
+    if height == 0 {
+        return None;
+    }
+    let mut rev = Vec::with_capacity(11);
+    let mut cursor = *prev_block_hash;
+    while rev.len() < 11 {
+        let Some(header) = blockstore.get_header(&cursor).ok().flatten() else {
+            break;
+        };
+        let parent = header.prev_block_hash;
+        rev.push(header);
+        if parent == [0u8; 32] || parent == cursor {
+            break;
+        }
+        cursor = parent;
+    }
+    if rev.is_empty() {
+        return None;
+    }
+    rev.reverse();
+    Some(rev)
+}
+
+fn protocol_validation_context_with_time(
+    protocol_version: ProtocolVersion,
+    height: u64,
+    median_time_past: u64,
+    network_time: u64,
+) -> Result<ProtocolValidationContext> {
+    let mut context = ProtocolValidationContext::new(protocol_version, height)?;
+    context.median_time_past = median_time_past;
+    context.network_time = network_time;
+    Ok(context)
+}
+
 /// Retrieve witnesses and headers for block validation
 // CRITICAL FIX: witnesses is now Vec<Vec<Witness>> (one Vec per transaction, each containing one Witness per input)
 pub fn prepare_block_validation_context(
@@ -275,13 +319,12 @@ pub fn validate_block_with_context(
     let network_time = current_timestamp();
 
     // Create protocol validation context and populate time fields
-    let mut context = ProtocolValidationContext::new(protocol.get_protocol_version(), height)?;
-    context
-        .context_data
-        .insert("median_time_past".to_string(), median_time_past.to_string());
-    context
-        .context_data
-        .insert("network_time".to_string(), network_time.to_string());
+    let context = protocol_validation_context_with_time(
+        protocol.get_protocol_version(),
+        height,
+        median_time_past,
+        network_time,
+    )?;
 
     // Validate block with protocol validation — move UTXO set in, no clone
     let owned_utxo = std::mem::take(utxo_set);
@@ -310,7 +353,8 @@ pub fn validate_block_protocol_only(
     height: u64,
     utxo_set: &UtxoSet,
 ) -> Result<ValidationResult> {
-    let recent_headers = mtp_headers_before(blockstore, height);
+    let recent_headers =
+        mtp_headers_before_ancestry(blockstore, &block.header.prev_block_hash, height);
 
     let median_time_past = recent_headers
         .as_ref()
@@ -318,13 +362,12 @@ pub fn validate_block_protocol_only(
         .unwrap_or(0);
     let network_time = current_timestamp();
 
-    let mut context = ProtocolValidationContext::new(protocol.get_protocol_version(), height)?;
-    context
-        .context_data
-        .insert("median_time_past".to_string(), median_time_past.to_string());
-    context
-        .context_data
-        .insert("network_time".to_string(), network_time.to_string());
+    let context = protocol_validation_context_with_time(
+        protocol.get_protocol_version(),
+        height,
+        median_time_past,
+        network_time,
+    )?;
 
     if !crate::node::parallel_ibd::local_block::verify_block_merkle_root(block) {
         return Ok(ValidationResult::Invalid(
@@ -367,13 +410,12 @@ pub fn validate_block_with_context_and_undo(
         .unwrap_or(0);
     let network_time = current_timestamp();
 
-    let mut context = ProtocolValidationContext::new(protocol.get_protocol_version(), height)?;
-    context
-        .context_data
-        .insert("median_time_past".to_string(), median_time_past.to_string());
-    context
-        .context_data
-        .insert("network_time".to_string(), network_time.to_string());
+    let context = protocol_validation_context_with_time(
+        protocol.get_protocol_version(),
+        height,
+        median_time_past,
+        network_time,
+    )?;
 
     let protocol_result = protocol
         .validate_block_with_protocol_and_witnesses(block, witnesses, utxo_set, height, &context)?;

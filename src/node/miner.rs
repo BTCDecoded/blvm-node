@@ -1145,43 +1145,82 @@ impl MiningCoordinator {
         };
 
         // Select transactions from mempool (with UTXO set for accurate fee calculation)
-        let transactions = self
+        let mut selected = self
             .transaction_selector
             .select_transactions(&*self.mempool as &dyn MempoolProvider, &utxo_set);
 
-        // Commons outputs when the module is issuing work; else the dummy single payout.
-        let coinbase_tx = self
-            .create_coinbase_for_template(height + 1, &transactions, &utxo_set)
-            .await?;
-
-        // Build transaction list (coinbase first)
-        let mut all_transactions = vec![coinbase_tx];
-        all_transactions.extend(transactions);
+        let template_height = height.saturating_add(1);
+        let commons_outputs = self.fetch_commons_coinbase_outputs().await?;
 
         use blvm_protocol::block::calculate_tx_id;
         use blvm_protocol::mining::{
             append_witness_commitment_from_nested, calculate_merkle_root_from_tx_ids,
         };
-        let mut coinbase = all_transactions[0].clone();
-        let probe = Block {
-            header: BlockHeader {
-                version: 1,
-                prev_block_hash: [0u8; 32],
-                merkle_root: [0u8; 32],
-                timestamp: 0,
-                bits: 0,
-                nonce: 0,
-            },
-            transactions: all_transactions.clone().into_boxed_slice(),
-        };
-        let nested = self
-            .build_witnesses_for_block(&probe, &utxo_set)
-            .map_err(|e| anyhow::anyhow!("mempool witnesses unavailable: {e}"))?;
-        append_witness_commitment_from_nested(&mut coinbase, &mut all_transactions, Some(&nested))
+
+        let clock = current_timestamp();
+        let mintime = self.template_min_time(height, clock);
+        let timestamp = clock.max(mintime);
+        let network = self.consensus_network()?;
+        let bits =
+            self.template_work_bits(template_height, timestamp, height, parent_bits, parent_time)?;
+        let version = blvm_protocol::mining::template_block_version(network, template_height);
+        let max_weight = self.transaction_selector.max_block_weight();
+
+        let (all_transactions, nested) = loop {
+            // Rebuild coinbase from scratch on every pass so its value matches the
+            // kept transactions' fees and only one BIP141 witness commitment exists.
+            let mut coinbase = self
+                .build_coinbase_for_template(
+                    template_height,
+                    &selected,
+                    &utxo_set,
+                    commons_outputs.as_deref(),
+                )
+                .await?;
+            let mut all_transactions = Vec::with_capacity(selected.len() + 1);
+            all_transactions.push(coinbase.clone());
+            all_transactions.extend(selected.iter().cloned());
+
+            let probe = Block {
+                header: BlockHeader {
+                    version,
+                    prev_block_hash,
+                    merkle_root: [0u8; 32],
+                    timestamp,
+                    bits,
+                    nonce: 0,
+                },
+                transactions: all_transactions.clone().into_boxed_slice(),
+            };
+            let nested = self
+                .build_witnesses_for_block(&probe, &utxo_set)
+                .map_err(|e| anyhow::anyhow!("mempool witnesses unavailable: {e}"))?;
+            append_witness_commitment_from_nested(
+                &mut coinbase,
+                &mut all_transactions,
+                Some(&nested),
+            )
             .map_err(|e| anyhow::anyhow!("Failed to append witness commitment: {e}"))?;
+
+            let candidate = Block {
+                header: probe.header.clone(),
+                transactions: all_transactions.clone().into_boxed_slice(),
+            };
+            let weight =
+                blvm_consensus::segwit::calculate_block_weight_from_nested(&candidate, &nested)
+                    .map_err(|e| anyhow::anyhow!("template weight: {e}"))?;
+            if weight <= max_weight {
+                break (all_transactions, nested);
+            }
+            if selected.is_empty() {
+                anyhow::bail!("template weight {weight} exceeds {max_weight}");
+            }
+            selected.pop();
+        };
+
         const BLOCK_SIGOP_FLAGS: u32 = 0x01 | 0x800;
         let coinbase_sigops = blvm_protocol::sigop::get_transaction_sigop_cost(
-            &coinbase,
+            &all_transactions[0],
             &utxo_set,
             None,
             BLOCK_SIGOP_FLAGS,
@@ -1210,21 +1249,12 @@ impl MiningCoordinator {
                 blvm_protocol::constants::MAX_BLOCK_SIGOPS_COST
             );
         }
+
         let tx_ids: Vec<_> = all_transactions.iter().map(calculate_tx_id).collect();
         let merkle_root = calculate_merkle_root_from_tx_ids(&tx_ids)
             .map_err(|e| anyhow::anyhow!("Failed to calculate merkle root: {e}"))?;
 
-        let clock = current_timestamp();
-        let mintime = self.template_min_time(height, clock);
-        let timestamp = clock.max(mintime);
-        let template_height = height.saturating_add(1);
-        let network = self.consensus_network()?;
-        let bits =
-            self.template_work_bits(template_height, timestamp, height, parent_bits, parent_time)?;
-        let version = blvm_protocol::mining::template_block_version(network, template_height);
-
-        // Build block template
-        let mut template = Block {
+        let template = Block {
             header: BlockHeader {
                 version,
                 prev_block_hash,
@@ -1235,49 +1265,10 @@ impl MiningCoordinator {
             },
             transactions: all_transactions.into_boxed_slice(),
         };
-        loop {
-            let nested = self
-                .build_witnesses_for_block(&template, &utxo_set)
-                .map_err(|e| anyhow::anyhow!("mempool witnesses unavailable: {e}"))?;
-            let weight =
-                blvm_consensus::segwit::calculate_block_weight_from_nested(&template, &nested)
-                    .map_err(|e| anyhow::anyhow!("template weight: {e}"))?;
-            let max_weight = self.transaction_selector.max_block_weight();
-            if weight <= max_weight {
-                break;
-            }
-            if template.transactions.len() <= 1 {
-                anyhow::bail!("template weight {weight} exceeds {max_weight}");
-            }
-            let mut kept = template.transactions.to_vec();
-            kept.pop();
-            let tx_ids: Vec<_> = kept.iter().map(calculate_tx_id).collect();
-            template.header.merkle_root = calculate_merkle_root_from_tx_ids(&tx_ids)
-                .map_err(|e| anyhow::anyhow!("Failed to calculate merkle root: {e}"))?;
-            template.transactions = kept.into_boxed_slice();
-            let mut coinbase = template.transactions[0].clone();
-            let mut rebuilt = template.transactions.to_vec();
-            let nested = self
-                .build_witnesses_for_block(
-                    &Block {
-                        header: template.header.clone(),
-                        transactions: rebuilt.clone().into_boxed_slice(),
-                    },
-                    &utxo_set,
-                )
-                .map_err(|e| anyhow::anyhow!("mempool witnesses unavailable: {e}"))?;
-            append_witness_commitment_from_nested(&mut coinbase, &mut rebuilt, Some(&nested))
-                .map_err(|e| anyhow::anyhow!("Failed to append witness commitment: {e}"))?;
-            rebuilt[0] = coinbase;
-            let tx_ids: Vec<_> = rebuilt.iter().map(calculate_tx_id).collect();
-            template.header.merkle_root = calculate_merkle_root_from_tx_ids(&tx_ids)
-                .map_err(|e| anyhow::anyhow!("Failed to calculate merkle root: {e}"))?;
-            template.transactions = rebuilt.into_boxed_slice();
-        }
 
         debug!(
             "Generated block template: height={}, prev_hash={:?}, {} transactions, merkle_root={:?}",
-            height + 1,
+            template_height,
             prev_block_hash,
             template.transactions.len(),
             template.header.merkle_root
@@ -1286,28 +1277,34 @@ impl MiningCoordinator {
         Ok(template)
     }
 
-    /// Commons payouts when bound; otherwise the dummy single-output coinbase.
-    async fn create_coinbase_for_template(
+    /// Fetch Commons payouts once per template generation when bound.
+    async fn fetch_commons_coinbase_outputs(&self) -> Result<Option<Vec<(i64, Vec<u8>)>>> {
+        if let Some(caller) = self.commons_gbt.get() {
+            match caller.fetch_commons_gbt_outputs().await {
+                Ok(Some(outs)) if !outs.is_empty() => return Ok(Some(outs)),
+                Ok(_) => {}
+                Err(e) => return Err(anyhow::anyhow!("{}", e.message)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Build a coinbase transaction for `selected_transactions` from either Commons
+    /// payouts or the default single-output template coinbase.
+    async fn build_coinbase_for_template(
         &self,
         height: u64,
         selected_transactions: &[Transaction],
         utxo_set: &blvm_protocol::UtxoSet,
+        commons_outputs: Option<&[(i64, Vec<u8>)]>,
     ) -> Result<Transaction> {
-        if let Some(caller) = self.commons_gbt.get() {
-            match caller.fetch_commons_gbt_outputs().await {
-                Ok(Some(outs)) if !outs.is_empty() => {
-                    return self.create_commons_coinbase(
-                        height,
-                        selected_transactions,
-                        utxo_set,
-                        outs,
-                    );
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    return Err(anyhow::anyhow!("{}", e.message));
-                }
-            }
+        if let Some(outs) = commons_outputs {
+            return self.create_commons_coinbase(
+                height,
+                selected_transactions,
+                utxo_set,
+                outs.to_vec(),
+            );
         }
         self.create_coinbase_transaction(height, selected_transactions, utxo_set)
             .await
