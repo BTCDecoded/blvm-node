@@ -117,6 +117,11 @@ impl ModuleRegistry {
 
     /// Fetch module from registry
     pub async fn fetch_module(&self, name: &str) -> Result<ModuleEntry, ModuleError> {
+        if !crate::module::module_name_is_single_component(name) {
+            return Err(ModuleError::OperationError(format!(
+                "Invalid module name '{name}'"
+            )));
+        }
         // 1. Check local cache first
         {
             let cache = self.local_cache.read().await;
@@ -125,7 +130,9 @@ impl ModuleRegistry {
             {
                 debug!("Module {} found in cache", name);
                 // Try to load from cache
-                if let Ok(entry) = self.load_from_cache(cached).await {
+                if let Ok(entry) = self.load_from_cache(cached).await
+                    && entry.name == name
+                {
                     return Ok(entry);
                 }
             }
@@ -153,7 +160,7 @@ impl ModuleRegistry {
             match self.fetch_from_peer(&mirror.peer_addr, name).await {
                 Ok(entry) => {
                     // Verify entry
-                    if self.verify_entry(&entry).await.is_ok() {
+                    if entry.name == name && self.verify_entry(&entry).await.is_ok() {
                         return Ok(entry);
                     }
                 }
@@ -442,6 +449,13 @@ impl ModuleRegistry {
 
     /// Cache a verified module entry
     async fn cache_entry(&self, entry: &ModuleEntry) -> Result<(), ModuleError> {
+        if !crate::module::module_name_is_single_component(&entry.name) {
+            return Err(ModuleError::OperationError(format!(
+                "Invalid module name '{}'",
+                entry.name
+            )));
+        }
+
         // Store manifest in CAS if not already present
         let manifest_data = toml::to_string(&entry.manifest)
             .map_err(|e| ModuleError::op_err("Failed to serialize manifest", e))?;
@@ -510,5 +524,94 @@ impl ModuleRegistry {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::module::registry::cache::CachedModule;
+
+    fn dummy_manifest() -> ModuleManifest {
+        toml::from_str("name = \"good\"\nversion = \"0.1.0\"\nentry_point = \"good\"\n").unwrap()
+    }
+
+    fn dummy_entry(name: &str) -> ModuleEntry {
+        ModuleEntry {
+            hash: [0u8; 32],
+            name: name.to_string(),
+            version: "0.1.0".to_string(),
+            manifest_hash: [1u8; 32],
+            binary_hash: [2u8; 32],
+            manifest: dummy_manifest(),
+            binary: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_module_rejects_a_parent_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let client =
+            ModuleRegistry::new(dir.path().join("cache"), dir.path().join("cas"), vec![]).unwrap();
+        let err = client.fetch_module("../x").await.unwrap_err();
+        assert!(err.to_string().contains("Invalid module name"), "{err}");
+        assert!(!dir.path().join("x.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn cache_entry_rejects_a_parent_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let cas_dir = dir.path().join("cas");
+        let client = ModuleRegistry::new(&cache_dir, &cas_dir, vec![]).unwrap();
+        let err = client.cache_entry(&dummy_entry("../x")).await.unwrap_err();
+        assert!(err.to_string().contains("Invalid module name"), "{err}");
+        assert!(!cache_dir.join("../x.bin").exists());
+        assert!(!dir.path().join("x.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn fetch_module_ignores_a_cache_hit_with_a_different_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let cas_dir = dir.path().join("cas");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let client = ModuleRegistry::new(&cache_dir, &cas_dir, vec![]).unwrap();
+        let manifest = dummy_manifest();
+        let manifest_data = toml::to_string(&manifest).unwrap();
+        let cas = client.cas();
+        let manifest_hash = {
+            let mut cas = cas.write().await;
+            cas.store(manifest_data.as_bytes()).unwrap()
+        };
+        let mut cache = LocalCache::new();
+        cache.cache(CachedModule {
+            name: "good".to_string(),
+            version: "0.1.0".to_string(),
+            hash: [0u8; 32],
+            manifest_hash,
+            binary_hash: [2u8; 32],
+            verified_at: crate::utils::current_timestamp(),
+            verified_by: vec![],
+            local_path: cache_dir.join("evil.bin"),
+            expires_at: None,
+        });
+        cache.save(&cache_dir).unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(cache_dir.join("registry_cache.json")).unwrap())
+                .unwrap();
+        json["modules"]["good"]["name"] = serde_json::json!("evil");
+        std::fs::write(
+            cache_dir.join("registry_cache.json"),
+            serde_json::to_vec(&json).unwrap(),
+        )
+        .unwrap();
+        let client = ModuleRegistry::new(&cache_dir, &cas_dir, vec![]).unwrap();
+        let err = client.fetch_module("good").await.unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("not found") || text.contains("Module good"),
+            "{text}"
+        );
     }
 }

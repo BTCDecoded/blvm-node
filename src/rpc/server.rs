@@ -1231,6 +1231,19 @@ impl RpcServer {
                     message: format!("Method '{method_name}' rate limit exceeded"),
                 };
             }
+            if let Some(Value::Array(requests)) = &parsed {
+                for request in requests {
+                    let Some(sub_method) = request.get("method").and_then(|m| m.as_str()) else {
+                        continue;
+                    };
+                    if !auth_manager.check_method_rate_limit(sub_method).await {
+                        return DispatchJsonRpcPostOutcome::Error {
+                            status: StatusCode::TOO_MANY_REQUESTS,
+                            message: format!("Method '{sub_method}' rate limit exceeded"),
+                        };
+                    }
+                }
+            }
 
             let module_method = server
                 .module_endpoints
@@ -1958,5 +1971,42 @@ mod batch_cap_tests {
             Some(2),
             "{accepted}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_second_batched_method_hits_the_method_limit() {
+        let auth = Arc::new(auth::RpcAuthManager::new(false));
+        auth.set_method_rate_limit("getrawmempool", 1, 1).await;
+        let server = Arc::new(RpcServer::with_auth(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&auth),
+        ));
+        let body = json!([
+            {"jsonrpc":"2.0","method":"getrawmempool","params":[],"id":1}
+        ]);
+        let addr: SocketAddr = "127.0.0.1:18332".parse().unwrap();
+        let headers = HeaderMap::new();
+        let first = RpcServer::dispatch_json_rpc_post_body(
+            Arc::clone(&server),
+            &headers,
+            addr,
+            &body.to_string(),
+        )
+        .await;
+        assert!(
+            matches!(first, DispatchJsonRpcPostOutcome::Success { .. }),
+            "first batch should pass the method limiter"
+        );
+        let second =
+            RpcServer::dispatch_json_rpc_post_body(server, &headers, addr, &body.to_string()).await;
+        match second {
+            DispatchJsonRpcPostOutcome::Error { status, message } => {
+                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+                assert!(message.contains("getrawmempool"), "{message}");
+            }
+            DispatchJsonRpcPostOutcome::Success { response_json, .. } => {
+                panic!("second batch should be 429, got {response_json}");
+            }
+        }
     }
 }

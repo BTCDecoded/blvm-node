@@ -435,14 +435,24 @@ impl BitcoinCoreBlockReader {
         Ok(())
     }
 
-    /// Read a block from the block files by hash
-    pub fn read_block(&self, hash: &Hash) -> Result<Option<Block>> {
+    /// Read a block and its per-transaction witnesses from the block files by hash.
+    pub fn read_block_with_witnesses(
+        &self,
+        hash: &Hash,
+    ) -> Result<Option<(Block, Vec<Vec<blvm_protocol::segwit::Witness>>)>> {
         let Some(block_data) = self.read_block_payload(hash)? else {
             return Ok(None);
         };
-        let (block, _witnesses) = deserialize_block_with_witnesses(&block_data)
+        let (block, witnesses) = deserialize_block_with_witnesses(&block_data)
             .map_err(|e| anyhow::anyhow!("Failed to deserialize block: {e}"))?;
-        Ok(Some(block))
+        Ok(Some((block, witnesses)))
+    }
+
+    /// Read a block from the block files by hash
+    pub fn read_block(&self, hash: &Hash) -> Result<Option<Block>> {
+        Ok(self
+            .read_block_with_witnesses(hash)?
+            .map(|(block, _)| block))
     }
 
     /// Wire bytes of one block from the block files, without decoding them.
@@ -491,13 +501,13 @@ impl BitcoinCoreBlockReader {
     }
 }
 
-/// Read a block from Core `blk*.dat` using `CDiskBlockIndex` file/offset fields.
-pub fn read_block_at_file_pos(
+/// Read a block and witnesses from Core `blk*.dat` using `CDiskBlockIndex` fields.
+pub fn read_block_at_file_pos_with_witnesses(
     blocks_dir: &Path,
     n_file: i32,
     n_data_pos: u32,
     network: CoreDataNetwork,
-) -> Result<Option<Block>> {
+) -> Result<Option<(Block, Vec<Vec<blvm_protocol::segwit::Witness>>)>> {
     if n_file < 0 {
         return Ok(None);
     }
@@ -536,9 +546,22 @@ pub fn read_block_at_file_pos(
     let payload_offset = header_offset + STORAGE_HEADER_BYTES as u64;
     let block_data = read_file_bytes(&mut file, payload_offset, block_size, &obf)?;
 
-    let (block, _witnesses) = deserialize_block_with_witnesses(&block_data)
+    let (block, witnesses) = deserialize_block_with_witnesses(&block_data)
         .map_err(|e| anyhow::anyhow!("Failed to deserialize block: {e}"))?;
-    Ok(Some(block))
+    Ok(Some((block, witnesses)))
+}
+
+/// Read a block from Core `blk*.dat` using `CDiskBlockIndex` file/offset fields.
+pub fn read_block_at_file_pos(
+    blocks_dir: &Path,
+    n_file: i32,
+    n_data_pos: u32,
+    network: CoreDataNetwork,
+) -> Result<Option<Block>> {
+    Ok(
+        read_block_at_file_pos_with_witnesses(blocks_dir, n_file, n_data_pos, network)?
+            .map(|(block, _)| block),
+    )
 }
 
 #[cfg(test)]

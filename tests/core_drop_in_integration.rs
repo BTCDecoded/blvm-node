@@ -658,6 +658,75 @@ mod core_drop_in {
         assert!(verbose_tx.get("vin").and_then(|v| v.as_array()).is_some());
         assert!(verbose_tx.get("hex").and_then(|v| v.as_str()).is_some());
     }
+
+    /// Core migrate must call `index_wtxid` when the stored block has witnesses.
+    #[test]
+    fn core_drop_in_migrate_indexes_witness_transactions_by_wtxid() {
+        let Some(fixture) = fixture_dir() else {
+            eprintln!("SKIP core_drop_in_wtxid: no fixture");
+            return;
+        };
+
+        let core_copy = isolated_fixture_copy(&fixture);
+        let source = core_copy.path().to_path_buf();
+        BitcoinCoreStorage::ensure_not_locked(&source).expect("fixture copy must not be locked");
+        let dest = source.join("blvm");
+
+        migrate_core_data(MigrateCoreArgs {
+            source: source.clone(),
+            destination: dest.clone(),
+            network: CoreDataNetwork::Regtest,
+            verify: true,
+            verbose: false,
+            dest_backend: Some(DatabaseBackend::RocksDB),
+            stop_after: None,
+            reuse_core_block_files: false,
+        })
+        .expect("migration should succeed on real Core fixture");
+
+        let storage =
+            Storage::with_backend(&dest, DatabaseBackend::RocksDB).expect("open migrated store");
+        let tip = storage
+            .chain()
+            .get_tip_hash()
+            .expect("tip hash")
+            .expect("migrated store has a tip");
+        let (block, witnesses) = storage
+            .blocks()
+            .get_block_and_witnesses(&tip)
+            .expect("read tip block")
+            .expect("tip block is stored");
+        assert_eq!(
+            witnesses.len(),
+            block.transactions.len(),
+            "migrated tip must keep one witness stack per transaction"
+        );
+
+        let mut found_witness_tx = false;
+        for (tx, wits) in block.transactions.iter().zip(witnesses.iter()) {
+            let converted: Vec<Vec<Vec<u8>>> = wits
+                .iter()
+                .map(|stack| stack.iter().map(|item| item.to_vec()).collect())
+                .collect();
+            let wtxid = blvm_node::network::txhash::calculate_wtxid(tx, Some(converted.as_slice()));
+            let txid = blvm_protocol::block::calculate_tx_id(tx);
+            if wtxid == txid {
+                continue;
+            }
+            found_witness_tx = true;
+            let (found_txid, _) = storage
+                .transactions()
+                .get_transaction_by_wtxid(&wtxid)
+                .expect("wtxid lookup")
+                .expect("migrate must index the witness txid");
+            assert_eq!(found_txid, txid);
+        }
+        assert!(
+            found_witness_tx,
+            "Core fixture tip must include a transaction whose wtxid differs from txid"
+        );
+        drop(storage);
+    }
 }
 
 #[cfg(not(feature = "rocksdb"))]

@@ -46,6 +46,7 @@ pub struct PruningManager {
     hashcover_activation_height: std::sync::atomic::AtomicU64,
     hashstone_activation_height: std::sync::atomic::AtomicU64,
     panic_activation_height: std::sync::atomic::AtomicU64,
+    signet_challenge: std::sync::Mutex<Option<Vec<u8>>>,
     blockstore: Arc<BlockStore>,
     #[cfg(feature = "utxo-commitments")]
     commitment_store: Option<Arc<CommitmentStore>>,
@@ -64,6 +65,7 @@ impl PruningManager {
             hashcover_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
             hashstone_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
             panic_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
+            signet_challenge: std::sync::Mutex::new(None),
             blockstore,
             #[cfg(feature = "utxo-commitments")]
             commitment_store: None,
@@ -137,6 +139,21 @@ impl PruningManager {
         (h != u64::MAX).then_some(h)
     }
 
+    /// Set the BIP 325 signet challenge used during UTXO reconstruction.
+    pub fn set_signet_challenge(&self, challenge: Option<Vec<u8>>) {
+        *self
+            .signet_challenge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = challenge;
+    }
+
+    fn signet_challenge(&self) -> Option<Vec<u8>> {
+        self.signet_challenge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Create a new pruning manager with UTXO commitments support
     #[cfg(feature = "utxo-commitments")]
     pub fn with_utxo_commitments(
@@ -151,6 +168,7 @@ impl PruningManager {
             hashcover_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
             hashstone_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
             panic_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
+            signet_challenge: std::sync::Mutex::new(None),
             blockstore,
             commitment_store: Some(commitment_store),
             utxostore: Some(utxostore),
@@ -173,6 +191,7 @@ impl PruningManager {
             hashcover_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
             hashstone_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
             panic_activation_height: std::sync::atomic::AtomicU64::new(u64::MAX),
+            signet_challenge: std::sync::Mutex::new(None),
             blockstore,
             #[cfg(feature = "utxo-commitments")]
             commitment_store,
@@ -373,8 +392,8 @@ impl PruningManager {
         {
             let mut stats_guard = self.stats.lock().unwrap_or_else(|e| e.into_inner());
             stats_guard.blocks_pruned += stats.blocks_pruned;
-            stats_guard.headers_kept += stats.headers_kept;
-            stats_guard.blocks_kept += stats.blocks_kept;
+            stats_guard.headers_kept = stats.headers_kept;
+            stats_guard.blocks_kept = stats.blocks_kept;
             stats_guard.storage_freed += stats.storage_freed;
             stats_guard.last_prune_height = Some(prune_to_height);
         }
@@ -663,13 +682,26 @@ impl PruningManager {
                         self.network,
                     )?;
 
-                    let mut ctx =
-                        blvm_protocol::block::BlockValidationContext::for_network(self.network)
-                            .with_hashcover_activation(self.hashcover_activation_height())
-                            .with_hashstone_activation(self.hashstone_activation_height())
-                            .with_panic_activation(self.panic_activation_height());
+                    let recent = if height == 0 {
+                        Vec::new()
+                    } else {
+                        self.blockstore.headers_back_from(height - 1, 11)?
+                    };
+                    let mut ctx = blvm_protocol::block::block_validation_context_for_connect_ibd(
+                        if recent.is_empty() {
+                            None
+                        } else {
+                            Some(recent.as_slice())
+                        },
+                        crate::utils::current_timestamp(),
+                        self.network,
+                    )
+                    .with_hashcover_activation(self.hashcover_activation_height())
+                    .with_hashstone_activation(self.hashstone_activation_height())
+                    .with_panic_activation(self.panic_activation_height());
                     ctx.sequence_prev_mtp = Some(self.blockstore.sequence_prev_mtp_lookup());
                     ctx.difficulty_ancestor = Some(self.blockstore.difficulty_ancestor_lookup());
+                    ctx.signet_challenge = self.signet_challenge();
                     let (validation_result, new_utxo_set, _undo_log) =
                         connect_block(&block, &witnesses, utxo_set, height, &ctx)?;
 
@@ -732,6 +764,226 @@ mod reconstruct_tests {
             "unexpected error: {err}"
         );
     }
+
+    fn coinbase_at(height: u64, value: i64) -> blvm_protocol::Transaction {
+        blvm_protocol::Transaction {
+            version: 1,
+            inputs: vec![blvm_protocol::TransactionInput {
+                prevout: blvm_protocol::OutPoint {
+                    hash: [0u8; 32],
+                    index: 0xffff_ffff,
+                },
+                script_sig: blvm_protocol::bip_validation::encode_bip34_coinbase_script(height),
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![blvm_protocol::TransactionOutput {
+                value,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        }
+    }
+
+    fn mine_regtest(
+        prev: [u8; 32],
+        timestamp: u64,
+        transactions: Vec<blvm_protocol::Transaction>,
+    ) -> blvm_protocol::Block {
+        let merkle_root =
+            blvm_protocol::mining::calculate_merkle_root(&transactions).expect("merkle");
+        let mut header = blvm_protocol::BlockHeader {
+            version: 4,
+            prev_block_hash: prev,
+            merkle_root,
+            timestamp,
+            bits: 0x207f_ffff,
+            nonce: 0,
+        };
+        while !blvm_protocol::pow::check_proof_of_work(&header).unwrap_or(false) {
+            header.nonce += 1;
+        }
+        blvm_protocol::Block {
+            header,
+            transactions: transactions.into_boxed_slice(),
+        }
+    }
+
+    fn empty_witnesses(block: &blvm_protocol::Block) -> Vec<Vec<blvm_protocol::Witness>> {
+        block
+            .transactions
+            .iter()
+            .map(|tx| tx.inputs.iter().map(|_| Vec::new()).collect())
+            .collect()
+    }
+
+    fn store_chain_block(blockstore: &BlockStore, height: u64, block: &blvm_protocol::Block) {
+        let witnesses = empty_witnesses(block);
+        blockstore
+            .store_block_with_witness(block, &witnesses, height)
+            .unwrap();
+        let hash = blockstore.get_block_hash(block);
+        blockstore.store_height(height, &hash).unwrap();
+    }
+
+    #[test]
+    fn reconstruct_accepts_a_time_locked_spend_that_is_final_under_mtp() {
+        let temp_dir = TempDir::new().unwrap();
+        let db = Arc::from(create_database(temp_dir.path(), default_backend(), None).unwrap());
+        let blockstore = Arc::new(BlockStore::new(Arc::clone(&db)).unwrap());
+        let utxostore = UtxoStore::new(Arc::clone(&db)).unwrap();
+        let config = PruningConfig {
+            mode: PruningMode::Disabled,
+            ..Default::default()
+        };
+        let manager =
+            PruningManager::new(config, Arc::clone(&blockstore)).with_network(Network::Regtest);
+
+        let subsidy = 5_000_000_000i64;
+        let mut prev = [0u8; 32];
+        let mut coin_txid = [0u8; 32];
+        for height in 0..=100 {
+            let timestamp = if height == 0 {
+                1_700_000_000
+            } else {
+                1_700_010_000 + height
+            };
+            let block = mine_regtest(prev, timestamp, vec![coinbase_at(height, subsidy)]);
+            if height == 1 {
+                coin_txid = blvm_protocol::block::calculate_tx_id(&block.transactions[0]);
+            }
+            store_chain_block(&blockstore, height, &block);
+            prev = blockstore.get_block_hash(&block);
+        }
+
+        let spend = blvm_protocol::Transaction {
+            version: 2,
+            inputs: vec![blvm_protocol::TransactionInput {
+                prevout: blvm_protocol::OutPoint {
+                    hash: coin_txid,
+                    index: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: 0x0040_0000 | 1,
+            }]
+            .into(),
+            outputs: vec![blvm_protocol::TransactionOutput {
+                value: subsidy - 1_000,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let tip = mine_regtest(
+            prev,
+            1_700_010_101,
+            vec![coinbase_at(101, subsidy + 1_000), spend],
+        );
+        store_chain_block(&blockstore, 101, &tip);
+
+        let set = manager
+            .reconstruct_utxo_set_at_height(101, &utxostore)
+            .expect("MTP-final CSV spend reconstructs");
+        assert!(
+            set.values().any(|utxo| utxo.value == subsidy - 1_000),
+            "reconstructed set is missing the CSV spend output"
+        );
+    }
+
+    fn sha256d(data: &[u8]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let first = Sha256::digest(data);
+        Sha256::digest(first).into()
+    }
+
+    fn coinbase_only_witness_commitment(nonce: &[u8; 32]) -> Vec<u8> {
+        // BIP141: coinbase wtxid is 32 zero bytes, so a coinbase-only witness root is zeros.
+        let mut preimage = [0u8; 64];
+        preimage[32..].copy_from_slice(nonce);
+        let mut script = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+        script.extend_from_slice(&sha256d(&preimage));
+        script
+    }
+
+    fn mine_signet(
+        prev: [u8; 32],
+        timestamp: u64,
+        transactions: Vec<blvm_protocol::Transaction>,
+    ) -> blvm_protocol::Block {
+        let merkle_root =
+            blvm_protocol::mining::calculate_merkle_root(&transactions).expect("merkle");
+        let mut header = blvm_protocol::BlockHeader {
+            version: 4,
+            prev_block_hash: prev,
+            merkle_root,
+            timestamp,
+            bits: 0x1e03_77ae,
+            nonce: 0,
+        };
+        while !blvm_protocol::pow::check_proof_of_work(&header).unwrap_or(false) {
+            header.nonce = header.nonce.wrapping_add(1);
+            if header.nonce == 0 {
+                header.timestamp += 1;
+            }
+        }
+        blvm_protocol::Block {
+            header,
+            transactions: transactions.into_boxed_slice(),
+        }
+    }
+
+    #[test]
+    fn reconstruct_uses_the_configured_custom_signet_challenge() {
+        let temp_dir = TempDir::new().unwrap();
+        let db = Arc::from(create_database(temp_dir.path(), default_backend(), None).unwrap());
+        let blockstore = Arc::new(BlockStore::new(Arc::clone(&db)).unwrap());
+        let utxostore = UtxoStore::new(Arc::clone(&db)).unwrap();
+        let config = PruningConfig {
+            mode: PruningMode::Disabled,
+            ..Default::default()
+        };
+        let manager =
+            PruningManager::new(config, Arc::clone(&blockstore)).with_network(Network::Signet);
+
+        let subsidy = 5_000_000_000i64;
+        let genesis = mine_signet([0u8; 32], 1_700_000_000, vec![coinbase_at(0, subsidy)]);
+        store_chain_block(&blockstore, 0, &genesis);
+        let prev = blockstore.get_block_hash(&genesis);
+
+        let nonce = [0u8; 32];
+        let mut coinbase = coinbase_at(1, subsidy);
+        coinbase.outputs.push(blvm_protocol::TransactionOutput {
+            value: 0,
+            script_pubkey: coinbase_only_witness_commitment(&nonce),
+        });
+        let height1 = mine_signet(prev, 1_700_000_600, vec![coinbase]);
+        let witnesses = vec![vec![vec![nonce.to_vec()]]];
+        blockstore
+            .store_block_with_witness(&height1, &witnesses, 1)
+            .unwrap();
+        let hash = blockstore.get_block_hash(&height1);
+        blockstore.store_height(1, &hash).unwrap();
+
+        manager.set_signet_challenge(Some(vec![0x51]));
+        let set = manager
+            .reconstruct_utxo_set_at_height(1, &utxostore)
+            .expect("custom OP_TRUE signet challenge reconstructs");
+        assert!(
+            set.values()
+                .any(|utxo| utxo.value == subsidy && utxo.height == 1),
+            "reconstructed set is missing the height-1 coinbase"
+        );
+
+        manager.set_signet_challenge(None);
+        let err = manager
+            .reconstruct_utxo_set_at_height(1, &utxostore)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("failed validation"),
+            "default signet challenge must reject an unsigned custom-signet block: {err}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -760,5 +1012,9 @@ mod prune_undo_tests {
             .unwrap_err();
         assert!(short.to_string().contains("would leave 144"), "{short}");
         manager.prune_to_height(712, 1000, false).unwrap();
+        let first = manager.get_stats().blocks_kept;
+        manager.prune_to_height(712, 1000, false).unwrap();
+        assert_eq!(manager.get_stats().blocks_kept, first);
+        assert_eq!(first, 288);
     }
 }

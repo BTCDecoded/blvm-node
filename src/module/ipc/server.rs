@@ -26,15 +26,8 @@ use crate::module::ipc::protocol::{
 use crate::module::traits::{EventType, ModuleError, NodeAPI, module_error_msg};
 use tokio::sync::oneshot;
 
-fn handshake_module_name_ok(name: &str) -> bool {
-    if name.is_empty() || name == "." || name == ".." {
-        return false;
-    }
-    if name.contains('/') || name.contains('\\') {
-        return false;
-    }
-    let path = Path::new(name);
-    !path.is_absolute() && path.components().count() == 1
+pub(crate) fn handshake_module_name_ok(name: &str) -> bool {
+    crate::module::module_name_is_single_component(name)
 }
 
 /// Async invoker for in-process WASM modules. Used when a module has no IPC connection.
@@ -238,7 +231,7 @@ impl ModuleIpcHandle {
     /// Drop a CLI spec registered under `module_name`.
     pub async fn unregister_cli_spec_by_name(&self, module_name: &str) {
         let mut registry = self.cli_registry.write().await;
-        registry.retain(|id, _| id != module_name && !id.starts_with(&format!("{module_name}_")));
+        registry.retain(|_, spec| spec.name != module_name);
     }
 
     /// Record an id the node minted. Handshake rejects every other id.
@@ -314,14 +307,7 @@ impl ModuleIpcHandle {
 
         let correlation_id = self.next_invocation_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        {
-            let mut pending = self.pending_invocations.lock().await;
-            pending.insert(correlation_id, tx);
-            self.pending_invocation_modules
-                .lock()
-                .await
-                .insert(correlation_id, module_id.to_string());
-        }
+        self.register_pending(correlation_id, tx, module_id).await;
 
         let invocation = InvocationMessage {
             correlation_id,
@@ -335,10 +321,7 @@ impl ModuleIpcHandle {
             .map_err(|e| ModuleError::SerializationError(e.to_string()))?;
 
         if outgoing_tx.send(bytes::Bytes::from(bytes)).is_err() {
-            self.pending_invocations
-                .lock()
-                .await
-                .remove(&correlation_id);
+            self.forget_pending(correlation_id).await;
             return Err(ModuleError::OperationError(
                 module_error_msg::MODULE_CONNECTION_CLOSED.to_string(),
             ));
@@ -347,19 +330,13 @@ impl ModuleIpcHandle {
         let result = match tokio::time::timeout(tokio::time::Duration::from_secs(60), rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => {
-                self.pending_invocations
-                    .lock()
-                    .await
-                    .remove(&correlation_id);
+                self.forget_pending(correlation_id).await;
                 return Err(ModuleError::OperationError(
                     module_error_msg::INVOCATION_RESPONSE_CHANNEL_CLOSED.to_string(),
                 ));
             }
             Err(_) => {
-                self.pending_invocations
-                    .lock()
-                    .await
-                    .remove(&correlation_id);
+                self.forget_pending(correlation_id).await;
                 return Err(ModuleError::OperationError(
                     "Module did not respond to ModuleAPI invocation within 60 seconds".to_string(),
                 ));
@@ -405,14 +382,7 @@ impl ModuleIpcHandle {
 
         let correlation_id = self.next_invocation_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending_invocations
-            .lock()
-            .await
-            .insert(correlation_id, tx);
-        self.pending_invocation_modules
-            .lock()
-            .await
-            .insert(correlation_id, module_id.to_string());
+        self.register_pending(correlation_id, tx, module_id).await;
 
         let invocation = InvocationMessage {
             correlation_id,
@@ -421,10 +391,7 @@ impl ModuleIpcHandle {
         let bytes = bincode::serialize(&ModuleMessage::Invocation(invocation))
             .map_err(|e| ModuleError::SerializationError(e.to_string()))?;
         if outgoing_tx.send(bytes::Bytes::from(bytes)).is_err() {
-            self.pending_invocations
-                .lock()
-                .await
-                .remove(&correlation_id);
+            self.forget_pending(correlation_id).await;
             return Err(ModuleError::OperationError(
                 module_error_msg::MODULE_CONNECTION_CLOSED.to_string(),
             ));
@@ -433,19 +400,13 @@ impl ModuleIpcHandle {
         let result = match tokio::time::timeout(ack_timeout, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => {
-                self.pending_invocations
-                    .lock()
-                    .await
-                    .remove(&correlation_id);
+                self.forget_pending(correlation_id).await;
                 return Err(ModuleError::OperationError(
                     module_error_msg::INVOCATION_RESPONSE_CHANNEL_CLOSED.to_string(),
                 ));
             }
             Err(_) => {
-                self.pending_invocations
-                    .lock()
-                    .await
-                    .remove(&correlation_id);
+                self.forget_pending(correlation_id).await;
                 return Err(ModuleError::Timeout);
             }
         };
@@ -484,10 +445,7 @@ impl ModuleIpcHandle {
 
         let correlation_id = self.next_invocation_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending_invocations
-            .lock()
-            .await
-            .insert(correlation_id, tx);
+        self.register_pending(correlation_id, tx, module_id).await;
 
         let invocation = InvocationMessage {
             correlation_id,
@@ -496,10 +454,7 @@ impl ModuleIpcHandle {
         let bytes = bincode::serialize(&ModuleMessage::Invocation(invocation))
             .map_err(|e| ModuleError::SerializationError(e.to_string()))?;
         if outgoing_tx.send(bytes::Bytes::from(bytes)).is_err() {
-            self.pending_invocations
-                .lock()
-                .await
-                .remove(&correlation_id);
+            self.forget_pending(correlation_id).await;
             return Err(ModuleError::OperationError(
                 module_error_msg::MODULE_CONNECTION_CLOSED.to_string(),
             ));
@@ -508,22 +463,43 @@ impl ModuleIpcHandle {
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(_)) => {
-                self.pending_invocations
-                    .lock()
-                    .await
-                    .remove(&correlation_id);
+                self.forget_pending(correlation_id).await;
                 Err(ModuleError::OperationError(
                     module_error_msg::INVOCATION_RESPONSE_CHANNEL_CLOSED.to_string(),
                 ))
             }
             Err(_) => {
-                self.pending_invocations
-                    .lock()
-                    .await
-                    .remove(&correlation_id);
+                self.forget_pending(correlation_id).await;
                 Err(ModuleError::Timeout)
             }
         }
+    }
+
+    async fn register_pending(
+        &self,
+        correlation_id: u64,
+        tx: oneshot::Sender<InvocationResultMessage>,
+        module_id: &str,
+    ) {
+        self.pending_invocations
+            .lock()
+            .await
+            .insert(correlation_id, tx);
+        self.pending_invocation_modules
+            .lock()
+            .await
+            .insert(correlation_id, module_id.to_string());
+    }
+
+    async fn forget_pending(&self, correlation_id: u64) {
+        self.pending_invocations
+            .lock()
+            .await
+            .remove(&correlation_id);
+        self.pending_invocation_modules
+            .lock()
+            .await
+            .remove(&correlation_id);
     }
 
     #[cfg(test)]
@@ -688,14 +664,18 @@ impl ModuleIpcServer {
     /// Unregister CLI spec by module name (for WASM and native; removes any entry with matching spec.name).
     pub async fn unregister_cli_spec_by_name(&self, module_name: &str) {
         let mut registry = self.cli_registry.write().await;
-        let to_remove: Vec<String> = registry
-            .iter()
-            .filter(|(_, spec)| spec.name == module_name)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in to_remove {
-            registry.remove(&id);
-        }
+        registry.retain(|_, spec| spec.name != module_name);
+    }
+
+    async fn forget_pending(&self, correlation_id: u64) {
+        self.pending_invocations
+            .lock()
+            .await
+            .remove(&correlation_id);
+        self.pending_invocation_modules
+            .lock()
+            .await
+            .remove(&correlation_id);
     }
 
     /// Invoke a module CLI subcommand (node → module)
@@ -743,10 +723,7 @@ impl ModuleIpcServer {
                 .map_err(|e| ModuleError::SerializationError(e.to_string()))?;
 
             if outgoing_tx.send(bytes::Bytes::from(bytes)).is_err() {
-                self.pending_invocations
-                    .lock()
-                    .await
-                    .remove(&correlation_id);
+                self.forget_pending(correlation_id).await;
                 return Err(ModuleError::OperationError(
                     module_error_msg::MODULE_CONNECTION_CLOSED.to_string(),
                 ));
@@ -756,19 +733,13 @@ impl ModuleIpcServer {
             {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => {
-                    self.pending_invocations
-                        .lock()
-                        .await
-                        .remove(&correlation_id);
+                    self.forget_pending(correlation_id).await;
                     return Err(ModuleError::OperationError(
                         module_error_msg::INVOCATION_RESPONSE_CHANNEL_CLOSED.to_string(),
                     ));
                 }
                 Err(_) => {
-                    self.pending_invocations
-                        .lock()
-                        .await
-                        .remove(&correlation_id);
+                    self.forget_pending(correlation_id).await;
                     return Err(ModuleError::OperationError(
                         module_error_msg::MODULE_DID_NOT_RESPOND_CLI_60S.to_string(),
                     ));
@@ -844,10 +815,7 @@ impl ModuleIpcServer {
                 .map_err(|e| ModuleError::SerializationError(e.to_string()))?;
 
             if outgoing_tx.send(bytes::Bytes::from(bytes)).is_err() {
-                self.pending_invocations
-                    .lock()
-                    .await
-                    .remove(&correlation_id);
+                self.forget_pending(correlation_id).await;
                 return Err(ModuleError::OperationError(
                     module_error_msg::MODULE_CONNECTION_CLOSED.to_string(),
                 ));
@@ -857,19 +825,13 @@ impl ModuleIpcServer {
             {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => {
-                    self.pending_invocations
-                        .lock()
-                        .await
-                        .remove(&correlation_id);
+                    self.forget_pending(correlation_id).await;
                     return Err(ModuleError::OperationError(
                         module_error_msg::INVOCATION_RESPONSE_CHANNEL_CLOSED.to_string(),
                     ));
                 }
                 Err(_) => {
-                    self.pending_invocations
-                        .lock()
-                        .await
-                        .remove(&correlation_id);
+                    self.forget_pending(correlation_id).await;
                     return Err(ModuleError::OperationError(
                         module_error_msg::MODULE_DID_NOT_RESPOND_RPC_60S.to_string(),
                     ));
@@ -2709,6 +2671,48 @@ mod timer_invoke_tests {
             .unwrap_err();
         assert!(matches!(err, ModuleError::Timeout));
         assert_eq!(handle.pending_invocation_count().await, 0);
+        assert!(handle.pending_invocation_modules.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unregister_pay_leaves_pay_v2() {
+        let handle = ModuleIpcHandle {
+            outgoing_tx_by_module: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            pending_invocations: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            pending_invocation_modules: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            next_invocation_id: Arc::new(AtomicU64::new(1)),
+            cli_registry: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            issued_module_ids: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            issued_module_names: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            issued_module_pids: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            rpc_channels: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        };
+        handle
+            .register_cli_spec(
+                "pay_id".to_string(),
+                CliSpec {
+                    version: 1,
+                    name: "pay".to_string(),
+                    about: None,
+                    subcommands: vec![],
+                },
+            )
+            .await;
+        handle
+            .register_cli_spec(
+                "pay_v2_id".to_string(),
+                CliSpec {
+                    version: 1,
+                    name: "pay_v2".to_string(),
+                    about: None,
+                    subcommands: vec![],
+                },
+            )
+            .await;
+        handle.unregister_cli_spec_by_name("pay").await;
+        let registry = handle.cli_registry.read().await;
+        assert!(!registry.values().any(|spec| spec.name == "pay"));
+        assert!(registry.values().any(|spec| spec.name == "pay_v2"));
     }
 
     #[tokio::test]
@@ -2729,5 +2733,105 @@ mod timer_invoke_tests {
             )
             .await;
         assert_eq!(handle.pending_invocation_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn invoke_hosted_delivers_when_the_module_replies() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let pending_invocations = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let pending_invocation_modules = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let handle = ModuleIpcHandle {
+            outgoing_tx_by_module: Arc::new(tokio::sync::RwLock::new(HashMap::from([(
+                "fees".to_string(),
+                tx,
+            )]))),
+            pending_invocations: Arc::clone(&pending_invocations),
+            pending_invocation_modules: Arc::clone(&pending_invocation_modules),
+            next_invocation_id: Arc::new(AtomicU64::new(1)),
+            cli_registry: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            issued_module_ids: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            issued_module_names: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            issued_module_pids: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            rpc_channels: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        };
+        let pending_invocations_reply = Arc::clone(&pending_invocations);
+        let pending_modules_reply = Arc::clone(&pending_invocation_modules);
+        tokio::spawn(async move {
+            let bytes = rx.recv().await.expect("invocation");
+            let ModuleMessage::Invocation(invocation) =
+                bincode::deserialize(&bytes).expect("invocation frame")
+            else {
+                panic!("expected invocation");
+            };
+            let expected = pending_modules_reply
+                .lock()
+                .await
+                .get(&invocation.correlation_id)
+                .cloned();
+            assert_eq!(expected.as_deref(), Some("fees"));
+            pending_modules_reply
+                .lock()
+                .await
+                .remove(&invocation.correlation_id);
+            if let Some(tx) = pending_invocations_reply
+                .lock()
+                .await
+                .remove(&invocation.correlation_id)
+            {
+                let _ = tx.send(InvocationResultMessage {
+                    correlation_id: invocation.correlation_id,
+                    success: true,
+                    payload: None,
+                    error: None,
+                });
+            }
+        });
+        let result = handle
+            .invoke_hosted(
+                "fees",
+                InvocationType::Cli {
+                    subcommand: "ping".to_string(),
+                    args: vec![],
+                },
+                Duration::from_secs(1),
+            )
+            .await
+            .expect("hosted invoke");
+        assert!(result.success);
+        assert_eq!(handle.pending_invocation_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn invoke_hosted_timeout_clears_both_pending_maps() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = ModuleIpcHandle {
+            outgoing_tx_by_module: Arc::new(tokio::sync::RwLock::new(HashMap::from([(
+                "fees".to_string(),
+                tx,
+            )]))),
+            pending_invocations: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            pending_invocation_modules: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            next_invocation_id: Arc::new(AtomicU64::new(1)),
+            cli_registry: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            issued_module_ids: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            issued_module_names: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            issued_module_pids: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            rpc_channels: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        };
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let err = handle
+            .invoke_hosted(
+                "fees",
+                InvocationType::Cli {
+                    subcommand: "ping".to_string(),
+                    args: vec![],
+                },
+                Duration::from_millis(20),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ModuleError::Timeout));
+        assert_eq!(handle.pending_invocation_count().await, 0);
+        assert!(handle.pending_invocation_modules.lock().await.is_empty());
     }
 }

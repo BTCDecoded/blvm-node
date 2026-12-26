@@ -621,7 +621,51 @@ async fn getblocktemplate_reads_the_utxo_set_once() {
         .get_block_template(&serde_json::json!([]))
         .await
         .unwrap();
-    assert_eq!(crate::storage::utxostore::get_all_utxos_calls(), 1);
+    assert_eq!(crate::storage::utxostore::get_all_utxos_calls(), 0);
+}
+
+#[tokio::test]
+async fn getblocktemplate_coinbase_value_is_subsidy_plus_fees() {
+    let (_dir, storage, mempool, mining) = regtest_mining();
+    let empty = mining
+        .get_block_template(&serde_json::json!([]))
+        .await
+        .unwrap();
+    let subsidy = blvm_protocol::ConsensusProof::new()
+        .get_block_subsidy_for_network(1, blvm_protocol::types::Network::Regtest)
+        as u64;
+    assert_eq!(
+        empty["coinbasevalue"],
+        serde_json::json!(subsidy),
+        "{empty}"
+    );
+
+    let funding = OutPoint {
+        hash: [3u8; 32],
+        index: 0,
+    };
+    let utxo = UTXO {
+        value: 50_000,
+        script_pubkey: vec![OP_1].into(),
+        height: 1,
+        is_coinbase: false,
+    };
+    storage.utxos().add_utxo(&funding, &utxo).unwrap();
+    let mut set = UtxoSet::default();
+    set.insert(funding, Arc::new(utxo));
+    mempool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(set)));
+    let tx = spend(funding, 40_000);
+    assert!(mempool.add_transaction(tx).unwrap());
+
+    let priced = mining
+        .get_block_template(&serde_json::json!([]))
+        .await
+        .unwrap();
+    assert_eq!(
+        priced["coinbasevalue"],
+        serde_json::json!(subsidy + 10_000),
+        "{priced}"
+    );
 }
 
 #[tokio::test]
@@ -1408,4 +1452,52 @@ async fn a_one_byte_height_prefix_is_a_valid_coinbase_script() {
     eprintln!("published_ok={published_ok}; restored_ok={restored_ok}");
     assert!(published_ok);
     assert!(!restored_ok);
+}
+
+#[test]
+fn checkmultisig_counts_as_twenty_and_a_push_payload_does_not() {
+    let rpc = MiningRpc::new();
+    let multisig = Transaction {
+        version: 1,
+        inputs: vec![TransactionInput {
+            prevout: OutPoint {
+                hash: [1u8; 32],
+                index: 0,
+            },
+            script_sig: Vec::new(),
+            sequence: 0xffff_ffff,
+        }]
+        .into(),
+        outputs: vec![TransactionOutput {
+            value: 1,
+            script_pubkey: vec![0xae],
+        }]
+        .into(),
+        lock_time: 0,
+    };
+    let pushed = Transaction {
+        outputs: vec![TransactionOutput {
+            value: 1,
+            script_pubkey: vec![0x01, 0xae],
+        }]
+        .into(),
+        ..multisig.clone()
+    };
+    #[cfg(not(feature = "sigop"))]
+    {
+        assert_eq!(rpc.count_sigops(&multisig, None), 20);
+        assert_eq!(rpc.count_sigops(&pushed, None), 0);
+    }
+    #[cfg(feature = "sigop")]
+    {
+        assert_eq!(
+            blvm_protocol::sigop::count_sigops_in_script(&vec![0xae].into(), false),
+            20
+        );
+        assert_eq!(
+            blvm_protocol::sigop::count_sigops_in_script(&vec![0x01, 0xae].into(), false),
+            0
+        );
+        let _ = rpc;
+    }
 }

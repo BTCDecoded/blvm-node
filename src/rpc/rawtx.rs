@@ -29,6 +29,31 @@ use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, warn};
 
+/// Parse an optional maxfeerate. Omitted is `default`. `0` means unlimited (`None`).
+fn parse_max_feerate_btc_per_kvb(
+    params: &Value,
+    index: usize,
+    default: f64,
+) -> RpcResult<Option<f64>> {
+    let parsed = if params.get(index).is_none() || params.get(index) == Some(&Value::Null) {
+        Some(default)
+    } else {
+        let value = param_f64(params, index)
+            .or_else(|| param_str(params, index).and_then(|s| s.parse::<f64>().ok()))
+            .ok_or_else(|| RpcError::invalid_params("maxfeerate must be a number"))?;
+        if !value.is_finite() || value < 0.0 {
+            return Err(RpcError::invalid_params(
+                "maxfeerate must be a finite non-negative number",
+            ));
+        }
+        Some(value)
+    };
+    Ok(match parsed {
+        Some(0.0) => None,
+        other => other,
+    })
+}
+
 /// Decode a Base58Check-encoded string.
 ///
 /// Returns the decoded payload (without the 4-byte checksum suffix).
@@ -303,14 +328,12 @@ impl RawTxRpc {
         )?;
 
         // Parse optional parameters. An omitted cap is 0.10 BTC/kvB unless high fees are allowed.
-        let maxfeerate_btc_per_kvb: Option<f64> = param_f64(params, 1)
-            .or_else(|| param_str(params, 1).and_then(|s| s.parse::<f64>().ok()));
-
+        // A maxfeerate of 0 means unlimited.
         let allowhighfees: bool = param_bool_default(params, 3, false);
         let max_feerate_cap = if allowhighfees {
             None
         } else {
-            Some(maxfeerate_btc_per_kvb.unwrap_or(0.10))
+            parse_max_feerate_btc_per_kvb(params, 1, 0.10)?
         };
 
         let tx_bytes = hex::decode(&hex_string).map_err(|e| {
@@ -423,8 +446,7 @@ impl RawTxRpc {
                                 .and_then(|parent| {
                                     parent.outputs.get(input.prevout.index as usize).cloned()
                                 })
-                                .is_some()
-                            && !mempool.spends_outpoint(&input.prevout);
+                                .is_some();
                         if !in_chain && !in_pool {
                             return Err(RpcError::new(
                                 RpcErrorCode::TxMissingInputs,
@@ -672,6 +694,8 @@ impl RawTxRpc {
             all_witnesses.push(witnesses);
         }
 
+        let max_feerate_cap = parse_max_feerate_btc_per_kvb(params, 1, 0.10)?;
+
         // Package validation: check for conflicts and dependencies
         let package_error = if transactions.len() > 1 {
             Self::validate_package(&transactions)
@@ -755,9 +779,28 @@ impl RawTxRpc {
                     Ok(fee) => (fee, None),
                     Err(reason) => (0, Some(reason.to_string())),
                 };
-            let allowed = consensus_ok && admission_reason.is_none();
+            // Calculate transaction size and weight with witness
+            let witness_arg = if tx_witnesses.iter().any(|w| !w.is_empty()) {
+                Some(tx_witnesses.as_slice())
+            } else {
+                None
+            };
+            let (base_size, total_size, weight, vsize) =
+                Self::calculate_segwit_sizes(tx, witness_arg);
+            let _ = (base_size, total_size, weight);
+
+            let fee_rate_btc_per_kvb = if vsize > 0 {
+                (fee_satoshis as f64 / vsize as f64) * 1000.0 / 100_000_000.0
+            } else {
+                0.0
+            };
+            let over_fee_cap =
+                max_feerate_cap.is_some_and(|max_feerate| fee_rate_btc_per_kvb > max_feerate);
+            let allowed = consensus_ok && admission_reason.is_none() && !over_fee_cap;
             let reject_reason = if !allowed {
-                if !consensus_ok {
+                if over_fee_cap {
+                    Some("max-fee-exceeded".to_string())
+                } else if !consensus_ok {
                     match validation_result {
                         Ok(blvm_protocol::ValidationResult::Invalid(reason)) => Some(reason),
                         Err(e) => Some(format!("Validation error: {e}")),
@@ -769,16 +812,6 @@ impl RawTxRpc {
             } else {
                 None
             };
-
-            // Calculate transaction size and weight with witness
-            let witness_arg = if tx_witnesses.iter().any(|w| !w.is_empty()) {
-                Some(tx_witnesses.as_slice())
-            } else {
-                None
-            };
-            let (base_size, total_size, weight, vsize) =
-                Self::calculate_segwit_sizes(tx, witness_arg);
-            let _ = (base_size, total_size, weight);
 
             let fee_btc = fee_satoshis as f64 / 100_000_000.0;
 
@@ -875,7 +908,7 @@ impl RawTxRpc {
     > {
         use blvm_protocol::serialization::transaction::deserialize_transaction_with_witness as parse;
 
-        let (tx, witnesses, _consumed) = parse(data).map_err(|e| {
+        let (tx, witnesses, consumed) = parse(data).map_err(|e| {
             RpcError::invalid_params_with_fields(
                 format!("Failed to parse transaction: {e}"),
                 vec![(
@@ -888,6 +921,11 @@ impl RawTxRpc {
                 ])),
             )
         })?;
+        if consumed != data.len() {
+            return Err(RpcError::invalid_params(
+                "Transaction hex has trailing bytes",
+            ));
+        }
 
         // Ensure we have a witness vec entry for every input (pad with empty stacks if necessary)
         let mut witnesses = witnesses;

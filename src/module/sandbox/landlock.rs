@@ -305,6 +305,186 @@ fn prepare_linux(
 }
 
 #[cfg(all(target_os = "linux", feature = "libc"))]
+const BPF_LD: u16 = 0x20;
+#[cfg(all(target_os = "linux", feature = "libc"))]
+const BPF_JEQ: u16 = 0x15;
+#[cfg(all(target_os = "linux", feature = "libc"))]
+const BPF_JGE: u16 = 0x35;
+#[cfg(all(target_os = "linux", feature = "libc"))]
+const BPF_RET: u16 = 0x06;
+#[cfg(all(target_os = "linux", feature = "libc"))]
+const BPF_ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
+#[cfg(all(target_os = "linux", feature = "libc"))]
+const BPF_DENY: u32 = libc::SECCOMP_RET_ERRNO | (libc::EPERM as u32);
+/// x32 syscalls set bit 30 of `seccomp_data.nr`. Native numbers stay below it.
+#[cfg(all(target_os = "linux", feature = "libc", target_arch = "x86_64"))]
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+#[cfg(all(target_os = "linux", feature = "libc"))]
+fn bpf_stmt(code: u16, k: u32) -> libc::sock_filter {
+    libc::sock_filter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "libc"))]
+fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
+    libc::sock_filter { code, jt, jf, k }
+}
+
+/// io_uring_setup/enter/register are 425/426/427 on both arches.
+#[cfg(all(
+    target_os = "linux",
+    feature = "libc",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn io_uring_deny_filter() -> Vec<libc::sock_filter> {
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH: u32 = 0xC000_003E;
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH: u32 = 0xC000_00B7;
+    #[cfg(target_arch = "x86_64")]
+    {
+        vec![
+            bpf_stmt(BPF_LD, 4),
+            bpf_jump(BPF_JEQ, AUDIT_ARCH, 0, 6),
+            bpf_stmt(BPF_LD, 0),
+            bpf_jump(BPF_JGE, X32_SYSCALL_BIT, 4, 0),
+            bpf_jump(BPF_JEQ, 425, 3, 0),
+            bpf_jump(BPF_JEQ, 426, 2, 0),
+            bpf_jump(BPF_JEQ, 427, 1, 0),
+            bpf_stmt(BPF_RET, BPF_ALLOW),
+            bpf_stmt(BPF_RET, BPF_DENY),
+        ]
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        vec![
+            bpf_stmt(BPF_LD, 4),
+            bpf_jump(BPF_JEQ, AUDIT_ARCH, 0, 5),
+            bpf_stmt(BPF_LD, 0),
+            bpf_jump(BPF_JEQ, 425, 3, 0),
+            bpf_jump(BPF_JEQ, 426, 2, 0),
+            bpf_jump(BPF_JEQ, 427, 1, 0),
+            bpf_stmt(BPF_RET, BPF_ALLOW),
+            bpf_stmt(BPF_RET, BPF_DENY),
+        ]
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "libc",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn unix_only_socket_filter() -> Vec<libc::sock_filter> {
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH: u32 = 0xC000_003E;
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH: u32 = 0xC000_00B7;
+    #[cfg(target_arch = "x86_64")]
+    {
+        vec![
+            bpf_stmt(BPF_LD, 4),
+            bpf_jump(BPF_JEQ, AUDIT_ARCH, 0, 6),
+            bpf_stmt(BPF_LD, 0),
+            bpf_jump(BPF_JGE, X32_SYSCALL_BIT, 4, 0),
+            bpf_jump(BPF_JEQ, libc::SYS_socket as u32, 0, 2),
+            bpf_stmt(BPF_LD, 16),
+            bpf_jump(BPF_JEQ, libc::AF_UNIX as u32, 0, 1),
+            bpf_stmt(BPF_RET, BPF_ALLOW),
+            bpf_stmt(BPF_RET, BPF_DENY),
+        ]
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        vec![
+            bpf_stmt(BPF_LD, 4),
+            bpf_jump(BPF_JEQ, AUDIT_ARCH, 0, 5),
+            bpf_stmt(BPF_LD, 0),
+            bpf_jump(BPF_JEQ, libc::SYS_socket as u32, 0, 2),
+            bpf_stmt(BPF_LD, 16),
+            bpf_jump(BPF_JEQ, libc::AF_UNIX as u32, 0, 1),
+            bpf_stmt(BPF_RET, BPF_ALLOW),
+            bpf_stmt(BPF_RET, BPF_DENY),
+        ]
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "libc",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn inet_stream_socket_filter() -> Vec<libc::sock_filter> {
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH: u32 = 0xC000_003E;
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH: u32 = 0xC000_00B7;
+    #[cfg(target_arch = "x86_64")]
+    {
+        vec![
+            bpf_stmt(BPF_LD, 4),
+            bpf_jump(BPF_JEQ, AUDIT_ARCH, 0, 11),
+            bpf_stmt(BPF_LD, 0),
+            bpf_jump(BPF_JGE, X32_SYSCALL_BIT, 9, 0),
+            bpf_jump(BPF_JEQ, libc::SYS_socket as u32, 0, 7),
+            bpf_stmt(BPF_LD, 16),
+            bpf_jump(BPF_JEQ, libc::AF_UNIX as u32, 5, 0),
+            bpf_jump(BPF_JEQ, libc::AF_INET as u32, 1, 0),
+            bpf_jump(BPF_JEQ, libc::AF_INET6 as u32, 0, 4),
+            bpf_stmt(BPF_LD, 24),
+            bpf_stmt(0x54, 0xf),
+            bpf_jump(BPF_JEQ, libc::SOCK_STREAM as u32, 0, 1),
+            bpf_stmt(BPF_RET, BPF_ALLOW),
+            bpf_stmt(BPF_RET, BPF_DENY),
+        ]
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        vec![
+            bpf_stmt(BPF_LD, 4),
+            bpf_jump(BPF_JEQ, AUDIT_ARCH, 0, 10),
+            bpf_stmt(BPF_LD, 0),
+            bpf_jump(BPF_JEQ, libc::SYS_socket as u32, 0, 7),
+            bpf_stmt(BPF_LD, 16),
+            bpf_jump(BPF_JEQ, libc::AF_UNIX as u32, 5, 0),
+            bpf_jump(BPF_JEQ, libc::AF_INET as u32, 1, 0),
+            bpf_jump(BPF_JEQ, libc::AF_INET6 as u32, 0, 4),
+            bpf_stmt(BPF_LD, 24),
+            bpf_stmt(0x54, 0xf),
+            bpf_jump(BPF_JEQ, libc::SOCK_STREAM as u32, 0, 1),
+            bpf_stmt(BPF_RET, BPF_ALLOW),
+            bpf_stmt(BPF_RET, BPF_DENY),
+        ]
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "libc"))]
+fn install_seccomp_filter(filter: &[libc::sock_filter]) -> io::Result<()> {
+    let mut prog = libc::sock_fprog {
+        len: filter.len() as libc::c_ushort,
+        filter: filter.as_ptr() as *mut libc::sock_filter,
+    };
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            libc::SECCOMP_SET_MODE_FILTER,
+            0,
+            &mut prog,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "libc"))]
 fn install_io_uring_deny() -> io::Result<()> {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -315,83 +495,7 @@ fn install_io_uring_deny() -> io::Result<()> {
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        #[cfg(target_arch = "x86_64")]
-        const AUDIT_ARCH: u32 = 0xC000_003E;
-        #[cfg(target_arch = "aarch64")]
-        const AUDIT_ARCH: u32 = 0xC000_00B7;
-        const LD: u16 = 0x20;
-        const JEQ: u16 = 0x15;
-        const RET: u16 = 0x06;
-        const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
-        const DENY: u32 = libc::SECCOMP_RET_ERRNO | (libc::EPERM as u32);
-        // io_uring_setup/enter/register are 425/426/427 on both arches.
-        let filter = [
-            libc::sock_filter {
-                code: LD,
-                jt: 0,
-                jf: 0,
-                k: 4,
-            },
-            libc::sock_filter {
-                code: JEQ,
-                jt: 0,
-                jf: 5,
-                k: AUDIT_ARCH,
-            },
-            libc::sock_filter {
-                code: LD,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            },
-            libc::sock_filter {
-                code: JEQ,
-                jt: 3,
-                jf: 0,
-                k: 425,
-            },
-            libc::sock_filter {
-                code: JEQ,
-                jt: 2,
-                jf: 0,
-                k: 426,
-            },
-            libc::sock_filter {
-                code: JEQ,
-                jt: 1,
-                jf: 0,
-                k: 427,
-            },
-            libc::sock_filter {
-                code: RET,
-                jt: 0,
-                jf: 0,
-                k: ALLOW,
-            },
-            libc::sock_filter {
-                code: RET,
-                jt: 0,
-                jf: 0,
-                k: DENY,
-            },
-        ];
-        let mut prog = libc::sock_fprog {
-            len: filter.len() as libc::c_ushort,
-            filter: filter.as_ptr() as *mut libc::sock_filter,
-        };
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_seccomp,
-                libc::SECCOMP_SET_MODE_FILTER,
-                0,
-                &mut prog,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        install_seccomp_filter(&io_uring_deny_filter())
     }
 }
 
@@ -407,173 +511,16 @@ fn install_socket_filter(allow_inet_stream: bool) -> io::Result<()> {
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        #[cfg(target_arch = "x86_64")]
-        const AUDIT_ARCH: u32 = 0xC000_003E;
-        #[cfg(target_arch = "aarch64")]
-        const AUDIT_ARCH: u32 = 0xC000_00B7;
-        const LD: u16 = 0x20;
-        const JEQ: u16 = 0x15;
-        const RET: u16 = 0x06;
-        const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
-        const DENY: u32 = libc::SECCOMP_RET_ERRNO | (libc::EPERM as u32);
         // Non-socket syscalls are allowed. `socket` is allowed for `AF_UNIX`.
         // Generation 0 also allows `AF_INET` and `AF_INET6` `SOCK_STREAM`.
         // UDP and raw sockets stay denied: Landlock cannot name a UDP port.
-        let unix_only = [
-            libc::sock_filter {
-                code: LD,
-                jt: 0,
-                jf: 0,
-                k: 4,
-            },
-            libc::sock_filter {
-                code: JEQ,
-                jt: 0,
-                jf: 5,
-                k: AUDIT_ARCH,
-            },
-            libc::sock_filter {
-                code: LD,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            },
-            libc::sock_filter {
-                code: JEQ,
-                jt: 0,
-                jf: 2,
-                k: libc::SYS_socket as u32,
-            },
-            libc::sock_filter {
-                code: LD,
-                jt: 0,
-                jf: 0,
-                k: 16,
-            },
-            libc::sock_filter {
-                code: JEQ,
-                jt: 0,
-                jf: 1,
-                k: libc::AF_UNIX as u32,
-            },
-            libc::sock_filter {
-                code: RET,
-                jt: 0,
-                jf: 0,
-                k: ALLOW,
-            },
-            libc::sock_filter {
-                code: RET,
-                jt: 0,
-                jf: 0,
-                k: DENY,
-            },
-        ];
-        let inet_stream = [
-            libc::sock_filter {
-                code: LD,
-                jt: 0,
-                jf: 0,
-                k: 4,
-            },
-            libc::sock_filter {
-                code: JEQ,
-                jt: 0,
-                jf: 10,
-                k: AUDIT_ARCH,
-            },
-            libc::sock_filter {
-                code: LD,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            },
-            libc::sock_filter {
-                code: JEQ,
-                jt: 0,
-                jf: 7,
-                k: libc::SYS_socket as u32,
-            },
-            libc::sock_filter {
-                code: LD,
-                jt: 0,
-                jf: 0,
-                k: 16,
-            },
-            libc::sock_filter {
-                code: JEQ,
-                jt: 5,
-                jf: 0,
-                k: libc::AF_UNIX as u32,
-            },
-            libc::sock_filter {
-                code: JEQ,
-                jt: 1,
-                jf: 0,
-                k: libc::AF_INET as u32,
-            },
-            libc::sock_filter {
-                code: JEQ,
-                jt: 0,
-                jf: 4,
-                k: libc::AF_INET6 as u32,
-            },
-            libc::sock_filter {
-                code: LD,
-                jt: 0,
-                jf: 0,
-                k: 24,
-            },
-            // glibc ORs SOCK_CLOEXEC and SOCK_NONBLOCK into the type.
-            libc::sock_filter {
-                code: 0x54,
-                jt: 0,
-                jf: 0,
-                k: 0xf,
-            },
-            libc::sock_filter {
-                code: JEQ,
-                jt: 0,
-                jf: 1,
-                k: libc::SOCK_STREAM as u32,
-            },
-            libc::sock_filter {
-                code: RET,
-                jt: 0,
-                jf: 0,
-                k: ALLOW,
-            },
-            libc::sock_filter {
-                code: RET,
-                jt: 0,
-                jf: 0,
-                k: DENY,
-            },
-        ];
-        let mut prog = if allow_inet_stream {
-            libc::sock_fprog {
-                len: inet_stream.len() as libc::c_ushort,
-                filter: inet_stream.as_ptr() as *mut libc::sock_filter,
-            }
+        // x86_64 also denies x32 syscall numbers (`nr & 0x40000000`).
+        let filter = if allow_inet_stream {
+            inet_stream_socket_filter()
         } else {
-            libc::sock_fprog {
-                len: unix_only.len() as libc::c_ushort,
-                filter: unix_only.as_ptr() as *mut libc::sock_filter,
-            }
+            unix_only_socket_filter()
         };
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_seccomp,
-                libc::SECCOMP_SET_MODE_FILTER,
-                0,
-                &mut prog,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        install_seccomp_filter(&filter)
     }
 }
 
@@ -728,6 +675,91 @@ fn socket_parent(socket_path: &Path) -> io::Result<PathBuf> {
 #[cfg(all(test, target_os = "linux", feature = "libc"))]
 mod tests {
     use super::*;
+
+    fn bpf_verdict(prog: &[libc::sock_filter], nr: u32, arch: u32, arg0: u64, arg1: u64) -> u32 {
+        let mut data = [0u8; 64];
+        data[0..4].copy_from_slice(&nr.to_ne_bytes());
+        data[4..8].copy_from_slice(&arch.to_ne_bytes());
+        data[16..24].copy_from_slice(&arg0.to_ne_bytes());
+        data[24..32].copy_from_slice(&arg1.to_ne_bytes());
+        let mut pc = 0usize;
+        let mut a = 0u32;
+        loop {
+            let ins = prog[pc];
+            match ins.code {
+                BPF_LD => {
+                    let off = ins.k as usize;
+                    a = u32::from_ne_bytes(data[off..off + 4].try_into().unwrap());
+                    pc += 1;
+                }
+                BPF_JEQ => {
+                    pc += 1 + if a == ins.k {
+                        ins.jt as usize
+                    } else {
+                        ins.jf as usize
+                    };
+                }
+                BPF_JGE => {
+                    pc += 1 + if a >= ins.k {
+                        ins.jt as usize
+                    } else {
+                        ins.jf as usize
+                    };
+                }
+                0x54 => {
+                    a &= ins.k;
+                    pc += 1;
+                }
+                BPF_RET => return ins.k,
+                other => panic!("unexpected bpf opcode {other:#x}"),
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x32_socket_is_denied_and_native_unix_socket_is_allowed() {
+        const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+        let unix = unix_only_socket_filter();
+        let inet = inet_stream_socket_filter();
+        let uring = io_uring_deny_filter();
+        let x32_socket = libc::SYS_socket as u32 | X32_SYSCALL_BIT;
+        assert_eq!(
+            bpf_verdict(
+                &unix,
+                x32_socket,
+                AUDIT_ARCH_X86_64,
+                libc::AF_UNIX as u64,
+                0
+            ),
+            BPF_DENY
+        );
+        assert_eq!(
+            bpf_verdict(
+                &unix,
+                libc::SYS_socket as u32,
+                AUDIT_ARCH_X86_64,
+                libc::AF_UNIX as u64,
+                0
+            ),
+            BPF_ALLOW
+        );
+        assert_eq!(
+            bpf_verdict(
+                &inet,
+                libc::SYS_socket as u32,
+                AUDIT_ARCH_X86_64,
+                libc::AF_INET as u64,
+                libc::SOCK_STREAM as u64
+            ),
+            BPF_ALLOW
+        );
+        assert_eq!(
+            bpf_verdict(&uring, 425 | X32_SYSCALL_BIT, AUDIT_ARCH_X86_64, 0, 0),
+            BPF_DENY
+        );
+        assert_eq!(bpf_verdict(&uring, 1, AUDIT_ARCH_X86_64, 0, 0), BPF_ALLOW);
+    }
 
     #[test]
     #[serial_test::serial(landlock)]

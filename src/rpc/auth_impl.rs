@@ -431,10 +431,10 @@ impl RpcAuthManager {
                 // This ensures timing is always O(n) regardless of which token matches
                 let mut matched_user_id = None;
                 for (stored_token, user_id) in tokens.iter() {
-                    // Constant-time string comparison
+                    // Constant-time string comparison. Keep walking after a match
+                    // so the loop time does not reveal which token hit.
                     if constant_time_eq(stored_token.as_bytes(), token.as_bytes()) {
                         matched_user_id = Some(user_id.clone());
-                        break;
                     }
                 }
 
@@ -548,7 +548,6 @@ impl RpcAuthManager {
             for (stored_fingerprint, user_id) in certs.iter() {
                 if constant_time_eq(stored_fingerprint.as_bytes(), fingerprint.as_bytes()) {
                     matched_user_id = Some(user_id.clone());
-                    break;
                 }
             }
 
@@ -718,6 +717,8 @@ impl RpcAuthManager {
         limiters.retain(|_, limiter| {
             now.saturating_duration_since(limiter.last_refill()) < STALE_THRESHOLD
         });
+        drop(limiters);
+        self.auth_failure_tracker.evict_stale().await;
     }
 }
 
@@ -849,7 +850,7 @@ fn decode_base64_standard(input: &[u8]) -> Result<Vec<u8>, ()> {
         }
         let val = DECODE[byte as usize];
         if val < 0 {
-            continue;
+            return Err(());
         }
         buf = (buf << 6) | val as u32;
         bits += 6;
@@ -927,6 +928,29 @@ impl AuthFailureTracker {
         }
 
         exceeded
+    }
+
+    async fn evict_stale(&self) {
+        const MAX_TRACKED_IPS: usize = 10_000;
+        let now = current_timestamp();
+        let mut failures = self.failures.lock().await;
+        failures.retain(|_, timestamps| {
+            timestamps.retain(|&t| now.saturating_sub(t) < self.time_window_seconds);
+            !timestamps.is_empty()
+        });
+        if failures.len() > MAX_TRACKED_IPS {
+            let mut keys: Vec<IpAddr> = failures.keys().copied().collect();
+            keys.sort_by_key(|ip| {
+                failures
+                    .get(ip)
+                    .and_then(|ts| ts.last().copied())
+                    .unwrap_or(0)
+            });
+            let drop_n = failures.len() - MAX_TRACKED_IPS;
+            for ip in keys.into_iter().take(drop_n) {
+                failures.remove(&ip);
+            }
+        }
     }
 }
 
@@ -1195,5 +1219,36 @@ mod basic_password_hash {
             .authenticate_request(&basic("__cookie__", &line), addr)
             .await;
         assert!(whole_line.user_id.is_none(), "{whole_line:?}");
+    }
+
+    #[test]
+    fn invalid_base64_basic_payload_is_rejected() {
+        assert!(super::decode_http_basic_credentials("!!!!").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_last_stored_token_still_authenticates() {
+        let manager = RpcAuthManager::new(true);
+        manager.add_token("first-token".to_string()).await.unwrap();
+        manager.add_token("second-token".to_string()).await.unwrap();
+        manager.add_token("third-token".to_string()).await.unwrap();
+        let addr: SocketAddr = "127.0.0.1:8332".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer third-token".parse().unwrap());
+        let ok = manager.authenticate_request(&headers, addr).await;
+        assert!(ok.error.is_none(), "{ok:?}");
+        let mut wrong = HeaderMap::new();
+        wrong.insert("authorization", "Bearer missing-token".parse().unwrap());
+        let denied = manager.authenticate_request(&wrong, addr).await;
+        assert!(denied.user_id.is_none(), "{denied:?}");
+    }
+
+    #[tokio::test]
+    async fn stale_failure_ip_is_evicted() {
+        let tracker = super::AuthFailureTracker::new();
+        let addr: SocketAddr = "127.0.0.1:8332".parse().unwrap();
+        tracker.failures.lock().await.insert(addr.ip(), vec![0]);
+        tracker.evict_stale().await;
+        assert!(tracker.failures.lock().await.is_empty());
     }
 }

@@ -169,6 +169,7 @@ impl Node {
             pm.set_hashcover_activation_height(protocol_arc.hashcover_activation_height());
             pm.set_hashstone_activation_height(protocol_arc.hashstone_activation_height());
             pm.set_panic_activation_height(protocol_arc.panic_activation_height());
+            pm.set_signet_challenge(protocol_arc.get_network_params().signet_challenge.clone());
         }
         let metrics_arc = Arc::new(MetricsCollector::new());
         let profiler_arc = Arc::new(PerformanceProfiler::new(1000));
@@ -444,6 +445,7 @@ impl Node {
             pm.set_hashcover_activation_height(effective_hashcover);
             pm.set_hashstone_activation_height(effective_hashstone);
             pm.set_panic_activation_height(effective_panic);
+            pm.set_signet_challenge(self.protocol.get_network_params().signet_challenge.clone());
         }
         if let Some(ref rbf_config) = config.rbf {
             self.mempool_manager

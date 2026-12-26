@@ -253,7 +253,12 @@ async fn sendrawtransaction_and_testmempoolaccept_see_a_snapshot_coin() {
     assert!(!err.contains("not found"), "{err}");
 
     let accepted = rpc.testmempoolaccept(&json!([[hex_tx]])).await.unwrap();
-    assert_eq!(accepted[0]["allowed"], json!(true), "{accepted}");
+    assert_eq!(accepted[0]["allowed"], json!(false), "{accepted}");
+    assert_eq!(
+        accepted[0]["reject-reason"],
+        json!("max-fee-exceeded"),
+        "{accepted}"
+    );
 }
 
 #[tokio::test]
@@ -1123,7 +1128,7 @@ async fn a_prevout_sum_above_max_money_is_not_acceptable() {
         };
         let rpc = RawTxRpc::with_dependencies(storage, Arc::clone(&mempool), None, None);
         let hex_tx = RawTxRpc::serialize_transaction_with_witness(&tx, None);
-        let accepted = rpc.testmempoolaccept(&json!([[hex_tx]])).await.unwrap();
+        let accepted = rpc.testmempoolaccept(&json!([[hex_tx], 0])).await.unwrap();
         reported[index] = accepted[0]["allowed"] == json!(true);
         admitted[index] = mempool.add_transaction(tx).unwrap();
     }
@@ -2828,4 +2833,210 @@ async fn a_replacement_at_the_descendant_limit_is_acceptable() {
     );
     assert!(reported[0] && admitted[0]);
     assert!(reported[1] && admitted[1]);
+}
+
+fn high_fee_anyone_can_spend() -> (tempfile::TempDir, Arc<Storage>, String) {
+    use blvm_protocol::opcodes::OP_1;
+    use blvm_protocol::{Transaction, TransactionInput, TransactionOutput};
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(Storage::new(temp.path()).unwrap());
+    let prevout = OutPoint {
+        hash: [11u8; 32],
+        index: 0,
+    };
+    storage
+        .utxos()
+        .add_utxo(
+            &prevout,
+            &UTXO {
+                value: 2_000_000,
+                script_pubkey: vec![OP_1].into(),
+                height: 1,
+                is_coinbase: false,
+            },
+        )
+        .unwrap();
+    let tx = Transaction {
+        version: 1,
+        inputs: vec![TransactionInput {
+            prevout,
+            script_sig: Vec::new(),
+            sequence: blvm_protocol::constants::SEQUENCE_FINAL as u64,
+        }]
+        .into(),
+        outputs: vec![TransactionOutput {
+            value: 1_000,
+            script_pubkey: vec![OP_1],
+        }]
+        .into(),
+        lock_time: 0,
+    };
+    let hex_tx = RawTxRpc::serialize_transaction_with_witness(&tx, None);
+    (temp, storage, hex_tx)
+}
+
+#[tokio::test]
+async fn sendrawtransaction_rejects_nan_and_trailing_bytes() {
+    let (_temp, storage, hex_tx) = high_fee_anyone_can_spend();
+    let rpc = RawTxRpc::with_dependencies(storage, Arc::new(MempoolManager::new()), None, None);
+    let nan = rpc
+        .sendrawtransaction(&json!([hex_tx.clone(), "NaN"]))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        nan.contains("finite") || nan.contains("maxfeerate"),
+        "{nan}"
+    );
+
+    let trailing = rpc
+        .sendrawtransaction(&json!([format!("{hex_tx}00")]))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(trailing.contains("trailing"), "{trailing}");
+}
+
+#[tokio::test]
+async fn maxfeerate_zero_accepts_a_high_fee_transaction() {
+    let (_temp, storage, hex_tx) = high_fee_anyone_can_spend();
+    let mempool = Arc::new(MempoolManager::new());
+    let rpc = RawTxRpc::with_dependencies(storage, Arc::clone(&mempool), None, None);
+    rpc.sendrawtransaction(&json!([hex_tx, 0.0]))
+        .await
+        .expect("maxfeerate 0 is unlimited");
+}
+
+#[tokio::test]
+async fn testmempoolaccept_tiny_maxfeerate_is_max_fee_exceeded() {
+    let (_temp, storage, hex_tx) = high_fee_anyone_can_spend();
+    let rpc = RawTxRpc::with_dependencies(storage, Arc::new(MempoolManager::new()), None, None);
+    let accepted = rpc
+        .testmempoolaccept(&json!([[hex_tx], 0.00000001]))
+        .await
+        .unwrap();
+    assert_eq!(accepted[0]["allowed"], json!(false), "{accepted}");
+    assert_eq!(
+        accepted[0]["reject-reason"],
+        json!("max-fee-exceeded"),
+        "{accepted}"
+    );
+}
+
+#[tokio::test]
+async fn testmempoolaccept_maxfeerate_zero_accepts_a_high_fee_transaction() {
+    let (_temp, storage, hex_tx) = high_fee_anyone_can_spend();
+    let rpc = RawTxRpc::with_dependencies(storage, Arc::new(MempoolManager::new()), None, None);
+    let accepted = rpc
+        .testmempoolaccept(&json!([[hex_tx], 0.0]))
+        .await
+        .unwrap();
+    assert_eq!(accepted[0]["allowed"], json!(true), "{accepted}");
+}
+
+#[tokio::test]
+async fn testmempoolaccept_omitted_maxfeerate_uses_one_tenth_btc_per_kvb() {
+    let (_temp, storage, hex_tx) = high_fee_anyone_can_spend();
+    let rpc = RawTxRpc::with_dependencies(storage, Arc::new(MempoolManager::new()), None, None);
+    let accepted = rpc.testmempoolaccept(&json!([[hex_tx]])).await.unwrap();
+    assert_eq!(accepted[0]["allowed"], json!(false), "{accepted}");
+    assert_eq!(
+        accepted[0]["reject-reason"],
+        json!("max-fee-exceeded"),
+        "{accepted}"
+    );
+}
+
+#[tokio::test]
+async fn sendrawtransaction_replaces_an_unconfirmed_child() {
+    use blvm_protocol::block::calculate_tx_id;
+    use blvm_protocol::opcodes::OP_1;
+    use blvm_protocol::{Transaction, TransactionInput, TransactionOutput};
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(Storage::new(temp.path()).unwrap());
+    let origin = OutPoint {
+        hash: [21u8; 32],
+        index: 0,
+    };
+    storage
+        .utxos()
+        .add_utxo(
+            &origin,
+            &UTXO {
+                value: 200_000,
+                script_pubkey: vec![OP_1].into(),
+                height: 1,
+                is_coinbase: false,
+            },
+        )
+        .unwrap();
+    let parent = Transaction {
+        version: 2,
+        inputs: vec![TransactionInput {
+            prevout: origin,
+            script_sig: Vec::new(),
+            sequence: 0xffff_fffd,
+        }]
+        .into(),
+        outputs: vec![TransactionOutput {
+            value: 150_000,
+            script_pubkey: vec![OP_1],
+        }]
+        .into(),
+        lock_time: 0,
+    };
+    let parent_id = calculate_tx_id(&parent);
+    let child = Transaction {
+        version: 2,
+        inputs: vec![TransactionInput {
+            prevout: OutPoint {
+                hash: parent_id,
+                index: 0,
+            },
+            script_sig: Vec::new(),
+            sequence: 0xffff_fffd,
+        }]
+        .into(),
+        outputs: vec![TransactionOutput {
+            value: 140_000,
+            script_pubkey: vec![OP_1],
+        }]
+        .into(),
+        lock_time: 0,
+    };
+    let child_id = calculate_tx_id(&child);
+    let replacement = Transaction {
+        outputs: vec![TransactionOutput {
+            value: 120_000,
+            script_pubkey: vec![OP_1],
+        }]
+        .into(),
+        ..child.clone()
+    };
+    let replacement_id = calculate_tx_id(&replacement);
+    let mempool = Arc::new(MempoolManager::new());
+    let rpc = RawTxRpc::with_dependencies(storage, Arc::clone(&mempool), None, None);
+    rpc.sendrawtransaction(&json!([
+        RawTxRpc::serialize_transaction_with_witness(&parent, None),
+        0.0
+    ]))
+    .await
+    .expect("parent");
+    rpc.sendrawtransaction(&json!([
+        RawTxRpc::serialize_transaction_with_witness(&child, None),
+        0.0
+    ]))
+    .await
+    .expect("child");
+    rpc.sendrawtransaction(&json!([
+        RawTxRpc::serialize_transaction_with_witness(&replacement, None),
+        0.0
+    ]))
+    .await
+    .expect("replacement");
+    assert!(mempool.get_transaction(&replacement_id).is_some());
+    assert!(mempool.get_transaction(&child_id).is_none());
+    assert!(mempool.get_transaction(&parent_id).is_some());
 }
