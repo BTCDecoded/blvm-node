@@ -171,8 +171,15 @@ mod tests {
                 is_coinbase: false,
             }),
         );
+        let pkg =
+            crate::network::package_relay::TransactionPackage::new_with_utxo_set_and_witnesses(
+                vec![tx.clone()],
+                Some(&utxo_set),
+                Some(&[Some(vec![witness.clone()])]),
+            )
+            .unwrap();
         let msg = PkgTxnMessage {
-            package_id: vec![1u8; 32],
+            package_id: pkg.package_id.0.to_vec(),
             transactions: vec![raw],
         };
         let mut relay = PackageRelay::new();

@@ -500,6 +500,24 @@ impl AppendLog {
 
     fn read(&self, loc: FlatLocator) -> Result<Vec<u8>> {
         let file = self.reader_for(loc.file_no)?;
+        let file_len = file
+            .metadata()
+            .with_context(|| format!("stat {}{:05}.dat", self.prefix, loc.file_no))?
+            .len();
+        let end = loc
+            .offset
+            .checked_add(u64::from(loc.len))
+            .ok_or_else(|| anyhow!("flat-file locator offset overflow"))?;
+        if end > file_len {
+            return Err(anyhow!(
+                "flat-file locator len {} at offset {} exceeds {}{:05}.dat length {}",
+                loc.len,
+                loc.offset,
+                self.prefix,
+                loc.file_no,
+                file_len
+            ));
+        }
         let mut buf = vec![0u8; loc.len as usize];
         read_exact_at_file(&file, &mut buf, loc.offset).with_context(|| {
             format!(
@@ -883,6 +901,28 @@ mod tests {
 
         let err = store.read_block_blob(&loc_bytes).unwrap_err();
         assert!(err.to_string().contains("CRC mismatch"));
+    }
+
+    #[test]
+    fn oversized_locator_len_is_rejected_before_allocation() {
+        let dir = TempDir::new().unwrap();
+        let store = FlatBlockFiles::open(dir.path()).unwrap();
+        let loc_bytes = store.append_block_blob(b"short payload").unwrap();
+        let mut loc = FlatLocator::decode(&loc_bytes, FLAT_BLK_MAGIC).unwrap();
+        loc.len = u32::MAX;
+        let err = store
+            .blocks
+            .read(loc)
+            .expect_err("a locator past EOF must fail");
+        assert!(err.to_string().contains("exceeds"), "{}", err);
+    }
+
+    #[test]
+    fn empty_locator_payload_still_reads() {
+        let dir = TempDir::new().unwrap();
+        let store = FlatBlockFiles::open(dir.path()).unwrap();
+        let loc_bytes = store.append_block_blob(b"").unwrap();
+        assert_eq!(store.read_block_blob(&loc_bytes).unwrap().unwrap(), b"");
     }
 
     #[test]

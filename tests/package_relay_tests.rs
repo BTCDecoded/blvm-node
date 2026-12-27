@@ -147,14 +147,15 @@ fn test_package_fee_rate() {
 
 #[test]
 fn test_transaction_package_weight_includes_witness_bip141() {
-    use blvm_consensus::segwit::{Witness, calculate_transaction_weight};
+    use blvm_protocol::segwit::transaction_weight_from_stacks;
 
-    let tx = create_minimal_tx();
+    let tx = create_tx_with_input([3u8; 32], 0);
+    let stacks = vec![vec![vec![0u8; 64]]];
     let base_package = TransactionPackage::new(vec![tx.clone()]).unwrap();
-    let witness: Witness = vec![vec![0u8; 64]];
-    let expected = calculate_transaction_weight(&tx, Some(&witness)).expect("weight") as usize;
+    let expected =
+        transaction_weight_from_stacks(&tx, Some(stacks.as_slice())).expect("weight") as usize;
     let witness_package =
-        TransactionPackage::new_with_utxo_set_and_witnesses(vec![tx], None, Some(&[Some(witness)]))
+        TransactionPackage::new_with_utxo_set_and_witnesses(vec![tx], None, Some(&[Some(stacks)]))
             .unwrap();
     assert_eq!(witness_package.combined_weight, expected);
     assert!(witness_package.combined_weight > base_package.combined_weight);

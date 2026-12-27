@@ -399,9 +399,9 @@ dependencies = [
 
 [[package]]
 name = "blvm-consensus"
-version = "0.1.110"
+version = "0.1.111"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3f8cb8e453d03ef1902a85e272a3dc01827d7d1dfab3408e6904f140628e1b5"
+checksum = "610bad973da2d290350c86fe8001331059662e4f0b87a2bc0acc1d6eb86688e6"
 dependencies = [
  "bitcoin_hashes",
  "blvm-primitives",
@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "blvm-node"
-version = "0.3.66"
+version = "0.4.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",

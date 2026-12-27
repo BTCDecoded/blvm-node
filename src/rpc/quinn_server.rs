@@ -12,7 +12,9 @@ use http::{Method, Response, StatusCode};
 #[cfg(feature = "quinn")]
 use std::net::SocketAddr;
 #[cfg(feature = "quinn")]
-use std::sync::{Arc, Once};
+use std::sync::Arc;
+#[cfg(feature = "quinn")]
+use std::time::Duration;
 #[cfg(feature = "quinn")]
 use tracing::{debug, info, warn};
 
@@ -37,12 +39,16 @@ impl QuinnRpcServer {
 
     /// Start the QUIC HTTP/3 RPC server (blocking accept loop).
     pub async fn start(&self) -> Result<()> {
-        static INIT_RUSTLS_CRYPTO: Once = Once::new();
-        INIT_RUSTLS_CRYPTO.call_once(|| {
-            rustls::crypto::ring::default_provider()
+        if rustls::crypto::CryptoProvider::get_default().is_none()
+            && rustls::crypto::ring::default_provider()
                 .install_default()
-                .expect("install rustls ring CryptoProvider for QUIC RPC TLS");
-        });
+                .is_err()
+            && rustls::crypto::CryptoProvider::get_default().is_none()
+        {
+            return Err(anyhow::anyhow!(
+                "install rustls ring CryptoProvider for QUIC RPC TLS"
+            ));
+        }
 
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])
             .map_err(|e| anyhow::anyhow!("Failed to generate certificate: {}", e))?;
@@ -73,6 +79,9 @@ impl QuinnRpcServer {
         );
 
         let rpc_server = Arc::clone(&self.rpc_server);
+        const MAX_CONCURRENT_RPC_CONNECTIONS: usize = 128;
+        let connection_slots =
+            Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_RPC_CONNECTIONS));
 
         while let Some(conn) = endpoint.accept().await {
             let incoming = match conn.await {
@@ -84,10 +93,31 @@ impl QuinnRpcServer {
             };
 
             let remote_addr = incoming.remote_address();
+            let Ok(permit) = Arc::clone(&connection_slots).try_acquire_owned() else {
+                debug!(
+                    "HTTP/3 RPC connection rejected (concurrent cap) from {}",
+                    remote_addr
+                );
+                incoming.close(0u32.into(), b"busy");
+                continue;
+            };
+            if let Some(limiter) = rpc_server.connection_limiter() {
+                let mut guard = limiter.lock().await;
+                if !guard.check_connection(remote_addr.ip()) {
+                    debug!(
+                        "HTTP/3 RPC connection rejected (rate limit) from {}",
+                        remote_addr
+                    );
+                    incoming.close(0u32.into(), b"rate");
+                    continue;
+                }
+            }
+
             let rpc_server = Arc::clone(&rpc_server);
             debug!("New HTTP/3 RPC connection from {}", remote_addr);
 
             tokio::spawn(async move {
+                let _permit = permit;
                 Self::handle_h3_connection(incoming, rpc_server, remote_addr).await;
             });
         }
@@ -148,7 +178,10 @@ impl QuinnRpcServer {
         rpc_server: Arc<RpcServer>,
         remote_addr: SocketAddr,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let (req, mut stream) = resolver.resolve_request().await?;
+        const RPC_IO_TIMEOUT: Duration = Duration::from_secs(10);
+        let (req, mut stream) = tokio::time::timeout(RPC_IO_TIMEOUT, resolver.resolve_request())
+            .await
+            .map_err(|_| "HTTP/3 request headers timed out")??;
 
         if req.method() != Method::POST {
             let status = StatusCode::METHOD_NOT_ALLOWED;
@@ -159,6 +192,21 @@ impl QuinnRpcServer {
         }
 
         let headers = req.headers().clone();
+        if let Some(auth_manager) = rpc_server.auth_manager() {
+            let auth_result = auth_manager
+                .authenticate_request(&headers, remote_addr)
+                .await;
+            if auth_result.user_id.is_none() && auth_manager.is_authentication_required() {
+                let msg = auth_result
+                    .error
+                    .as_deref()
+                    .unwrap_or("Authentication required");
+                Self::send_h3_http_error(&mut stream, StatusCode::UNAUTHORIZED, msg).await?;
+                stream.finish().await?;
+                return Ok(());
+            }
+        }
+
         if let Some(ct) = headers.get("content-type") {
             if ct.as_bytes() != b"application/json" {
                 warn!(
@@ -169,25 +217,44 @@ impl QuinnRpcServer {
         }
 
         let max = rpc_server.max_request_body_bytes();
-        let mut body_acc: Vec<u8> = Vec::new();
-        while let Some(mut chunk) = stream.recv_data().await? {
-            while chunk.has_remaining() {
-                let n = chunk.remaining();
-                if body_acc.len().saturating_add(n) > max {
-                    let status = StatusCode::PAYLOAD_TOO_LARGE;
-                    let msg = format!(
-                        "Request body too large: {} bytes (max: {} bytes)",
-                        body_acc.len().saturating_add(n),
-                        max
-                    );
-                    Self::send_h3_http_error(&mut stream, status, &msg).await?;
-                    stream.finish().await?;
-                    return Ok(());
+        let body_acc = match tokio::time::timeout(RPC_IO_TIMEOUT, async {
+            let mut body_acc: Vec<u8> = Vec::new();
+            while let Some(mut chunk) = stream.recv_data().await? {
+                while chunk.has_remaining() {
+                    let n = chunk.remaining();
+                    if body_acc.len().saturating_add(n) > max {
+                        return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Err(format!(
+                            "Request body too large: {} bytes (max: {} bytes)",
+                            body_acc.len().saturating_add(n),
+                            max
+                        )));
+                    }
+                    body_acc.extend_from_slice(chunk.chunk());
+                    chunk.advance(n);
                 }
-                body_acc.extend_from_slice(chunk.chunk());
-                chunk.advance(n);
             }
-        }
+            Ok(Ok(body_acc))
+        })
+        .await
+        {
+            Ok(Ok(Ok(body))) => body,
+            Ok(Ok(Err(msg))) => {
+                Self::send_h3_http_error(&mut stream, StatusCode::PAYLOAD_TOO_LARGE, &msg).await?;
+                stream.finish().await?;
+                return Ok(());
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                Self::send_h3_http_error(
+                    &mut stream,
+                    StatusCode::REQUEST_TIMEOUT,
+                    "Request body timed out",
+                )
+                .await?;
+                stream.finish().await?;
+                return Ok(());
+            }
+        };
 
         let json_body = String::from_utf8(body_acc)
             .map_err(|e| format!("invalid UTF-8 in request body: {e}"))?;

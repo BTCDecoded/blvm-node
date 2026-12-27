@@ -10,7 +10,6 @@ use crate::storage::Storage;
 use crate::utils::new_request_id;
 use anyhow::Result;
 use bytes::Bytes;
-use http_body_util::Limited;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -33,7 +32,10 @@ use super::network as rest_network;
 use super::node as rest_node;
 use super::rbac;
 use super::transactions;
-use super::types::{ApiError, ApiResponse, read_json_body, rest_error_failed, rest_error_invalid};
+use super::types::{
+    ApiError, ApiResponse, JsonBodyError, collect_limited_body, read_json_body, rest_error_failed,
+    rest_error_invalid,
+};
 use super::validation as rest_validation;
 use crate::rpc::control::ControlRpc;
 use crate::rpc::errors::HEIGHT_PARAM_REQUIRED_MSG;
@@ -555,14 +557,7 @@ impl RestApiServer {
                     Ok(Some(v)) => v,
                     Ok(None) => json!({}),
                     Err(e) => {
-                        return Self::error_response_with_headers(
-                            security_headers,
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            "PAYLOAD_TOO_LARGE",
-                            &e,
-                            None,
-                            request_id,
-                        );
+                        return Self::json_body_error_response(security_headers, e, request_id);
                     }
                 };
                 let checklevel = body.get("checklevel").and_then(|v| v.as_u64());
@@ -610,14 +605,7 @@ impl RestApiServer {
                         );
                     }
                     Err(e) => {
-                        return Self::error_response_with_headers(
-                            security_headers,
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            "PAYLOAD_TOO_LARGE",
-                            &e,
-                            None,
-                            request_id,
-                        );
+                        return Self::json_body_error_response(security_headers, e, request_id);
                     }
                 };
                 let height = body
@@ -1141,18 +1129,10 @@ impl RestApiServer {
                 // POST /api/v1/transactions/decode is handled before test/submit
                 if path_parts.get(3) == Some(&"decode") {
                     let (_, body) = req.into_parts();
-                    let limited = Limited::new(body, crate::rpc::rest::types::MAX_REQUEST_SIZE);
-                    let body = match limited.collect().await {
-                        Ok(b) => b.to_bytes(),
+                    let body = match collect_limited_body(body).await {
+                        Ok(b) => b,
                         Err(e) => {
-                            return Self::error_response_with_headers(
-                                security_headers,
-                                StatusCode::PAYLOAD_TOO_LARGE,
-                                "PAYLOAD_TOO_LARGE",
-                                &format!("Request body too large or read error: {e}"),
-                                None,
-                                request_id,
-                            );
+                            return Self::json_body_error_response(security_headers, e, request_id);
                         }
                     };
                     let hex = std::str::from_utf8(&body)
@@ -1200,14 +1180,7 @@ impl RestApiServer {
                             );
                         }
                         Err(e) => {
-                            return Self::error_response_with_headers(
-                                security_headers,
-                                StatusCode::PAYLOAD_TOO_LARGE,
-                                "PAYLOAD_TOO_LARGE",
-                                &e,
-                                None,
-                                request_id,
-                            );
+                            return Self::json_body_error_response(security_headers, e, request_id);
                         }
                     };
                     let inputs = match body.get("inputs") {
@@ -1265,18 +1238,10 @@ impl RestApiServer {
                     }
                 } else if path_parts.get(3) == Some(&"test") {
                     let (_, body) = req.into_parts();
-                    let limited = Limited::new(body, crate::rpc::rest::types::MAX_REQUEST_SIZE);
-                    let body = match limited.collect().await {
-                        Ok(b) => b.to_bytes(),
+                    let body = match collect_limited_body(body).await {
+                        Ok(b) => b,
                         Err(e) => {
-                            return Self::error_response_with_headers(
-                                security_headers,
-                                StatusCode::PAYLOAD_TOO_LARGE,
-                                "PAYLOAD_TOO_LARGE",
-                                &format!("Request body too large or read error: {e}"),
-                                None,
-                                request_id,
-                            );
+                            return Self::json_body_error_response(security_headers, e, request_id);
                         }
                     };
                     let hex = std::str::from_utf8(&body)
@@ -1313,18 +1278,10 @@ impl RestApiServer {
                 } else if path_parts.len() == 3 {
                     // Read request body with 1MB limit
                     let (_, body) = req.into_parts();
-                    let limited = Limited::new(body, crate::rpc::rest::types::MAX_REQUEST_SIZE);
-                    let body = match limited.collect().await {
-                        Ok(b) => b.to_bytes(),
+                    let body = match collect_limited_body(body).await {
+                        Ok(b) => b,
                         Err(e) => {
-                            return Self::error_response_with_headers(
-                                security_headers,
-                                StatusCode::PAYLOAD_TOO_LARGE,
-                                "PAYLOAD_TOO_LARGE",
-                                &format!("Request body too large or read error: {e}"),
-                                None,
-                                request_id,
-                            );
+                            return Self::json_body_error_response(security_headers, e, request_id);
                         }
                     };
 
@@ -1645,12 +1602,9 @@ impl RestApiServer {
                                     );
                                 }
                                 Err(e) => {
-                                    return Self::error_response_with_headers(
+                                    return Self::json_body_error_response(
                                         security_headers,
-                                        StatusCode::PAYLOAD_TOO_LARGE,
-                                        "PAYLOAD_TOO_LARGE",
-                                        &e,
-                                        None,
+                                        e,
                                         request_id,
                                     );
                                 }
@@ -1859,14 +1813,7 @@ impl RestApiServer {
                     Ok(Some(v)) => v,
                     Ok(None) => json!({}),
                     Err(e) => {
-                        return Self::error_response_with_headers(
-                            security_headers,
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            "PAYLOAD_TOO_LARGE",
-                            &e,
-                            None,
-                            request_id,
-                        );
+                        return Self::json_body_error_response(security_headers, e, request_id);
                     }
                 };
                 net_ok!(rest_network::set_network_active_body(&server.network, &body).await)
@@ -1874,7 +1821,7 @@ impl RestApiServer {
             (Method::POST, Some("nodes"), None) => {
                 let body = match read_json_body(req).await {
                     Ok(Some(v)) => v,
-                    _ => {
+                    Ok(None) => {
                         return Self::error_response_with_headers(
                             security_headers,
                             StatusCode::BAD_REQUEST,
@@ -1883,6 +1830,9 @@ impl RestApiServer {
                             None,
                             request_id,
                         );
+                    }
+                    Err(e) => {
+                        return Self::json_body_error_response(security_headers, e, request_id);
                     }
                 };
                 let address = body.get("address").and_then(|v| v.as_str()).unwrap_or("");
@@ -1895,7 +1845,7 @@ impl RestApiServer {
             (Method::POST, Some("bans"), _) => {
                 let body = match read_json_body(req).await {
                     Ok(Some(v)) => v,
-                    _ => {
+                    Ok(None) => {
                         return Self::error_response_with_headers(
                             security_headers,
                             StatusCode::BAD_REQUEST,
@@ -1904,6 +1854,9 @@ impl RestApiServer {
                             None,
                             request_id,
                         );
+                    }
+                    Err(e) => {
+                        return Self::json_body_error_response(security_headers, e, request_id);
                     }
                 };
                 let subnet = body.get("subnet").and_then(|v| v.as_str()).unwrap_or("");
@@ -2025,14 +1978,7 @@ impl RestApiServer {
                 let body = match read_json_body(req).await {
                     Ok(v) => v.unwrap_or(json!({})),
                     Err(e) => {
-                        return Self::error_response_with_headers(
-                            security_headers,
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            "PAYLOAD_TOO_LARGE",
-                            &e,
-                            None,
-                            request_id,
-                        );
+                        return Self::json_body_error_response(security_headers, e, request_id);
                     }
                 };
                 let include = body.get("include").and_then(|v| v.as_array()).map(|a| {
@@ -2102,14 +2048,7 @@ impl RestApiServer {
                     Ok(Some(v)) => v,
                     Ok(None) => json!(null),
                     Err(e) => {
-                        return Self::error_response_with_headers(
-                            security_headers,
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            "PAYLOAD_TOO_LARGE",
-                            &e,
-                            None,
-                            request_id,
-                        );
+                        return Self::json_body_error_response(security_headers, e, request_id);
                     }
                 };
                 let hex = body
@@ -2265,6 +2204,21 @@ impl RestApiServer {
     }
 
     /// Create an error response with security headers
+    fn json_body_error_response(
+        security_headers_enabled: bool,
+        err: JsonBodyError,
+        request_id: String,
+    ) -> Response<Full<Bytes>> {
+        Self::error_response_with_headers(
+            security_headers_enabled,
+            err.status(),
+            err.code(),
+            &err.to_string(),
+            None,
+            request_id,
+        )
+    }
+
     fn error_response_with_headers(
         security_headers_enabled: bool,
         status: StatusCode,

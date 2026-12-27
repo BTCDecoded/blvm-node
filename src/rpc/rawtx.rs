@@ -1651,13 +1651,21 @@ impl RawTxRpc {
                 }
             }
 
-            let block_in_chain = storage
+            let active = storage
                 .blocks()
-                .get_header(&header_hash)
+                .get_height_by_hash(&header_hash)
                 .ok()
                 .flatten()
+                .and_then(|height| {
+                    storage
+                        .blocks()
+                        .get_hash_by_height(height)
+                        .ok()
+                        .flatten()
+                        .filter(|active_hash| active_hash == &header_hash)
+                })
                 .is_some();
-            if !block_in_chain {
+            if !active {
                 return Err(RpcError::block_not_found("Block not found in chain"));
             }
 
@@ -2773,6 +2781,89 @@ mod raw_tx_read_tests {
             missing_err.contains("Transaction not found"),
             "{missing_err}"
         );
+    }
+
+    fn coinbase_block(nonce: u32, value: i64) -> blvm_protocol::Block {
+        let tx = blvm_protocol::Transaction {
+            version: 1,
+            inputs: blvm_protocol::tx_inputs![blvm_protocol::TransactionInput {
+                prevout: blvm_protocol::OutPoint {
+                    hash: [0u8; 32],
+                    index: 0xffffffff,
+                },
+                script_sig: vec![0x51],
+                sequence: 0xffffffff,
+            }],
+            outputs: blvm_protocol::tx_outputs![blvm_protocol::TransactionOutput {
+                value,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+        };
+        let txid = blvm_protocol::block::calculate_tx_id(&tx);
+        blvm_protocol::Block {
+            header: blvm_protocol::BlockHeader {
+                version: 1,
+                prev_block_hash: [0u8; 32],
+                merkle_root: txid,
+                timestamp: 1_700_000_000,
+                bits: 0x1d00ffff,
+                nonce: nonce as u64,
+            },
+            transactions: vec![tx].into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn verifytxoutproof_rejects_a_stale_side_block() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(temp.path()).unwrap());
+        let active = coinbase_block(1, 50);
+        let stale = coinbase_block(2, 49);
+        let active_hash = storage.blocks().get_block_hash(&active);
+        let stale_hash = storage.blocks().get_block_hash(&stale);
+        storage.blocks().store_block(&active).unwrap();
+        storage.blocks().store_height(0, &active_hash).unwrap();
+        storage.chain().initialize(&active.header).unwrap();
+        storage.blocks().store_block(&stale).unwrap();
+        storage
+            .blocks()
+            .store_header(&stale_hash, &stale.header)
+            .unwrap();
+        storage.blocks().store_hash_height(0, &stale_hash).unwrap();
+
+        let stale_txid = blvm_protocol::block::calculate_tx_id(&stale.transactions[0]);
+        let proof = crate::rpc::merkle_block::MerkleBlock::new(
+            stale.header.clone(),
+            &[stale_txid],
+            &[true],
+        )
+        .unwrap();
+        let rpc = RawTxRpc::with_dependencies(
+            Arc::clone(&storage),
+            Arc::new(MempoolManager::new()),
+            None,
+            None,
+        );
+        let err = rpc
+            .verifytxoutproof(&json!([hex::encode(proof.serialize())]))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Block not found"), "{err}");
+
+        let active_txid = blvm_protocol::block::calculate_tx_id(&active.transactions[0]);
+        let active_proof = crate::rpc::merkle_block::MerkleBlock::new(
+            active.header.clone(),
+            &[active_txid],
+            &[true],
+        )
+        .unwrap();
+        let matched = rpc
+            .verifytxoutproof(&json!([hex::encode(active_proof.serialize())]))
+            .await
+            .unwrap();
+        assert_eq!(matched.as_array().map(|a| a.len()), Some(1));
     }
 }
 

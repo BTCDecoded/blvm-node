@@ -114,20 +114,14 @@ impl PackageId {
     /// When witnesses is None (typical for packages), wtxid == txid for non-SegWit transactions.
     pub fn from_transactions(
         transactions: &[Transaction],
-        witnesses: Option<&[Option<Vec<Vec<u8>>>]>,
+        witnesses: Option<&[Option<Vec<blvm_consensus::segwit::Witness>>]>,
     ) -> Self {
         let mut wtxids: Vec<Hash> = transactions
             .iter()
             .enumerate()
             .map(|(i, tx)| {
-                let w = witnesses.and_then(|w| w.get(i)).and_then(|o| o.as_ref());
-                match w {
-                    Some(v) => {
-                        let arr = [v.clone()];
-                        calculate_wtxid(tx, Some(&arr))
-                    }
-                    None => calculate_wtxid(tx, None),
-                }
+                let stacks = witnesses.and_then(|w| w.get(i)).and_then(|o| o.as_deref());
+                calculate_wtxid(tx, stacks)
             })
             .collect();
         wtxids.sort(); // Lexicographical order (Hash is [u8; 32])
@@ -160,7 +154,7 @@ impl TransactionPackage {
     pub fn new_with_utxo_set_and_witnesses(
         transactions: Vec<Transaction>,
         utxo_set: Option<&blvm_protocol::UtxoSet>,
-        witnesses: Option<&[Option<blvm_consensus::segwit::Witness>]>,
+        witnesses: Option<&[Option<Vec<blvm_consensus::segwit::Witness>>]>,
     ) -> Result<Self, PackageError> {
         if transactions.is_empty() {
             return Err(PackageError::EmptyPackage);
@@ -176,7 +170,7 @@ impl TransactionPackage {
         // earlier transaction in this package is priced from that parent.
         // Values outside the money range are not added.
         let (combined_fee, fee_known) = if let Some(utxo_set) = utxo_set {
-            match package_combined_fee(&transactions, utxo_set) {
+            match package_combined_fee(&transactions, utxo_set)? {
                 Some(fee) => (fee, true),
                 None => (0, false),
             }
@@ -188,8 +182,8 @@ impl TransactionPackage {
             .iter()
             .enumerate()
             .map(|(i, tx)| {
-                let witness = witnesses.and_then(|w| w.get(i)).and_then(|o| o.as_ref());
-                package_transaction_weight_wu(tx, witness)
+                let stacks = witnesses.and_then(|w| w.get(i)).and_then(|o| o.as_deref());
+                package_transaction_weight_wu(tx, stacks)
             })
             .sum();
 
@@ -382,7 +376,7 @@ impl PackageRelay {
         let expired: Vec<PackageId> = self
             .pending_packages
             .iter()
-            .filter(|(_, state)| now - state.received_at > max_age)
+            .filter(|(_, state)| now.saturating_sub(state.received_at) > max_age)
             .map(|(id, _)| *id)
             .collect();
 
@@ -403,25 +397,31 @@ impl PackageRelay {
 fn package_combined_fee(
     transactions: &[Transaction],
     utxo_set: &blvm_protocol::UtxoSet,
-) -> Option<u64> {
+) -> Result<Option<u64>, PackageError> {
     use crate::node::mempool::{add_money, money_sats, output_sum_sats};
 
     let mut created: HashMap<Hash, usize> = HashMap::new();
+    let mut spent: std::collections::HashSet<blvm_protocol::OutPoint> =
+        std::collections::HashSet::new();
     let mut total_fee = 0u64;
     for (i, tx) in transactions.iter().enumerate() {
         if let Some(output_total) = output_sum_sats(tx) {
             let mut input_total = 0u64;
             let mut within_money = true;
             for input in &tx.inputs {
+                if !spent.insert(input.prevout) {
+                    return Err(PackageError::Conflict);
+                }
                 let sats = if let Some(utxo) = utxo_set.get(&input.prevout) {
                     money_sats(utxo.value)
                 } else if let Some(&parent_i) = created.get(&input.prevout.hash) {
                     let output = transactions[parent_i]
                         .outputs
-                        .get(input.prevout.index as usize)?;
+                        .get(input.prevout.index as usize)
+                        .ok_or(PackageError::Conflict)?;
                     money_sats(output.value)
                 } else {
-                    return None;
+                    return Ok(None);
                 };
                 let Some(sats) = sats else {
                     continue;
@@ -440,16 +440,16 @@ fn package_combined_fee(
         }
         created.insert(calculate_tx_id(tx), i);
     }
-    Some(total_fee)
+    Ok(Some(total_fee))
 }
 
 /// BIP141 transaction weight (WU) for package fee-rate checks.
 fn package_transaction_weight_wu(
     tx: &Transaction,
-    witness: Option<&blvm_consensus::segwit::Witness>,
+    stacks: Option<&[blvm_consensus::segwit::Witness]>,
 ) -> usize {
-    use blvm_consensus::segwit::calculate_transaction_weight;
-    calculate_transaction_weight(tx, witness).unwrap_or(0) as usize
+    use blvm_consensus::segwit::transaction_weight_from_stacks;
+    transaction_weight_from_stacks(tx, stacks).unwrap_or(0) as usize
 }
 
 /// Package error
@@ -460,6 +460,9 @@ pub enum PackageError {
 
     #[error("Invalid transaction ordering (children before parents)")]
     InvalidOrder,
+
+    #[error("Package spends the same output twice")]
+    Conflict,
 
     #[error("Package validation failed: {0:?}")]
     ValidationFailed(PackageRejectReason),
@@ -568,6 +571,96 @@ mod tests {
         let package = TransactionPackage::new_with_utxo_set(vec![tx], Some(&utxo_set)).unwrap();
         assert!(!package.fee_known);
         assert_eq!(package.combined_fee, 0);
+    }
+
+    #[test]
+    fn two_package_txs_spending_one_utxo_are_rejected() {
+        let funding = OutPoint {
+            hash: [4u8; 32],
+            index: 0,
+        };
+        let mut utxo_set = blvm_protocol::UtxoSet::default();
+        utxo_set.insert(
+            funding,
+            Arc::new(UTXO {
+                value: 50_000,
+                script_pubkey: vec![OP_1].into(),
+                height: 1,
+                is_coinbase: false,
+            }),
+        );
+        let first = spend(funding, 40_000);
+        let second = spend(funding, 39_000);
+        let err = TransactionPackage::new_with_utxo_set(vec![first, second], Some(&utxo_set))
+            .expect_err("duplicate spend must reject the package");
+        assert!(matches!(err, PackageError::Conflict));
+    }
+
+    #[test]
+    fn future_received_at_does_not_expire_or_panic() {
+        let mut relay = PackageRelay::new();
+        let id = relay
+            .register_package(
+                TransactionPackage::new(vec![spend(
+                    OutPoint {
+                        hash: [5u8; 32],
+                        index: 0,
+                    },
+                    1_000,
+                )])
+                .unwrap(),
+            )
+            .unwrap();
+        let now = crate::utils::current_timestamp();
+        relay.pending_packages.get_mut(&id).unwrap().received_at = now + 10;
+        relay.cleanup_old_packages(1);
+        assert!(relay.get_package(&id).is_some());
+    }
+
+    #[test]
+    fn two_input_package_id_uses_each_inputs_witness_stack() {
+        let tx = Transaction {
+            version: 2,
+            inputs: vec![
+                TransactionInput {
+                    prevout: OutPoint {
+                        hash: [6u8; 32],
+                        index: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: blvm_protocol::constants::SEQUENCE_FINAL as u64,
+                },
+                TransactionInput {
+                    prevout: OutPoint {
+                        hash: [7u8; 32],
+                        index: 1,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: blvm_protocol::constants::SEQUENCE_FINAL as u64,
+                },
+            ]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 1_000,
+                script_pubkey: vec![OP_1],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let stacks = vec![vec![vec![0x11u8; 8]], vec![vec![0x22u8; 16]]];
+        let nested_id = PackageId::from_transactions(&[tx.clone()], Some(&[Some(stacks.clone())]));
+        let empty_id = PackageId::from_transactions(&[tx.clone()], None);
+        assert_ne!(nested_id, empty_id);
+
+        let wtxid = calculate_wtxid(&tx, Some(&stacks));
+        let expected = {
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(wtxid);
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&digest);
+            PackageId(hash)
+        };
+        assert_eq!(nested_id, expected);
     }
 
     #[test]

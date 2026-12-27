@@ -1582,7 +1582,7 @@ impl BlockchainRpc {
 
             // Use headers instead of full blocks (much faster - headers are ~80 bytes vs MB for blocks)
             let storage_for_stats = Arc::clone(storage);
-            let (timestamps, tx_counts) = tokio::task::spawn_blocking(move || {
+            let (timestamps, tx_counts, total_tx_count) = tokio::task::spawn_blocking(move || {
                 let mut timestamps = Vec::with_capacity(range_size);
                 let mut tx_counts = Vec::with_capacity(range_size);
                 for height in start_height..=tip_height {
@@ -1600,7 +1600,25 @@ impl BlockchainRpc {
                         tx_counts.push(n_tx);
                     }
                 }
-                (timestamps, tx_counts)
+                // Cumulative tx count at chain tip (not limited to the stats window).
+                let total_tx_count: u64 = (0..=tip_height)
+                    .filter_map(|height| {
+                        storage_for_stats
+                            .blocks()
+                            .get_hash_by_height(height)
+                            .ok()
+                            .flatten()
+                            .and_then(|hash| {
+                                storage_for_stats
+                                    .blocks()
+                                    .get_block_metadata(&hash)
+                                    .ok()
+                                    .flatten()
+                                    .map(|m| m.n_tx as u64)
+                            })
+                    })
+                    .sum();
+                (timestamps, tx_counts, total_tx_count)
             })
             .await
             .map_err(|e| anyhow::anyhow!("getchaintxstats join: {e}"))?;
@@ -1628,25 +1646,6 @@ impl BlockchainRpc {
             } else {
                 0.0
             };
-
-            // Cumulative tx count at chain tip (not limited to the stats window).
-            let total_tx_count: u64 = (0..=tip_height)
-                .filter_map(|height| {
-                    storage
-                        .blocks()
-                        .get_hash_by_height(height)
-                        .ok()
-                        .flatten()
-                        .and_then(|hash| {
-                            storage
-                                .blocks()
-                                .get_block_metadata(&hash)
-                                .ok()
-                                .flatten()
-                                .map(|m| m.n_tx as u64)
-                        })
-                })
-                .sum();
 
             Ok(json!({
                 "time": last_timestamp,
@@ -3335,5 +3334,70 @@ mod validate_address_network_tests {
             rpc.validate_address(&json!([wrong_length])).await.unwrap()["isvalid"],
             false
         );
+    }
+}
+
+#[cfg(test)]
+mod chain_tx_stats_tests {
+    use super::BlockchainRpc;
+    use crate::storage::Storage;
+    use blvm_protocol::{Block, BlockHeader, Transaction, TransactionInput, TransactionOutput};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn coinbase_block(prev: [u8; 32], nonce: u64, value: i64) -> Block {
+        let tx = Transaction {
+            version: 1,
+            inputs: blvm_protocol::tx_inputs![TransactionInput {
+                prevout: blvm_protocol::OutPoint {
+                    hash: [0u8; 32],
+                    index: 0xffffffff,
+                },
+                script_sig: vec![0x51],
+                sequence: 0xffffffff,
+            }],
+            outputs: blvm_protocol::tx_outputs![TransactionOutput {
+                value,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+        };
+        let txid = blvm_protocol::block::calculate_tx_id(&tx);
+        Block {
+            header: BlockHeader {
+                version: 1,
+                prev_block_hash: prev,
+                merkle_root: txid,
+                timestamp: 1_700_000_000 + nonce,
+                bits: 0x1d00ffff,
+                nonce,
+            },
+            transactions: vec![tx].into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn nblocks_one_still_returns_the_full_tip_txcount() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(temp.path()).unwrap());
+        let genesis = coinbase_block([0u8; 32], 1, 50);
+        let genesis_hash = storage.blocks().get_block_hash(&genesis);
+        storage.blocks().store_block(&genesis).unwrap();
+        storage.blocks().store_height(0, &genesis_hash).unwrap();
+        storage.chain().initialize(&genesis.header).unwrap();
+
+        let tip = coinbase_block(genesis_hash, 2, 49);
+        let tip_hash = storage.blocks().get_block_hash(&tip);
+        storage.blocks().store_block(&tip).unwrap();
+        storage.blocks().store_height(1, &tip_hash).unwrap();
+        storage
+            .chain()
+            .update_tip(&tip_hash, &tip.header, 1)
+            .unwrap();
+
+        let rpc = BlockchainRpc::with_dependencies(storage);
+        let stats = rpc.get_chain_tx_stats(&json!([1])).await.unwrap();
+        assert_eq!(stats["window_block_count"], 1);
+        assert_eq!(stats["txcount"], 2);
     }
 }

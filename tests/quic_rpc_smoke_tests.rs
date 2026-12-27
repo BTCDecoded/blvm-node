@@ -1,5 +1,6 @@
 #![cfg(feature = "quinn")]
 
+use blvm_node::rpc::RpcManager;
 use blvm_node::rpc::auth::RpcAuthManager;
 use blvm_node::rpc::quinn_server::QuinnRpcServer;
 use blvm_node::rpc::server::RpcServer;
@@ -165,4 +166,59 @@ async fn quic_rpc_ping_smoke() {
     assert_eq!(v["jsonrpc"], "2.0");
     assert_eq!(v["id"], 1);
     assert!(v.get("result").is_some());
+}
+
+#[tokio::test]
+async fn quic_public_bind_without_auth_fails_startup() {
+    let mut rpc = RpcManager::new("127.0.0.1:0".parse().unwrap());
+    rpc.enable_quinn("0.0.0.0:0".parse().unwrap());
+    let err = rpc.start().await.unwrap_err().to_string();
+    assert!(err.contains("QUIC"), "{err}");
+    assert!(err.contains("without authentication"), "{err}");
+}
+
+#[tokio::test]
+async fn quic_unauthenticated_request_is_rejected_before_the_body() {
+    let quinn_addr: SocketAddr = "127.0.0.1:18335".parse().unwrap();
+    let placeholder: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let auth_manager = Arc::new(RpcAuthManager::new(true));
+    let rpc = Arc::new(RpcServer::with_auth(placeholder, auth_manager));
+    let server = QuinnRpcServer::new(quinn_addr, rpc);
+
+    let _server_handle = tokio::spawn(async move {
+        let _ = server.start().await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    let mut tls = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(SkipServerCert))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let client_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(client_cfg)));
+    let conn = endpoint
+        .connect(quinn_addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let h3 = h3_quinn::Connection::new(conn);
+    let (mut conn_driver, mut send_req) = h3::client::builder().build(h3).await.unwrap();
+    let driver = tokio::spawn(async move {
+        let _ = poll_fn(|cx| conn_driver.poll_close(cx)).await;
+    });
+    let req = Request::post("https://localhost/")
+        .header("content-type", "application/json")
+        .body(())
+        .unwrap();
+    let mut stream: h3::client::RequestStream<_, bytes::Bytes> =
+        send_req.send_request(req).await.unwrap();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(2), stream.recv_response())
+        .await
+        .expect("401 must arrive before the body is sent")
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 401);
+    drop(send_req);
+    driver.abort();
 }

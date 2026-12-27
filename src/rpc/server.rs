@@ -156,6 +156,19 @@ impl RpcServer {
         self.max_request_size
     }
 
+    #[inline]
+    pub(crate) fn auth_manager(&self) -> Option<&Arc<auth::RpcAuthManager>> {
+        self.auth_manager.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn connection_limiter(
+        &self,
+    ) -> Option<&Arc<tokio::sync::Mutex<crate::network::dos_protection::ConnectionRateLimiter>>>
+    {
+        self.connection_limiter.as_ref()
+    }
+
     /// Default RPC handlers (used by `new` and `with_auth`). Single place so adding a handler type updates one spot.
     fn default_handlers() -> (
         Arc<blockchain::BlockchainRpc>,
