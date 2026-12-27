@@ -31,10 +31,23 @@ fn wire_block_hash(header: &BlockHeader) -> Hash {
     double_sha256(&header_data)
 }
 
+fn persist_chain_filters(storage: &Storage, total_blocks: u64) {
+    for height in 0..total_blocks {
+        let hash = storage
+            .blocks()
+            .get_hash_by_height(height)
+            .unwrap()
+            .expect("seeded height");
+        blvm_node::network::bip157_handler::persist_connected_basic_filter(storage, &hash, height)
+            .unwrap();
+    }
+}
+
 fn chain_storage() -> (TempDir, Arc<Storage>) {
     let temp_dir = TempDir::new().unwrap();
     let storage = Arc::new(Storage::new(temp_dir.path()).unwrap());
     setup_mining_chain(&storage, CHAIN_LEN).unwrap();
+    persist_chain_filters(&storage, CHAIN_LEN);
     (temp_dir, storage)
 }
 
