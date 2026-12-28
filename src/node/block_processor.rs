@@ -292,8 +292,9 @@ pub(crate) fn reject_if_bad_prev_hash_header(
 
 /// Validate a block using protocol validation with proper witness data and headers
 ///
-/// This function uses the protocol engine's `validate_and_connect_block()` method,
-/// which ensures protocol-specific validation (size limits, feature flags) is always applied.
+/// Protocol checks run first, then consensus `connect_block`. The connect
+/// context carries the stored BIP34 hash match so the duplicate-txid lookup
+/// can skip in the window after that block.
 pub fn validate_block_with_context(
     blockstore: &BlockStore,
     protocol: &BitcoinProtocolEngine,
@@ -326,18 +327,25 @@ pub fn validate_block_with_context(
         network_time,
     )?;
 
-    // Validate block with protocol validation — move UTXO set in, no clone
-    let owned_utxo = std::mem::take(utxo_set);
-    let (result, new_utxo_set) = protocol.validate_and_connect_block_with_difficulty(
-        block,
-        witnesses,
-        &owned_utxo,
-        height,
-        recent_headers.as_deref(),
-        &context,
-        Some(blockstore.difficulty_ancestor_lookup()),
-    )?;
+    // Protocol checks first, then consensus connect. The connect context has to
+    // carry the stored BIP34 hash match: `connect_block` skips the duplicate-txid
+    // lookup only when that flag is set.
+    let protocol_result = protocol
+        .validate_block_with_protocol_and_witnesses(block, witnesses, utxo_set, height, &context)?;
+    if !matches!(protocol_result, ValidationResult::Valid) {
+        return Ok(protocol_result);
+    }
 
+    let mut consensus_ctx =
+        protocol.connect_block_validation_context(recent_headers.as_deref(), network_time);
+    consensus_ctx.difficulty_ancestor = Some(blockstore.difficulty_ancestor_lookup());
+    consensus_ctx.bip34_hash_matches = crate::node::sync::bip34_activation_hash_matches_blockstore(
+        blockstore,
+        protocol.get_protocol_version().consensus_network(),
+    );
+    let owned_utxo = std::mem::take(utxo_set);
+    let (result, new_utxo_set, _undo_log) =
+        blvm_consensus::block::connect_block(block, witnesses, owned_utxo, height, &consensus_ctx)?;
     *utxo_set = new_utxo_set;
     Ok(result)
 }
@@ -431,6 +439,10 @@ pub fn validate_block_with_context_and_undo(
         protocol.connect_block_validation_context(recent_headers.as_deref(), network_time);
     consensus_ctx.sequence_prev_mtp = Some(blockstore.sequence_prev_mtp_lookup());
     consensus_ctx.difficulty_ancestor = Some(blockstore.difficulty_ancestor_lookup());
+    consensus_ctx.bip34_hash_matches = crate::node::sync::bip34_activation_hash_matches_blockstore(
+        blockstore,
+        protocol.get_protocol_version().consensus_network(),
+    );
     let owned_utxo = std::mem::take(utxo_set);
     let (result, new_utxo_set, undo_log) =
         blvm_consensus::block::connect_block(block, witnesses, owned_utxo, height, &consensus_ctx)?;

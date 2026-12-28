@@ -1446,21 +1446,49 @@ impl BlockchainRpc {
                             context.median_time_past = median_time_past;
                             context.network_time = network_time;
 
-                            // Validate and connect block
+                            // Validate and connect block. The connect context
+                            // carries the stored BIP34 hash match so BIP30
+                            // lookup can skip in the window after that block.
+                            match engine_arc.validate_block_with_protocol_and_witnesses(
+                                &block, &witnesses, utxo_set, height, &context,
+                            ) {
+                                Ok(blvm_protocol::ValidationResult::Valid) => {}
+                                Ok(blvm_protocol::ValidationResult::Invalid(reason)) => {
+                                    errors.push(format!(
+                                        "Block at height {height} invalid: {reason}"
+                                    ));
+                                    break;
+                                }
+                                Err(e) => {
+                                    errors.push(format!(
+                                        "Block at height {height} validation error: {e}"
+                                    ));
+                                    break;
+                                }
+                            }
+                            let mut consensus_ctx = engine_arc.connect_block_validation_context(
+                                mtp_headers.as_deref(),
+                                network_time,
+                            );
+                            consensus_ctx.difficulty_ancestor =
+                                Some(blockstore.difficulty_ancestor_lookup());
+                            consensus_ctx.bip34_hash_matches =
+                                crate::node::sync::bip34_activation_hash_matches_blockstore(
+                                    blockstore.as_ref(),
+                                    engine_arc.get_protocol_version().consensus_network(),
+                                );
                             let owned_utxo = std::mem::take(utxo_set);
-                            match engine_arc.validate_and_connect_block_with_difficulty(
+                            match blvm_consensus::block::connect_block(
                                 &block,
                                 &witnesses,
-                                &owned_utxo,
+                                owned_utxo,
                                 height,
-                                mtp_headers.as_deref(),
-                                &context,
-                                Some(blockstore.difficulty_ancestor_lookup()),
+                                &consensus_ctx,
                             ) {
-                                Ok((blvm_protocol::ValidationResult::Valid, new_utxo)) => {
+                                Ok((blvm_protocol::ValidationResult::Valid, new_utxo, _)) => {
                                     *utxo_set = new_utxo;
                                 }
-                                Ok((blvm_protocol::ValidationResult::Invalid(reason), _)) => {
+                                Ok((blvm_protocol::ValidationResult::Invalid(reason), _, _)) => {
                                     errors.push(format!(
                                         "Block at height {height} invalid: {reason}"
                                     ));

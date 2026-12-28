@@ -1780,6 +1780,39 @@ async fn poll_commitment_replies(
     }
 }
 
+/// True when the stored block at this network's height-in-coinbase activation
+/// is the known BIP34 block. Connect uses this to skip the duplicate-txid
+/// lookup in the window after that block.
+pub(crate) fn bip34_activation_hash_matches<F>(
+    network: blvm_protocol::types::Network,
+    mut hash_at_height: F,
+) -> bool
+where
+    F: FnMut(u64) -> Option<blvm_protocol::Hash>,
+{
+    let activation = match network {
+        blvm_protocol::types::Network::Mainnet => {
+            blvm_protocol::constants::BIP34_ACTIVATION_MAINNET
+        }
+        blvm_protocol::types::Network::Testnet => {
+            blvm_protocol::constants::BIP34_ACTIVATION_TESTNET
+        }
+        _ => return false,
+    };
+    hash_at_height(activation).is_some_and(|hash| {
+        blvm_protocol::bip_validation::is_known_bip34_block(network, activation, &hash)
+    })
+}
+
+pub(crate) fn bip34_activation_hash_matches_blockstore(
+    blockstore: &BlockStore,
+    network: blvm_protocol::types::Network,
+) -> bool {
+    bip34_activation_hash_matches(network, |height| {
+        blockstore.get_hash_by_height(height).ok().flatten()
+    })
+}
+
 /// True when a created txid already has an unspent output on disk.
 /// Live `from_disk` connect loads only spent inputs, so `connect_block` cannot
 /// see that collision in the sparse map.
@@ -1801,42 +1834,22 @@ pub(crate) fn bip30_created_txid_is_live(
 
 /// Same BIP30 test, after earlier fork blocks have spent or created coins that
 /// are not yet on disk.
+///
+/// `fork_created` holds outputs earlier fork blocks created that are still
+/// unspent. A txid is live only while one of those outputs remains, or while
+/// the disk store still has an unspent output after `fork_spent`.
 pub(crate) fn bip30_created_txid_is_live_after_prefix(
     storage: &Storage,
     protocol: &BitcoinProtocolEngine,
     block: &Block,
     height: u64,
     fork_spent: &std::collections::HashSet<([u8; 32], u32)>,
-    fork_created: &std::collections::HashSet<[u8; 32]>,
+    fork_created: &std::collections::HashSet<([u8; 32], u32)>,
 ) -> Result<bool> {
     let network = protocol.get_protocol_version().consensus_network();
-    let bip34_hash_matches = match network {
-        blvm_protocol::types::Network::Mainnet => storage
-            .blocks()
-            .get_hash_by_height(blvm_protocol::constants::BIP34_ACTIVATION_MAINNET)
-            .ok()
-            .flatten()
-            .is_some_and(|hash| {
-                blvm_protocol::bip_validation::is_known_bip34_block(
-                    network,
-                    blvm_protocol::constants::BIP34_ACTIVATION_MAINNET,
-                    &hash,
-                )
-            }),
-        blvm_protocol::types::Network::Testnet => storage
-            .blocks()
-            .get_hash_by_height(blvm_protocol::constants::BIP34_ACTIVATION_TESTNET)
-            .ok()
-            .flatten()
-            .is_some_and(|hash| {
-                blvm_protocol::bip_validation::is_known_bip34_block(
-                    network,
-                    blvm_protocol::constants::BIP34_ACTIVATION_TESTNET,
-                    &hash,
-                )
-            }),
-        _ => false,
-    };
+    let bip34_hash_matches = bip34_activation_hash_matches(network, |height| {
+        storage.blocks().get_hash_by_height(height).ok().flatten()
+    });
     let skip =
         blvm_protocol::bip_validation::bip30_lookup_skippable(network, height, bip34_hash_matches);
     if skip {
@@ -1856,7 +1869,10 @@ pub(crate) fn bip30_created_txid_is_live_after_prefix(
     }
     for tx in &block.transactions {
         let txid = blvm_protocol::block::calculate_tx_id(tx);
-        if fork_created.contains(&txid) {
+        if fork_created
+            .iter()
+            .any(|(created_txid, _)| created_txid == &txid)
+        {
             return Ok(true);
         }
         if storage.chain_txid_is_unspent_after_spends(&txid, fork_spent)? {
@@ -2090,5 +2106,203 @@ mod tests {
         assert!(!utxo_commitment_serving_allowed());
         UTXO_COMMITMENT_SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
         SNAPSHOT_OVERLAY.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn bip30_live_coin_fixture() -> (tempfile::TempDir, crate::storage::Storage, Block, [u8; 32]) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::new(dir.path()).unwrap();
+        let duplicate = Transaction {
+            version: 1,
+            inputs: vec![blvm_protocol::TransactionInput {
+                prevout: blvm_protocol::OutPoint {
+                    hash: [0x55; 32],
+                    index: 0,
+                },
+                script_sig: vec![],
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![blvm_protocol::TransactionOutput {
+                value: 900,
+                script_pubkey: vec![0x51].into(),
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        // The helper keys off the created txid, so pin the live coin to that id.
+        let created = blvm_protocol::block::calculate_tx_id(&duplicate);
+        storage
+            .utxos()
+            .add_utxo(
+                &blvm_protocol::OutPoint {
+                    hash: created,
+                    index: 0,
+                },
+                &blvm_protocol::UTXO {
+                    value: 1_000,
+                    script_pubkey: vec![0x51].into(),
+                    height: 1,
+                    is_coinbase: false,
+                },
+            )
+            .unwrap();
+        let block = Block {
+            header: BlockHeader {
+                version: 1,
+                prev_block_hash: [0u8; 32],
+                merkle_root: [1u8; 32],
+                timestamp: 1_231_006_505,
+                bits: 0x1d00ffff,
+                nonce: 0,
+            },
+            transactions: vec![duplicate].into(),
+        };
+        (dir, storage, block, created)
+    }
+
+    #[test]
+    fn bip30_prefix_reports_a_live_duplicate_on_regtest() {
+        let (_dir, storage, block, _) = bip30_live_coin_fixture();
+        let protocol =
+            blvm_protocol::BitcoinProtocolEngine::new(blvm_protocol::ProtocolVersion::Regtest)
+                .unwrap();
+        assert!(
+            bip30_created_txid_is_live_after_prefix(
+                &storage,
+                &protocol,
+                &block,
+                1,
+                &std::collections::HashSet::new(),
+                &std::collections::HashSet::new(),
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn bip30_prefix_skips_lookup_after_the_known_mainnet_bip34_block() {
+        let (_dir, storage, block, _) = bip30_live_coin_fixture();
+        let bip34_hash = [
+            0xb8, 0x08, 0x08, 0x9c, 0x75, 0x6a, 0xdd, 0x15, 0x91, 0xb1, 0xd1, 0x7b, 0xab, 0x44,
+            0xbb, 0xa3, 0xfe, 0xd9, 0xe0, 0x2f, 0x94, 0x2a, 0xb4, 0x89, 0x4b, 0x02, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        storage
+            .blocks()
+            .store_height(
+                blvm_protocol::constants::BIP34_ACTIVATION_MAINNET,
+                &bip34_hash,
+            )
+            .unwrap();
+        let protocol =
+            blvm_protocol::BitcoinProtocolEngine::new(blvm_protocol::ProtocolVersion::BitcoinV1)
+                .unwrap();
+        let skip_height = blvm_protocol::constants::BIP34_ACTIVATION_MAINNET + 1;
+        assert!(
+            !bip30_created_txid_is_live_after_prefix(
+                &storage,
+                &protocol,
+                &block,
+                skip_height,
+                &std::collections::HashSet::new(),
+                &std::collections::HashSet::new(),
+            )
+            .unwrap(),
+            "mainnet lookup is skippable after the known BIP34 block"
+        );
+        assert!(
+            bip30_created_txid_is_live_after_prefix(
+                &storage,
+                &protocol,
+                &block,
+                blvm_protocol::bip_validation::BIP34_IMPLIES_BIP30_LIMIT,
+                &std::collections::HashSet::new(),
+                &std::collections::HashSet::new(),
+            )
+            .unwrap(),
+            "lookup is mandatory again at BIP34_IMPLIES_BIP30_LIMIT"
+        );
+    }
+
+    #[test]
+    fn bip34_activation_hash_matches_blockstore_reads_the_stored_activation_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::new(dir.path()).unwrap();
+        let known = [
+            0xb8, 0x08, 0x08, 0x9c, 0x75, 0x6a, 0xdd, 0x15, 0x91, 0xb1, 0xd1, 0x7b, 0xab, 0x44,
+            0xbb, 0xa3, 0xfe, 0xd9, 0xe0, 0x2f, 0x94, 0x2a, 0xb4, 0x89, 0x4b, 0x02, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert!(!bip34_activation_hash_matches_blockstore(
+            storage.blocks().as_ref(),
+            blvm_protocol::types::Network::Mainnet,
+        ));
+        storage
+            .blocks()
+            .store_height(blvm_protocol::constants::BIP34_ACTIVATION_MAINNET, &known)
+            .unwrap();
+        assert!(bip34_activation_hash_matches_blockstore(
+            storage.blocks().as_ref(),
+            blvm_protocol::types::Network::Mainnet,
+        ));
+    }
+
+    #[test]
+    fn bip34_activation_hash_matches_only_the_known_mainnet_block() {
+        let known = [
+            0xb8, 0x08, 0x08, 0x9c, 0x75, 0x6a, 0xdd, 0x15, 0x91, 0xb1, 0xd1, 0x7b, 0xab, 0x44,
+            0xbb, 0xa3, 0xfe, 0xd9, 0xe0, 0x2f, 0x94, 0x2a, 0xb4, 0x89, 0x4b, 0x02, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert!(bip34_activation_hash_matches(
+            blvm_protocol::types::Network::Mainnet,
+            |height| {
+                (height == blvm_protocol::constants::BIP34_ACTIVATION_MAINNET).then_some(known)
+            },
+        ));
+        assert!(!bip34_activation_hash_matches(
+            blvm_protocol::types::Network::Mainnet,
+            |_| Some([0x11; 32]),
+        ));
+        assert!(!bip34_activation_hash_matches(
+            blvm_protocol::types::Network::Regtest,
+            |_| Some(known),
+        ));
+    }
+
+    #[test]
+    fn bip30_prefix_treats_a_fork_created_txid_as_live_only_while_an_output_remains() {
+        let (_dir, storage, block, created) = bip30_live_coin_fixture();
+        let protocol =
+            blvm_protocol::BitcoinProtocolEngine::new(blvm_protocol::ProtocolVersion::Regtest)
+                .unwrap();
+        let mut fork_created = std::collections::HashSet::new();
+        fork_created.insert((created, 0));
+        assert!(
+            bip30_created_txid_is_live_after_prefix(
+                &storage,
+                &protocol,
+                &block,
+                1,
+                &std::collections::HashSet::new(),
+                &fork_created,
+            )
+            .unwrap()
+        );
+        fork_created.remove(&(created, 0));
+        let mut fork_spent = std::collections::HashSet::new();
+        fork_spent.insert((created, 0));
+        assert!(
+            !bip30_created_txid_is_live_after_prefix(
+                &storage,
+                &protocol,
+                &block,
+                1,
+                &fork_spent,
+                &fork_created,
+            )
+            .unwrap(),
+            "a fork-created txid is reusable after every output is spent"
+        );
     }
 }

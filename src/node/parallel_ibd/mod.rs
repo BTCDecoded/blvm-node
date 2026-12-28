@@ -10395,6 +10395,10 @@ impl ParallelIBD {
         context.signet_challenge = self.signet_challenge.clone();
         context.sequence_prev_mtp = Some(blockstore.sequence_prev_mtp_lookup());
         context.difficulty_ancestor = Some(blockstore.difficulty_ancestor_lookup());
+        context.bip34_hash_matches = crate::node::sync::bip34_activation_hash_matches_blockstore(
+            blockstore,
+            self.config.network,
+        );
         // Always preserve `utxo_set`: on the `SpendSessionLookup` fast path, callers
         // populate `utxo_set` solely with the block's spent coinbase prevouts (typically
         // 0–2 entries via `session_fill_coinbase_utxos`) so BIP30 coinbase-spend
@@ -10574,6 +10578,10 @@ impl ParallelIBD {
         context.signet_challenge = self.signet_challenge.clone();
         context.sequence_prev_mtp = Some(blockstore.sequence_prev_mtp_lookup());
         context.difficulty_ancestor = Some(blockstore.difficulty_ancestor_lookup());
+        context.bip34_hash_matches = crate::node::sync::bip34_activation_hash_matches_blockstore(
+            blockstore,
+            self.config.network,
+        );
         if !collect_undo {
             let hash = types::flat_block_hash(flat_block);
             match crate::storage::basic_filter::spent_scripts_from_connect_view(

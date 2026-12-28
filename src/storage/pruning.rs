@@ -702,6 +702,11 @@ impl PruningManager {
                     ctx.sequence_prev_mtp = Some(self.blockstore.sequence_prev_mtp_lookup());
                     ctx.difficulty_ancestor = Some(self.blockstore.difficulty_ancestor_lookup());
                     ctx.signet_challenge = self.signet_challenge();
+                    ctx.bip34_hash_matches =
+                        crate::node::sync::bip34_activation_hash_matches_blockstore(
+                            self.blockstore.as_ref(),
+                            self.network,
+                        );
                     let (validation_result, new_utxo_set, _undo_log) =
                         connect_block(&block, &witnesses, utxo_set, height, &ctx)?;
 

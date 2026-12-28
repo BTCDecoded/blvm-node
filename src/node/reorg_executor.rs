@@ -1442,10 +1442,13 @@ pub fn try_activate_heavier_fork(
         info!("[REORG] read {loaded} inputs from UTXO snapshot {name}");
     }
     let network = protocol_network(protocol);
-    if snapshot.is_some() || utxo_set.is_empty() {
+    // Disk reorg loads only the fork prevouts. `connect_block` then checks BIP30
+    // against that sparse map, so an unrelated live coin is invisible. Snapshot
+    // and ChainTable both keep the coins on `live_tree`; walk that store.
+    if live_tree.is_some() {
         let mut fork_spent: std::collections::HashSet<([u8; 32], u32)> =
             std::collections::HashSet::new();
-        let mut fork_created: std::collections::HashSet<[u8; 32]> =
+        let mut fork_created: std::collections::HashSet<([u8; 32], u32)> =
             std::collections::HashSet::new();
         for (offset, block) in new_chain.iter().enumerate().skip(1) {
             let height = consensus_height.saturating_add(offset as u64);
@@ -1486,12 +1489,21 @@ pub fn try_activate_heavier_fork(
                 anyhow::bail!("reorg refused: BIP30 duplicate txid at height {height}");
             }
             for tx in &block.transactions {
+                let txid = blvm_protocol::block::calculate_tx_id(tx);
                 for input in &tx.inputs {
                     if input.prevout.index != 0xffffffff {
-                        fork_spent.insert((input.prevout.hash, input.prevout.index));
+                        let outpoint = (input.prevout.hash, input.prevout.index);
+                        fork_spent.insert(outpoint);
+                        fork_created.remove(&outpoint);
                     }
                 }
-                fork_created.insert(blvm_protocol::block::calculate_tx_id(tx));
+                for (vout, output) in tx.outputs.iter().enumerate() {
+                    if !crate::storage::ibd_engine::types::is_provably_unspendable(
+                        output.script_pubkey.as_ref(),
+                    ) {
+                        fork_created.insert((txid, vout as u32));
+                    }
+                }
             }
         }
     }
@@ -1530,6 +1542,9 @@ pub fn try_activate_heavier_fork(
     let hashstone_activation = protocol.hashstone_activation_height();
     let panic_activation = protocol.panic_activation_height();
     let signet_challenge = protocol.get_network_params().signet_challenge.clone();
+    let bip34_hash_matches = crate::node::sync::bip34_activation_hash_matches(network, |height| {
+        storage.blocks().get_hash_by_height(height).ok().flatten()
+    });
     let mut connect_context = move |_height: u64,
                                     recent_headers: Option<&[BlockHeader]>,
                                     network_time: u64,
@@ -1544,6 +1559,7 @@ pub fn try_activate_heavier_fork(
         .with_hashstone_activation(hashstone_activation)
         .with_panic_activation(panic_activation);
         ctx.signet_challenge = signet_challenge.clone();
+        ctx.bip34_hash_matches = bip34_hash_matches;
         let mtp_store = mtp_store.clone();
         let mtp_headers = mtp_headers.clone();
         ctx.sequence_prev_mtp = Some(Arc::new(move |height| {
@@ -1779,8 +1795,69 @@ pub fn try_activate_heavier_fork(
 #[cfg(test)]
 mod snapshot_delta_tests {
     use super::*;
+    #[cfg(feature = "production")]
+    use crate::storage::block_index::BlockIndexStatus;
+    #[cfg(feature = "production")]
+    use blvm_protocol::block::calculate_tx_id;
+    #[cfg(feature = "production")]
+    use blvm_protocol::mining::calculate_merkle_root;
+    #[cfg(feature = "production")]
+    use blvm_protocol::pow::check_proof_of_work;
+    #[cfg(feature = "production")]
+    use blvm_protocol::segwit::Witness;
     use blvm_protocol::types::{OutPoint, UTXO};
-    use blvm_protocol::{Transaction, TransactionInput, TransactionOutput};
+    #[cfg(feature = "production")]
+    use blvm_protocol::{BitcoinProtocolEngine, ProtocolVersion};
+    use blvm_protocol::{
+        Block, BlockHeader, Hash, Transaction, TransactionInput, TransactionOutput, UtxoSet,
+    };
+
+    #[cfg(feature = "production")]
+    fn coinbase_tx(height: u64, tag: u8) -> Transaction {
+        let script_sig = vec![0x50 + height as u8, tag, 0, 0];
+        Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: [0u8; 32],
+                    index: 0xffff_ffff,
+                },
+                script_sig,
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        }
+    }
+
+    #[cfg(feature = "production")]
+    fn mine_regtest_block(
+        prev_hash: [u8; 32],
+        timestamp: u64,
+        transactions: Vec<Transaction>,
+    ) -> Block {
+        let merkle_root = calculate_merkle_root(&transactions).unwrap();
+        let mut header = BlockHeader {
+            version: 0x2000_0000,
+            prev_block_hash: prev_hash,
+            merkle_root,
+            timestamp,
+            bits: 0x207f_ffff,
+            nonce: 0,
+        };
+        while !check_proof_of_work(&header).unwrap_or(false) {
+            header.nonce = header.nonce.wrapping_add(1);
+        }
+        Block {
+            header,
+            transactions: transactions.into(),
+        }
+    }
 
     fn coin(value: i64, height: u64) -> UTXO {
         UTXO {
@@ -2739,59 +2816,6 @@ mod snapshot_delta_tests {
     #[cfg(feature = "production")]
     #[test]
     fn reorg_enforces_protocol_hashcover_activation_on_heavier_fork() {
-        use blvm_protocol::block::calculate_tx_id;
-        use blvm_protocol::mining::calculate_merkle_root;
-        use blvm_protocol::pow::check_proof_of_work;
-        use blvm_protocol::{
-            BitcoinProtocolEngine, Block, BlockHeader, OutPoint, ProtocolVersion, Transaction,
-            TransactionInput, TransactionOutput, UTXO, UtxoSet,
-        };
-
-        fn coinbase_tx(height: u64, tag: u8) -> Transaction {
-            let script_sig = vec![0x50 + height as u8, tag, 0, 0];
-            Transaction {
-                version: 2,
-                inputs: vec![TransactionInput {
-                    prevout: OutPoint {
-                        hash: [0u8; 32],
-                        index: 0xffff_ffff,
-                    },
-                    script_sig,
-                    sequence: 0xffff_ffff,
-                }]
-                .into(),
-                outputs: vec![TransactionOutput {
-                    value: 5_000_000_000,
-                    script_pubkey: vec![0x51],
-                }]
-                .into(),
-                lock_time: 0,
-            }
-        }
-
-        fn mine_regtest_block(
-            prev_hash: [u8; 32],
-            timestamp: u64,
-            transactions: Vec<Transaction>,
-        ) -> Block {
-            let merkle_root = calculate_merkle_root(&transactions).unwrap();
-            let mut header = BlockHeader {
-                version: 0x2000_0000,
-                prev_block_hash: prev_hash,
-                merkle_root,
-                timestamp,
-                bits: 0x207f_ffff,
-                nonce: 0,
-            };
-            while !check_proof_of_work(&header).unwrap_or(false) {
-                header.nonce = header.nonce.wrapping_add(1);
-            }
-            Block {
-                header,
-                transactions: transactions.into(),
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let storage = crate::storage::Storage::new(dir.path()).unwrap();
         let protocol_active = BitcoinProtocolEngine::new(ProtocolVersion::Regtest)
@@ -2803,7 +2827,6 @@ mod snapshot_delta_tests {
 
         let genesis = protocol_active.get_network_params().genesis_block.clone();
         let genesis_hash = storage.blocks().get_block_hash(&genesis);
-        use crate::storage::block_index::BlockIndexStatus;
         storage.blocks().store_block(&genesis).unwrap();
         storage
             .blocks()
@@ -2969,5 +2992,992 @@ mod snapshot_delta_tests {
         .expect("reorg with Hashcover disabled should succeed on pre-activation v2 witness");
         assert!(activated);
         assert_eq!(storage.chain().get_tip_hash().unwrap(), Some(hash_2b));
+    }
+
+    #[cfg(feature = "production")]
+    fn anyone_can_spend(value: i64) -> TransactionOutput {
+        TransactionOutput {
+            value,
+            script_pubkey: vec![0x51],
+        }
+    }
+
+    #[cfg(feature = "production")]
+    fn spend_op_true(prevout: OutPoint, value: i64) -> Transaction {
+        Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout,
+                script_sig: vec![],
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![anyone_can_spend(value)].into(),
+            lock_time: 0,
+        }
+    }
+
+    #[cfg(feature = "production")]
+    fn coin_op_true(value: i64, height: u64) -> UTXO {
+        UTXO {
+            value,
+            script_pubkey: vec![0x51].into(),
+            height,
+            is_coinbase: false,
+        }
+    }
+
+    #[cfg(feature = "production")]
+    struct Bip30ReorgFixture {
+        _dir: tempfile::TempDir,
+        storage: Storage,
+        protocol: BitcoinProtocolEngine,
+        active_tip: Hash,
+        fork_tip: Hash,
+        live_txid: Hash,
+        spend_coin: OutPoint,
+    }
+
+    #[cfg(feature = "production")]
+    fn index_connected_block(
+        storage: &Storage,
+        block: &Block,
+        hash: Hash,
+        height: u64,
+        parent: Hash,
+        undo: &BlockUndoLog,
+        witnesses: &[Vec<Witness>],
+    ) {
+        storage.blocks().store_block(block).unwrap();
+        storage.blocks().store_witness(&hash, witnesses).unwrap();
+        storage.blocks().store_height(height, &hash).unwrap();
+        storage.blocks().store_undo_log(&hash, undo).unwrap();
+        storage
+            .chain()
+            .block_index()
+            .insert(&hash, height, &parent, BlockIndexStatus::Valid)
+            .unwrap();
+        storage
+            .chain()
+            .cache_block_chainwork(&hash, &block.header, height)
+            .unwrap();
+        storage
+            .chain()
+            .update_tip(&hash, &block.header, height)
+            .unwrap();
+    }
+
+    #[cfg(feature = "production")]
+    fn index_side_block(
+        storage: &Storage,
+        block: &Block,
+        hash: Hash,
+        height: u64,
+        parent: Hash,
+        witnesses: &[Vec<Witness>],
+    ) {
+        storage.blocks().store_block(block).unwrap();
+        storage.blocks().store_witness(&hash, witnesses).unwrap();
+        storage.blocks().store_height(height, &hash).unwrap();
+        storage
+            .chain()
+            .block_index()
+            .insert(&hash, height, &parent, BlockIndexStatus::Valid)
+            .unwrap();
+        storage
+            .chain()
+            .cache_block_chainwork(&hash, &block.header, height)
+            .unwrap();
+    }
+
+    /// ChainTable or snapshot reorg fixture. Active tip is height 2. The fork is
+    /// height 3. When `fork_spends` is true the first fork block spends `S`, so
+    /// the sparse connect map is non-empty. When `duplicate_live` is true that
+    /// spend also recreates the still-unspent txid of `T`.
+    #[cfg(feature = "production")]
+    fn bip30_reorg_fixture(snapshot: bool, duplicate_live: bool) -> Bip30ReorgFixture {
+        bip30_reorg_fixture_with_fork(snapshot, duplicate_live, true)
+    }
+
+    #[cfg(feature = "production")]
+    fn bip30_reorg_fixture_with_fork(
+        snapshot: bool,
+        duplicate_live: bool,
+        fork_spends: bool,
+    ) -> Bip30ReorgFixture {
+        assert!(
+            fork_spends || !duplicate_live,
+            "a coinbase-only fork cannot carry the duplicate spend"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let protocol = BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap();
+        let genesis = protocol.get_network_params().genesis_block.clone();
+        let genesis_hash = storage.blocks().get_block_hash(&genesis);
+        storage.blocks().store_block(&genesis).unwrap();
+        storage
+            .blocks()
+            .store_witness(&genesis_hash, &[vec![vec![]]])
+            .unwrap();
+        storage.blocks().store_height(0, &genesis_hash).unwrap();
+        storage.chain().initialize(&genesis.header).unwrap();
+        storage
+            .chain()
+            .block_index()
+            .insert(&genesis_hash, 0, &[0u8; 32], BlockIndexStatus::Valid)
+            .unwrap();
+        storage
+            .chain()
+            .cache_block_chainwork(&genesis_hash, &genesis.header, 0)
+            .unwrap();
+
+        let spend_coin = OutPoint {
+            hash: [0x22; 32],
+            index: 0,
+        };
+        let duplicate = spend_op_true(spend_coin, 49_000);
+        let live_txid = calculate_tx_id(&duplicate);
+        let live_coin = OutPoint {
+            hash: live_txid,
+            index: 0,
+        };
+        let live_utxo = coin_op_true(40_000, 0);
+        let spend_utxo = coin_op_true(50_000, 0);
+
+        let mut utxo_set = UtxoSet::default();
+        utxo_set.insert(live_coin, Arc::new(live_utxo.clone()));
+        utxo_set.insert(spend_coin, Arc::new(spend_utxo.clone()));
+
+        let block_1a = mine_regtest_block(
+            genesis_hash,
+            genesis.header.timestamp + 60,
+            vec![coinbase_tx(1, 0xa1)],
+        );
+        let hash_1a = storage.blocks().get_block_hash(&block_1a);
+        let ctx_1a = protocol.connect_block_validation_context(
+            Some(std::slice::from_ref(&genesis.header)),
+            block_1a.header.timestamp,
+        );
+        let (res_1a, next, undo_1a) =
+            blvm_consensus::block::connect_block(&block_1a, &[vec![vec![]]], utxo_set, 1, &ctx_1a)
+                .unwrap();
+        assert!(
+            matches!(res_1a, blvm_protocol::ValidationResult::Valid),
+            "active block 1 failed: {res_1a:?}"
+        );
+        utxo_set = next;
+        index_connected_block(
+            &storage,
+            &block_1a,
+            hash_1a,
+            1,
+            genesis_hash,
+            &undo_1a,
+            &[vec![vec![]]],
+        );
+
+        let block_2a = mine_regtest_block(
+            hash_1a,
+            genesis.header.timestamp + 120,
+            vec![coinbase_tx(2, 0xa2)],
+        );
+        let hash_2a = storage.blocks().get_block_hash(&block_2a);
+        let ctx_2a = protocol.connect_block_validation_context(
+            Some(&[genesis.header.clone(), block_1a.header.clone()]),
+            block_2a.header.timestamp,
+        );
+        let (res_2a, next, undo_2a) =
+            blvm_consensus::block::connect_block(&block_2a, &[vec![vec![]]], utxo_set, 2, &ctx_2a)
+                .unwrap();
+        assert!(
+            matches!(res_2a, blvm_protocol::ValidationResult::Valid),
+            "active block 2 failed: {res_2a:?}"
+        );
+        utxo_set = next;
+        index_connected_block(
+            &storage,
+            &block_2a,
+            hash_2a,
+            2,
+            hash_1a,
+            &undo_2a,
+            &[vec![vec![]]],
+        );
+
+        if snapshot {
+            let tree = storage.open_tree("ibd_utxos_ckpt_a").unwrap();
+            let codec = storage.utxo_value_codec();
+            for (outpoint, utxo) in utxo_set.iter() {
+                tree.insert(
+                    &outpoint_to_key(outpoint),
+                    &encode_utxo_with_codec(codec, utxo).unwrap(),
+                )
+                .unwrap();
+            }
+            storage.chain().force_set_engine_export_height(2).unwrap();
+            assert!(storage.open_engine_resume_snapshot().unwrap().is_some());
+        } else {
+            storage.utxos().store_utxo_set(&utxo_set).unwrap();
+            assert!(storage.open_engine_resume_snapshot().unwrap().is_none());
+            assert_eq!(
+                storage
+                    .chain()
+                    .get_engine_export_height()
+                    .unwrap()
+                    .unwrap_or(0),
+                0
+            );
+        }
+        assert!(storage.chain_txid_is_unspent(&live_txid).unwrap());
+
+        let (block_1b, witnesses_1b) = if fork_spends {
+            let fork_spend = if duplicate_live {
+                duplicate
+            } else {
+                spend_op_true(spend_coin, 48_000)
+            };
+            (
+                mine_regtest_block(
+                    genesis_hash,
+                    genesis.header.timestamp + 180,
+                    vec![coinbase_tx(1, 0xb1), fork_spend],
+                ),
+                vec![vec![vec![]], vec![vec![]]],
+            )
+        } else {
+            (
+                mine_regtest_block(
+                    genesis_hash,
+                    genesis.header.timestamp + 180,
+                    vec![coinbase_tx(1, 0xb1)],
+                ),
+                vec![vec![vec![]]],
+            )
+        };
+        let hash_1b = storage.blocks().get_block_hash(&block_1b);
+        index_side_block(&storage, &block_1b, hash_1b, 1, genesis_hash, &witnesses_1b);
+
+        let block_2b = mine_regtest_block(
+            hash_1b,
+            genesis.header.timestamp + 240,
+            vec![coinbase_tx(2, 0xb2)],
+        );
+        let hash_2b = storage.blocks().get_block_hash(&block_2b);
+        index_side_block(&storage, &block_2b, hash_2b, 2, hash_1b, &[vec![vec![]]]);
+
+        let block_3b = mine_regtest_block(
+            hash_2b,
+            genesis.header.timestamp + 300,
+            vec![coinbase_tx(3, 0xb3)],
+        );
+        let hash_3b = storage.blocks().get_block_hash(&block_3b);
+        index_side_block(&storage, &block_3b, hash_3b, 3, hash_2b, &[vec![vec![]]]);
+
+        Bip30ReorgFixture {
+            _dir: dir,
+            storage,
+            protocol,
+            active_tip: hash_2a,
+            fork_tip: hash_3b,
+            live_txid,
+            spend_coin,
+        }
+    }
+
+    #[cfg(feature = "production")]
+    fn assert_bip30_refuse(fixture: &Bip30ReorgFixture, err: anyhow::Error) {
+        let msg = format!("{err:#}");
+        assert!(msg.contains("BIP30"), "expected BIP30 refuse, got {msg}");
+        assert_eq!(
+            fixture.storage.chain().get_tip_hash().unwrap(),
+            Some(fixture.active_tip)
+        );
+        assert!(
+            fixture
+                .storage
+                .chain_txid_is_unspent(&fixture.live_txid)
+                .unwrap()
+        );
+        assert!(
+            fixture
+                .storage
+                .utxos()
+                .get_utxo(&fixture.spend_coin)
+                .unwrap()
+                .is_some(),
+            "abort must restore the ancestor spend coin"
+        );
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn chaintables_reorg_refuses_bip30_duplicate_unspent_txid() {
+        let fixture = bip30_reorg_fixture(false, true);
+        let mut utxo_set = UtxoSet::default();
+        let err = try_activate_heavier_fork(
+            &fixture.storage,
+            fixture.storage.blocks().as_ref(),
+            &fixture.protocol,
+            &fixture.fork_tip,
+            &mut utxo_set,
+            None,
+            None,
+        )
+        .expect_err("ChainTable reorg must refuse a BIP30 duplicate");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("BIP30 duplicate txid"),
+            "expected disk-walk BIP30 refuse, got {msg}"
+        );
+        assert_bip30_refuse(&fixture, err);
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn chaintables_reorg_activates_when_fork_does_not_duplicate() {
+        let fixture = bip30_reorg_fixture(false, false);
+        let mut utxo_set = UtxoSet::default();
+        let activated = try_activate_heavier_fork(
+            &fixture.storage,
+            fixture.storage.blocks().as_ref(),
+            &fixture.protocol,
+            &fixture.fork_tip,
+            &mut utxo_set,
+            None,
+            None,
+        )
+        .expect("ChainTable reorg without a duplicate should activate");
+        assert!(activated);
+        assert_eq!(
+            fixture.storage.chain().get_tip_hash().unwrap(),
+            Some(fixture.fork_tip)
+        );
+        assert!(utxo_set.is_empty());
+        assert!(
+            fixture
+                .storage
+                .chain_txid_is_unspent(&fixture.live_txid)
+                .unwrap()
+        );
+        assert!(
+            fixture
+                .storage
+                .utxos()
+                .get_utxo(&fixture.spend_coin)
+                .unwrap()
+                .is_none(),
+            "accepted fork must spend S"
+        );
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn snapshot_reorg_refuses_bip30_duplicate_unspent_txid() {
+        let fixture = bip30_reorg_fixture(true, true);
+        let mut utxo_set = UtxoSet::default();
+        let err = try_activate_heavier_fork(
+            &fixture.storage,
+            fixture.storage.blocks().as_ref(),
+            &fixture.protocol,
+            &fixture.fork_tip,
+            &mut utxo_set,
+            None,
+            None,
+        )
+        .expect_err("snapshot reorg must refuse a BIP30 duplicate");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("BIP30 duplicate txid"),
+            "expected disk-walk BIP30 refuse, got {msg}"
+        );
+        assert_eq!(
+            fixture.storage.chain().get_tip_hash().unwrap(),
+            Some(fixture.active_tip)
+        );
+        assert!(
+            fixture
+                .storage
+                .chain_txid_is_unspent(&fixture.live_txid)
+                .unwrap()
+        );
+        let snapshot = fixture
+            .storage
+            .open_engine_resume_snapshot()
+            .unwrap()
+            .expect("snapshot refuse must leave the resume tree open");
+        let key = outpoint_to_key(&fixture.spend_coin);
+        assert!(
+            snapshot.1.get(&key).unwrap().is_some(),
+            "abort must restore the ancestor spend coin on the snapshot"
+        );
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn snapshot_reorg_activates_when_fork_does_not_duplicate() {
+        let fixture = bip30_reorg_fixture(true, false);
+        let mut utxo_set = UtxoSet::default();
+        let activated = try_activate_heavier_fork(
+            &fixture.storage,
+            fixture.storage.blocks().as_ref(),
+            &fixture.protocol,
+            &fixture.fork_tip,
+            &mut utxo_set,
+            None,
+            None,
+        )
+        .expect("snapshot reorg without a duplicate should activate");
+        assert!(activated);
+        assert_eq!(
+            fixture.storage.chain().get_tip_hash().unwrap(),
+            Some(fixture.fork_tip)
+        );
+        assert!(utxo_set.is_empty());
+        assert!(
+            fixture
+                .storage
+                .chain_txid_is_unspent(&fixture.live_txid)
+                .unwrap()
+        );
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn chaintables_reorg_activates_coinbase_only_fork() {
+        let fixture = bip30_reorg_fixture_with_fork(false, false, false);
+        let mut utxo_set = UtxoSet::default();
+        let activated = try_activate_heavier_fork(
+            &fixture.storage,
+            fixture.storage.blocks().as_ref(),
+            &fixture.protocol,
+            &fixture.fork_tip,
+            &mut utxo_set,
+            None,
+            None,
+        )
+        .expect("coinbase-only ChainTable fork should activate");
+        assert!(activated);
+        assert_eq!(
+            fixture.storage.chain().get_tip_hash().unwrap(),
+            Some(fixture.fork_tip)
+        );
+        assert!(utxo_set.is_empty());
+        assert!(
+            fixture
+                .storage
+                .utxos()
+                .get_utxo(&fixture.spend_coin)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            fixture
+                .storage
+                .chain_txid_is_unspent(&fixture.live_txid)
+                .unwrap()
+        );
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn snapshot_reorg_activates_coinbase_only_fork() {
+        let fixture = bip30_reorg_fixture_with_fork(true, false, false);
+        let mut utxo_set = UtxoSet::default();
+        let activated = try_activate_heavier_fork(
+            &fixture.storage,
+            fixture.storage.blocks().as_ref(),
+            &fixture.protocol,
+            &fixture.fork_tip,
+            &mut utxo_set,
+            None,
+            None,
+        )
+        .expect("coinbase-only snapshot fork should activate");
+        assert!(activated);
+        assert_eq!(
+            fixture.storage.chain().get_tip_hash().unwrap(),
+            Some(fixture.fork_tip)
+        );
+        assert!(utxo_set.is_empty());
+        let snapshot = fixture
+            .storage
+            .open_engine_resume_snapshot()
+            .unwrap()
+            .expect("accepted snapshot fork must keep the resume tree open");
+        assert!(
+            snapshot
+                .1
+                .get(&outpoint_to_key(&fixture.spend_coin))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            fixture
+                .storage
+                .chain_txid_is_unspent(&fixture.live_txid)
+                .unwrap()
+        );
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn memory_set_reorg_refuses_bip30_duplicate_unspent_txid() {
+        let fixture = bip30_reorg_fixture(false, true);
+        let mut utxo_set = fixture.storage.load_chain_utxo_set().unwrap();
+        assert!(
+            !utxo_set.is_empty(),
+            "memory-mode reorg needs the full chain set"
+        );
+        let err = try_activate_heavier_fork(
+            &fixture.storage,
+            fixture.storage.blocks().as_ref(),
+            &fixture.protocol,
+            &fixture.fork_tip,
+            &mut utxo_set,
+            None,
+            None,
+        )
+        .expect_err("memory-mode reorg must refuse a BIP30 duplicate");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("BIP30: duplicate transaction id"),
+            "expected connect-block BIP30 refuse, got {msg}"
+        );
+        assert!(
+            !msg.contains("BIP30 duplicate txid"),
+            "memory-mode reorg must not take the disk walk, got {msg}"
+        );
+        assert_eq!(
+            fixture.storage.chain().get_tip_hash().unwrap(),
+            Some(fixture.active_tip)
+        );
+        assert!(
+            fixture
+                .storage
+                .chain_txid_is_unspent(&fixture.live_txid)
+                .unwrap()
+        );
+        assert!(
+            fixture
+                .storage
+                .utxos()
+                .get_utxo(&fixture.spend_coin)
+                .unwrap()
+                .is_some(),
+            "memory-mode refuse must leave the ancestor spend coin"
+        );
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn memory_set_reorg_activates_when_fork_does_not_duplicate() {
+        let fixture = bip30_reorg_fixture(false, false);
+        let mut utxo_set = fixture.storage.load_chain_utxo_set().unwrap();
+        assert!(
+            !utxo_set.is_empty(),
+            "memory-mode reorg needs the full chain set"
+        );
+        let activated = try_activate_heavier_fork(
+            &fixture.storage,
+            fixture.storage.blocks().as_ref(),
+            &fixture.protocol,
+            &fixture.fork_tip,
+            &mut utxo_set,
+            None,
+            None,
+        )
+        .expect("memory-mode reorg without a duplicate should activate");
+        assert!(activated);
+        assert_eq!(
+            fixture.storage.chain().get_tip_hash().unwrap(),
+            Some(fixture.fork_tip)
+        );
+        assert!(
+            !utxo_set.contains_key(&fixture.spend_coin),
+            "accepted memory-mode fork must spend S"
+        );
+        assert!(
+            fixture
+                .storage
+                .chain_txid_is_unspent(&fixture.live_txid)
+                .unwrap()
+        );
+    }
+
+    #[cfg(feature = "production")]
+    fn drop_live_txid_output(fixture: &Bip30ReorgFixture, snapshot: bool) {
+        let live_coin = OutPoint {
+            hash: fixture.live_txid,
+            index: 0,
+        };
+        if snapshot {
+            let tree = fixture
+                .storage
+                .open_engine_resume_snapshot()
+                .unwrap()
+                .expect("snapshot fixture must keep the resume tree open")
+                .1;
+            tree.remove(&outpoint_to_key(&live_coin)).unwrap();
+        } else {
+            fixture.storage.utxos().remove_utxo(&live_coin).unwrap();
+        }
+        assert!(
+            !fixture
+                .storage
+                .chain_txid_is_unspent(&fixture.live_txid)
+                .unwrap(),
+            "fully spent T must leave no unspent output"
+        );
+    }
+
+    #[cfg(feature = "production")]
+    fn index_three_block_fork(
+        fixture: &Bip30ReorgFixture,
+        block_1: Block,
+        witnesses_1: &[Vec<Witness>],
+        block_2_txs: Vec<Transaction>,
+        witnesses_2: &[Vec<Witness>],
+    ) -> Hash {
+        let genesis = fixture
+            .storage
+            .blocks()
+            .get_hash_by_height(0)
+            .unwrap()
+            .unwrap();
+        let hash_1 = fixture.storage.blocks().get_block_hash(&block_1);
+        index_side_block(&fixture.storage, &block_1, hash_1, 1, genesis, witnesses_1);
+        let block_2 = mine_regtest_block(hash_1, block_1.header.timestamp + 60, block_2_txs);
+        let hash_2 = fixture.storage.blocks().get_block_hash(&block_2);
+        index_side_block(&fixture.storage, &block_2, hash_2, 2, hash_1, witnesses_2);
+        let block_3 = mine_regtest_block(
+            hash_2,
+            block_2.header.timestamp + 60,
+            vec![coinbase_tx(3, 0xc3)],
+        );
+        let hash_3 = fixture.storage.blocks().get_block_hash(&block_3);
+        index_side_block(
+            &fixture.storage,
+            &block_3,
+            hash_3,
+            3,
+            hash_2,
+            &[vec![vec![]]],
+        );
+        hash_3
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn chaintables_reorg_refuses_bip30_duplicate_on_later_fork_block() {
+        let fixture = bip30_reorg_fixture_with_fork(false, false, false);
+        let genesis = fixture
+            .storage
+            .blocks()
+            .get_hash_by_height(0)
+            .unwrap()
+            .unwrap();
+        let genesis_time = fixture
+            .storage
+            .blocks()
+            .get_block(&genesis)
+            .unwrap()
+            .unwrap()
+            .header
+            .timestamp;
+        let block_1 = mine_regtest_block(genesis, genesis_time + 180, vec![coinbase_tx(1, 0xc1)]);
+        let recreate = spend_op_true(fixture.spend_coin, 49_000);
+        assert_eq!(calculate_tx_id(&recreate), fixture.live_txid);
+        let fork_tip = index_three_block_fork(
+            &fixture,
+            block_1,
+            &[vec![vec![]]],
+            vec![coinbase_tx(2, 0xc2), recreate],
+            &[vec![vec![]], vec![vec![]]],
+        );
+
+        let mut utxo_set = UtxoSet::default();
+        let err = try_activate_heavier_fork(
+            &fixture.storage,
+            fixture.storage.blocks().as_ref(),
+            &fixture.protocol,
+            &fork_tip,
+            &mut utxo_set,
+            None,
+            None,
+        )
+        .expect_err("later fork block must still refuse a live BIP30 duplicate");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("BIP30 duplicate txid"),
+            "expected disk-walk BIP30 refuse, got {msg}"
+        );
+        assert_bip30_refuse(&fixture, err);
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn chaintables_reorg_activates_when_fork_spends_then_recreates_txid() {
+        let fixture = bip30_reorg_fixture_with_fork(false, false, false);
+        let genesis = fixture
+            .storage
+            .blocks()
+            .get_hash_by_height(0)
+            .unwrap()
+            .unwrap();
+        let genesis_time = fixture
+            .storage
+            .blocks()
+            .get_block(&genesis)
+            .unwrap()
+            .unwrap()
+            .header
+            .timestamp;
+        let live_coin = OutPoint {
+            hash: fixture.live_txid,
+            index: 0,
+        };
+        let block_1 = mine_regtest_block(
+            genesis,
+            genesis_time + 180,
+            vec![coinbase_tx(1, 0xd1), spend_op_true(live_coin, 39_000)],
+        );
+        let recreate = spend_op_true(fixture.spend_coin, 49_000);
+        assert_eq!(calculate_tx_id(&recreate), fixture.live_txid);
+        let fork_tip = index_three_block_fork(
+            &fixture,
+            block_1,
+            &[vec![vec![]], vec![vec![]]],
+            vec![coinbase_tx(2, 0xd2), recreate],
+            &[vec![vec![]], vec![vec![]]],
+        );
+
+        let mut utxo_set = UtxoSet::default();
+        let activated = try_activate_heavier_fork(
+            &fixture.storage,
+            fixture.storage.blocks().as_ref(),
+            &fixture.protocol,
+            &fork_tip,
+            &mut utxo_set,
+            None,
+            None,
+        )
+        .expect("recreating a txid after the fork spent every output should activate");
+        assert!(activated);
+        assert_eq!(
+            fixture.storage.chain().get_tip_hash().unwrap(),
+            Some(fork_tip)
+        );
+        assert!(utxo_set.is_empty());
+        assert!(
+            fixture
+                .storage
+                .chain_txid_is_unspent(&fixture.live_txid)
+                .unwrap(),
+            "the recreating spend leaves a new unspent output of T"
+        );
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn chaintables_reorg_activates_when_duplicate_txid_is_fully_spent() {
+        let fixture = bip30_reorg_fixture(false, true);
+        drop_live_txid_output(&fixture, false);
+        let mut utxo_set = UtxoSet::default();
+        let activated = try_activate_heavier_fork(
+            &fixture.storage,
+            fixture.storage.blocks().as_ref(),
+            &fixture.protocol,
+            &fixture.fork_tip,
+            &mut utxo_set,
+            None,
+            None,
+        )
+        .expect("recreating a fully spent txid should activate");
+        assert!(activated);
+        assert_eq!(
+            fixture.storage.chain().get_tip_hash().unwrap(),
+            Some(fixture.fork_tip)
+        );
+        assert!(utxo_set.is_empty());
+        assert!(
+            fixture
+                .storage
+                .chain_txid_is_unspent(&fixture.live_txid)
+                .unwrap(),
+            "the recreating spend leaves a new unspent output of T"
+        );
+        assert!(
+            fixture
+                .storage
+                .utxos()
+                .get_utxo(&fixture.spend_coin)
+                .unwrap()
+                .is_none(),
+            "accepted fork must spend S"
+        );
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn snapshot_reorg_activates_when_duplicate_txid_is_fully_spent() {
+        let fixture = bip30_reorg_fixture(true, true);
+        drop_live_txid_output(&fixture, true);
+        let mut utxo_set = UtxoSet::default();
+        let activated = try_activate_heavier_fork(
+            &fixture.storage,
+            fixture.storage.blocks().as_ref(),
+            &fixture.protocol,
+            &fixture.fork_tip,
+            &mut utxo_set,
+            None,
+            None,
+        )
+        .expect("snapshot reorg recreating a fully spent txid should activate");
+        assert!(activated);
+        assert_eq!(
+            fixture.storage.chain().get_tip_hash().unwrap(),
+            Some(fixture.fork_tip)
+        );
+        assert!(utxo_set.is_empty());
+        assert!(
+            fixture
+                .storage
+                .chain_txid_is_unspent(&fixture.live_txid)
+                .unwrap(),
+            "the recreating spend leaves a new unspent output of T"
+        );
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn snapshot_reorg_refuses_bip30_duplicate_on_later_fork_block() {
+        let fixture = bip30_reorg_fixture_with_fork(true, false, false);
+        let genesis = fixture
+            .storage
+            .blocks()
+            .get_hash_by_height(0)
+            .unwrap()
+            .unwrap();
+        let genesis_time = fixture
+            .storage
+            .blocks()
+            .get_block(&genesis)
+            .unwrap()
+            .unwrap()
+            .header
+            .timestamp;
+        let block_1 = mine_regtest_block(genesis, genesis_time + 180, vec![coinbase_tx(1, 0xc1)]);
+        let recreate = spend_op_true(fixture.spend_coin, 49_000);
+        assert_eq!(calculate_tx_id(&recreate), fixture.live_txid);
+        let fork_tip = index_three_block_fork(
+            &fixture,
+            block_1,
+            &[vec![vec![]]],
+            vec![coinbase_tx(2, 0xc2), recreate],
+            &[vec![vec![]], vec![vec![]]],
+        );
+
+        let mut utxo_set = UtxoSet::default();
+        let err = try_activate_heavier_fork(
+            &fixture.storage,
+            fixture.storage.blocks().as_ref(),
+            &fixture.protocol,
+            &fork_tip,
+            &mut utxo_set,
+            None,
+            None,
+        )
+        .expect_err("later snapshot fork block must still refuse a live BIP30 duplicate");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("BIP30 duplicate txid"),
+            "expected disk-walk BIP30 refuse, got {msg}"
+        );
+        assert_eq!(
+            fixture.storage.chain().get_tip_hash().unwrap(),
+            Some(fixture.active_tip)
+        );
+        assert!(
+            fixture
+                .storage
+                .chain_txid_is_unspent(&fixture.live_txid)
+                .unwrap()
+        );
+        let snapshot = fixture
+            .storage
+            .open_engine_resume_snapshot()
+            .unwrap()
+            .expect("snapshot refuse must leave the resume tree open");
+        assert!(
+            snapshot
+                .1
+                .get(&outpoint_to_key(&fixture.spend_coin))
+                .unwrap()
+                .is_some(),
+            "abort must restore the ancestor spend coin on the snapshot"
+        );
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn snapshot_reorg_activates_when_fork_spends_then_recreates_txid() {
+        let fixture = bip30_reorg_fixture_with_fork(true, false, false);
+        let genesis = fixture
+            .storage
+            .blocks()
+            .get_hash_by_height(0)
+            .unwrap()
+            .unwrap();
+        let genesis_time = fixture
+            .storage
+            .blocks()
+            .get_block(&genesis)
+            .unwrap()
+            .unwrap()
+            .header
+            .timestamp;
+        let live_coin = OutPoint {
+            hash: fixture.live_txid,
+            index: 0,
+        };
+        let block_1 = mine_regtest_block(
+            genesis,
+            genesis_time + 180,
+            vec![coinbase_tx(1, 0xd1), spend_op_true(live_coin, 39_000)],
+        );
+        let recreate = spend_op_true(fixture.spend_coin, 49_000);
+        assert_eq!(calculate_tx_id(&recreate), fixture.live_txid);
+        let fork_tip = index_three_block_fork(
+            &fixture,
+            block_1,
+            &[vec![vec![]], vec![vec![]]],
+            vec![coinbase_tx(2, 0xd2), recreate],
+            &[vec![vec![]], vec![vec![]]],
+        );
+
+        let mut utxo_set = UtxoSet::default();
+        let activated = try_activate_heavier_fork(
+            &fixture.storage,
+            fixture.storage.blocks().as_ref(),
+            &fixture.protocol,
+            &fork_tip,
+            &mut utxo_set,
+            None,
+            None,
+        )
+        .expect("snapshot fork that spends then recreates the txid should activate");
+        assert!(activated);
+        assert_eq!(
+            fixture.storage.chain().get_tip_hash().unwrap(),
+            Some(fork_tip)
+        );
+        assert!(utxo_set.is_empty());
+        assert!(
+            fixture
+                .storage
+                .chain_txid_is_unspent(&fixture.live_txid)
+                .unwrap(),
+            "the recreating spend leaves a new unspent output of T"
+        );
     }
 }
