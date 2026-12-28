@@ -1,7 +1,9 @@
 use super::*;
 use crate::network::inventory::{MSG_TX, MSG_WITNESS_TX};
 use crate::network::peer::Peer;
-use crate::network::protocol::{FeeFilterMessage, GetDataMessage, InvMessage, InventoryVector};
+use crate::network::protocol::{
+    FeeFilterMessage, GetDataMessage, HeadersMessage, InvMessage, InventoryVector,
+};
 use crate::network::transport::TransportAddr;
 use crate::node::mempool::MempoolManager;
 use crate::storage::Storage;
@@ -668,6 +670,145 @@ async fn unsolicited_header_on_the_tip_extends_the_header_chain() {
         .unwrap();
     let states = node.manager.peer_states().read().await;
     assert!(states.get(&node.peer).unwrap().prefer_headers);
+}
+
+async fn unsolicited_genesis() -> (Wired, [u8; 32], BlockHeader) {
+    let node = wired().await;
+    let genesis = BlockHeader {
+        version: 4,
+        prev_block_hash: [0u8; 32],
+        merkle_root: [2u8; 32],
+        timestamp: 1_500_000_000,
+        bits: 0x207fffff,
+        nonce: 0,
+    };
+    node.storage.chain().initialize(&genesis).unwrap();
+    let tip = node.storage.chain().get_tip_hash().unwrap().unwrap();
+    node.storage.blocks().store_header(&tip, &genesis).unwrap();
+    node.storage.blocks().store_height(0, &tip).unwrap();
+    (node, tip, genesis)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsolicited_header_rejects_now_plus_7201() {
+    let (node, tip, _) = unsolicited_genesis().await;
+    let now = crate::utils::current_timestamp();
+    let child = BlockHeader {
+        version: 4,
+        prev_block_hash: tip,
+        merkle_root: [3u8; 32],
+        timestamp: now + 7201,
+        bits: 0x207fffff,
+        nonce: 1,
+    };
+    node.manager
+        .dispatch_protocol_message(
+            node.peer,
+            &ProtocolMessage::Headers(HeadersMessage {
+                headers: vec![child],
+            }),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        node.storage.blocks().highest_stored_height().unwrap(),
+        Some(0)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsolicited_header_rejects_timestamp_at_or_before_parent_mtp() {
+    let (node, tip, genesis) = unsolicited_genesis().await;
+    let child = BlockHeader {
+        version: 4,
+        prev_block_hash: tip,
+        merkle_root: [3u8; 32],
+        timestamp: genesis.timestamp,
+        bits: 0x207fffff,
+        nonce: 1,
+    };
+    node.manager
+        .dispatch_protocol_message(
+            node.peer,
+            &ProtocolMessage::Headers(HeadersMessage {
+                headers: vec![child],
+            }),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        node.storage.blocks().highest_stored_height().unwrap(),
+        Some(0)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsolicited_pending_parent_timestamp_feeds_the_median() {
+    let (node, tip, _) = unsolicited_genesis().await;
+    let first = BlockHeader {
+        version: 4,
+        prev_block_hash: tip,
+        merkle_root: [3u8; 32],
+        timestamp: 1_500_000_001,
+        bits: 0x207fffff,
+        nonce: 1,
+    };
+    let first_hash = blvm_consensus::block::block_header_hash(&first);
+    let second = BlockHeader {
+        version: 4,
+        prev_block_hash: first_hash,
+        merkle_root: [4u8; 32],
+        timestamp: 1_500_000_001,
+        bits: 0x207fffff,
+        nonce: 2,
+    };
+    node.manager
+        .dispatch_protocol_message(
+            node.peer,
+            &ProtocolMessage::Headers(HeadersMessage {
+                headers: vec![first, second],
+            }),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        node.storage.blocks().highest_stored_height().unwrap(),
+        Some(1)
+    );
+    assert_eq!(node.storage.blocks().get_hash_by_height(2).unwrap(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsolicited_invalid_header_does_not_reclaim_height() {
+    let (node, tip, _) = unsolicited_genesis().await;
+    let child = BlockHeader {
+        version: 4,
+        prev_block_hash: tip,
+        merkle_root: [3u8; 32],
+        timestamp: 1_500_000_001,
+        bits: 0x207fffff,
+        nonce: 1,
+    };
+    let hash = blvm_consensus::block::block_header_hash(&child);
+    node.storage.chain().mark_invalid(&hash).unwrap();
+    node.manager
+        .dispatch_protocol_message(
+            node.peer,
+            &ProtocolMessage::Headers(HeadersMessage {
+                headers: vec![child],
+            }),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        node.storage.blocks().highest_stored_height().unwrap(),
+        Some(0)
+    );
+    assert_eq!(node.storage.blocks().get_hash_by_height(1).unwrap(), None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

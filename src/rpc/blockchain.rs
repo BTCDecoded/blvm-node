@@ -22,7 +22,32 @@ use serde_json::{Number, Value, json};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, warn};
+
+#[cfg(test)]
+static TXOUTSET_SCANS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TXOUTSET_SCAN_WATCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn watch_txoutset_scans(storage: &Storage) {
+    TXOUTSET_SCANS.store(0, Ordering::SeqCst);
+    TXOUTSET_SCAN_WATCH.store(storage as *const Storage as usize, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn txoutset_scans() -> u64 {
+    TXOUTSET_SCANS.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+fn note_txoutset_scan(storage: &Storage) {
+    if TXOUTSET_SCAN_WATCH.load(Ordering::SeqCst) == storage as *const Storage as usize {
+        TXOUTSET_SCANS.fetch_add(1, Ordering::SeqCst);
+    }
+}
 
 const ZERO_HASH_STR: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -444,72 +469,7 @@ impl BlockchainRpc {
     /// when that snapshot is absent. `transactions` matches Core: one increment
     /// per txid that still has at least one unspent output.
     fn chain_txout_figures(storage: &Storage) -> Result<(u64, u128, [u8; 32], u64)> {
-        if let Some((_, tree)) = storage.open_engine_resume_snapshot()? {
-            return Self::figures_from_snapshot(storage, tree.as_ref());
-        }
-        let utxos = storage.utxos().get_all_utxos()?;
-        let total =
-            crate::storage::chainstate::utxo_money_total(utxos.values().map(|utxo| utxo.value))?;
-        let transactions = utxos
-            .keys()
-            .map(|outpoint| outpoint.hash)
-            .collect::<HashSet<_>>()
-            .len() as u64;
-        Ok((
-            utxos.len() as u64,
-            total,
-            Self::calculate_utxo_muhash(&utxos),
-            transactions,
-        ))
-    }
-
-    fn figures_from_snapshot(
-        storage: &Storage,
-        tree: &dyn crate::storage::database::Tree,
-    ) -> Result<(u64, u128, [u8; 32], u64)> {
-        use crate::storage::database::Tree;
-        use crate::storage::disk_utxo::key_to_outpoint;
-        use crate::storage::utxo_value_codec::decode_utxo_with_codec;
-        use blvm_muhash::{MuHash3072, serialize_coin_for_muhash};
-
-        let max = blvm_protocol::constants::MAX_MONEY;
-        let codec = storage.utxo_value_codec();
-        let mut muhash = MuHash3072::new();
-        let mut txouts = 0u64;
-        let mut total = 0u128;
-        let mut txids = HashSet::new();
-        for item in tree.iter() {
-            let (key, bytes) = item?;
-            if key.len() != 40 {
-                continue;
-            }
-            let mut arr = [0u8; 40];
-            arr.copy_from_slice(&key);
-            let outpoint = key_to_outpoint(&arr);
-            let utxo = decode_utxo_with_codec(codec, &bytes)?;
-            if !(0..=max).contains(&utxo.value) {
-                anyhow::bail!("UTXO value {} is outside the money range", utxo.value);
-            }
-            txouts += 1;
-            total = total.saturating_add(utxo.value as u128);
-            txids.insert(outpoint.hash);
-            let serialized = serialize_coin_for_muhash(
-                &outpoint.hash,
-                outpoint.index,
-                utxo.height.min(u32::MAX as u64) as u32,
-                utxo.is_coinbase,
-                utxo.value,
-                utxo.script_pubkey.as_ref(),
-            );
-            muhash.insert_mut(&serialized);
-        }
-        Ok((txouts, total, muhash.finalize(), txids.len() as u64))
-    }
-
-    /// Calculate MuHash3072 for UTXO set (Core gettxoutsetinfo muhash).
-    fn calculate_utxo_muhash(utxo_set: &blvm_protocol::UtxoSet) -> [u8; 32] {
-        crate::storage::assumeutxo::AssumeUtxoManager::calculate_utxo_hash(utxo_set)
-            .unwrap_or([0u8; 32])
+        storage.chain_txout_figures()
     }
 
     /// Calculate confirmations for a block
@@ -1089,23 +1049,48 @@ impl BlockchainRpc {
                 }))
             } else {
                 let storage_for_figures = Arc::clone(storage);
-                let (txouts, total_amount, muhash, transactions) =
-                    tokio::task::spawn_blocking(move || {
-                        Self::chain_txout_figures(&storage_for_figures)
-                    })
-                    .await
-                    .map_err(|e| anyhow::anyhow!("gettxoutsetinfo join: {e}"))??;
-                let stats = crate::storage::chainstate::UTXOStats {
-                    height,
-                    txouts,
-                    total_amount,
-                    muhash,
-                    transactions,
-                };
-                storage.chain().store_utxo_stats(&best_hash, &stats)?;
-                storage
-                    .chain()
-                    .set_utxo_stats_from_snapshot(&best_hash, snapshot_is_chain)?;
+                let best_hash_scan = best_hash;
+                let (txouts, total_amount, muhash, transactions) = tokio::task::spawn_blocking(
+                    move || -> anyhow::Result<(u64, u128, [u8; 32], u64)> {
+                        static SCAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                        let _guard = SCAN.lock().unwrap_or_else(|e| e.into_inner());
+                        let snapshot_is_chain =
+                            storage_for_figures.open_engine_resume_snapshot()?.is_some();
+                        let marked_snapshot = storage_for_figures
+                            .chain()
+                            .utxo_stats_from_snapshot(&best_hash_scan)
+                            .unwrap_or(false);
+                        if let Ok(Some(stats)) = storage_for_figures.chain().get_latest_utxo_stats()
+                            && snapshot_is_chain == marked_snapshot
+                        {
+                            return Ok((
+                                stats.txouts,
+                                stats.total_amount,
+                                stats.muhash,
+                                stats.transactions,
+                            ));
+                        }
+                        #[cfg(test)]
+                        note_txoutset_scan(&storage_for_figures);
+                        let figures = Self::chain_txout_figures(&storage_for_figures)?;
+                        let stats = crate::storage::chainstate::UTXOStats {
+                            height,
+                            txouts: figures.0,
+                            total_amount: figures.1,
+                            muhash: figures.2,
+                            transactions: figures.3,
+                        };
+                        storage_for_figures
+                            .chain()
+                            .store_utxo_stats(&best_hash_scan, &stats)?;
+                        storage_for_figures
+                            .chain()
+                            .set_utxo_stats_from_snapshot(&best_hash_scan, snapshot_is_chain)?;
+                        Ok(figures)
+                    },
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("gettxoutsetinfo join: {e}"))??;
 
                 Ok(json!({
                     "height": height,
@@ -3140,6 +3125,148 @@ mod txoutset_tests {
         let sats = (info["total_amount"].as_f64().unwrap() * 100_000_000.0).round() as u128;
         assert_eq!(info["txouts"], 1);
         assert_eq!(sats, 50_000);
+    }
+
+    #[tokio::test]
+    async fn txoutset_scan_does_not_load_the_full_set() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(temp.path()).unwrap());
+        storage
+            .utxos()
+            .add_utxo(
+                &OutPoint {
+                    hash: [5u8; 32],
+                    index: 0,
+                },
+                &UTXO {
+                    value: 1,
+                    script_pubkey: vec![OP_1].into(),
+                    height: 0,
+                    is_coinbase: false,
+                },
+            )
+            .unwrap();
+        crate::storage::utxostore::reset_get_all_utxos_calls();
+        let info = BlockchainRpc::with_dependencies(storage)
+            .get_txoutset_info()
+            .await
+            .unwrap();
+        assert_eq!(info["txouts"], 1);
+        assert_eq!(crate::storage::utxostore::get_all_utxos_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn txoutset_after_disk_stats_does_not_load_the_full_set() {
+        use blvm_protocol::BlockHeader;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(temp.path()).unwrap());
+        storage
+            .chain()
+            .initialize(&BlockHeader {
+                version: 1,
+                prev_block_hash: [0u8; 32],
+                merkle_root: [0u8; 32],
+                timestamp: 1_600_000_000,
+                bits: 0,
+                nonce: 1,
+            })
+            .unwrap();
+        storage
+            .utxos()
+            .add_utxo(
+                &OutPoint {
+                    hash: [6u8; 32],
+                    index: 0,
+                },
+                &UTXO {
+                    value: 1,
+                    script_pubkey: vec![OP_1].into(),
+                    height: 0,
+                    is_coinbase: false,
+                },
+            )
+            .unwrap();
+        storage.persist_chain_utxo_stats().unwrap();
+        crate::storage::utxostore::reset_get_all_utxos_calls();
+        let info = BlockchainRpc::with_dependencies(storage)
+            .get_txoutset_info()
+            .await
+            .unwrap();
+        assert_eq!(info["txouts"], 1);
+        assert_eq!(crate::storage::utxostore::get_all_utxos_calls(), 0);
+    }
+
+    #[test]
+    fn disk_connect_persists_streamed_utxo_stats() {
+        let sync = include_str!("../node/sync.rs");
+        let run_loop = include_str!("../node/run_loop.rs");
+        assert!(
+            sync.contains("storage.persist_chain_utxo_stats()"),
+            "disk connect must persist streamed UTXO stats"
+        );
+        assert!(
+            run_loop.contains("node.storage.persist_chain_utxo_stats()"),
+            "run loop must persist streamed UTXO stats when the memory set is empty"
+        );
+        let wire = include_str!("../network/wire_dispatch.rs");
+        assert!(
+            wire.contains("ProtocolMessage::GetUTXOSet(_)"),
+            "wire dispatch must deliver GetUTXOSet"
+        );
+        assert!(
+            wire.contains("ProtocolMessage::GetUTXOProof(_)"),
+            "wire dispatch must deliver GetUTXOProof"
+        );
+    }
+
+    #[tokio::test]
+    async fn overlapping_uncached_txoutset_calls_scan_once() {
+        use blvm_protocol::BlockHeader;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(temp.path()).unwrap());
+        storage
+            .chain()
+            .initialize(&BlockHeader {
+                version: 1,
+                prev_block_hash: [0u8; 32],
+                merkle_root: [0u8; 32],
+                timestamp: 1_600_000_000,
+                bits: 0,
+                nonce: 1,
+            })
+            .unwrap();
+        storage
+            .utxos()
+            .add_utxo(
+                &OutPoint {
+                    hash: [7u8; 32],
+                    index: 0,
+                },
+                &UTXO {
+                    value: 1,
+                    script_pubkey: vec![OP_1].into(),
+                    height: 0,
+                    is_coinbase: false,
+                },
+            )
+            .unwrap();
+        super::watch_txoutset_scans(&storage);
+        let rpc = Arc::new(BlockchainRpc::with_dependencies(Arc::clone(&storage)));
+        let first = {
+            let rpc = Arc::clone(&rpc);
+            tokio::spawn(async move { rpc.get_txoutset_info().await })
+        };
+        let second = {
+            let rpc = Arc::clone(&rpc);
+            tokio::spawn(async move { rpc.get_txoutset_info().await })
+        };
+        let first = first.await.unwrap().unwrap();
+        let second = second.await.unwrap().unwrap();
+        assert_eq!(first["txouts"], 1);
+        assert_eq!(second["txouts"], 1);
+        assert_eq!(super::txoutset_scans(), 1);
     }
 
     #[tokio::test]

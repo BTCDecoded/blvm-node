@@ -51,6 +51,7 @@ pub(crate) mod block_announced_sync;
 pub mod filter_service;
 mod getdata_serve;
 mod handlers;
+pub(crate) mod header_time;
 pub(crate) mod header_work;
 mod network_message_dispatch;
 mod package_messages;

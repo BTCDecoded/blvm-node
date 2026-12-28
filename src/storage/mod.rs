@@ -17,6 +17,7 @@ pub mod bitcoin_core_storage;
 pub mod bitcoin_detection;
 pub mod block_index;
 pub mod blockstore;
+pub mod chain_coins;
 pub mod chainstate;
 #[cfg(feature = "utxo-commitments")]
 pub mod commitment_store;
@@ -41,6 +42,8 @@ pub(crate) mod reliability_decisions;
 #[cfg(feature = "heed3")]
 pub mod rkyv_codec;
 pub mod serialization_cache;
+#[cfg(feature = "utxo-commitments")]
+pub mod tip_commitment;
 pub mod txindex;
 pub mod utxo_value_codec;
 pub mod utxostore;
@@ -56,7 +59,7 @@ use crate::config::PruningConfig;
 use anyhow::{Context, Result};
 use database::{Database, DatabaseBackend, create_database, default_backend, fallback_backend};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tracing::{info, warn};
 
 #[cfg(feature = "rocksdb")]
@@ -119,6 +122,19 @@ pub struct Storage {
     chainstate: chainstate::ChainState,
     txindex: Arc<txindex::TxIndex>,
     pruning_manager: Option<Arc<pruning::PruningManager>>,
+    #[cfg(feature = "utxo-commitments")]
+    commitment_store: Arc<commitment_store::CommitmentStore>,
+    pub(crate) coin_count: Mutex<Option<(u64, [u8; 32], bool, u64)>>,
+    pub(crate) snapshot_coin_count: Mutex<Option<(u64, [u8; 32], u64)>>,
+    #[cfg(feature = "utxo-commitments")]
+    pub(crate) tip_commitment_cache: tip_commitment::TipCommitmentCache,
+}
+
+#[cfg(feature = "utxo-commitments")]
+fn open_commitment_store(db: &Arc<dyn Database>) -> Result<Arc<commitment_store::CommitmentStore>> {
+    Ok(Arc::new(commitment_store::CommitmentStore::new(
+        Arc::clone(db),
+    )?))
 }
 
 impl Storage {
@@ -245,6 +261,8 @@ impl Storage {
             let utxostore = Arc::new(utxostore::UtxoStore::new(Arc::clone(&db))?);
             let chainstate = chainstate::ChainState::new(Arc::clone(&db))?;
             let txindex = Arc::new(txindex::TxIndex::new(Arc::clone(&db))?);
+            #[cfg(feature = "utxo-commitments")]
+            let commitment_store = open_commitment_store(&db)?;
             return Ok(Self {
                 db,
                 blockstore,
@@ -252,6 +270,12 @@ impl Storage {
                 chainstate,
                 txindex,
                 pruning_manager: None,
+                #[cfg(feature = "utxo-commitments")]
+                commitment_store,
+                coin_count: Mutex::new(None),
+                snapshot_coin_count: Mutex::new(None),
+                #[cfg(feature = "utxo-commitments")]
+                tip_commitment_cache: tip_commitment::TipCommitmentCache::new(),
             });
         }
 
@@ -679,6 +703,8 @@ impl Storage {
                 network,
             );
 
+            #[cfg(feature = "utxo-commitments")]
+            let commitment_store = open_commitment_store(&db)?;
             Ok(Self {
                 db,
                 blockstore,
@@ -686,6 +712,12 @@ impl Storage {
                 chainstate,
                 txindex,
                 pruning_manager,
+                #[cfg(feature = "utxo-commitments")]
+                commitment_store,
+                coin_count: Mutex::new(None),
+                snapshot_coin_count: Mutex::new(None),
+                #[cfg(feature = "utxo-commitments")]
+                tip_commitment_cache: tip_commitment::TipCommitmentCache::new(),
             })
         }
     }
@@ -844,6 +876,8 @@ impl Storage {
             network,
         );
 
+        #[cfg(feature = "utxo-commitments")]
+        let commitment_store = open_commitment_store(&db)?;
         Ok(Self {
             db,
             blockstore,
@@ -851,6 +885,12 @@ impl Storage {
             chainstate,
             txindex,
             pruning_manager,
+            #[cfg(feature = "utxo-commitments")]
+            commitment_store,
+            coin_count: Mutex::new(None),
+            snapshot_coin_count: Mutex::new(None),
+            #[cfg(feature = "utxo-commitments")]
+            tip_commitment_cache: tip_commitment::TipCommitmentCache::new(),
         })
     }
 
@@ -1637,6 +1677,12 @@ impl Storage {
         block_height: u64,
     ) -> Result<()> {
         self.txindex.index_block(block, block_hash, block_height)
+    }
+
+    /// Tip-commitment rows. Opened for every node that compiles UTXO commitments.
+    #[cfg(feature = "utxo-commitments")]
+    pub fn commitments(&self) -> Option<Arc<commitment_store::CommitmentStore>> {
+        Some(Arc::clone(&self.commitment_store))
     }
 
     /// Get pruning manager (if pruning is configured)
