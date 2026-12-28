@@ -1215,8 +1215,11 @@ pub(crate) async fn download_headers(
                         Vec::with_capacity(headers.len())
                     };
                 let mut pending_work: Vec<(u64, u64, u64)> = Vec::with_capacity(headers.len());
+                let mut pending_times: Vec<crate::network::header_time::PendingHeaderTime> =
+                    Vec::with_capacity(headers.len());
                 let mut peer_fault = false;
                 let mut stop_for_age = false;
+                let now = crate::utils::current_timestamp();
 
                 for header in &headers {
                     if !super::headers_presync::header_walk_accepts_peer_height(
@@ -1375,6 +1378,39 @@ pub(crate) async fn download_headers(
                     }
 
                     let header_hash = crate::storage::hashing::header_double_sha256(header);
+                    if !crate::network::header_time::header_clock_allows(
+                        header.timestamp,
+                        last_hash,
+                        &pending_times,
+                        &|parent| blockstore.get_header(parent).ok().flatten(),
+                        now,
+                    ) {
+                        warn!(
+                            "IBD header at height {current_height} failed the clock check (timestamp {})",
+                            header.timestamp
+                        );
+                        peer_fault = true;
+                        header_presync.rollback(&batch_presync_cp);
+                        current_height = batch_start_height;
+                        last_hash = batch_start_hash;
+                        batch_entries.clear();
+                        pending_work.clear();
+                        pending_times.clear();
+                        current_peer_idx =
+                            remove_header_peer(&mut peer_addrs, &peer_addr, current_peer_idx);
+                        consecutive_failures += 1;
+                        if consecutive_failures >= headers_max_failures {
+                            return Err(anyhow::anyhow!(
+                                "Header at height {current_height} failed the clock check ({consecutive_failures} peers failed)"
+                            ));
+                        }
+                        break;
+                    }
+                    pending_times.push(crate::network::header_time::PendingHeaderTime {
+                        hash: header_hash,
+                        prev: last_hash,
+                        timestamp: header.timestamp,
+                    });
 
                     if batch_in_presync {
                         pending_work.push((current_height, header.bits, header.timestamp));
@@ -2125,6 +2161,59 @@ mod n13_tests {
         assert!(
             !stored_height_extends_active_parent(&store, 157905, &child).unwrap(),
             "157905 extends the side header at 157904, not the active hash"
+        );
+    }
+
+    #[test]
+    fn ibd_header_path_rejects_future_and_mtp() {
+        let store = temp_store();
+        let parent = put_header(&store, 0, [0u8; 32], 0);
+        let now = crate::utils::current_timestamp();
+        let load = |hash: &[u8; 32]| store.get_header(hash).ok().flatten();
+        assert!(!crate::network::header_time::header_clock_allows(
+            now + 7201,
+            parent,
+            &[],
+            &load,
+            now,
+        ));
+        assert!(!crate::network::header_time::header_clock_allows(
+            1_600_000_000,
+            parent,
+            &[],
+            &load,
+            now,
+        ));
+        assert!(crate::network::header_time::header_clock_allows(
+            1_600_000_001,
+            parent,
+            &[],
+            &load,
+            now,
+        ));
+    }
+
+    #[test]
+    fn ibd_download_headers_checks_the_clock_before_presync() {
+        let src = include_str!("headers.rs");
+        let body = src
+            .split("pub(crate) async fn download_headers")
+            .nth(1)
+            .expect("download_headers");
+        let body = body.split("#[cfg(test)]").next().unwrap();
+        let clock = body
+            .find("header_clock_allows")
+            .expect("IBD download must call the shared clock gate");
+        let presync = body
+            .find("presync_record")
+            .expect("IBD download must still record presync");
+        assert!(
+            clock < presync,
+            "clock check must run before presync_record"
+        );
+        assert!(
+            body.contains("last_hash"),
+            "IBD clock walk must use the parent hash"
         );
     }
 }

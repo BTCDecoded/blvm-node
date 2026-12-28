@@ -1503,7 +1503,6 @@ impl RawTxRpc {
             // Find block containing the transactions
             let mut block: Option<blvm_protocol::Block> = None;
             let mut resolved_height: Option<u64> = None;
-            let tip_height = storage.chain().get_height()?.unwrap_or(0);
 
             if let Some(blockhash_str) = blockhash_opt {
                 // Use specified blockhash
@@ -1527,37 +1526,28 @@ impl RawTxRpc {
                     block = Some(b);
                 }
             } else {
-                let storage_for_search = Arc::clone(storage);
-                let wanted: Vec<String> = txids
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect();
-                let found = tokio::task::spawn_blocking(move || {
-                    for h in 0..=tip_height {
-                        if let Ok(Some(block_hash)) =
-                            storage_for_search.blocks().get_hash_by_height(h)
-                            && let Ok(Some(b)) = storage_for_search.blocks().get_block(&block_hash)
-                        {
-                            use blvm_protocol::block::calculate_tx_id;
-                            for tx in &b.transactions {
-                                let txid = calculate_tx_id(tx);
-                                let txid_hex = Self::rpc_txid(&txid);
-                                if wanted.iter().any(|tid| tid == &txid_hex) {
-                                    return Some((h, b));
-                                }
-                            }
-                        }
-                    }
-                    None
-                })
-                .await
-                .map_err(|e| RpcError::internal_error(format!("gettxoutproof join: {e}")))?;
-                if let Some((h, b)) = found {
-                    resolved_height = Some(h);
+                let first = txids
+                    .first()
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("Invalid txid"))?;
+                let txid = Self::parse_rpc_txid(first)?;
+                if let Ok(Some(meta)) = storage.transactions().get_metadata(&txid)
+                    && let Ok(Some(b)) = storage.blocks().get_block(&meta.block_hash)
+                {
+                    resolved_height = Some(meta.block_height);
                     block = Some(b);
+                } else if let Ok(Some(height)) = storage.unspent_height_for_txid(&txid)
+                    && let Ok(Some(block_hash)) = storage.blocks().get_hash_by_height(height)
+                    && let Ok(Some(b)) = storage.blocks().get_block(&block_hash)
+                {
+                    resolved_height = Some(height);
+                    block = Some(b);
+                } else {
+                    return Err(RpcError::invalid_params(
+                        "blockhash required when the transaction is not indexed or unspent",
+                    ));
                 }
             }
-
             if let Some(block) = block {
                 use crate::rpc::merkle_block::MerkleBlock;
                 use blvm_protocol::block::calculate_tx_id;
@@ -2864,6 +2854,84 @@ mod raw_tx_read_tests {
             .await
             .unwrap();
         assert_eq!(matched.as_array().map(|a| a.len()), Some(1));
+    }
+
+    #[tokio::test]
+    async fn gettxoutproof_unspent_without_blockhash_uses_the_coin_height() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(temp.path()).unwrap());
+        let block = coinbase_block(1, 50_000);
+        let txid = blvm_protocol::block::calculate_tx_id(&block.transactions[0]);
+        let hash = storage.blocks().get_block_hash(&block);
+        storage.blocks().store_block(&block).unwrap();
+        storage.blocks().store_height(0, &hash).unwrap();
+        storage.chain().initialize(&block.header).unwrap();
+        storage
+            .utxos()
+            .add_utxo(
+                &blvm_protocol::OutPoint {
+                    hash: txid,
+                    index: 0,
+                },
+                &blvm_protocol::UTXO {
+                    value: 50_000,
+                    script_pubkey: vec![0x51].into(),
+                    height: 0,
+                    is_coinbase: true,
+                },
+            )
+            .unwrap();
+        let rpc = RawTxRpc::with_dependencies(storage, Arc::new(MempoolManager::new()), None, None);
+        let txid_hex = crate::storage::hashing::hash_to_rpc_hex(&txid);
+        let proof = rpc.gettxoutproof(&json!([[txid_hex]])).await.unwrap();
+        assert!(proof.as_str().is_some(), "{proof}");
+    }
+
+    #[tokio::test]
+    async fn gettxoutproof_unspent_without_blockhash_does_not_read_height_zero() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(temp.path()).unwrap());
+        let genesis = coinbase_block(1, 50_000);
+        let genesis_hash = storage.blocks().get_block_hash(&genesis);
+        storage.chain().initialize(&genesis.header).unwrap();
+        let block = coinbase_block(2, 25_000);
+        let txid = blvm_protocol::block::calculate_tx_id(&block.transactions[0]);
+        let hash = storage.blocks().get_block_hash(&block);
+        storage.blocks().store_block(&block).unwrap();
+        storage.blocks().store_height(1, &hash).unwrap();
+        storage
+            .utxos()
+            .add_utxo(
+                &blvm_protocol::OutPoint {
+                    hash: txid,
+                    index: 0,
+                },
+                &blvm_protocol::UTXO {
+                    value: 25_000,
+                    script_pubkey: vec![0x51].into(),
+                    height: 1,
+                    is_coinbase: true,
+                },
+            )
+            .unwrap();
+        assert!(storage.blocks().get_hash_by_height(0).unwrap().is_none());
+        let _ = genesis_hash;
+        let rpc = RawTxRpc::with_dependencies(storage, Arc::new(MempoolManager::new()), None, None);
+        let txid_hex = crate::storage::hashing::hash_to_rpc_hex(&txid);
+        let proof = rpc.gettxoutproof(&json!([[txid_hex]])).await.unwrap();
+        assert!(proof.as_str().is_some(), "{proof}");
+    }
+
+    #[tokio::test]
+    async fn gettxoutproof_spent_without_index_requires_blockhash() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(temp.path()).unwrap());
+        let rpc = RawTxRpc::with_dependencies(storage, Arc::new(MempoolManager::new()), None, None);
+        let err = rpc
+            .gettxoutproof(&json!([["11".repeat(32)]]))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("blockhash required"), "{err}");
     }
 }
 

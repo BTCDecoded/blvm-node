@@ -284,6 +284,20 @@ pub(crate) async fn handle_network_message(
             .await;
         }
         #[cfg(feature = "utxo-commitments")]
+        NetworkMessage::GetUTXOProofReceived(data, peer_addr) => {
+            ignore_error(
+                || nm.handle_get_utxo_proof_request(data, peer_addr),
+                &format!("Error handling GetUTXOProof from {peer_addr}"),
+            )
+            .await;
+        }
+        #[cfg(feature = "utxo-commitments")]
+        NetworkMessage::UTXOProofReceived(data, peer_addr) => {
+            if let Ok(ProtocolMessage::UTXOProof(msg)) = ProtocolParser::parse_message(&data) {
+                nm.complete_request_from_peer(msg.request_id, peer_addr, data);
+            }
+        }
+        #[cfg(feature = "utxo-commitments")]
         NetworkMessage::GetFilteredBlockReceived(data, peer_addr) => {
             ignore_error(
                 || nm.handle_get_filtered_block_request(data, peer_addr),

@@ -59,34 +59,12 @@ pub async fn handle_get_utxo_set(
             block_hash: commitment.block_hash,
         }));
     }
-    #[cfg(feature = "utxo-commitments")]
-    if let Some(cached) = cached_tip_commitment(block_height, &block_hash) {
-        return Ok(utxo_set_message_from_commitment(UTXOCommitment {
-            merkle_root: cached.merkle_root,
-            total_supply: cached.total_supply,
-            utxo_count: cached.utxo_count,
-            block_height: cached.block_height,
-            block_hash: cached.block_hash,
-        }));
-    }
-
-    let storage_for_build = Arc::clone(&storage);
-    let commitment = tokio::task::spawn_blocking(move || {
-        build_tip_utxo_commitment(&storage_for_build, block_height, block_hash)
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("GetUTXOSet join: {e}"))??;
 
     #[cfg(feature = "utxo-commitments")]
-    store_tip_commitment(blvm_protocol::UTXOCommitment {
-        merkle_root: commitment.merkle_root,
-        total_supply: commitment.total_supply,
-        utxo_count: commitment.utxo_count,
-        block_height: commitment.block_height,
-        block_hash: commitment.block_hash,
-    });
-
-    Ok(utxo_set_message_from_commitment(commitment))
+    crate::storage::tip_commitment::spawn_tip_commitment_refresh(Arc::clone(&storage));
+    Err(anyhow::anyhow!(
+        "tip UTXO commitment is not ready at height {block_height}"
+    ))
 }
 
 fn utxo_set_message_from_commitment(commitment: UTXOCommitment) -> UTXOSetMessage {
@@ -98,48 +76,6 @@ fn utxo_set_message_from_commitment(commitment: UTXOCommitment) -> UTXOSetMessag
         is_complete: true,
         chunk_id: None,
     }
-}
-
-fn build_tip_utxo_commitment(
-    storage: &Storage,
-    block_height: u64,
-    block_hash: [u8; 32],
-) -> Result<UTXOCommitment> {
-    let utxo_set = storage.load_chain_utxo_set()?;
-    let utxo_count = utxo_set.len() as u64;
-
-    #[cfg(feature = "utxo-commitments")]
-    let commitment = {
-        let mut utxo_tree = UtxoMerkleTree::new()
-            .map_err(|e| anyhow::anyhow!("Failed to create UTXO Merkle tree: {e:?}"))?;
-        for (outpoint, utxo) in &utxo_set {
-            utxo_tree
-                .insert(*outpoint, utxo.as_ref().clone())
-                .map_err(|e| anyhow::anyhow!("Failed to insert UTXO into tree: {e:?}"))?;
-        }
-        let built = utxo_tree.generate_commitment(block_hash, block_height);
-        UTXOCommitment {
-            merkle_root: built.merkle_root,
-            total_supply: built.total_supply,
-            utxo_count: built.utxo_count,
-            block_height: built.block_height,
-            block_hash: built.block_hash,
-        }
-    };
-
-    #[cfg(not(feature = "utxo-commitments"))]
-    let commitment = {
-        let total_supply: u64 = utxo_set.values().map(|utxo| utxo.value as u64).sum();
-        UTXOCommitment {
-            merkle_root: [0; 32],
-            total_supply,
-            utxo_count,
-            block_height,
-            block_hash,
-        }
-    };
-
-    Ok(commitment)
 }
 
 fn chain_utxo_position(
@@ -174,68 +110,77 @@ pub fn handle_get_utxo_chunk(
     message: blvm_protocol::GetUtxoChunkMessage,
     storage: Arc<Storage>,
 ) -> Result<blvm_protocol::UtxoChunkMessage> {
-    use blvm_protocol::UtxoCoinWire;
     let chunk_size = checked_chunk_size(message.chunk_size)?;
     if crate::node::sync::snapshot_serves(message.height, message.block_hash) {
-        if let Some(coins) = cached_chunk_coins(
+        return stream_snapshot_chunk(
+            &storage,
             message.height,
-            &message.block_hash,
-            ChunkCacheSource::Snapshot,
-        ) {
-            return chunk_from_sorted(
-                message.height,
-                message.block_hash,
-                message.chunk_index,
-                chunk_size,
-                &coins,
-            );
-        }
-        if let Some(coins) =
-            crate::node::sync::snapshot_coin_records(&storage, message.height, message.block_hash)
-        {
-            let coins = Arc::new(coins);
-            store_chunk_coins(
-                message.height,
-                message.block_hash,
-                ChunkCacheSource::Snapshot,
-                Arc::clone(&coins),
-            );
-            return chunk_from_sorted(
-                message.height,
-                message.block_hash,
-                message.chunk_index,
-                chunk_size,
-                &coins,
-            );
-        }
+            message.block_hash,
+            message.chunk_index,
+            chunk_size,
+        );
     }
     let (height, block_hash) = chain_utxo_position(&storage, message.height, message.block_hash)?;
-    if let Some(cached) = cached_chunk_coins(height, &block_hash, ChunkCacheSource::Chain) {
-        return chunk_from_sorted(height, block_hash, message.chunk_index, chunk_size, &cached);
-    }
-    let utxo_set = storage.load_chain_utxo_set()?;
-    let mut coins = Vec::with_capacity(utxo_set.len());
-    for (outpoint, utxo) in &utxo_set {
-        let coin_height = u32::try_from(utxo.height)
-            .map_err(|_| anyhow::anyhow!("coin height does not fit a Core coin"))?;
-        coins.push(UtxoCoinWire {
-            txid: outpoint.hash,
-            vout: outpoint.index,
-            height: coin_height,
-            coinbase: utxo.is_coinbase,
-            amount: utxo.value,
-            script: utxo.script_pubkey.as_ref().to_vec(),
-        });
-    }
-    coins.sort_by(|left, right| left.txid.cmp(&right.txid).then(left.vout.cmp(&right.vout)));
-    let coins = Arc::new(coins);
-    store_chunk_coins(
+    let (count, coins) = storage.chain_coin_chunk(message.chunk_index, chunk_size)?;
+    chunk_from_count(
         height,
         block_hash,
-        ChunkCacheSource::Chain,
-        Arc::clone(&coins),
-    );
-    chunk_from_sorted(height, block_hash, message.chunk_index, chunk_size, &coins)
+        message.chunk_index,
+        chunk_size,
+        count,
+        coins,
+    )
+}
+
+#[cfg(feature = "utxo-commitments")]
+fn stream_snapshot_chunk(
+    storage: &Storage,
+    height: u64,
+    block_hash: [u8; 32],
+    chunk_index: u32,
+    chunk_size: u32,
+) -> Result<blvm_protocol::UtxoChunkMessage> {
+    use crate::storage::database::Tree;
+    let tree = storage.open_tree(crate::node::sync::COMMITMENT_SNAPSHOT_TREE)?;
+    let codec = storage.utxo_value_codec();
+    let start = (chunk_index as u64).saturating_mul(chunk_size as u64);
+    let take = chunk_size as u64;
+    let cached = storage.cached_snapshot_coin_count(height, block_hash)?;
+    let mut count = 0u64;
+    let mut coins = Vec::new();
+    for row in tree.iter() {
+        let (key, bytes) = row?;
+        let Some(outpoint) = crate::storage::chain_coins::coin_from_key(&key, true) else {
+            continue;
+        };
+        if count >= start && (count - start) < take {
+            let utxo = crate::storage::utxo_value_codec::decode_utxo_with_codec(codec, &bytes)?;
+            let coin_height = u32::try_from(utxo.height)
+                .map_err(|_| anyhow::anyhow!("coin height does not fit a Core coin"))?;
+            coins.push(blvm_protocol::UtxoCoinWire {
+                txid: outpoint.hash,
+                vout: outpoint.index,
+                height: coin_height,
+                coinbase: utxo.is_coinbase,
+                amount: utxo.value,
+                script: utxo.script_pubkey.as_ref().to_vec(),
+            });
+        }
+        count = count.saturating_add(1);
+        if cached.is_some() && count >= start.saturating_add(take) {
+            break;
+        }
+    }
+    let count = if let Some(cached) = cached {
+        cached
+    } else {
+        storage.remember_snapshot_coin_count(height, block_hash, count)?;
+        count
+    };
+    if count == 0 {
+        return Err(anyhow::anyhow!("snapshot UTXO set is empty"));
+    }
+    chunk_from_count(height, block_hash, chunk_index, chunk_size, count, coins)
 }
 
 #[cfg(feature = "utxo-commitments")]
@@ -250,79 +195,28 @@ fn checked_chunk_size(chunk_size: u32) -> Result<u32> {
 }
 
 #[cfg(feature = "utxo-commitments")]
-fn chunk_from_sorted(
+fn chunk_from_count(
     height: u64,
     block_hash: [u8; 32],
     chunk_index: u32,
     chunk_size: u32,
-    coins: &[blvm_protocol::UtxoCoinWire],
+    coin_count: u64,
+    coins: Vec<blvm_protocol::UtxoCoinWire>,
 ) -> Result<blvm_protocol::UtxoChunkMessage> {
-    let size = chunk_size as usize;
-    let chunk_count = coins.len().div_ceil(size).max(1) as u32;
+    let size = chunk_size as u64;
+    let chunk_count = coin_count.div_ceil(size).max(1) as u32;
     if chunk_index >= chunk_count {
         return Err(anyhow::anyhow!(
             "UTXO chunk {chunk_index} is past the end of {chunk_count}"
         ));
     }
-    let start = chunk_index as usize * size;
-    let end = (start + size).min(coins.len());
-    let slice = if start >= coins.len() {
-        Vec::new()
-    } else {
-        coins[start..end].to_vec()
-    };
     Ok(blvm_protocol::UtxoChunkMessage {
         height,
         block_hash,
         chunk_index,
         chunk_count,
-        coins: slice,
+        coins,
     })
-}
-
-#[cfg(feature = "utxo-commitments")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ChunkCacheSource {
-    Snapshot,
-    Chain,
-}
-
-#[cfg(feature = "utxo-commitments")]
-static CHUNK_CACHE: std::sync::Mutex<
-    Option<(
-        u64,
-        [u8; 32],
-        ChunkCacheSource,
-        Arc<Vec<blvm_protocol::UtxoCoinWire>>,
-    )>,
-> = std::sync::Mutex::new(None);
-
-#[cfg(feature = "utxo-commitments")]
-fn cached_chunk_coins(
-    height: u64,
-    block_hash: &[u8; 32],
-    source: ChunkCacheSource,
-) -> Option<Arc<Vec<blvm_protocol::UtxoCoinWire>>> {
-    let guard = CHUNK_CACHE.lock().expect("utxo chunk cache");
-    guard
-        .as_ref()
-        .and_then(|(cached_height, hash, cached_source, coins)| {
-            if *cached_height == height && hash == block_hash && *cached_source == source {
-                Some(Arc::clone(coins))
-            } else {
-                None
-            }
-        })
-}
-
-#[cfg(feature = "utxo-commitments")]
-fn store_chunk_coins(
-    height: u64,
-    block_hash: [u8; 32],
-    source: ChunkCacheSource,
-    coins: Arc<Vec<blvm_protocol::UtxoCoinWire>>,
-) {
-    *CHUNK_CACHE.lock().expect("utxo chunk cache") = Some((height, block_hash, source, coins));
 }
 
 #[cfg(feature = "utxo-commitments")]
@@ -346,61 +240,11 @@ pub async fn handle_get_utxo_tip(
         });
     }
     let (height, block_hash) = chain_utxo_position(&storage, message.height, message.block_hash)?;
-    if let Some(cached) = cached_tip_commitment(height, &block_hash) {
-        return Ok(blvm_protocol::UtxoTipCheckMessage {
-            height,
-            block_hash,
-            commitment: cached,
-        });
-    }
-    let set = handle_get_utxo_set(
-        crate::network::protocol::GetUTXOSetMessage {
-            height: message.height,
-            block_hash: message.block_hash,
-        },
-        Some(storage),
-    )
-    .await?;
-    let commitment = blvm_protocol::UTXOCommitment {
-        merkle_root: set.commitment.merkle_root,
-        total_supply: set.commitment.total_supply,
-        utxo_count: set.commitment.utxo_count,
-        block_height: set.commitment.block_height,
-        block_hash: set.commitment.block_hash,
-    };
-    store_tip_commitment(commitment.clone());
-    Ok(blvm_protocol::UtxoTipCheckMessage {
-        height: set.commitment.block_height,
-        block_hash: set.commitment.block_hash,
-        commitment,
-    })
-}
-
-#[cfg(feature = "utxo-commitments")]
-static TIP_CACHE: std::sync::Mutex<Option<(u64, [u8; 32], blvm_protocol::UTXOCommitment)>> =
-    std::sync::Mutex::new(None);
-
-#[cfg(feature = "utxo-commitments")]
-fn cached_tip_commitment(
-    height: u64,
-    block_hash: &[u8; 32],
-) -> Option<blvm_protocol::UTXOCommitment> {
-    let guard = TIP_CACHE.lock().expect("utxo tip cache");
-    guard
-        .as_ref()
-        .and_then(|(cached_height, cached_hash, commitment)| {
-            if *cached_height == height && cached_hash == block_hash {
-                Some(commitment.clone())
-            } else {
-                None
-            }
-        })
-}
-
-#[cfg(feature = "utxo-commitments")]
-fn store_tip_commitment(commitment: blvm_protocol::UTXOCommitment) {
-    *TIP_CACHE.lock().expect("utxo tip cache") =
-        Some((commitment.block_height, commitment.block_hash, commitment));
+    crate::storage::tip_commitment::spawn_tip_commitment_refresh(storage);
+    Err(anyhow::anyhow!(
+        "tip UTXO commitment is not ready at height {height} ({})",
+        hex::encode(block_hash)
+    ))
 }
 
 /// Handle GetFilteredBlock message
@@ -612,39 +456,22 @@ pub async fn handle_get_utxo_proof(
         }
     };
 
-    // Get UTXO set from storage
-    let utxo_set = storage.load_chain_utxo_set()?;
-
-    // Build Merkle tree from UTXO set
-    let mut utxo_tree = UtxoMerkleTree::new()
-        .map_err(|e| anyhow::anyhow!("Failed to create UTXO Merkle tree: {e:?}"))?;
-
-    for (outpoint, utxo) in &utxo_set {
-        utxo_tree
-            .insert(*outpoint, utxo.as_ref().clone())
-            .map_err(|e| anyhow::anyhow!("Failed to insert UTXO into tree: {e:?}"))?;
-    }
-
-    // Create OutPoint from message
     use blvm_protocol::types::OutPoint;
     let outpoint = OutPoint {
         hash: message.tx_hash,
         index: message.output_index,
     };
-
-    // Find UTXO in set
-    let utxo = utxo_set
-        .get(&outpoint)
-        .ok_or_else(|| anyhow::anyhow!("UTXO not found for outpoint"))?;
-
-    // Generate proof
-    let proof = utxo_tree
-        .generate_proof(&outpoint)
-        .map_err(|e| anyhow::anyhow!("Failed to generate proof: {e:?}"))?;
-
-    // Serialize proof to bytes (use custom format to avoid serde version conflicts)
-    let proof_bytes = UtxoMerkleTree::serialize_proof_for_wire(proof)
-        .map_err(|e| anyhow::anyhow!("Failed to serialize proof: {e:?}"))?;
+    if !crate::node::sync::snapshot_serves(message.block_height, message.block_hash) {
+        chain_utxo_position(&storage, message.block_height, message.block_hash)?;
+    }
+    let Some((utxo, proof_bytes)) =
+        storage.tip_utxo_proof(&outpoint, message.block_height, message.block_hash)?
+    else {
+        crate::storage::tip_commitment::spawn_tip_commitment_refresh(Arc::clone(&storage));
+        return Err(anyhow::anyhow!(
+            "tip UTXO commitment tree is not ready for a proof"
+        ));
+    };
 
     Ok(crate::network::protocol::UTXOProofMessage {
         request_id: message.request_id,
@@ -816,8 +643,8 @@ pub fn deserialize_filtered_block(data: &[u8]) -> Result<FilteredBlockMessage> {
 #[cfg(all(test, feature = "utxo-commitments"))]
 mod tests {
     use super::{
-        ChunkCacheSource, handle_get_filtered_block, handle_get_utxo_chunk, handle_get_utxo_proof,
-        handle_get_utxo_set, handle_get_utxo_tip, store_chunk_coins, store_tip_commitment,
+        handle_get_filtered_block, handle_get_utxo_chunk, handle_get_utxo_proof,
+        handle_get_utxo_set, handle_get_utxo_tip,
     };
     use crate::network::protocol::GetUTXOProofMessage;
     use crate::storage::Storage;
@@ -886,19 +713,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(Storage::new(dir.path()).unwrap());
         let hash = [9u8; 32];
-        store_chunk_coins(
-            7,
-            hash,
-            ChunkCacheSource::Chain,
-            Arc::new(vec![blvm_protocol::UtxoCoinWire {
-                txid: [1u8; 32],
-                vout: 0,
-                height: 1,
-                coinbase: false,
-                amount: 1,
-                script: vec![OP_1],
-            }]),
-        );
         let err = handle_get_utxo_chunk(
             blvm_protocol::GetUtxoChunkMessage {
                 height: 7,
@@ -921,13 +735,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(Storage::new(dir.path()).unwrap());
         let hash = [8u8; 32];
-        store_tip_commitment(blvm_protocol::UTXOCommitment {
-            merkle_root: [0; 32],
-            total_supply: 0,
-            utxo_count: 0,
-            block_height: 7,
-            block_hash: hash,
-        });
         let err = handle_get_utxo_tip(
             blvm_protocol::GetUtxoTipCheckMessage {
                 height: 7,
@@ -982,14 +789,16 @@ mod tests {
         )
         .unwrap();
         tree.insert(&key, &bytes).unwrap();
+        let hash = store_genesis(&storage);
+        storage.refresh_tip_utxo_commitment().unwrap();
 
         let proof = handle_get_utxo_proof(
             GetUTXOProofMessage {
                 request_id: 1,
                 tx_hash,
                 output_index: 0,
-                block_height: 1,
-                block_hash: [0u8; 32],
+                block_height: 0,
+                block_hash: hash,
             },
             Some(storage),
         )
@@ -1106,6 +915,7 @@ mod tests {
                 },
             )
             .unwrap();
+        storage.refresh_tip_utxo_commitment().unwrap();
         let first = handle_get_utxo_set(
             crate::network::protocol::GetUTXOSetMessage {
                 height: 0,
@@ -1141,5 +951,276 @@ mod tests {
         .unwrap();
         assert_eq!(first.commitment.merkle_root, second.commitment.merkle_root);
         assert_eq!(first.commitment.utxo_count, second.commitment.utxo_count);
+    }
+
+    #[test]
+    fn utxo_chunk_does_not_load_the_full_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Storage::new(dir.path()).unwrap());
+        let hash = store_genesis(&storage);
+        storage
+            .utxos()
+            .add_utxo(
+                &blvm_protocol::OutPoint {
+                    hash: [3u8; 32],
+                    index: 0,
+                },
+                &UTXO {
+                    value: 1,
+                    script_pubkey: vec![OP_1].into(),
+                    height: 0,
+                    is_coinbase: false,
+                },
+            )
+            .unwrap();
+        crate::storage::utxostore::reset_get_all_utxos_calls();
+        let chunk = handle_get_utxo_chunk(
+            blvm_protocol::GetUtxoChunkMessage {
+                height: 0,
+                block_hash: hash,
+                chunk_index: 0,
+                chunk_size: 1024,
+            },
+            storage,
+        )
+        .unwrap();
+        assert_eq!(crate::storage::utxostore::get_all_utxos_calls(), 0);
+        assert!(chunk.coins.len() <= 1024);
+        assert!(!chunk.coins.is_empty());
+    }
+
+    #[test]
+    fn utxo_chunk_serves_a_legacy_36_byte_coin() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Storage::new(dir.path()).unwrap());
+        let hash = store_genesis(&storage);
+        let utxo = UTXO {
+            value: 1,
+            script_pubkey: vec![OP_1].into(),
+            height: 0,
+            is_coinbase: false,
+        };
+        let bytes = crate::storage::utxo_value_codec::encode_utxo_with_codec(
+            storage.utxo_value_codec(),
+            &utxo,
+        )
+        .unwrap();
+        let mut key = [0u8; 36];
+        key[..32].copy_from_slice(&[8u8; 32]);
+        storage
+            .open_tree("utxos")
+            .unwrap()
+            .insert(&key, &bytes)
+            .unwrap();
+        crate::storage::utxostore::reset_get_all_utxos_calls();
+        let chunk = handle_get_utxo_chunk(
+            blvm_protocol::GetUtxoChunkMessage {
+                height: 0,
+                block_hash: hash,
+                chunk_index: 0,
+                chunk_size: 1024,
+            },
+            storage,
+        )
+        .unwrap();
+        assert_eq!(crate::storage::utxostore::get_all_utxos_calls(), 0);
+        assert_eq!(chunk.coins.len(), 1);
+        assert_eq!(chunk.coins[0].txid, [8u8; 32]);
+        assert_eq!(chunk.coins[0].vout, 0);
+    }
+
+    #[tokio::test]
+    async fn utxo_set_without_a_stored_row_does_not_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Storage::new(dir.path()).unwrap());
+        let hash = store_genesis(&storage);
+        crate::storage::utxostore::reset_get_all_utxos_calls();
+        let err = handle_get_utxo_set(
+            crate::network::protocol::GetUTXOSetMessage {
+                height: 0,
+                block_hash: hash,
+            },
+            Some(Arc::clone(&storage)),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not ready"), "{err}");
+        assert_eq!(crate::storage::utxostore::get_all_utxos_calls(), 0);
+        storage.refresh_tip_utxo_commitment().unwrap();
+        crate::storage::utxostore::reset_get_all_utxos_calls();
+        let set = handle_get_utxo_set(
+            crate::network::protocol::GetUTXOSetMessage {
+                height: 0,
+                block_hash: hash,
+            },
+            Some(storage),
+        )
+        .await
+        .unwrap();
+        assert_eq!(set.commitment.block_hash, hash);
+        assert_eq!(crate::storage::utxostore::get_all_utxos_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn utxo_proof_does_not_load_the_full_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Storage::new(dir.path()).unwrap());
+        let hash = store_genesis(&storage);
+        let outpoint = blvm_protocol::OutPoint {
+            hash: [6u8; 32],
+            index: 0,
+        };
+        storage
+            .utxos()
+            .add_utxo(
+                &outpoint,
+                &UTXO {
+                    value: 1,
+                    script_pubkey: vec![OP_1].into(),
+                    height: 0,
+                    is_coinbase: false,
+                },
+            )
+            .unwrap();
+        crate::storage::utxostore::reset_get_all_utxos_calls();
+        let err = handle_get_utxo_proof(
+            GetUTXOProofMessage {
+                request_id: 1,
+                tx_hash: outpoint.hash,
+                output_index: 0,
+                block_height: 0,
+                block_hash: hash,
+            },
+            Some(Arc::clone(&storage)),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not ready"), "{err}");
+        assert_eq!(crate::storage::utxostore::get_all_utxos_calls(), 0);
+        storage.refresh_tip_utxo_commitment().unwrap();
+        crate::storage::utxostore::reset_get_all_utxos_calls();
+        let proof = handle_get_utxo_proof(
+            GetUTXOProofMessage {
+                request_id: 1,
+                tx_hash: outpoint.hash,
+                output_index: 0,
+                block_height: 0,
+                block_hash: hash,
+            },
+            Some(storage),
+        )
+        .await
+        .unwrap();
+        assert_eq!(proof.tx_hash, outpoint.hash);
+        assert_eq!(crate::storage::utxostore::get_all_utxos_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn utxo_proof_rejects_a_hash_the_tip_tree_does_not_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Storage::new(dir.path()).unwrap());
+        let hash = store_genesis(&storage);
+        let outpoint = blvm_protocol::OutPoint {
+            hash: [7u8; 32],
+            index: 0,
+        };
+        storage
+            .utxos()
+            .add_utxo(
+                &outpoint,
+                &UTXO {
+                    value: 1,
+                    script_pubkey: vec![OP_1].into(),
+                    height: 0,
+                    is_coinbase: false,
+                },
+            )
+            .unwrap();
+        storage.refresh_tip_utxo_commitment().unwrap();
+        let err = handle_get_utxo_proof(
+            GetUTXOProofMessage {
+                request_id: 1,
+                tx_hash: outpoint.hash,
+                output_index: 0,
+                block_height: 0,
+                block_hash: [0u8; 32],
+            },
+            Some(storage),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("not the header") || err.to_string().contains("not ready"),
+            "{err}"
+        );
+        let _ = hash;
+    }
+
+    #[tokio::test]
+    async fn utxo_tip_check_without_a_stored_row_does_not_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Storage::new(dir.path()).unwrap());
+        let hash = store_genesis(&storage);
+        crate::storage::utxostore::reset_get_all_utxos_calls();
+        let err = handle_get_utxo_tip(
+            blvm_protocol::GetUtxoTipCheckMessage {
+                height: 0,
+                block_hash: hash,
+            },
+            Arc::clone(&storage),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not ready"), "{err}");
+        assert_eq!(crate::storage::utxostore::get_all_utxos_calls(), 0);
+        storage.refresh_tip_utxo_commitment().unwrap();
+        let tip = handle_get_utxo_tip(
+            blvm_protocol::GetUtxoTipCheckMessage {
+                height: 0,
+                block_hash: hash,
+            },
+            storage,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tip.commitment.block_hash, hash);
+    }
+
+    #[tokio::test]
+    async fn stored_tip_row_rebuilds_the_proof_tree_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Storage::new(dir.path()).unwrap());
+        let hash = store_genesis(&storage);
+        let outpoint = blvm_protocol::OutPoint {
+            hash: [4u8; 32],
+            index: 0,
+        };
+        storage
+            .utxos()
+            .add_utxo(
+                &outpoint,
+                &UTXO {
+                    value: 1,
+                    script_pubkey: vec![OP_1].into(),
+                    height: 0,
+                    is_coinbase: false,
+                },
+            )
+            .unwrap();
+        storage.refresh_tip_utxo_commitment().unwrap();
+        storage.clear_tip_tree_for_test();
+        assert!(
+            storage
+                .tip_utxo_proof(&outpoint, 0, hash)
+                .unwrap()
+                .is_none()
+        );
+        storage.refresh_tip_utxo_commitment().unwrap();
+        assert!(
+            storage
+                .tip_utxo_proof(&outpoint, 0, hash)
+                .unwrap()
+                .is_some()
+        );
     }
 }

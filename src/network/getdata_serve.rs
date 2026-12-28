@@ -33,6 +33,29 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{info, warn};
 
+/// Unique block bodies one `getdata` may load. IBD clients request 64.
+pub(crate) const MAX_GETDATA_BLOCK_BODIES: usize = 64;
+
+/// Drop duplicate inventory rows and omit block bodies past [`MAX_GETDATA_BLOCK_BODIES`].
+pub(crate) fn bound_getdata_inventory(inventory: &[InventoryVector]) -> Vec<InventoryVector> {
+    let mut seen = std::collections::HashSet::new();
+    let mut blocks = 0usize;
+    let mut out = Vec::new();
+    for item in inventory {
+        if !seen.insert((item.inv_type, item.hash)) {
+            continue;
+        }
+        if matches!(item.inv_type, MSG_BLOCK | MSG_WITNESS_BLOCK) {
+            if blocks >= MAX_GETDATA_BLOCK_BODIES {
+                continue;
+            }
+            blocks += 1;
+        }
+        out.push(item.clone());
+    }
+    out
+}
+
 fn inventory_requests_tx(inv_type: u32) -> bool {
     inv_type == MSG_TX
         || inv_type == MSG_WITNESS_TX
@@ -41,7 +64,7 @@ fn inventory_requests_tx(inv_type: u32) -> bool {
 
 impl NetworkManager {
     /// Answer a peer `getdata` using chain/mempool storage.
-    /// A body send failure is warned; remaining items are still served.
+    /// A body send failure stops the rest of this request.
     /// Missing storage sends notfound for the whole inventory.
     pub(crate) async fn serve_getdata_request(
         &self,
@@ -52,6 +75,11 @@ impl NetworkManager {
         if getdata.inventory.is_empty() {
             return Ok(());
         }
+
+        let bounded = GetDataMessage {
+            inventory: bound_getdata_inventory(&getdata.inventory),
+        };
+        let getdata = &bounded;
 
         let Some(storage) = self.storage().as_ref() else {
             return self
@@ -107,6 +135,7 @@ impl NetworkManager {
                                     peer_addr,
                                     e
                                 );
+                                return Err(e);
                             }
                         }
                         Ok(None) => missing.push(item.clone()),
@@ -142,6 +171,7 @@ impl NetworkManager {
                                     peer_addr,
                                     e
                                 );
+                                return Err(e);
                             }
                         }
                         Ok(None) => missing.push(item.clone()),
@@ -233,6 +263,7 @@ impl NetworkManager {
                                     peer_addr,
                                     e
                                 );
+                                return Err(e);
                             }
                         }
                         Ok(None) => missing.push(item.clone()),
@@ -268,6 +299,7 @@ impl NetworkManager {
                                     peer_addr,
                                     e
                                 );
+                                return Err(e);
                             }
                         }
                         Ok(None) => missing.push(item.clone()),

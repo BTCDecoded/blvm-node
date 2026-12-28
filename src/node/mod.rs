@@ -1300,6 +1300,9 @@ impl Node {
                                 "[START_COMPONENTS] IBD completed, current height: {}",
                                 new_height
                             );
+                            if let Err(e) = self.storage.persist_chain_utxo_stats() {
+                                warn!("Failed to persist UTXO stats after IBD: {e}");
+                            }
                         }
                         Ok(false) => {
                             warn!(
@@ -1346,6 +1349,9 @@ impl Node {
                 synced_tip
             );
         }
+
+        #[cfg(feature = "utxo-commitments")]
+        crate::storage::tip_commitment::spawn_tip_commitment_refresh(Arc::clone(&self.storage));
 
         info!("[START_COMPONENTS] Component startup complete");
 

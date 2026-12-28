@@ -413,6 +413,15 @@ impl SyncCoordinator {
         {
             Ok(()) => {
                 info!("Parallel IBD completed successfully");
+                if let Some(storage) = storage.as_ref() {
+                    if let Err(e) = storage.persist_chain_utxo_stats() {
+                        tracing::warn!("Failed to persist UTXO stats after IBD: {e}");
+                    }
+                    #[cfg(feature = "utxo-commitments")]
+                    crate::storage::tip_commitment::spawn_tip_commitment_refresh(Arc::clone(
+                        storage,
+                    ));
+                }
                 self.state_machine.transition_to(SyncState::Synced);
                 if let Some(ref ep) = ep_for_completion {
                     ep.publish_sync_state_changed("Blocks", "Synced").await;
@@ -1008,6 +1017,43 @@ impl SyncCoordinator {
             }
 
             stored_any = true;
+            if utxo_set.is_empty() {
+                let chain_height = storage.chain().get_height().ok().flatten().unwrap_or(0);
+                let header_height = storage.blocks().highest_stored_height().ok().flatten();
+                if !crate::node::run_loop::node_is_in_ibd(chain_height, header_height)
+                    && let Err(e) = storage.persist_chain_utxo_stats()
+                {
+                    tracing::warn!("Failed to persist UTXO stats after connect: {e}");
+                }
+            }
+            #[cfg(feature = "utxo-commitments")]
+            {
+                let chain_height = storage.chain().get_height().ok().flatten().unwrap_or(0);
+                let header_height = storage.blocks().highest_stored_height().ok().flatten();
+                if storage.chain().get_tip_hash().ok().flatten() == Some(block_hash)
+                    && !crate::node::run_loop::node_is_in_ibd(chain_height, header_height)
+                {
+                    if tokio::runtime::Handle::try_current().is_ok() {
+                        crate::storage::tip_commitment::spawn_tip_commitment_advance(
+                            Arc::clone(storage),
+                            block.header.prev_block_hash,
+                            block_hash,
+                            chain_height,
+                        );
+                    } else if let Ok(Some(undo)) = storage.blocks().get_undo_log(&block_hash) {
+                        if let Err(e) = storage.advance_tip_utxo_commitment(
+                            &block.header.prev_block_hash,
+                            &block_hash,
+                            chain_height,
+                            &undo,
+                        ) {
+                            tracing::warn!("tip UTXO commitment advance failed: {e}");
+                        }
+                    } else if let Err(e) = storage.refresh_tip_utxo_commitment() {
+                        tracing::warn!("tip UTXO commitment refresh failed: {e}");
+                    }
+                }
+            }
             if let Some(ref metrics) = metrics {
                 metrics.update_storage(|m| {
                     m.block_count += 1;
@@ -1421,14 +1467,17 @@ pub fn note_replay_skipped(through: u64) {
 }
 #[cfg(feature = "utxo-commitments")]
 pub fn stored_commitment_at(
-    _storage: &crate::storage::Storage,
+    storage: &crate::storage::Storage,
     height: u64,
     block_hash: [u8; 32],
 ) -> anyhow::Result<Option<blvm_protocol::utxo_commitments::data_structures::UtxoCommitment>> {
-    let snap = ACCEPTED_SNAPSHOT.lock().expect("accepted snapshot");
-    Ok(snap.as_ref().and_then(|snap| {
-        if snap.height == height && snap.block_hash == block_hash {
-            Some(
+    {
+        let snap = ACCEPTED_SNAPSHOT.lock().expect("accepted snapshot");
+        if let Some(snap) = snap.as_ref()
+            && snap.height == height
+            && snap.block_hash == block_hash
+        {
+            return Ok(Some(
                 blvm_protocol::utxo_commitments::data_structures::UtxoCommitment::new(
                     snap.merkle_root,
                     snap.total_supply,
@@ -1436,10 +1485,14 @@ pub fn stored_commitment_at(
                     snap.height,
                     snap.block_hash,
                 ),
-            )
-        } else {
-            None
+            ));
         }
+    }
+    let Some(store) = storage.commitments() else {
+        return Ok(None);
+    };
+    Ok(store.get_commitment(&block_hash)?.filter(|commitment| {
+        commitment.block_height == height && commitment.block_hash == block_hash
     }))
 }
 #[cfg(feature = "utxo-commitments")]

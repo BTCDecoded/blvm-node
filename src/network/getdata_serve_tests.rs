@@ -341,7 +341,11 @@ async fn a4_serve_getdata_pipe_serves_multi_block_inventory() {
             None => std::env::remove_var("BLVM_GETDATA_SERVE_PIPE"),
         }
     }
-    res.unwrap();
+    let err = res.unwrap_err();
+    assert!(
+        err.to_string().contains("not found"),
+        "send failure must stop the serve: {err}"
+    );
 }
 
 #[test]
@@ -434,4 +438,160 @@ fn plain_getdata_omits_the_witness_marker() {
     assert_eq!(plain_tx[28], 0x01);
     assert_eq!(witness_tx[28], 0x00);
     assert_eq!(witness_tx[29], 0x01);
+}
+
+#[test]
+fn getdata_inventory_dedups_and_caps_unique_blocks() {
+    let hash = [7u8; 32];
+    let dup = InventoryVector {
+        inv_type: MSG_BLOCK,
+        hash,
+    };
+    let copies = vec![dup.clone(); 100];
+    let unique = bound_getdata_inventory(&copies);
+    assert_eq!(unique.len(), 1);
+
+    let mut many = Vec::new();
+    for i in 0..65u8 {
+        let mut h = [0u8; 32];
+        h[0] = i;
+        many.push(InventoryVector {
+            inv_type: MSG_BLOCK,
+            hash: h,
+        });
+    }
+    let capped = bound_getdata_inventory(&many);
+    assert_eq!(capped.len(), 64);
+    assert_eq!(capped[0].hash[0], 0);
+    assert_eq!(capped[63].hash[0], 63);
+}
+
+fn store_serve_block(storage: &Storage, nonce: u64) -> [u8; 32] {
+    let block = Block {
+        header: BlockHeader {
+            version: 1,
+            prev_block_hash: [nonce as u8; 32],
+            merkle_root: [(nonce as u8).wrapping_add(1); 32],
+            timestamp: 1_700_000_000 + nonce,
+            bits: 0x0f00ffff,
+            nonce,
+        },
+        transactions: vec![].into(),
+    };
+    let hash = storage.blocks().get_block_hash(&block);
+    storage.blocks().store_block(&block).unwrap();
+    storage.blocks().store_height(nonce, &hash).unwrap();
+    let _ = storage.blocks().store_witness(&hash, &[]);
+    hash
+}
+
+async fn wired_serve_peer(
+    nm: &NetworkManager,
+) -> (SocketAddr, tokio::sync::mpsc::Receiver<Vec<u8>>) {
+    let peer: SocketAddr = "127.0.0.1:18446".parse().unwrap();
+    let (peer_conn, incoming) = crate::network::peer::Peer::pair_for_testing(peer);
+    nm.peer_manager_mutex()
+        .lock()
+        .await
+        .add_peer(
+            crate::network::transport::TransportAddr::Tcp(peer),
+            peer_conn,
+        )
+        .unwrap();
+    (peer, incoming)
+}
+
+fn count_block_messages(frames: &[Vec<u8>]) -> usize {
+    frames
+        .iter()
+        .filter(|frame| frame.len() >= 16 && frame[4..16].starts_with(b"block"))
+        .count()
+}
+
+#[tokio::test]
+async fn getdata_serve_loads_one_hundred_copies_once() {
+    let (_t, storage, nm) = network_with_storage();
+    let hash = store_serve_block(&storage, 1);
+    let (peer, mut incoming) = wired_serve_peer(&nm).await;
+    let getdata = GetDataMessage {
+        inventory: vec![
+            InventoryVector {
+                inv_type: MSG_BLOCK,
+                hash,
+            };
+            100
+        ],
+    };
+    nm.serve_getdata_request(peer, &getdata, ProtocolVersion::Regtest)
+        .await
+        .unwrap();
+    let mut frames = Vec::new();
+    while let Ok(frame) = incoming.try_recv() {
+        frames.push(frame);
+    }
+    assert_eq!(count_block_messages(&frames), 1);
+}
+
+#[tokio::test]
+async fn getdata_serve_sends_sixty_four_bodies_and_omits_the_sixty_fifth() {
+    let (_t, storage, nm) = network_with_storage();
+    let mut inventory = Vec::new();
+    for nonce in 1..=65u64 {
+        inventory.push(InventoryVector {
+            inv_type: MSG_BLOCK,
+            hash: store_serve_block(&storage, nonce),
+        });
+    }
+    let (peer, mut incoming) = wired_serve_peer(&nm).await;
+    let drain = tokio::spawn(async move {
+        let mut frames = Vec::new();
+        while let Some(frame) = incoming.recv().await {
+            frames.push(frame);
+            if count_block_messages(&frames) >= 64 {
+                break;
+            }
+        }
+        frames
+    });
+    nm.serve_getdata_request(
+        peer,
+        &GetDataMessage { inventory },
+        ProtocolVersion::Regtest,
+    )
+    .await
+    .unwrap();
+    let frames = tokio::time::timeout(std::time::Duration::from_secs(5), drain)
+        .await
+        .expect("serve of 64 bodies timed out")
+        .unwrap();
+    assert_eq!(count_block_messages(&frames), 64);
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame.len() >= 16 && frame[4..16].starts_with(b"notfound"))
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn getdata_full_outbound_queue_ends_serve() {
+    let (_t, storage, nm) = network_with_storage();
+    let mut inventory = Vec::new();
+    for nonce in 1..=20u64 {
+        inventory.push(InventoryVector {
+            inv_type: MSG_BLOCK,
+            hash: store_serve_block(&storage, nonce),
+        });
+    }
+    let (peer, _incoming) = wired_serve_peer(&nm).await;
+    let err = nm
+        .serve_getdata_request(
+            peer,
+            &GetDataMessage { inventory },
+            ProtocolVersion::Regtest,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Failed to send message"), "{err}");
 }

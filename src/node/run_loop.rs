@@ -232,6 +232,15 @@ pub(crate) async fn run(node: &mut super::Node) -> Result<()> {
                                     },
                                     "Failed to update UTXO stats cache",
                                 );
+                            } else {
+                                let best_header =
+                                    node.storage.blocks().highest_stored_height().ok().flatten();
+                                if !node_is_in_ibd(tip_height, best_header) {
+                                    log_error(
+                                        || node.storage.persist_chain_utxo_stats(),
+                                        "Failed to update UTXO stats cache",
+                                    );
+                                }
                             }
 
                             log_error(
@@ -274,31 +283,15 @@ pub(crate) async fn run(node: &mut super::Node) -> Result<()> {
 
                             #[cfg(feature = "utxo-commitments")]
                             {
-                                if !utxo_set.is_empty()
-                                    && let Some(pruning_manager) = node.storage.pruning()
-                                    && let (Some(commitment_store), Some(_utxostore)) = (
-                                        pruning_manager.commitment_store(),
-                                        pruning_manager.utxostore(),
-                                    )
-                                {
-                                    if let Err(e) = pruning_manager
-                                        .generate_commitment_from_current_state(
-                                            &block_hash,
-                                            tip_height,
-                                            &utxo_set,
-                                            &commitment_store,
-                                        )
-                                    {
-                                        warn!(
-                                            "Failed to generate commitment for block {}: {}",
-                                            tip_height, e
-                                        );
-                                    } else {
-                                        debug!(
-                                            "Generated UTXO commitment for block {}",
-                                            tip_height
-                                        );
-                                    }
+                                let best_header =
+                                    node.storage.blocks().highest_stored_height().ok().flatten();
+                                if !node_is_in_ibd(tip_height, best_header) {
+                                    crate::storage::tip_commitment::spawn_tip_commitment_advance(
+                                        Arc::clone(&node.storage),
+                                        block.header.prev_block_hash,
+                                        block_hash,
+                                        tip_height,
+                                    );
                                 }
                             }
 

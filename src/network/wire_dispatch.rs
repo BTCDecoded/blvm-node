@@ -1201,7 +1201,10 @@ impl NetworkManager {
                             storage.chain().consensus_network()?,
                         );
                         let mut pending: Vec<(u64, u64, u64)> = Vec::new();
+                        let mut pending_times: Vec<crate::network::header_time::PendingHeaderTime> =
+                            Vec::new();
                         let mut batch = Vec::new();
+                        let now = crate::utils::current_timestamp();
                         for header in &headers_msg.headers {
                             let next_height = height.saturating_add(1);
                             let meets = {
@@ -1241,9 +1244,26 @@ impl NetworkManager {
                             {
                                 break;
                             }
-                            pending.push((next_height, header.bits, header.timestamp));
-                            height = next_height;
                             let hash = blvm_consensus::block::block_header_hash(header);
+                            if storage.chain().is_invalid(&hash).unwrap_or(false) {
+                                break;
+                            }
+                            if !crate::network::header_time::header_clock_allows(
+                                header.timestamp,
+                                prev,
+                                &pending_times,
+                                &|parent| storage.blocks().get_header(parent).ok().flatten(),
+                                now,
+                            ) {
+                                break;
+                            }
+                            pending.push((next_height, header.bits, header.timestamp));
+                            pending_times.push(crate::network::header_time::PendingHeaderTime {
+                                hash,
+                                prev,
+                                timestamp: header.timestamp,
+                            });
+                            height = next_height;
                             batch.push((hash, header.clone(), height));
                             prev = hash;
                         }
@@ -1321,10 +1341,31 @@ impl NetworkManager {
                 return Ok(());
             }
             #[cfg(feature = "utxo-commitments")]
+            ProtocolMessage::GetUTXOSet(_) => {
+                let _ = self
+                    .peer_tx()
+                    .send(NetworkMessage::GetUTXOSetReceived(data, peer_addr));
+                return Ok(());
+            }
+            #[cfg(feature = "utxo-commitments")]
             ProtocolMessage::UTXOSet(_) => {
                 let _ = self
                     .peer_tx()
                     .send(NetworkMessage::UTXOSetReceived(data, peer_addr));
+                return Ok(());
+            }
+            #[cfg(feature = "utxo-commitments")]
+            ProtocolMessage::GetUTXOProof(_) => {
+                let _ = self
+                    .peer_tx()
+                    .send(NetworkMessage::GetUTXOProofReceived(data, peer_addr));
+                return Ok(());
+            }
+            #[cfg(feature = "utxo-commitments")]
+            ProtocolMessage::UTXOProof(_) => {
+                let _ = self
+                    .peer_tx()
+                    .send(NetworkMessage::UTXOProofReceived(data, peer_addr));
                 return Ok(());
             }
             #[cfg(feature = "utxo-commitments")]

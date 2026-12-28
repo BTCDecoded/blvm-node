@@ -563,7 +563,9 @@ impl NetworkManager {
         let tip_header = storage.chain().get_tip_header().ok().flatten();
         let tip_height = storage.chain().get_height().ok().flatten();
         let mut pending: Vec<(u64, u64, u64)> = Vec::new();
+        let mut pending_times: Vec<crate::network::header_time::PendingHeaderTime> = Vec::new();
         let mut batch = Vec::new();
+        let now = crate::utils::current_timestamp();
         for header in headers.iter().skip(start) {
             let next_height = height.saturating_add(1);
             let meets = {
@@ -606,6 +608,20 @@ impl NetworkManager {
             if storage.chain().is_invalid(&hash).unwrap_or(false) {
                 break;
             }
+            if !crate::network::header_time::header_clock_allows(
+                header.timestamp,
+                prev,
+                &pending_times,
+                &|parent| storage.blocks().get_header(parent).ok().flatten(),
+                now,
+            ) {
+                break;
+            }
+            pending_times.push(crate::network::header_time::PendingHeaderTime {
+                hash,
+                prev,
+                timestamp: header.timestamp,
+            });
             batch.push((hash, header.clone(), height));
             prev = hash;
         }

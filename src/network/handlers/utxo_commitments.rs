@@ -158,8 +158,11 @@ impl NetworkManager {
             .as_ref()
             .map(Arc::clone)
             .ok_or_else(|| anyhow::anyhow!("storage is required to serve a UTXO chunk"))?;
-        let response =
-            crate::network::protocol_extensions::handle_get_utxo_chunk(message, storage)?;
+        let response = tokio::task::spawn_blocking(move || {
+            crate::network::protocol_extensions::handle_get_utxo_chunk(message, storage)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("UTXO chunk join: {e}"))??;
         let wire = ProtocolParser::serialize_message(&ProtocolMessage::UtxoChunk(response))?;
         let response_bytes = wire.len() as u64;
         self.send_to_peer(peer_addr, wire).await?;
@@ -214,6 +217,49 @@ impl NetworkManager {
 
         self.bandwidth_protection()
             .record_utxo_tip_bandwidth(peer_addr, response_bytes)
+            .await;
+        Ok(())
+    }
+
+    pub(crate) async fn handle_get_utxo_proof_request(
+        &self,
+        data: Vec<u8>,
+        peer_addr: SocketAddr,
+    ) -> Result<()> {
+        match self
+            .bandwidth_protection()
+            .check_service_request(ServiceType::UtxoCommitments, peer_addr)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(anyhow::anyhow!(
+                    "UTXO proof bandwidth limit exceeded for peer {peer_addr}"
+                ));
+            }
+            Err(e) => {
+                warn!("Bandwidth check error for UTXO proof: {}", e);
+                return Err(anyhow::anyhow!("Bandwidth check failed: {e}"));
+            }
+        }
+
+        self.bandwidth_protection()
+            .record_service_request(ServiceType::UtxoCommitments, peer_addr)
+            .await;
+
+        let protocol_msg = ProtocolParser::parse_message(&data)?;
+        let message = match protocol_msg {
+            ProtocolMessage::GetUTXOProof(msg) => msg,
+            _ => return Err(anyhow::anyhow!("Expected GetUTXOProof message")),
+        };
+        let storage = self.storage().as_ref().map(Arc::clone);
+        let response =
+            crate::network::protocol_extensions::handle_get_utxo_proof(message, storage).await?;
+        let wire = ProtocolParser::serialize_message(&ProtocolMessage::UTXOProof(response))?;
+        let response_bytes = wire.len() as u64;
+        self.send_to_peer(peer_addr, wire).await?;
+        self.bandwidth_protection()
+            .record_service_bandwidth(ServiceType::UtxoCommitments, peer_addr, response_bytes)
             .await;
         Ok(())
     }

@@ -1062,3 +1062,117 @@ async fn store_headers_linking_to_tip_skips_invalid_and_replaces_invalid_slot_wi
     );
     assert_eq!(storage.blocks().get_hash_by_height(3).unwrap(), None);
 }
+
+fn probe_tip() -> (
+    tempfile::TempDir,
+    Arc<Storage>,
+    NetworkManager,
+    [u8; 32],
+    BlockHeader,
+) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(Storage::new(dir.path()).unwrap());
+    let genesis = blvm_protocol::genesis::regtest_genesis();
+    storage.chain().initialize(&genesis.header).unwrap();
+    let genesis_hash = blvm_consensus::block::block_header_hash(&genesis.header);
+    storage
+        .blocks()
+        .store_headers_batch(&[(genesis_hash, genesis.header.clone(), 0)])
+        .unwrap();
+    let tip_header = with_proof(BlockHeader {
+        version: 4,
+        prev_block_hash: genesis_hash,
+        merkle_root: [1u8; 32],
+        timestamp: 1_700_000_000,
+        bits: 0x207fffff,
+        nonce: 0,
+    });
+    let tip_hash = blvm_consensus::block::block_header_hash(&tip_header);
+    connect_tip(&storage, &tip_hash, &tip_header, 1);
+    let protocol = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap());
+    let nm = NetworkManager::new("127.0.0.1:0".parse().unwrap()).with_dependencies(
+        protocol,
+        Arc::clone(&storage),
+        Arc::new(MempoolManager::new()),
+    );
+    (dir, storage, nm, tip_hash, tip_header)
+}
+
+#[tokio::test]
+async fn probe_header_rejects_now_plus_7201() {
+    let (_dir, storage, nm, tip_hash, _) = probe_tip();
+    let now = crate::utils::current_timestamp();
+    let future = with_proof(BlockHeader {
+        version: 4,
+        prev_block_hash: tip_hash,
+        merkle_root: [0x11; 32],
+        timestamp: now + 7201,
+        bits: 0x207fffff,
+        nonce: 0,
+    });
+    let res = nm.store_headers_linking_to_tip(tip_hash, 1, &[future]);
+    assert_eq!(res.stored, 0);
+    assert_eq!(storage.blocks().get_hash_by_height(2).unwrap(), None);
+}
+
+#[tokio::test]
+async fn probe_header_rejects_timestamp_at_or_before_parent_mtp() {
+    let (_dir, storage, nm, tip_hash, tip_header) = probe_tip();
+    let stale = with_proof(BlockHeader {
+        version: 4,
+        prev_block_hash: tip_hash,
+        merkle_root: [0x12; 32],
+        timestamp: tip_header.timestamp,
+        bits: 0x207fffff,
+        nonce: 0,
+    });
+    let res = nm.store_headers_linking_to_tip(tip_hash, 1, &[stale]);
+    assert_eq!(res.stored, 0);
+    assert_eq!(storage.blocks().get_hash_by_height(2).unwrap(), None);
+}
+
+#[tokio::test]
+async fn probe_linking_work_valid_header_stores() {
+    let (_dir, storage, nm, tip_hash, _) = probe_tip();
+    let good = with_proof(BlockHeader {
+        version: 4,
+        prev_block_hash: tip_hash,
+        merkle_root: [0x13; 32],
+        timestamp: 1_700_000_015,
+        bits: 0x207fffff,
+        nonce: 0,
+    });
+    let good_hash = blvm_consensus::block::block_header_hash(&good);
+    let res = nm.store_headers_linking_to_tip(tip_hash, 1, &[good]);
+    assert_eq!(res.stored, 1);
+    assert_eq!(
+        storage.blocks().get_hash_by_height(2).unwrap(),
+        Some(good_hash)
+    );
+}
+
+#[tokio::test]
+async fn probe_mtp_walks_the_side_parent_hash() {
+    let (_dir, storage, nm, _tip_hash, tip_header) = probe_tip();
+    let side = with_proof(BlockHeader {
+        version: 4,
+        prev_block_hash: tip_header.prev_block_hash,
+        merkle_root: [0x21; 32],
+        timestamp: tip_header.timestamp + 1_000,
+        bits: 0x207fffff,
+        nonce: 0,
+    });
+    let side_hash = blvm_consensus::block::block_header_hash(&side);
+    storage.blocks().store_header(&side_hash, &side).unwrap();
+    storage.blocks().store_hash_height(1, &side_hash).unwrap();
+    let child = with_proof(BlockHeader {
+        version: 4,
+        prev_block_hash: side_hash,
+        merkle_root: [0x22; 32],
+        timestamp: side.timestamp,
+        bits: 0x207fffff,
+        nonce: 0,
+    });
+    let res = nm.store_headers_linking_to_tip(side_hash, 1, &[child]);
+    assert_eq!(res.stored, 0);
+}
