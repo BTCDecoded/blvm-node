@@ -475,6 +475,8 @@ async fn handle_peer_disconnected(nm: &NetworkManager, addr: TransportAddr) {
         nm.peer_tx_rate_limiters().lock().await.remove(&sock);
         nm.peer_tx_byte_rate_limiters().lock().await.remove(&sock);
         nm.peer_message_rates().lock().await.remove(&sock);
+        nm.pre_handshake_rates().lock().await.remove(&sock);
+        nm.pre_handshake_ignores().lock().await.remove(&sock);
         nm.inventory()
             .lock()
             .unwrap_or_else(|e| e.into_inner())

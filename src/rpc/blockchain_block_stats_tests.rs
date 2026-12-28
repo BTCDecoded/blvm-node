@@ -838,6 +838,79 @@ async fn loadtxoutset_replaces_a_checkpoint_with_the_loaded_coins() {
     );
 }
 
+#[tokio::test]
+async fn loadtxoutset_rejects_a_missing_snapshot_before_chainstate_init() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(Storage::new(temp.path()).unwrap());
+    assert!(storage.chain().load_chain_info().unwrap().is_none());
+    let protocol = Arc::new(
+        blvm_protocol::BitcoinProtocolEngine::new(blvm_protocol::ProtocolVersion::Regtest).unwrap(),
+    );
+    let err = BlockchainRpc::with_dependencies_and_protocol(Arc::clone(&storage), protocol)
+        .load_txout_set(&json!(["/no/such/assumeutxo.dat"]))
+        .await
+        .unwrap_err();
+    assert!(
+        storage.chain().load_chain_info().unwrap().is_none(),
+        "a missing snapshot must not initialize chainstate"
+    );
+    assert!(
+        !err.to_string()
+            .contains("AssumeUTXO requires initialized chainstate"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn loadtxoutset_without_protocol_still_rejects_an_uncompiled_snapshot() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(Storage::new(temp.path()).unwrap());
+    assert!(storage.chain().load_chain_info().unwrap().is_none());
+
+    let snap_dir = tempfile::TempDir::new().unwrap();
+    let mut file_set = blvm_protocol::UtxoSet::default();
+    file_set.insert(
+        OutPoint {
+            hash: [0xcc; 32],
+            index: 2,
+        },
+        Arc::new(blvm_protocol::UTXO {
+            value: 10_000_000,
+            script_pubkey: vec![OP_1].into(),
+            height: 200,
+            is_coinbase: true,
+        }),
+    );
+    let snap_header = BlockHeader {
+        version: 1,
+        prev_block_hash: [0u8; 32],
+        merkle_root: [0u8; 32],
+        timestamp: 1_234_567_890,
+        bits: 0x207f_ffff,
+        nonce: 0,
+    };
+    let block_hash = blvm_consensus::block::block_header_hash(&snap_header);
+    storage
+        .blocks()
+        .store_header(&block_hash, &snap_header)
+        .unwrap();
+    AssumeUtxoManager::new(snap_dir.path())
+        .create_snapshot(&file_set, block_hash, 200)
+        .unwrap();
+    let path = snap_dir.path().join("utxo_snapshot_200.dat");
+
+    let err = BlockchainRpc::with_dependencies(Arc::clone(&storage))
+        .load_txout_set(&json!([path.to_str().unwrap()]))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("snapshot block hash is not a compiled AssumeUTXO entry"),
+        "{err}"
+    );
+    assert!(storage.chain().load_chain_info().unwrap().is_none());
+}
+
 fn put_snapshot_coin_in(
     storage: &Storage,
     tree: &str,

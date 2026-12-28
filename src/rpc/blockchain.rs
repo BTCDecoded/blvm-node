@@ -1146,12 +1146,18 @@ impl BlockchainRpc {
             .ok_or_else(|| RpcError::invalid_params("loadtxoutset requires path (string)"))?;
 
         let path = Path::new(path_str);
-        let network = match storage.chain().consensus_network().ok() {
-            Some(blvm_protocol::types::Network::Testnet) => "testnet",
-            Some(blvm_protocol::types::Network::Testnet4) => "testnet4",
-            Some(blvm_protocol::types::Network::Regtest) => "regtest",
-            Some(blvm_protocol::types::Network::Signet) => "signet",
-            _ => "mainnet",
+        // Reject a missing or uncompiled snapshot before touching chainstate.
+        // Production tests build BlockchainRpc without a protocol engine.
+        let network = if let Some(name) = self.known_chain_name() {
+            name
+        } else {
+            match storage.chain().consensus_network().ok() {
+                Some(blvm_protocol::types::Network::Testnet) => "testnet",
+                Some(blvm_protocol::types::Network::Testnet4) => "testnet4",
+                Some(blvm_protocol::types::Network::Regtest) => "regtest",
+                Some(blvm_protocol::types::Network::Signet) => "signet",
+                _ => "mainnet",
+            }
         };
         let manager = AssumeUtxoManager::new_for_network(".", network);
         let (utxo_set, metadata) = manager
@@ -1203,41 +1209,32 @@ impl BlockchainRpc {
             .get_header(&metadata.block_hash)?
             .ok_or_else(|| RpcError::invalid_params("snapshot block header is not stored"))?;
 
-        // A checkpoint with rows is the chain. Leave it in place and the loaded
-        // coins stay invisible while the old checkpoint coins remain spendable.
-        storage.clear_ibd_snapshot_trees();
-        storage.chain().force_reset_engine_checkpoint_metadata()?;
-        storage.utxos().store_utxo_set(&utxo_set)?;
-        storage.chain().set_snapshot_tip(
-            &metadata.block_hash,
-            metadata.block_height,
-            &tip_header,
-        )?;
         if storage
             .chain()
-            .get_chainwork(&metadata.block_hash)?
+            .load_chain_info()
+            .map_err(|e| RpcError::internal_error(e.to_string()))?
             .is_none()
         {
-            let work = storage.chainwork_through_header(&tip_header, metadata.block_height)?;
+            let Some(protocol) = self.protocol.as_ref() else {
+                return Err(
+                    RpcError::internal_error("AssumeUTXO requires initialized chainstate").into(),
+                );
+            };
+            let np = protocol.get_network_params();
             storage
                 .chain()
-                .store_chainwork(&metadata.block_hash, work)?;
+                .initialize_from_network_metadata(
+                    &np.genesis_block.header,
+                    &np.network_name,
+                    np.max_target as u64,
+                    np.halving_interval,
+                )
+                .map_err(|e| RpcError::internal_error(e.to_string()))?;
         }
+
         storage
-            .chain()
-            .force_set_ibd_utxo_watermark(metadata.block_height)?;
-        let total_amount =
-            crate::storage::chainstate::utxo_money_total(utxo_set.values().map(|utxo| utxo.value))?;
-        let stats = crate::storage::chainstate::UTXOStats {
-            height: metadata.block_height,
-            txouts: utxo_set.len() as u64,
-            total_amount,
-            muhash: metadata.utxo_hash,
-            transactions: 0,
-        };
-        storage
-            .chain()
-            .store_utxo_stats(&metadata.block_hash, &stats)?;
+            .activate_assumeutxo_snapshot(&utxo_set, &metadata, Some(&tip_header))
+            .map_err(|e| RpcError::internal_error(e.to_string()))?;
 
         Ok(json!({
             "base_blockhash": encode_hash32_rpc(&metadata.block_hash),

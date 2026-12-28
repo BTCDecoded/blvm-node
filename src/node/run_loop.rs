@@ -470,6 +470,34 @@ pub(crate) async fn run(node: &mut super::Node) -> Result<()> {
             if let Ok(Some(h)) = node.storage.chain().get_height() {
                 current_height = h.saturating_add(1);
             }
+            #[cfg(feature = "production")]
+            {
+                let data_dir = node.data_dir.as_path();
+                if crate::storage::assumeutxo::read_base_blockhash_marker(data_dir)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    let network = node
+                        .config
+                        .as_ref()
+                        .and_then(|c| c.protocol_version.as_deref())
+                        .unwrap_or("regtest");
+                    let peer_addresses: Vec<String> = node
+                        .network
+                        .peer_addresses_for_ibd()
+                        .iter()
+                        .map(|addr| addr.to_string())
+                        .collect();
+                    crate::node::background_validation::ensure_assumeutxo_background_validation(
+                        data_dir,
+                        network,
+                        Arc::clone(&node.protocol),
+                        Arc::clone(&node.network),
+                        peer_addresses,
+                    );
+                }
+            }
         }
 
         // Maintain steady-state outbound peer slots (~30s) so dropped peers are replaced

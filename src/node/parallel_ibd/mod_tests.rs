@@ -5733,3 +5733,58 @@ mod invalid_block_marking_c2_tests {
         }
     }
 }
+
+#[serial_test::serial(ibd)]
+#[test]
+fn background_session_does_not_replace_or_clear_the_live_assigner() {
+    use crate::node::parallel_ibd::chunk_assigner::ChunkAssigner;
+    use std::sync::Arc;
+
+    let live = Arc::new(ChunkAssigner::new(
+        vec![(1, 2)],
+        vec!["live".into()],
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        1,
+        true,
+    ));
+    live.set_header_tip(42);
+    let background = Arc::new(ChunkAssigner::new(
+        vec![(1, 2)],
+        vec!["background".into()],
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        1,
+        true,
+    ));
+    background.set_header_tip(7);
+
+    clear_live_assigner();
+    publish_session_assigner(true, &live);
+    assert_eq!(live_header_tip(), 42);
+    publish_session_assigner(false, &background);
+    assert_eq!(live_header_tip(), 42);
+    retire_session_assigner(false);
+    assert_eq!(live_header_tip(), 42);
+    retire_session_assigner(true);
+    assert_eq!(live_header_tip(), 0);
+}
+
+#[test]
+fn background_parallel_ibd_does_not_claim_the_live_session() {
+    let ibd = ParallelIBD::new(ParallelIBDConfig::default()).with_live_session(false);
+    assert!(!ibd.live_session());
+    let live = ParallelIBD::new(ParallelIBDConfig::default());
+    assert!(live.live_session());
+}
+
+#[serial_test::serial(ibd)]
+#[test]
+fn background_session_id_is_independent_of_the_live_ibd_session() {
+    let live_before = PARALLEL_IBD_SESSION_ID.load(Ordering::Acquire);
+    let background = BACKGROUND_IBD_SESSION_ID.fetch_add(1, Ordering::AcqRel) + 1;
+    PARALLEL_IBD_SESSION_ID.fetch_add(1, Ordering::AcqRel);
+    assert_eq!(
+        BACKGROUND_IBD_SESSION_ID.load(Ordering::Acquire),
+        background
+    );
+    PARALLEL_IBD_SESSION_ID.store(live_before, Ordering::Release);
+}

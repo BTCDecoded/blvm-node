@@ -892,9 +892,7 @@ impl Node {
         if current_height == 0
             && let Some(block_hash) = self.config_sub(|c| c.assumeutxo_blockhash.as_ref())
         {
-            use crate::storage::assumeutxo::{
-                open_trust_anchor_snapshot, write_base_blockhash_marker,
-            };
+            use crate::storage::assumeutxo::open_trust_anchor_snapshot;
             let network = self
                 .config
                 .as_ref()
@@ -905,7 +903,7 @@ impl Node {
                 Ok(Some((utxo_set, metadata))) => {
                     if let Err(e) = self
                         .storage
-                        .load_assumeutxo_snapshot(&utxo_set, &metadata, None)
+                        .activate_assumeutxo_snapshot(&utxo_set, &metadata, None)
                     {
                         warn!(
                             "AssumeUTXO: failed to load snapshot into storage: {}. Falling back to full IBD.",
@@ -914,13 +912,6 @@ impl Node {
                     } else {
                         current_height = metadata.block_height;
                         initial_utxo_set = utxo_set;
-                        if let Err(e) = write_base_blockhash_marker(data_dir, &metadata.block_hash)
-                        {
-                            warn!(
-                                "AssumeUTXO: failed to write chainstate_snapshot marker: {}",
-                                e
-                            );
-                        }
                         info!(
                             "AssumeUTXO: loaded snapshot at height {}, continuing sync from tip",
                             current_height
@@ -950,34 +941,30 @@ impl Node {
         // AssumeUTXO: spawn background validation when snapshot is active (marker present)
         #[cfg(feature = "production")]
         {
-            use crate::storage::assumeutxo::{
-                height_for_blockhash, is_background_validated, read_base_blockhash_marker,
-            };
+            use crate::storage::assumeutxo::read_base_blockhash_marker;
             let data_dir = std::path::Path::new(&self.data_dir);
             if crate::storage::assumeutxo::active_chainstate_refused(data_dir) {
                 return Err(anyhow::anyhow!(
                     "assumeutxo active chainstate refused: commitment status is Failed"
                 ));
             }
-            if let Ok(Some(base_blockhash)) = read_base_blockhash_marker(data_dir)
-                && !is_background_validated(data_dir, &base_blockhash)
+            if read_base_blockhash_marker(data_dir)
+                .ok()
+                .flatten()
+                .is_some()
             {
                 let network = self
                     .config
                     .as_ref()
                     .and_then(|c| c.protocol_version.as_deref())
                     .unwrap_or("regtest");
-                if let Some(base_height) = height_for_blockhash(network, &base_blockhash) {
-                    crate::node::background_validation::spawn_assumeutxo_background_validation(
-                        data_dir,
-                        base_blockhash,
-                        base_height,
-                        network,
-                        Arc::clone(&self.protocol),
-                        Arc::clone(&self.network),
-                        peer_addresses.clone(),
-                    );
-                }
+                crate::node::background_validation::ensure_assumeutxo_background_validation(
+                    data_dir,
+                    network,
+                    Arc::clone(&self.protocol),
+                    Arc::clone(&self.network),
+                    peer_addresses.clone(),
+                );
             }
         }
 

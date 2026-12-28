@@ -14,7 +14,10 @@ use crate::storage::assumeutxo::{
 use anyhow::Result;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{error, info, warn};
+
+static BACKGROUND_VALIDATION_RUNNING: AtomicBool = AtomicBool::new(false);
 
 const CHAINSTATE_BACKGROUND_DIR: &str = "chainstate_background";
 
@@ -55,21 +58,35 @@ pub fn connect_historical_block(
     Ok((result, utxo_set))
 }
 
-/// Spawn background validation when assumeutxo is active.
+/// Start background validation when a snapshot marker is present and unfinished.
 ///
-/// Runs IBD from genesis to base_height in a separate chainstate. When complete,
-/// hashes the UTXO set and compares to chainparams. Writes a validated marker
-/// on success.
+/// A peer shortage leaves the job unstarted so a later call can retry. An
+/// in-process flag keeps startup and the run loop from spawning two jobs.
 #[cfg(feature = "production")]
-pub fn spawn_assumeutxo_background_validation(
+pub fn ensure_assumeutxo_background_validation(
     data_dir: &Path,
-    base_blockhash: [u8; 32],
-    base_height: u64,
     network: &str,
     protocol: Arc<blvm_protocol::BitcoinProtocolEngine>,
     network_manager: Arc<crate::network::NetworkManager>,
     peer_addresses: Vec<String>,
 ) {
+    use crate::storage::assumeutxo::{
+        height_for_blockhash, is_background_validated, read_base_blockhash_marker,
+    };
+
+    if BACKGROUND_VALIDATION_RUNNING.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(Some(base_blockhash)) = read_base_blockhash_marker(data_dir) else {
+        return;
+    };
+    if is_background_validated(data_dir, &base_blockhash) {
+        return;
+    }
+    let Some(base_height) = height_for_blockhash(network, &base_blockhash) else {
+        return;
+    };
+
     let min_peers = if std::env::var("BLVM_IBD_PEERS")
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false)
@@ -80,10 +97,17 @@ pub fn spawn_assumeutxo_background_validation(
     };
     if peer_addresses.len() < min_peers {
         warn!(
-            "AssumeUTXO background validation: not enough peers (have {}, need {}), skipping",
+            "AssumeUTXO background validation: not enough peers (have {}, need {}), waiting",
             peer_addresses.len(),
             min_peers
         );
+        return;
+    }
+
+    if BACKGROUND_VALIDATION_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
         return;
     }
 
@@ -104,7 +128,33 @@ pub fn spawn_assumeutxo_background_validation(
         {
             error!("AssumeUTXO background validation failed: {}", e);
         }
+        BACKGROUND_VALIDATION_RUNNING.store(false, Ordering::Release);
     });
+}
+
+/// Spawn background validation when assumeutxo is active.
+///
+/// Runs IBD from genesis to base_height in a separate chainstate. When complete,
+/// hashes the UTXO set and compares to chainparams. Writes a validated marker
+/// on success.
+#[cfg(feature = "production")]
+pub fn spawn_assumeutxo_background_validation(
+    data_dir: &Path,
+    base_blockhash: [u8; 32],
+    base_height: u64,
+    network: &str,
+    protocol: Arc<blvm_protocol::BitcoinProtocolEngine>,
+    network_manager: Arc<crate::network::NetworkManager>,
+    peer_addresses: Vec<String>,
+) {
+    let _ = (base_blockhash, base_height);
+    ensure_assumeutxo_background_validation(
+        data_dir,
+        network,
+        protocol,
+        network_manager,
+        peer_addresses,
+    );
 }
 
 #[cfg(feature = "production")]
@@ -127,26 +177,38 @@ async fn run_background_validation(
     let backend = crate::storage::database::default_backend();
     let storage = Storage::with_backend(&bg_dir, backend)?;
     let storage_arc = Arc::new(storage);
+    if storage_arc.chain().load_chain_info()?.is_none() {
+        let np = protocol.get_network_params();
+        storage_arc.chain().initialize_from_network_metadata(
+            &np.genesis_block.header,
+            &np.network_name,
+            np.max_target as u64,
+            np.halving_interval,
+        )?;
+        let genesis_hash = storage_arc
+            .chain()
+            .get_tip_hash()?
+            .unwrap_or_else(|| blvm_consensus::block::block_header_hash(&np.genesis_block.header));
+        let bs = storage_arc.blocks();
+        bs.store_header(&genesis_hash, &np.genesis_block.header)?;
+        bs.store_height(0, &genesis_hash)?;
+        bs.store_recent_header(0, &np.genesis_block.header)?;
+    }
     let blockstore = storage_arc.blocks();
 
     let mut config = ParallelIBDConfig::default();
     config.network = protocol.get_protocol_version().consensus_network();
-    let mut parallel_ibd = ParallelIBD::new(config);
+    let mut parallel_ibd = ParallelIBD::new(config)
+        .with_hashcover_activation_height(protocol.hashcover_activation_height())
+        .with_hashstone_activation_height(protocol.hashstone_activation_height())
+        .with_panic_activation_height(protocol.panic_activation_height())
+        .with_signet_challenge(protocol.get_network_params().signet_challenge.clone())
+        .with_live_session(false);
     parallel_ibd.initialize_peers(&peer_addresses);
     let parallel_ibd = Arc::new(parallel_ibd);
 
     let mut utxo_set = blvm_protocol::UtxoSet::default();
-    struct RestoreMarkLive;
-    impl Drop for RestoreMarkLive {
-        fn drop(&mut self) {
-            crate::node::parallel_ibd::PARALLEL_IBD_MARK_LIVE
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
-    }
-    crate::node::parallel_ibd::PARALLEL_IBD_MARK_LIVE
-        .store(false, std::sync::atomic::Ordering::Release);
-    let restore_mark_live = RestoreMarkLive;
-    let sync_result = parallel_ibd
+    parallel_ibd
         .sync_parallel(
             0,
             base_height,
@@ -158,9 +220,7 @@ async fn run_background_validation(
             Some(network_manager),
             None, // EventPublisher not available in background validation
         )
-        .await;
-    drop(restore_mark_live);
-    sync_result?;
+        .await?;
 
     info!(
         "AssumeUTXO background validation: IBD complete at height {}, verifying UTXO hash",
@@ -227,6 +287,7 @@ mod tests {
     use blvm_protocol::block::BlockValidationContext;
     use blvm_protocol::types::Network;
     use blvm_protocol::{UtxoSet, ValidationResult};
+    use std::sync::Arc;
 
     #[test]
     fn a_commitment_mismatch_persists_failed_and_refuses_the_next_start() {
@@ -276,5 +337,58 @@ mod tests {
         assert!(matches!(result, ValidationResult::Valid));
         assert_eq!(utxo.len(), 0);
         assert!(events.notified().is_empty());
+    }
+
+    #[cfg(feature = "production")]
+    #[serial_test::serial(assumeutxo_bg)]
+    #[tokio::test]
+    async fn peer_shortage_leaves_background_validation_unstarted() {
+        use super::BACKGROUND_VALIDATION_RUNNING;
+        use crate::network::NetworkManager;
+        use std::sync::atomic::Ordering;
+
+        BACKGROUND_VALIDATION_RUNNING.store(false, Ordering::Release);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::assumeutxo::write_base_blockhash_marker(dir.path(), &[0x01; 32]).unwrap();
+        let protocol = Arc::new(
+            blvm_protocol::BitcoinProtocolEngine::new(blvm_protocol::ProtocolVersion::Regtest)
+                .unwrap(),
+        );
+        let network = Arc::new(NetworkManager::new("127.0.0.1:0".parse().unwrap()));
+        super::ensure_assumeutxo_background_validation(
+            dir.path(),
+            "regtest",
+            protocol,
+            network,
+            Vec::new(),
+        );
+        assert!(!BACKGROUND_VALIDATION_RUNNING.load(Ordering::Acquire));
+    }
+
+    #[cfg(feature = "production")]
+    #[serial_test::serial(assumeutxo_bg)]
+    #[tokio::test]
+    async fn once_guard_does_not_start_a_second_background_job() {
+        use super::BACKGROUND_VALIDATION_RUNNING;
+        use crate::network::NetworkManager;
+        use std::sync::atomic::Ordering;
+
+        BACKGROUND_VALIDATION_RUNNING.store(true, Ordering::Release);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::assumeutxo::write_base_blockhash_marker(dir.path(), &[0x01; 32]).unwrap();
+        let protocol = Arc::new(
+            blvm_protocol::BitcoinProtocolEngine::new(blvm_protocol::ProtocolVersion::Regtest)
+                .unwrap(),
+        );
+        let network = Arc::new(NetworkManager::new("127.0.0.1:0".parse().unwrap()));
+        super::ensure_assumeutxo_background_validation(
+            dir.path(),
+            "regtest",
+            protocol,
+            network,
+            vec!["127.0.0.1:18444".into(), "127.0.0.1:18445".into()],
+        );
+        assert!(BACKGROUND_VALIDATION_RUNNING.load(Ordering::Acquire));
+        BACKGROUND_VALIDATION_RUNNING.store(false, Ordering::Release);
     }
 }
