@@ -1356,16 +1356,18 @@ impl NetworkManager {
             }
             #[cfg(feature = "utxo-commitments")]
             ProtocolMessage::GetUTXOProof(_) => {
-                let _ = self
-                    .peer_tx()
-                    .send(NetworkMessage::GetUTXOProofReceived(data, peer_addr));
+                // Stay on the existing public NetworkMessage set. Handle on this
+                // dispatch path, which already runs from the sequential message loop.
+                if let Err(e) = self.handle_get_utxo_proof_request(data, peer_addr).await {
+                    warn!("Error handling GetUTXOProof from {peer_addr}: {e}");
+                }
                 return Ok(());
             }
             #[cfg(feature = "utxo-commitments")]
             ProtocolMessage::UTXOProof(_) => {
-                let _ = self
-                    .peer_tx()
-                    .send(NetworkMessage::UTXOProofReceived(data, peer_addr));
+                if let Ok(ProtocolMessage::UTXOProof(msg)) = ProtocolParser::parse_message(&data) {
+                    self.complete_request_from_peer(msg.request_id, peer_addr, data);
+                }
                 return Ok(());
             }
             #[cfg(feature = "utxo-commitments")]

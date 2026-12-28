@@ -96,10 +96,6 @@ pub enum NetworkMessage {
     #[cfg(feature = "utxo-commitments")]
     GetUTXOSetReceived(Vec<u8>, SocketAddr), // (data, peer_addr)
     #[cfg(feature = "utxo-commitments")]
-    GetUTXOProofReceived(Vec<u8>, SocketAddr),
-    #[cfg(feature = "utxo-commitments")]
-    UTXOProofReceived(Vec<u8>, SocketAddr),
-    #[cfg(feature = "utxo-commitments")]
     GetUtxoChunkReceived(Vec<u8>, SocketAddr),
     #[cfg(feature = "utxo-commitments")]
     UtxoChunkReceived(Vec<u8>, SocketAddr),
