@@ -901,9 +901,17 @@ impl MemoryAge {
     /// the whole age stalls (`PIN_BLOCKED` with 20–40 runs piled up) even though older
     /// frozen runs below the pin window are ready to drain.
     fn mergeable_prefix_len(runs: &[Arc<MemoryRun>], min_pin: Option<i32>) -> usize {
+        // The mutable tip is still being appended. If a merge takes it, the append
+        // path clones that tip into a replacement run while the merge writes the
+        // same entries to the next age. A later merge can then cancel a Delete
+        // against one copy and leave the other Add live.
+        let frozen = runs.iter().take_while(|run| !run.is_mutable).count();
         match min_pin {
-            None => runs.len(),
-            Some(pin) => runs.iter().take_while(|r| r.height_range.1 < pin).count(),
+            None => frozen,
+            Some(pin) => runs[..frozen]
+                .iter()
+                .take_while(|r| r.height_range.1 < pin)
+                .count(),
         }
     }
 
@@ -1208,6 +1216,31 @@ mod tests {
         assert!(!runs[1].is_mutable, "prebuilt run must be frozen");
         assert_eq!(age.lookup_key(&k1, 0, i32::MAX), Some(100));
         assert_eq!(age.lookup_key(&k2, 0, i32::MAX), Some(200));
+    }
+
+    #[test]
+    fn merge_does_not_take_the_mutable_tip() {
+        // fan_in runs, last one still mutable. A merge that takes `fan_in` runs
+        // would include that tip when nothing is pinned.
+        let age = MemoryAge::new(true, 2);
+        let entries = vec![OutputKV::new_add(make_key(1), 1, 100)];
+        let dir = super::super::memory_run::Directory::build(&entries);
+        let filter = super::super::memory_run::BloomFilter::build(&entries);
+        let frozen = Arc::new(MemoryRun::build_presorted_with_accel(
+            entries, 1, dir, filter,
+        ));
+        age.append_prebuilt_frozen(frozen);
+        age.append_presorted(vec![OutputKV::new_add(make_key(9), 9, 9)], 9);
+        let runs = age.snapshot_runs();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.last().is_some_and(|run| run.is_mutable));
+        let taken = age.take_for_merge().expect("a frozen run is mergeable");
+        assert!(
+            taken.iter().all(|run| !run.is_mutable),
+            "merge took the mutable tip"
+        );
+        assert_eq!(taken.len(), 1);
+        age.complete_merge(1, &taken);
     }
 
     #[test]
