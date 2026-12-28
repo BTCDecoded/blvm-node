@@ -1219,6 +1219,7 @@ fn muhash_fold_through(
     through: u64,
 ) -> Result<()> {
     const MUHASH_BARRIER_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+    folder.allow_through(through);
     muhash_fold_ready(folder, rx, acc);
     let started = std::time::Instant::now();
     while folder.folded_through() < through {
