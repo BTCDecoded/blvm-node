@@ -53,7 +53,9 @@ fn rpc(datadir: &Path, rpc_addr: SocketAddr, method: &str, params: Value) -> Res
         .write_all(req.as_bytes())
         .map_err(|e| e.to_string())?;
     let mut resp = String::new();
-    stream.read_to_string(&mut resp).map_err(|e| e.to_string())?;
+    stream
+        .read_to_string(&mut resp)
+        .map_err(|e| e.to_string())?;
     let payload = resp
         .split("\r\n\r\n")
         .nth(1)
@@ -193,13 +195,7 @@ fn wait_phase3(node: &NodeProc, tip: u64) -> Value {
 }
 
 fn connect_peer(node: &NodeProc, peer: &str) {
-    rpc(
-        &node.datadir,
-        node.rpc,
-        "addnode",
-        json!([peer, "add"]),
-    )
-    .expect("addnode");
+    rpc(&node.datadir, node.rpc, "addnode", json!([peer, "add"])).expect("addnode");
 }
 
 #[test]

@@ -132,9 +132,7 @@ fn live_muhash_and_count(db: &UtxoDatabase) -> ([u8; 32], usize) {
     let live = db.scan_live();
     let ids: Vec<OutputId> = live.iter().map(|kv| kv.id).collect();
     let mut details: Vec<OutputDetail> = Vec::with_capacity(ids.len());
-    let fetched = db
-        .fetch(&ids, &mut details)
-        .expect("fetch live outputs");
+    let fetched = db.fetch(&ids, &mut details).expect("fetch live outputs");
     assert_eq!(fetched, live.len(), "live outputs missing from the table");
     let mut mh = MuHash3072::new();
     for (kv, det) in live.iter().zip(details.iter()) {
@@ -204,7 +202,10 @@ fn interrupted_commit_resume_matches_uninterrupted_utxo_set() {
     let clean = UtxoDatabase::open_with_commit_mode(&clean_path, 256, true).expect("open clean");
     apply_range(&clean, 1, TIP_HEIGHT);
     let clean_live = live_muhash_and_count(&clean);
-    assert_eq!(clean_live, expected, "uninterrupted engine disagrees with the reference set");
+    assert_eq!(
+        clean_live, expected,
+        "uninterrupted engine disagrees with the reference set"
+    );
     drop(clean);
 
     let resume_dir = tempfile::tempdir().expect("resume dir");
@@ -280,7 +281,10 @@ fn lagging_commit_seal_resume_matches_uninterrupted_utxo_set() {
         "lagging seal restored {} coins, sealed height has {}",
         at_commit.1, expect_commit.1
     );
-    assert_eq!(at_commit.0, expect_commit.0, "lagging seal MuHash differs at the sealed height");
+    assert_eq!(
+        at_commit.0, expect_commit.0,
+        "lagging seal MuHash differs at the sealed height"
+    );
     apply_range(&resumed, SEAL_HEIGHT + 1, TIP_HEIGHT);
     let resumed_live = live_muhash_and_count(&resumed);
     assert_eq!(
@@ -288,7 +292,10 @@ fn lagging_commit_seal_resume_matches_uninterrupted_utxo_set() {
         "lagging-seal resume UTXO count {} != uninterrupted {}",
         resumed_live.1, expected.1
     );
-    assert_eq!(resumed_live.0, expected.0, "lagging-seal resume MuHash differs");
+    assert_eq!(
+        resumed_live.0, expected.0,
+        "lagging-seal resume MuHash differs"
+    );
 }
 
 /// Same lagging seal as the live interrupt, on a chain long enough to spill
