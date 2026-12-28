@@ -114,6 +114,10 @@ pub(crate) static IBD_DOWNLOAD_FATAL: AtomicBool = AtomicBool::new(false);
 /// Monotonic session id; coordinator tasks exit when this no longer matches their id.
 pub(crate) static PARALLEL_IBD_SESSION_ID: AtomicU64 = AtomicU64::new(0);
 
+/// Background AssumeUTXO validation uses its own session id so a live IBD start
+/// cannot supersede the historical coordinator.
+pub(crate) static BACKGROUND_IBD_SESSION_ID: AtomicU64 = AtomicU64::new(0);
+
 /// Feeder buffer block count (updated by validation loop) for export start gating.
 pub(crate) static IBD_FEEDER_BUFFER_BLOCKS: AtomicUsize = AtomicUsize::new(0);
 /// N13: validation publishes the tip height it is waiting for. Inserts of other
@@ -715,6 +719,28 @@ pub(crate) fn register_live_assigner(assigner: &Arc<chunk_assigner::ChunkAssigne
 
 pub(crate) fn clear_live_assigner() {
     *live_assigner_slot().lock().unwrap() = None;
+}
+
+/// Background AssumeUTXO validation must not replace or clear the live WAN assigner.
+pub(crate) fn publish_session_assigner(
+    marked_live: bool,
+    assigner: &Arc<chunk_assigner::ChunkAssigner>,
+) {
+    if marked_live {
+        register_live_assigner(assigner);
+    }
+}
+
+pub(crate) fn retire_session_assigner(live_session: bool) {
+    if live_session && PARALLEL_IBD_MARK_LIVE.load(Ordering::Acquire) {
+        clear_live_assigner();
+    }
+}
+
+pub(crate) fn stop_live_checkpoint_export(live_session: bool) {
+    if live_session {
+        CHECKPOINT_EXPORT_STOP.store(true, Ordering::Release);
+    }
 }
 
 /// Header tip the coordinator last published. `0` before the assigner is registered.
@@ -1412,9 +1438,10 @@ struct ParallelIbdSessionGuard {
 
 impl Drop for ParallelIbdSessionGuard {
     fn drop(&mut self) {
-        if self.marked_live {
-            PARALLEL_IBD_SESSION_ACTIVE.store(false, Ordering::Release);
+        if !self.marked_live {
+            return;
         }
+        PARALLEL_IBD_SESSION_ACTIVE.store(false, Ordering::Release);
         memory::reset_ibd_pressure_on_session_end();
         wire_txids::clear_wire_tx_ids();
         if let Some(network) = self.network.take() {
@@ -4080,6 +4107,8 @@ pub struct ParallelIBD {
     panic_activation_height: Option<u64>,
     /// Optional custom signet challenge script override (`None` = default signet challenge).
     signet_challenge: Option<Vec<u8>>,
+    /// When false, `sync_parallel` leaves the live IBD session flags and tx-relay gate alone.
+    live_session: bool,
 }
 
 struct IbdCoordinatorCtx {
@@ -4093,6 +4122,7 @@ struct IbdCoordinatorCtx {
     coord_buffer_limit: usize,
     coord_engine_mode: bool,
     coord_session_id_for_task: u64,
+    coord_live_session: bool,
     download_timeout_secs_for_coord: u64,
     effective_end_live_for_coord: Arc<AtomicU64>,
     feeder_state_for_coord: feeder::FeederState,
@@ -5426,7 +5456,7 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
             if let Some(h) = progress_handle.as_ref() {
                 h.abort();
             }
-            CHECKPOINT_EXPORT_STOP.store(true, Ordering::Release);
+            stop_live_checkpoint_export(self_ibd.live_session);
             if let Some(h) = periodic_checkpoint_handle.take() {
                 let _ = h.join();
             }
@@ -5439,7 +5469,7 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
             if let Some(h) = progress_handle.as_ref() {
                 h.abort();
             }
-            CHECKPOINT_EXPORT_STOP.store(true, Ordering::Release);
+            stop_live_checkpoint_export(self_ibd.live_session);
             if let Some(h) = periodic_checkpoint_handle.take() {
                 let _ = h.join();
             }
@@ -5455,7 +5485,7 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
         if let Some(h) = progress_handle.as_ref() {
             h.abort();
         }
-        CHECKPOINT_EXPORT_STOP.store(true, Ordering::Release);
+        stop_live_checkpoint_export(self_ibd.live_session);
         if let Some(h) = periodic_checkpoint_handle.take() {
             let _ = h.join();
         }
@@ -5530,7 +5560,7 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
     let durable_tip = storage.chain().get_height().ok().flatten().unwrap_or(0);
     if durable_tip < effective_end_final {
         assigner.request_shutdown();
-        CHECKPOINT_EXPORT_STOP.store(true, Ordering::Release);
+        stop_live_checkpoint_export(self_ibd.live_session);
         join_download_handles_after_grace(download_handles).await;
         return Err(anyhow::anyhow!(
             "Parallel IBD durable tip lag: chain_tip={durable_tip} validated={validated_through} need={effective_end_final} \
@@ -5544,7 +5574,7 @@ async fn finish_parallel_ibd_session(ctx: IbdSessionTail<'_>) -> Result<()> {
     // Signal shutdown first: past body tip, `wan_tip_gap_crawl` used to keep
     // `is_done()==false` forever so workers never exited (live 2026-07-13: 18+ min
     // stall after tip sync with no Phase 3 log). Abort any still-hung tasks after grace.
-    clear_live_assigner();
+    retire_session_assigner(self_ibd.live_session);
     assigner.request_shutdown();
     join_download_handles_after_grace(download_handles).await;
     // Reclaim jemalloc retained from validation workers before tip export (coexist with
@@ -5843,6 +5873,7 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
         coord_buffer_limit,
         coord_engine_mode,
         coord_session_id_for_task,
+        coord_live_session,
         download_timeout_secs_for_coord,
         effective_end_live_for_coord,
         feeder_state_for_coord,
@@ -6191,7 +6222,12 @@ async fn run_ibd_coordinator(ctx: IbdCoordinatorCtx) {
                 );
             }
         }
-        if PARALLEL_IBD_SESSION_ID.load(Ordering::Acquire) != coord_session_id_for_task {
+        let current_session = if coord_live_session {
+            PARALLEL_IBD_SESSION_ID.load(Ordering::Acquire)
+        } else {
+            BACKGROUND_IBD_SESSION_ID.load(Ordering::Acquire)
+        };
+        if current_session != coord_session_id_for_task {
             info!(
                 "Coordinator: session {} superseded — exiting",
                 coord_session_id_for_task
@@ -8565,7 +8601,19 @@ impl ParallelIBD {
             hashstone_activation_height,
             panic_activation_height,
             signet_challenge: None,
+            live_session: true,
         }
+    }
+
+    /// Historical AssumeUTXO validation must not mark or tear down the live IBD session.
+    pub fn with_live_session(mut self, live_session: bool) -> Self {
+        self.live_session = live_session;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_session(&self) -> bool {
+        self.live_session
     }
 
     /// Override the Hashcover (BIP 360 P2MR + `OP_CHECKSHRINCS*`) activation height for IBD validation.
@@ -8672,7 +8720,9 @@ impl ParallelIBD {
         // Proactively seed full-history (archive) peers in the background so archive nodes are
         // reachable before we pass the local-block-store boundary and need network downloads.
         // Skip when BLVM_IBD_PEERS is pinned (LAN/Mode T archive tip-now) — DNS races the pin.
-        if let Some(ref net) = network {
+        if self.live_session
+            && let Some(ref net) = network
+        {
             if skip_ibd_archive_dns_seed_for(peer_ids) {
                 info!("IBD: skipping archive DNS seed — download peers are pinned");
             } else {
@@ -8683,7 +8733,7 @@ impl ParallelIBD {
             }
         }
 
-        let marked_live = PARALLEL_IBD_MARK_LIVE.load(Ordering::Acquire);
+        let marked_live = self.live_session && PARALLEL_IBD_MARK_LIVE.load(Ordering::Acquire);
         if marked_live {
             PARALLEL_IBD_SESSION_ACTIVE.store(true, Ordering::Release);
         }
@@ -8699,7 +8749,8 @@ impl ParallelIBD {
         } else {
             ibd_roster_target()
         };
-        if let Some(ref net) = network
+        if marked_live
+            && let Some(ref net) = network
             && let (Some(target), false) = (
                 effective_roster_target,
                 skip_ibd_archive_dns_seed_for(peer_ids),
@@ -8740,14 +8791,18 @@ impl ParallelIBD {
                 }
             });
         }
-        if let Some(ref net) = network {
+        if marked_live && let Some(ref net) = network {
             net.set_ibd_tx_relay_suppressed(true);
         }
         let _ibd_session_guard = ParallelIbdSessionGuard {
             network: network.clone(),
             marked_live,
         };
-        let coord_session_id = PARALLEL_IBD_SESSION_ID.fetch_add(1, Ordering::AcqRel) + 1;
+        let coord_session_id = if marked_live {
+            PARALLEL_IBD_SESSION_ID.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            BACKGROUND_IBD_SESSION_ID.fetch_add(1, Ordering::AcqRel) + 1
+        };
 
         // Enable write-optimised mode: skip per-commit fdatasync for all LMDB writes during IBD.
         // IbdNosyncGuard re-enables sync and flushes on drop (any exit path).
@@ -9254,9 +9309,11 @@ impl ParallelIBD {
         // Last block height whose UTXO effects are visible to the coordinator/prefetch path.
         // start_height is the *next* block to validate → parent is start_height - 1 (synced tip).
         let validation_height = Arc::new(AtomicU64::new(start_height.saturating_sub(1)));
-        crate::node::parallel_ibd::wire_hash_gate::bind_validation_height(Arc::clone(
-            &validation_height,
-        ));
+        if marked_live {
+            crate::node::parallel_ibd::wire_hash_gate::bind_validation_height(Arc::clone(
+                &validation_height,
+            ));
+        }
         let _ = crate::node::parallel_ibd::late_body::enabled();
         // Sequential chunk assigner: workers get ranges in height order; validation never starves.
         // LAN keeps create_chunks peer affinity; WAN work-stealing ignores it.
@@ -9266,7 +9323,7 @@ impl ParallelIBD {
             start_height,
             wan_multi_peer,
         ));
-        register_live_assigner(&assigner);
+        publish_session_assigner(marked_live, &assigner);
         assigner.set_ibd_end_height(effective_end_height);
         // Seed header tip immediately so bulk catch-up gating works before the first
         // peer-ready refresh (otherwise mid-chain is misclassified as near-tip crawl).
@@ -10167,6 +10224,7 @@ impl ParallelIBD {
             coord_buffer_limit,
             coord_engine_mode,
             coord_session_id_for_task,
+            coord_live_session: marked_live,
             download_timeout_secs_for_coord,
             effective_end_live_for_coord,
             feeder_state_for_coord,

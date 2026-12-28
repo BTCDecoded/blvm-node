@@ -413,6 +413,168 @@ fn fdatasync_total(mode: &str) -> i32 {
 }
 
 #[test]
+fn assumeutxo_activation_keeps_network_params_and_sets_watermark() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Storage::new(temp.path()).unwrap();
+    let genesis = BlockHeader {
+        version: 1,
+        prev_block_hash: [0u8; 32],
+        merkle_root: [0u8; 32],
+        timestamp: 1_600_000_000,
+        bits: 0x207fffff,
+        nonce: 1,
+    };
+    storage
+        .chain()
+        .initialize_from_network_metadata(&genesis, "regtest", 0x207fffff, 150)
+        .unwrap();
+    let genesis_hash = header_hash(&genesis);
+    storage
+        .blocks()
+        .store_header(&genesis_hash, &genesis)
+        .unwrap();
+    let snap_header = BlockHeader {
+        version: 4,
+        prev_block_hash: genesis_hash,
+        merkle_root: [1u8; 32],
+        timestamp: 1_600_000_003,
+        bits: 0x207fffff,
+        nonce: 3,
+    };
+    let block_hash = header_hash(&snap_header);
+    storage
+        .blocks()
+        .store_header(&block_hash, &snap_header)
+        .unwrap();
+    let outpoint = OutPoint {
+        hash: [8u8; 32],
+        index: 0,
+    };
+    let mut utxo_set = blvm_protocol::UtxoSet::default();
+    utxo_set.insert(
+        outpoint,
+        Arc::new(UTXO {
+            value: 10_000,
+            script_pubkey: vec![blvm_protocol::opcodes::OP_1].into(),
+            height: 3,
+            is_coinbase: false,
+        }),
+    );
+    let metadata = crate::storage::assumeutxo::SnapshotMetadata {
+        version: 1,
+        block_hash,
+        block_height: 1,
+        utxo_hash: [0u8; 32],
+        utxo_count: 1,
+    };
+    storage
+        .activate_assumeutxo_snapshot(&utxo_set, &metadata, Some(&snap_header))
+        .unwrap();
+    let info = storage.chain().load_chain_info().unwrap().unwrap();
+    assert_eq!(info.chain_params.network, "regtest");
+    assert_eq!(info.height, 1);
+    assert_eq!(storage.chain().get_utxo_watermark().unwrap(), Some(1));
+    assert_eq!(
+        crate::storage::assumeutxo::read_base_blockhash_marker(temp.path()).unwrap(),
+        Some(block_hash)
+    );
+}
+
+#[test]
+fn assumeutxo_activation_refuses_missing_chain_info() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Storage::new(temp.path()).unwrap();
+    let snap_header = BlockHeader {
+        version: 4,
+        prev_block_hash: [0u8; 32],
+        merkle_root: [1u8; 32],
+        timestamp: 1_600_000_003,
+        bits: 0x207fffff,
+        nonce: 3,
+    };
+    let metadata = crate::storage::assumeutxo::SnapshotMetadata {
+        version: 1,
+        block_hash: header_hash(&snap_header),
+        block_height: 1,
+        utxo_hash: [0u8; 32],
+        utxo_count: 0,
+    };
+    let err = storage
+        .activate_assumeutxo_snapshot(
+            &blvm_protocol::UtxoSet::default(),
+            &metadata,
+            Some(&snap_header),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("AssumeUTXO requires initialized chainstate"),
+        "{err}"
+    );
+}
+
+#[test]
+fn assumeutxo_activation_clears_stale_ibd_snapshot_trees() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Storage::new(temp.path()).unwrap();
+    let genesis = BlockHeader {
+        version: 1,
+        prev_block_hash: [0u8; 32],
+        merkle_root: [0u8; 32],
+        timestamp: 1_600_000_000,
+        bits: 0x207fffff,
+        nonce: 1,
+    };
+    storage
+        .chain()
+        .initialize_from_network_metadata(&genesis, "regtest", 0x207fffff, 150)
+        .unwrap();
+    let genesis_hash = header_hash(&genesis);
+    storage
+        .blocks()
+        .store_header(&genesis_hash, &genesis)
+        .unwrap();
+    let snap_header = BlockHeader {
+        version: 4,
+        prev_block_hash: genesis_hash,
+        merkle_root: [1u8; 32],
+        timestamp: 1_600_000_003,
+        bits: 0x207fffff,
+        nonce: 3,
+    };
+    let block_hash = header_hash(&snap_header);
+    storage
+        .blocks()
+        .store_header(&block_hash, &snap_header)
+        .unwrap();
+    let tree = storage.open_tree("ibd_utxos_ckpt_a").unwrap();
+    tree.insert(b"stale", b"coin").unwrap();
+    assert_eq!(tree.len().unwrap(), 1);
+    let metadata = crate::storage::assumeutxo::SnapshotMetadata {
+        version: 1,
+        block_hash,
+        block_height: 1,
+        utxo_hash: [0u8; 32],
+        utxo_count: 0,
+    };
+    storage
+        .activate_assumeutxo_snapshot(
+            &blvm_protocol::UtxoSet::default(),
+            &metadata,
+            Some(&snap_header),
+        )
+        .unwrap();
+    assert_eq!(
+        storage
+            .open_tree("ibd_utxos_ckpt_a")
+            .unwrap()
+            .len()
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn update_tip_syncs_once() {
     if let Ok(mode) = std::env::var("F2_SYNC_MODE") {
         let (_dir, db) = temp_db();

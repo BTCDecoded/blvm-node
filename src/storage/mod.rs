@@ -882,7 +882,22 @@ impl Storage {
         metadata: &crate::storage::assumeutxo::SnapshotMetadata,
         tip_header: Option<&blvm_protocol::BlockHeader>,
     ) -> Result<()> {
-        self.utxostore.store_utxo_set(utxo_set)?;
+        self.activate_assumeutxo_snapshot(utxo_set, metadata, tip_header)
+    }
+
+    /// Install a compiled AssumeUTXO snapshot as the active chainstate.
+    ///
+    /// Keeps the running `chain_params`, sets the UTXO watermark to the snapshot
+    /// height, clears stale IBD snapshot trees, and writes the restart marker.
+    pub fn activate_assumeutxo_snapshot(
+        &self,
+        utxo_set: &blvm_protocol::UtxoSet,
+        metadata: &crate::storage::assumeutxo::SnapshotMetadata,
+        tip_header: Option<&blvm_protocol::BlockHeader>,
+    ) -> Result<()> {
+        if self.chainstate.load_chain_info()?.is_none() {
+            anyhow::bail!("AssumeUTXO requires initialized chainstate");
+        }
         let header = match tip_header {
             Some(h) => h.clone(),
             None => self
@@ -895,17 +910,36 @@ impl Storage {
                     )
                 })?,
         };
-        let chain_info = chainstate::ChainInfo {
-            tip_hash: metadata.block_hash,
-            tip_header: header.clone(),
-            height: metadata.block_height,
-            total_work: 0,
-            chain_params: chainstate::ChainParams::default(),
-        };
-        self.chainstate.store_chain_info(&chain_info)?;
-        let work = self.chainwork_through_header(&header, metadata.block_height)?;
+        self.clear_ibd_snapshot_trees();
+        self.chainstate.force_reset_engine_checkpoint_metadata()?;
+        self.utxostore.store_utxo_set(utxo_set)?;
         self.chainstate
-            .store_chainwork(&metadata.block_hash, work)?;
+            .set_snapshot_tip(&metadata.block_hash, metadata.block_height, &header)?;
+        if self
+            .chainstate
+            .get_chainwork(&metadata.block_hash)?
+            .is_none()
+        {
+            let work = self.chainwork_through_header(&header, metadata.block_height)?;
+            self.chainstate
+                .store_chainwork(&metadata.block_hash, work)?;
+        }
+        self.chainstate
+            .force_set_ibd_utxo_watermark(metadata.block_height)?;
+        let total_amount = chainstate::utxo_money_total(utxo_set.values().map(|utxo| utxo.value))?;
+        let stats = chainstate::UTXOStats {
+            height: metadata.block_height,
+            txouts: utxo_set.len() as u64,
+            total_amount,
+            muhash: metadata.utxo_hash,
+            transactions: 0,
+        };
+        self.chainstate
+            .store_utxo_stats(&metadata.block_hash, &stats)?;
+        let data_dir = self.data_dir().ok_or_else(|| {
+            anyhow::anyhow!("AssumeUTXO marker requires a file-backed data directory")
+        })?;
+        crate::storage::assumeutxo::write_base_blockhash_marker(&data_dir, &metadata.block_hash)?;
         Ok(())
     }
 

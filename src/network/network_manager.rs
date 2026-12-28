@@ -256,6 +256,10 @@ pub struct NetworkManager {
     connections_per_ip: Arc<Mutex<HashMap<std::net::IpAddr, usize>>>,
     /// Per-peer message rate limiting (token bucket)
     peer_message_rates: Arc<Mutex<HashMap<SocketAddr, PeerRateLimiter>>>,
+    /// Always-on pre-handshake message budget (independent of `[peer_rate_limiting]`).
+    pre_handshake_rates: Arc<Mutex<HashMap<SocketAddr, PeerRateLimiter>>>,
+    /// Count of small disallowed pre-handshake frames per peer.
+    pre_handshake_ignores: Arc<Mutex<HashMap<SocketAddr, u32>>>,
     /// Iroh handshake state, keyed by endpoint bytes.
     iroh_peer_states: Arc<Mutex<HashMap<Vec<u8>, blvm_protocol::network::PeerState>>>,
     /// Iroh bans, keyed by endpoint bytes. TCP bans stay on `ban_list`.
@@ -683,6 +687,8 @@ impl NetworkManager {
             ban_store_dir,
             connections_per_ip: Arc::new(Mutex::new(HashMap::new())),
             peer_message_rates: Arc::new(Mutex::new(HashMap::new())),
+            pre_handshake_rates: Arc::new(Mutex::new(HashMap::new())),
+            pre_handshake_ignores: Arc::new(Mutex::new(HashMap::new())),
             iroh_peer_states: Arc::new(Mutex::new(HashMap::new())),
             iroh_bans: Arc::new(RwLock::new(HashMap::new())),
             iroh_message_rates: Arc::new(Mutex::new(HashMap::new())),
@@ -3148,6 +3154,16 @@ impl NetworkManager {
         peer_addr: SocketAddr,
         data: Vec<u8>,
     ) -> Result<()> {
+        self.handle_incoming_wire(peer_addr, TransportAddr::Tcp(peer_addr), data)
+            .await
+    }
+
+    async fn handle_incoming_wire(
+        &self,
+        peer_addr: SocketAddr,
+        disconnect_as: TransportAddr,
+        data: Vec<u8>,
+    ) -> Result<()> {
         // Track bytes received (async-safe)
         self.track_bytes_received(data.len() as u64).await;
 
@@ -3205,6 +3221,13 @@ impl NetworkManager {
                     return Ok(());
                 }
             }
+        }
+
+        if !self
+            .allow_inbound_frame_before_parse(peer_addr, &disconnect_as, &data)
+            .await
+        {
+            return Ok(());
         }
 
         // R-304: hash 80-byte header before deserialize. Default-off is a no-op.
@@ -3943,7 +3966,8 @@ impl NetworkManager {
                 self.note_message_rate(&id).await;
                 self.remember_handshake(&id).await;
                 let addr = Self::iroh_dispatch_socket(&endpoint);
-                self.handle_incoming_wire_tcp(addr, data).await
+                self.handle_incoming_wire(addr, TransportAddr::Iroh(endpoint), data)
+                    .await
             }
         }
     }
@@ -4261,6 +4285,92 @@ impl NetworkManager {
             .entry(peer)
             .or_insert_with(|| PeerRateLimiter::new(burst, rate));
         limiter.check_and_consume()
+    }
+
+    /// Peek the command and apply the pre-handshake size/budget gate.
+    ///
+    /// Returns `false` when the frame must not be parsed. Oversized or repeated
+    /// pre-handshake abuse disconnects the peer.
+    pub(crate) async fn allow_inbound_frame_before_parse(
+        &self,
+        peer_addr: SocketAddr,
+        disconnect_as: &TransportAddr,
+        data: &[u8],
+    ) -> bool {
+        let (version_received, handshake_complete) = {
+            let peer_states = self.peer_states().read().await;
+            match peer_states.get(&peer_addr) {
+                Some(state) => (state.version > 0, state.handshake_complete),
+                None => (false, false),
+            }
+        };
+        if handshake_complete {
+            return true;
+        }
+
+        let ignore_count = {
+            let ignores = self.pre_handshake_ignores.lock().await;
+            ignores.get(&peer_addr).copied().unwrap_or(0)
+        };
+        match crate::network::parse_offload::pre_handshake_gate(
+            data,
+            version_received,
+            handshake_complete,
+            ignore_count,
+        ) {
+            crate::network::parse_offload::PreHandshakeGate::Allow => {
+                let mut rates = self.pre_handshake_rates.lock().await;
+                let limiter = rates.entry(peer_addr).or_insert_with(|| {
+                    PeerRateLimiter::new(
+                        crate::network::parse_offload::PRE_HANDSHAKE_BURST,
+                        crate::network::parse_offload::PRE_HANDSHAKE_RATE,
+                    )
+                });
+                if limiter.check_and_consume() {
+                    true
+                } else {
+                    debug!(
+                        "Peer {} exceeded the pre-handshake message budget",
+                        peer_addr
+                    );
+                    drop(rates);
+                    self.disconnect_pre_handshake_peer(disconnect_as).await;
+                    false
+                }
+            }
+            crate::network::parse_offload::PreHandshakeGate::Drop => {
+                let mut ignores = self.pre_handshake_ignores.lock().await;
+                let count = ignores.entry(peer_addr).or_insert(0);
+                *count = count.saturating_add(1);
+                debug!(
+                    "Peer {} sent a pre-handshake command — dropping without parse ({})",
+                    peer_addr, *count
+                );
+                false
+            }
+            crate::network::parse_offload::PreHandshakeGate::Disconnect => {
+                debug!(
+                    "Peer {} sent an oversized or repeated pre-handshake frame — disconnecting",
+                    peer_addr
+                );
+                self.disconnect_pre_handshake_peer(disconnect_as).await;
+                false
+            }
+        }
+    }
+
+    async fn disconnect_pre_handshake_peer(&self, addr: &TransportAddr) {
+        let _ = self
+            .peer_tx()
+            .send(NetworkMessage::PeerDisconnected(addr.clone()));
+    }
+
+    pub(crate) fn pre_handshake_rates(&self) -> &Arc<Mutex<HashMap<SocketAddr, PeerRateLimiter>>> {
+        &self.pre_handshake_rates
+    }
+
+    pub(crate) fn pre_handshake_ignores(&self) -> &Arc<Mutex<HashMap<SocketAddr, u32>>> {
+        &self.pre_handshake_ignores
     }
 
     pub(crate) fn ban_sharing_active(&self) -> bool {

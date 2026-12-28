@@ -102,12 +102,68 @@ fn permits() -> &'static Semaphore {
 }
 
 /// Bitcoin frame command is 12 bytes at offset 4, NUL-padded.
-pub(crate) fn is_block_frame(data: &[u8]) -> bool {
+pub(crate) fn frame_command(data: &[u8]) -> &[u8] {
     if data.len() < 16 {
-        return false;
+        return &[];
     }
-    let cmd = data[4..16].split(|&b| b == 0).next().unwrap_or(&[]);
-    cmd == cmd::BLOCK.as_bytes()
+    data[4..16].split(|&b| b == 0).next().unwrap_or(&[])
+}
+
+/// Bitcoin frame command is 12 bytes at offset 4, NUL-padded.
+pub(crate) fn is_block_frame(data: &[u8]) -> bool {
+    frame_command(data) == cmd::BLOCK.as_bytes()
+}
+
+/// Largest honest pre-handshake frame: 24-byte header plus a version payload
+/// whose user agent is the 10_000-byte deserializer cap.
+pub(crate) const PRE_HANDSHAKE_FRAME_CAP: usize = 24 + 4 + 8 + 8 + 26 + 26 + 8 + 3 + 10_000 + 4 + 1;
+
+/// Small disallowed pre-handshake frames dropped before disconnect.
+pub(crate) const PRE_HANDSHAKE_IGNORE_LIMIT: u32 = 8;
+
+/// Always-on pre-handshake message burst. Honest handshake is a handful of frames.
+pub(crate) const PRE_HANDSHAKE_BURST: u32 = 16;
+/// Always-on pre-handshake refill rate (messages per second).
+pub(crate) const PRE_HANDSHAKE_RATE: u32 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreHandshakeGate {
+    Allow,
+    Drop,
+    Disconnect,
+}
+
+/// Command and size gate that runs before deserialize.
+///
+/// After `verack` every command is allowed here; post-handshake policy stays in dispatch.
+pub(crate) fn pre_handshake_gate(
+    data: &[u8],
+    version_received: bool,
+    handshake_complete: bool,
+    ignore_count: u32,
+) -> PreHandshakeGate {
+    if handshake_complete {
+        return PreHandshakeGate::Allow;
+    }
+    if data.len() > PRE_HANDSHAKE_FRAME_CAP {
+        return PreHandshakeGate::Disconnect;
+    }
+    let command = frame_command(data);
+    let allowed = if !version_received {
+        command == cmd::VERSION.as_bytes()
+    } else {
+        command == cmd::VERACK.as_bytes()
+            || command == cmd::WTXIDRELAY.as_bytes()
+            || command == cmd::SENDHEADERS.as_bytes()
+            || command == cmd::SENDPACKAGES.as_bytes()
+    };
+    if allowed {
+        PreHandshakeGate::Allow
+    } else if ignore_count >= PRE_HANDSHAKE_IGNORE_LIMIT {
+        PreHandshakeGate::Disconnect
+    } else {
+        PreHandshakeGate::Drop
+    }
 }
 
 pub(crate) fn note_peer_rx_enqueue() {
@@ -180,6 +236,16 @@ async fn offload_block(
         nm.cancel_block_request_force(peer_addr, hash);
         return Ok(());
     }
+    if !nm
+        .allow_inbound_frame_before_parse(
+            peer_addr,
+            &crate::network::transport::TransportAddr::Tcp(peer_addr),
+            &data,
+        )
+        .await
+    {
+        return Ok(());
+    }
     let _permit = permits()
         .acquire()
         .await
@@ -242,6 +308,91 @@ mod tests {
             "getdata is the SERVE path — offload must not take it"
         );
         assert!(!is_block_frame(&[0u8; 8]), "short frame is not a block");
+    }
+
+    fn padded_cmd(command: &[u8], payload_len: usize) -> Vec<u8> {
+        let mut frame = vec![0u8; 24 + payload_len];
+        frame[4..4 + command.len()].copy_from_slice(command);
+        frame
+    }
+
+    #[test]
+    fn pre_handshake_gate_allows_only_version_before_version() {
+        let version = padded_cmd(b"version", 86);
+        assert_eq!(
+            pre_handshake_gate(&version, false, false, 0),
+            PreHandshakeGate::Allow
+        );
+        let inv = padded_cmd(b"inv", 1);
+        assert_eq!(
+            pre_handshake_gate(&inv, false, false, 0),
+            PreHandshakeGate::Drop
+        );
+        assert_eq!(
+            pre_handshake_gate(&inv, false, false, PRE_HANDSHAKE_IGNORE_LIMIT),
+            PreHandshakeGate::Disconnect
+        );
+    }
+
+    #[test]
+    fn pre_handshake_gate_allows_verack_followups_after_version() {
+        for command in [
+            b"verack".as_slice(),
+            b"wtxidrelay",
+            b"sendheaders",
+            b"sendpackages",
+        ] {
+            let frame = padded_cmd(command, 0);
+            assert_eq!(
+                pre_handshake_gate(&frame, true, false, 0),
+                PreHandshakeGate::Allow,
+                "{}",
+                String::from_utf8_lossy(command)
+            );
+        }
+        let ping = padded_cmd(b"ping", 8);
+        assert_eq!(
+            pre_handshake_gate(&ping, true, false, 0),
+            PreHandshakeGate::Drop
+        );
+    }
+
+    #[test]
+    fn pre_handshake_gate_disconnects_an_oversized_version_label() {
+        let huge = padded_cmd(b"version", PRE_HANDSHAKE_FRAME_CAP);
+        assert_eq!(
+            pre_handshake_gate(&huge, false, false, 0),
+            PreHandshakeGate::Disconnect
+        );
+        let block = padded_cmd(b"block", 80);
+        assert_eq!(
+            pre_handshake_gate(&block, false, false, 0),
+            PreHandshakeGate::Drop
+        );
+    }
+
+    #[test]
+    fn pre_handshake_gate_is_a_no_op_after_verack() {
+        let block = padded_cmd(b"block", PRE_HANDSHAKE_FRAME_CAP);
+        assert_eq!(
+            pre_handshake_gate(&block, true, true, 0),
+            PreHandshakeGate::Allow
+        );
+    }
+
+    #[test]
+    fn pre_handshake_gate_allows_a_max_honest_version_frame() {
+        let honest = padded_cmd(b"version", PRE_HANDSHAKE_FRAME_CAP - 24);
+        assert_eq!(honest.len(), PRE_HANDSHAKE_FRAME_CAP);
+        assert_eq!(
+            pre_handshake_gate(&honest, false, false, 0),
+            PreHandshakeGate::Allow
+        );
+        let over = padded_cmd(b"version", PRE_HANDSHAKE_FRAME_CAP - 23);
+        assert_eq!(
+            pre_handshake_gate(&over, false, false, 0),
+            PreHandshakeGate::Disconnect
+        );
     }
 
     #[test]

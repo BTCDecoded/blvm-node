@@ -111,6 +111,11 @@ pub fn enter() {
 /// Close the window after the mempool has caught up, or after the coins were restored.
 /// Even generations are left alone.
 pub fn clear() {
+    // Reorg tests share the process-global gate with the exclusive open-view
+    // tests. `enter` already waits out that isolation; `clear` must too, or a
+    // finishing reorg can even the generation under `is_odd()`.
+    #[cfg(test)]
+    test_view_isolation::wait_while_exclusive();
     #[cfg(test)]
     let closed = GATE.generation.load(Ordering::SeqCst) % 2 == 1;
     clear_gate();

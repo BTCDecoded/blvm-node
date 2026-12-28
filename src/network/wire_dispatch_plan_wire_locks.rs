@@ -1957,3 +1957,349 @@ async fn package_remote(node: &Wired) -> Option<u64> {
         .unwrap()
         .package_remote
 }
+
+fn padded_cmd(command: &[u8], payload_len: usize) -> Vec<u8> {
+    let mut frame = vec![0u8; 24 + payload_len];
+    frame[4..4 + command.len()].copy_from_slice(command);
+    frame
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unversioned_block_is_dropped_before_parse() {
+    let node = wired().await;
+    {
+        let mut states = node.manager.peer_states().write().await;
+        let state = states.get_mut(&node.peer).unwrap();
+        state.version = 0;
+        state.handshake_complete = false;
+    }
+    let frame = padded_cmd(b"block", 80);
+    node.manager
+        .handle_incoming_wire_tcp(node.peer, frame)
+        .await
+        .unwrap();
+    let states = node.manager.peer_states().read().await;
+    let state = states.get(&node.peer).unwrap();
+    assert_eq!(state.version, 0);
+    assert!(!state.handshake_complete);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_pre_handshake_version_label_disconnects() {
+    let node = wired().await;
+    {
+        let mut states = node.manager.peer_states().write().await;
+        let state = states.get_mut(&node.peer).unwrap();
+        state.version = 0;
+        state.handshake_complete = false;
+    }
+    let frame = padded_cmd(
+        b"version",
+        crate::network::parse_offload::PRE_HANDSHAKE_FRAME_CAP,
+    );
+    node.manager
+        .handle_incoming_wire_tcp(node.peer, frame)
+        .await
+        .unwrap();
+    node.manager.process_pending_messages().await.unwrap();
+    assert!(
+        node.manager
+            .peer_manager_mutex()
+            .lock()
+            .await
+            .get_peer(&crate::network::transport::TransportAddr::Tcp(node.peer))
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn honest_version_then_verack_completes_handshake() {
+    use crate::network::protocol::{ProtocolMessage, ProtocolParser, VersionMessage};
+
+    let node = wired().await;
+    {
+        let mut states = node.manager.peer_states().write().await;
+        let state = states.get_mut(&node.peer).unwrap();
+        state.version = 0;
+        state.handshake_complete = false;
+    }
+    let version = ProtocolParser::serialize_message(&ProtocolMessage::Version(VersionMessage {
+        version: 70016,
+        services: 0,
+        timestamp: 1,
+        addr_recv: crate::network::protocol::NetworkAddress {
+            time: 0,
+            services: 0,
+            ip: [0; 16],
+            port: 8333,
+        },
+        addr_from: crate::network::protocol::NetworkAddress {
+            time: 0,
+            services: 0,
+            ip: [0; 16],
+            port: 8333,
+        },
+        nonce: 99,
+        user_agent: "/blvm-test:0.1/".to_string(),
+        start_height: 0,
+        relay: true,
+    }))
+    .unwrap();
+    node.manager
+        .handle_incoming_wire_tcp(node.peer, version)
+        .await
+        .unwrap();
+    let verack = ProtocolParser::serialize_message(&ProtocolMessage::Verack).unwrap();
+    node.manager
+        .handle_incoming_wire_tcp(node.peer, verack)
+        .await
+        .unwrap();
+    let states = node.manager.peer_states().read().await;
+    let state = states.get(&node.peer).unwrap();
+    assert!(state.version > 0);
+    assert!(state.handshake_complete);
+}
+
+async fn reset_unversioned(node: &Wired) {
+    let mut states = node.manager.peer_states().write().await;
+    let state = states.get_mut(&node.peer).unwrap();
+    state.version = 0;
+    state.handshake_complete = false;
+}
+
+fn honest_version_frame() -> Vec<u8> {
+    ProtocolParser::serialize_message(&ProtocolMessage::Version(VersionMessage {
+        version: 70016,
+        services: 0,
+        timestamp: 1,
+        addr_recv: crate::network::protocol::NetworkAddress {
+            time: 0,
+            services: 0,
+            ip: [0; 16],
+            port: 8333,
+        },
+        addr_from: crate::network::protocol::NetworkAddress {
+            time: 0,
+            services: 0,
+            ip: [0; 16],
+            port: 8333,
+        },
+        nonce: 99,
+        user_agent: "/blvm-test:0.1/".to_string(),
+        start_height: 0,
+        relay: true,
+    }))
+    .unwrap()
+}
+
+async fn peer_present(node: &Wired) -> bool {
+    node.manager
+        .peer_manager_mutex()
+        .lock()
+        .await
+        .get_peer(&TransportAddr::Tcp(node.peer))
+        .is_some()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unversioned_tx_and_headers_are_dropped_before_parse() {
+    let node = wired().await;
+    reset_unversioned(&node).await;
+    for command in [b"tx".as_slice(), b"headers"] {
+        node.manager
+            .handle_incoming_wire_tcp(node.peer, padded_cmd(command, 80))
+            .await
+            .unwrap();
+    }
+    let states = node.manager.peer_states().read().await;
+    let state = states.get(&node.peer).unwrap();
+    assert_eq!(state.version, 0);
+    assert!(!state.handshake_complete);
+    assert!(peer_present(&node).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_pre_handshake_inv_disconnects_after_the_ignore_budget() {
+    let node = wired().await;
+    reset_unversioned(&node).await;
+    for _ in 0..crate::network::parse_offload::PRE_HANDSHAKE_IGNORE_LIMIT {
+        node.manager
+            .handle_incoming_wire_tcp(node.peer, padded_cmd(b"inv", 1))
+            .await
+            .unwrap();
+        assert!(peer_present(&node).await);
+    }
+    node.manager
+        .handle_incoming_wire_tcp(node.peer, padded_cmd(b"inv", 1))
+        .await
+        .unwrap();
+    node.manager.process_pending_messages().await.unwrap();
+    assert!(!peer_present(&node).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pre_handshake_budget_disconnects_after_the_burst() {
+    let node = wired().await;
+    reset_unversioned(&node).await;
+    let version = padded_cmd(b"version", 86);
+    let disconnect = TransportAddr::Tcp(node.peer);
+    for _ in 0..crate::network::parse_offload::PRE_HANDSHAKE_BURST {
+        assert!(
+            node.manager
+                .allow_inbound_frame_before_parse(node.peer, &disconnect, &version)
+                .await
+        );
+    }
+    assert!(
+        !node
+            .manager
+            .allow_inbound_frame_before_parse(node.peer, &disconnect, &version)
+            .await
+    );
+    node.manager.process_pending_messages().await.unwrap();
+    assert!(!peer_present(&node).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wtxidrelay_between_version_and_verack_is_accepted() {
+    let node = wired().await;
+    reset_unversioned(&node).await;
+    node.manager
+        .handle_incoming_wire_tcp(node.peer, honest_version_frame())
+        .await
+        .unwrap();
+    let wtxidrelay = ProtocolParser::serialize_message(&ProtocolMessage::WtxidRelay).unwrap();
+    node.manager
+        .handle_incoming_wire_tcp(node.peer, wtxidrelay)
+        .await
+        .unwrap();
+    let states = node.manager.peer_states().read().await;
+    let state = states.get(&node.peer).unwrap();
+    assert!(state.version > 0);
+    assert!(state.wtxid_relay);
+    assert!(!state.handshake_complete);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn post_handshake_block_is_not_gated_by_the_pre_handshake_cap() {
+    let node = wired().await;
+    let frame = padded_cmd(
+        b"block",
+        crate::network::parse_offload::PRE_HANDSHAKE_FRAME_CAP,
+    );
+    assert!(
+        node.manager
+            .allow_inbound_frame_before_parse(node.peer, &TransportAddr::Tcp(node.peer), &frame)
+            .await
+    );
+    assert!(peer_present(&node).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn process_pending_messages_drops_an_unversioned_block_before_parse() {
+    let node = wired().await;
+    reset_unversioned(&node).await;
+    node.manager
+        .peer_tx()
+        .send(NetworkMessage::RawMessageReceived(
+            padded_cmd(b"block", 80),
+            crate::network::transport::PeerIdentity::Socket(node.peer),
+        ))
+        .unwrap();
+    node.manager.process_pending_messages().await.unwrap();
+    let states = node.manager.peer_states().read().await;
+    let state = states.get(&node.peer).unwrap();
+    assert_eq!(state.version, 0);
+    assert!(peer_present(&node).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn honest_max_user_agent_version_is_accepted() {
+    let node = wired().await;
+    reset_unversioned(&node).await;
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&70016i32.to_le_bytes());
+    payload.extend_from_slice(&0u64.to_le_bytes());
+    payload.extend_from_slice(&1i64.to_le_bytes());
+    payload.extend_from_slice(&[0u8; 26]);
+    payload.extend_from_slice(&[0u8; 26]);
+    payload.extend_from_slice(&7u64.to_le_bytes());
+    payload.extend_from_slice(&[0xfd, 0x10, 0x27]);
+    payload.extend_from_slice(&vec![b'a'; 10_000]);
+    payload.extend_from_slice(&0i32.to_le_bytes());
+    payload.push(1);
+    let long_ua = ProtocolParser::serialize_command_payload("version", &payload).unwrap();
+    assert_eq!(
+        long_ua.len(),
+        crate::network::parse_offload::PRE_HANDSHAKE_FRAME_CAP
+    );
+    assert!(
+        node.manager
+            .allow_inbound_frame_before_parse(node.peer, &TransportAddr::Tcp(node.peer), &long_ua)
+            .await
+    );
+
+    let version = ProtocolParser::serialize_message(&ProtocolMessage::Version(VersionMessage {
+        version: 70016,
+        services: 0,
+        timestamp: 1,
+        addr_recv: crate::network::protocol::NetworkAddress {
+            time: 0,
+            services: 0,
+            ip: [0; 16],
+            port: 8333,
+        },
+        addr_from: crate::network::protocol::NetworkAddress {
+            time: 0,
+            services: 0,
+            ip: [0; 16],
+            port: 8333,
+        },
+        nonce: 7,
+        user_agent: "a".repeat(256),
+        start_height: 0,
+        relay: true,
+    }))
+    .unwrap();
+    node.manager
+        .handle_incoming_wire_tcp(node.peer, version)
+        .await
+        .unwrap();
+    let states = node.manager.peer_states().read().await;
+    assert!(states.get(&node.peer).unwrap().version > 0);
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_pre_handshake_iroh_frame_disconnects_the_iroh_peer() {
+    let node = wired().await;
+    let endpoint = b"endpoint-pre-handshake".to_vec();
+    let iroh = TransportAddr::Iroh(endpoint.clone());
+    let (peer_conn, _incoming) = Peer::pair_for_testing("127.0.0.1:18445".parse().unwrap());
+    node.manager
+        .peer_manager_mutex()
+        .lock()
+        .await
+        .add_peer(iroh.clone(), peer_conn)
+        .unwrap();
+    let frame = padded_cmd(
+        b"version",
+        crate::network::parse_offload::PRE_HANDSHAKE_FRAME_CAP,
+    );
+    node.manager
+        .handle_incoming_identity(
+            crate::network::transport::PeerIdentity::Iroh(endpoint),
+            frame,
+        )
+        .await
+        .unwrap();
+    node.manager.process_pending_messages().await.unwrap();
+    assert!(
+        node.manager
+            .peer_manager_mutex()
+            .lock()
+            .await
+            .get_peer(&iroh)
+            .is_none()
+    );
+}

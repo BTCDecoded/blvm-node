@@ -200,6 +200,7 @@ fn r342_probe_narrow_contains_every_equal_key_run() {
 /// R-342: a fan-out transaction's bucket (one txid prefix, 8000 vouts ≈ 437 KiB) is
 /// resolved through page probes: correct id, ≤ 64 KiB read per lookup, Delete honoured,
 /// absent key stays MAX.
+#[serial_test::serial(ibd)]
 #[test]
 fn r342_fat_bucket_probe_resolves_with_small_preads() {
     unsafe {
