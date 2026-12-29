@@ -1555,6 +1555,21 @@ impl RestApiServer {
                                     request_id,
                                     security_headers,
                                 ),
+                                Err(e)
+                                    if e.downcast_ref::<crate::rpc::errors::RpcError>()
+                                        .is_some_and(|rpc| {
+                                            rpc.code == crate::rpc::errors::RpcErrorCode::TxNotFound
+                                        }) =>
+                                {
+                                    Self::error_response_with_headers(
+                                        security_headers,
+                                        StatusCode::NOT_FOUND,
+                                        "NOT_FOUND",
+                                        &e.to_string(),
+                                        None,
+                                        request_id,
+                                    )
+                                }
                                 Err(e) => Self::error_response_with_headers(
                                     security_headers,
                                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1578,6 +1593,21 @@ impl RestApiServer {
                                     request_id,
                                     security_headers,
                                 ),
+                                Err(e)
+                                    if e.downcast_ref::<crate::rpc::errors::RpcError>()
+                                        .is_some_and(|rpc| {
+                                            rpc.code == crate::rpc::errors::RpcErrorCode::TxNotFound
+                                        }) =>
+                                {
+                                    Self::error_response_with_headers(
+                                        security_headers,
+                                        StatusCode::NOT_FOUND,
+                                        "NOT_FOUND",
+                                        &e.to_string(),
+                                        None,
+                                        request_id,
+                                    )
+                                }
                                 Err(e) => Self::error_response_with_headers(
                                     security_headers,
                                     StatusCode::INTERNAL_SERVER_ERROR,

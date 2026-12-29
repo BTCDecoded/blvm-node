@@ -39,6 +39,7 @@ fn load_process_bans(dir: &std::path::Path) -> HashMap<SocketAddr, u64> {
     let count = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
     let mut offset = 4;
     let mut bans = HashMap::new();
+    let now = current_timestamp();
     for _ in 0..count {
         if offset >= bytes.len() {
             break;
@@ -61,7 +62,9 @@ fn load_process_bans(dir: &std::path::Path) -> HashMap<SocketAddr, u64> {
         }
         let until = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
         offset += 8;
-        bans.insert(SocketAddr::new(ip, 0), until);
+        if reconnect_ban_decision(Some(until), now) != ReconnectBan::Dial {
+            bans.insert(SocketAddr::new(ip, 0), until);
+        }
     }
     bans
 }
@@ -82,7 +85,23 @@ fn write_process_bans(dir: &std::path::Path, bans: &HashMap<SocketAddr, u64>) {
         }
         bytes.extend_from_slice(&until.to_le_bytes());
     }
-    let _ = std::fs::write(process_ban_path(dir), bytes);
+    let path = process_ban_path(dir);
+    let tmp = dir.join("banlist.dat.tmp");
+    if let Err(error) = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &path)) {
+        warn!("could not save {}: {error}", path.display());
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Socket of a TCP or QUIC peer. Iroh peers have none.
+fn transport_socket(addr: &TransportAddr) -> Option<SocketAddr> {
+    match addr {
+        TransportAddr::Tcp(socket) => Some(*socket),
+        #[cfg(feature = "quinn")]
+        TransportAddr::Quinn(socket) => Some(*socket),
+        #[cfg(feature = "iroh")]
+        TransportAddr::Iroh(_) => None,
+    }
 }
 
 fn outbound_pick_tried() -> bool {
@@ -960,9 +979,7 @@ impl NetworkManager {
                     let ban_until = current_timestamp() + 24 * 60 * 60;
                     let mut ban_list = self.ban_list.write().await;
                     ban_list.insert(SocketAddr::new(peer_addr.ip(), 0), ban_until);
-                    let snapshot = ban_list.clone();
-                    drop(ban_list);
-                    self.persist_process_bans(&snapshot);
+                    self.persist_process_bans(&ban_list);
                 }
             } else if ban_for_violation {
                 warn!(
@@ -3173,7 +3190,10 @@ impl NetworkManager {
         // Check if peer is banned
         if self.is_banned(peer_addr) {
             warn!("Rejecting message from banned peer: {}", peer_addr);
-            return Ok(()); // Silently drop messages from banned peers
+            if transport_socket(&disconnect_as).is_some() {
+                self.disconnect_banned_peer(peer_addr).await;
+            }
+            return Ok(());
         }
 
         // Check for mesh packet magic bytes (0x4D, 0x45, 0x53, 0x48 = "MESH")
@@ -3646,6 +3666,7 @@ impl NetworkManager {
         })
     }
 
+    /// Call with the ban list's write lock held so saves keep their order.
     fn persist_process_bans(&self, bans: &HashMap<SocketAddr, u64>) {
         let Some(dir) = &self.ban_store_dir else {
             return;
@@ -3653,7 +3674,29 @@ impl NetworkManager {
         write_process_bans(dir, bans);
     }
 
-    /// Ban a peer (with optional unban timestamp, 0 = permanent)
+    /// Close one connection and queue its cleanup once.
+    fn close_banned_connection(&self, addr: &TransportAddr, peer: &mut super::peer::Peer) {
+        if peer.is_connected() {
+            info!("Disconnecting banned peer {addr:?}");
+            peer.shutdown_connection();
+            let _ = self
+                .peer_tx
+                .send(NetworkMessage::PeerDisconnected(addr.clone()));
+        }
+    }
+
+    pub(crate) async fn disconnect_banned_peer(&self, addr: SocketAddr) {
+        let mut pm = self.peer_manager.lock().await;
+        if let Some(transport) = pm.find_transport_addr_by_socket(addr)
+            && transport_socket(&transport).is_some()
+            && let Some(peer) = pm.get_peer_mut(&transport)
+        {
+            self.close_banned_connection(&transport, peer);
+        }
+    }
+
+    /// Ban a peer (with optional unban timestamp, 0 = permanent).
+    /// An active ban also closes every connection from that IP.
     pub fn ban_peer(&self, addr: SocketAddr, unban_timestamp: u64) {
         // Use block_in_place to avoid blocking async runtime
         tokio::task::block_in_place(|| {
@@ -3666,9 +3709,20 @@ impl NetworkManager {
                 } else {
                     ban_list.insert(key, unban_timestamp);
                 }
-                let snapshot = ban_list.clone();
+                self.persist_process_bans(&ban_list);
+                let active =
+                    reconnect_ban_decision(ban_list.get(&key).copied(), current_timestamp())
+                        != ReconnectBan::Dial;
                 drop(ban_list);
-                self.persist_process_bans(&snapshot);
+
+                if active {
+                    let mut pm = self.peer_manager.lock().await;
+                    for (transport, peer) in pm.peers_mut().iter_mut() {
+                        if transport_socket(transport).is_some_and(|s| s.ip() == addr.ip()) {
+                            self.close_banned_connection(transport, peer);
+                        }
+                    }
+                }
 
                 // Publish PeerBanned event for module subscribers
                 let ban_duration_secs = if unban_timestamp == 0 || unban_timestamp == u64::MAX {
@@ -3702,7 +3756,9 @@ impl NetworkManager {
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
                 let mut ban_list = self.ban_list.write().await;
-                ban_list.remove(&SocketAddr::new(addr.ip(), 0));
+                if ban_list.remove(&SocketAddr::new(addr.ip(), 0)).is_some() {
+                    self.persist_process_bans(&ban_list);
+                }
                 drop(ban_list);
 
                 // Publish PeerUnbanned event for module subscribers
@@ -3719,7 +3775,10 @@ impl NetworkManager {
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
                 let mut ban_list = self.ban_list.write().await;
-                ban_list.clear();
+                if !ban_list.is_empty() {
+                    ban_list.clear();
+                    self.persist_process_bans(&ban_list);
+                }
             })
         })
     }
@@ -3769,10 +3828,10 @@ impl NetworkManager {
         let relay_msg = ProtocolMessage::Addr(addr_msg);
         let wire_msg = ProtocolParser::serialize_message(&relay_msg)?;
 
-        // Send to all connected peers
+        // Send to every peer that takes part in address gossip
         let peer_addrs: Vec<SocketAddr> = {
             let pm = self.peer_manager.lock().await;
-            pm.peer_socket_addresses()
+            pm.addr_relay_socket_addresses()
         };
 
         for peer_addr in peer_addrs {
@@ -3841,9 +3900,19 @@ impl NetworkManager {
                     if now < unban_timestamp {
                         return true; // Still banned
                     } else {
-                        // Ban expired, remove it
+                        // Ban expired. The next save or load drops it from disk.
                         drop(ban_list);
-                        self.unban_peer(addr);
+                        let key = SocketAddr::new(addr.ip(), 0);
+                        let mut ban_list = self.ban_list.write().await;
+                        let current = ban_list.get(&key).copied();
+                        if reconnect_ban_decision(current, now) != ReconnectBan::Dial {
+                            return true;
+                        }
+                        let removed = ban_list.remove(&key).is_some();
+                        drop(ban_list);
+                        if removed && let Some(ref ep) = *self.event_publisher.lock().await {
+                            ep.publish_peer_unbanned(&addr.to_string()).await;
+                        }
                         return false;
                     }
                 }
@@ -4010,6 +4079,17 @@ impl NetworkManager {
 
     pub(crate) fn address_database(&self) -> &Arc<RwLock<super::address_db::AddressDatabase>> {
         &self.address_database
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn drain_peer_messages_for_test(&self) -> Vec<NetworkMessage> {
+        let mut rx = self.peer_rx.lock().await;
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_diversity_for_test(&self) -> &Mutex<HashMap<std::net::IpAddr, usize>> {
+        &self.peer_diversity_counted
     }
 
     pub(crate) fn peer_tx(&self) -> &mpsc::UnboundedSender<NetworkMessage> {
@@ -4843,6 +4923,202 @@ mod ban_reload_tests {
             crate::network::transport::TransportPreference::TCP_ONLY,
             Some(&config),
         )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unban_and_clear_survive_a_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let a: SocketAddr = "203.0.113.9:8333".parse().unwrap();
+        let b: SocketAddr = "198.51.100.8:8333".parse().unwrap();
+        let m = manager(dir.path());
+        m.ban_peer(a, 0);
+        m.ban_peer(b, 0);
+        m.unban_peer(a);
+        let reloaded = manager(dir.path());
+        assert!(!reloaded.is_banned(a));
+        assert!(reloaded.is_banned(b));
+        m.clear_bans();
+        assert!(manager(dir.path()).get_banned_peers().is_empty());
+        assert!(!dir.path().join("banlist.dat.tmp").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removals_that_change_nothing_do_not_write() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let m = manager(dir.path());
+        m.unban_peer("203.0.113.9:8333".parse().unwrap());
+        m.clear_bans();
+        assert!(!dir.path().join("banlist.dat").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_save_keeps_the_ban_and_cleans_up() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // A non-empty directory makes the rename fail.
+        std::fs::create_dir_all(dir.path().join("banlist.dat").join("x")).unwrap();
+        let a: SocketAddr = "203.0.113.9:8333".parse().unwrap();
+        let m = manager(dir.path());
+        m.ban_peer(a, 0);
+        assert!(m.is_banned(a));
+        assert!(!dir.path().join("banlist.dat.tmp").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_timed_ban_closes_a_real_socket() {
+        use tokio::io::AsyncReadExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let m = manager(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        m.connect_to_peer(addr).await.unwrap();
+        let (mut remote, _) = listener.accept().await.unwrap();
+        m.process_pending_messages().await.unwrap();
+        m.ban_peer(addr, crate::utils::current_timestamp() + 3600);
+        let mut received = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            remote.read_to_end(&mut received),
+        )
+        .await
+        .expect("the socket stayed open after the ban");
+        m.process_pending_messages().await.unwrap();
+        assert_eq!(m.peer_manager.lock().await.peer_count(), 0);
+        assert!(manager(dir.path()).is_banned(addr));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_violation_ban_reaches_other_connections_on_their_next_frame() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let m = manager(dir.path());
+        let (a, _ra) = add_test_peer(&m, "203.0.113.9:8333").await;
+        let (b, _rb) = add_test_peer(&m, "203.0.113.9:50000").await;
+        let _ = m
+            .disconnect_for_protocol_violation(a, "bad-message", true)
+            .await;
+        m.handle_incoming_wire_tcp(b, vec![0; 24]).await.unwrap();
+        assert!(!connected(&m, b).await);
+        assert_eq!(disconnects(&m).await, vec![a, b]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expired_bans_are_not_loaded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let a: SocketAddr = "203.0.113.9:8333".parse().unwrap();
+        let m = manager(dir.path());
+        m.ban_peer(a, 1);
+        let saved = std::fs::read(dir.path().join("banlist.dat")).unwrap();
+        assert!(manager(dir.path()).get_banned_peers().is_empty());
+        assert!(!m.is_banned(a));
+        assert!(m.get_banned_peers().is_empty());
+        assert_eq!(
+            std::fs::read(dir.path().join("banlist.dat")).unwrap(),
+            saved
+        );
+    }
+
+    async fn add_test_peer(
+        m: &NetworkManager,
+        addr: &str,
+    ) -> (SocketAddr, tokio::sync::mpsc::Receiver<Vec<u8>>) {
+        let addr: SocketAddr = addr.parse().unwrap();
+        let (peer, rx) = crate::network::peer::Peer::pair_for_testing(addr);
+        m.peer_manager
+            .lock()
+            .await
+            .add_peer(super::TransportAddr::Tcp(addr), peer)
+            .unwrap();
+        (addr, rx)
+    }
+
+    async fn connected(m: &NetworkManager, addr: SocketAddr) -> bool {
+        m.peer_manager
+            .lock()
+            .await
+            .get_peer(&super::TransportAddr::Tcp(addr))
+            .is_some_and(|p| p.is_connected())
+    }
+
+    async fn disconnects(m: &NetworkManager) -> Vec<SocketAddr> {
+        let mut out: Vec<SocketAddr> = m
+            .drain_peer_messages_for_test()
+            .await
+            .into_iter()
+            .filter_map(|msg| match msg {
+                super::NetworkMessage::PeerDisconnected(super::TransportAddr::Tcp(a)) => Some(a),
+                _ => None,
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_active_ban_closes_every_connection_from_the_ip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let m = manager(dir.path());
+        let (a, _ra) = add_test_peer(&m, "203.0.113.9:8333").await;
+        let (b, _rb) = add_test_peer(&m, "203.0.113.9:50000").await;
+        let (other, _ro) = add_test_peer(&m, "198.51.100.8:8333").await;
+
+        m.ban_peer(a, 1);
+        assert!(connected(&m, a).await && connected(&m, b).await);
+        assert!(disconnects(&m).await.is_empty());
+
+        m.ban_peer(SocketAddr::new(a.ip(), 0), 0);
+        assert!(!connected(&m, a).await && !connected(&m, b).await);
+        assert!(connected(&m, other).await);
+        m.handle_incoming_wire_tcp(a, vec![0; 24]).await.unwrap();
+        m.ban_peer(a, 0);
+        assert_eq!(disconnects(&m).await, vec![a, b]);
+    }
+
+    #[cfg(feature = "quinn")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bans_close_quic_connections() {
+        use super::TransportAddr::Quinn;
+        let dir = tempfile::TempDir::new().unwrap();
+        let m = manager(dir.path());
+        let first: SocketAddr = "203.0.113.9:8333".parse().unwrap();
+        let late: SocketAddr = "203.0.113.9:8334".parse().unwrap();
+        let add = async |addr| {
+            let (peer, rx) = crate::network::peer::Peer::pair_for_testing(addr);
+            m.peer_manager
+                .lock()
+                .await
+                .add_peer(Quinn(addr), peer)
+                .unwrap();
+            rx
+        };
+        let _r1 = add(first).await;
+        m.ban_peer(first, 0);
+        let _r2 = add(late).await;
+        m.handle_incoming_wire_tcp(late, vec![0; 24]).await.unwrap();
+        let closed: Vec<_> = m
+            .drain_peer_messages_for_test()
+            .await
+            .into_iter()
+            .filter_map(|msg| match msg {
+                super::NetworkMessage::PeerDisconnected(Quinn(a)) => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closed, vec![first, late]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_frame_from_a_banned_connection_closes_it_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let m = manager(dir.path());
+        let (a, _ra) = add_test_peer(&m, "203.0.113.9:8333").await;
+        m.ban_list
+            .write()
+            .await
+            .insert(SocketAddr::new(a.ip(), 0), u64::MAX);
+        for _ in 0..2 {
+            m.handle_incoming_wire_tcp(a, vec![0; 24]).await.unwrap();
+        }
+        assert!(!connected(&m, a).await);
+        assert_eq!(disconnects(&m).await, vec![a]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

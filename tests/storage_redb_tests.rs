@@ -60,7 +60,12 @@ mod redb_storage_tests {
             .iter()
             .copied()
             .filter(|n| !NOT_ON_REDB.contains(n) && !rocksdb_test_only(n))
-            .filter(|n| db.open_tree(n).is_err())
+            .filter(|n| match db.open_tree(n) {
+                Err(_) => true,
+                // `open_tree` accepts a table that was never created; a read does not.
+                // The `test*` names are for `storage_tests` and have no table.
+                Ok(tree) => !n.starts_with("test") && tree.get(b"probe").is_err(),
+            })
             .collect();
         assert!(missing.is_empty(), "redb has no table for: {missing:?}");
     }

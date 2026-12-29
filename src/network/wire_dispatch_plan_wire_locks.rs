@@ -3407,3 +3407,149 @@ async fn disconnect_clears_the_in_flight_mempool_reply() {
     assert!(!inflight.contains(&node.peer));
     assert!(inflight.contains(&other));
 }
+
+fn gossip_addr(last: u8) -> crate::network::protocol::NetworkAddress {
+    let mut ip = [0u8; 16];
+    ip[10] = 0xff;
+    ip[11] = 0xff;
+    ip[12..16].copy_from_slice(&[8, 8, 8, last]);
+    crate::network::protocol::NetworkAddress {
+        services: 1,
+        ip,
+        port: 8333,
+        time: crate::utils::current_timestamp() as u32,
+    }
+}
+
+async fn set_role(node: &Wired, role: Option<crate::network::peer::OutboundRole>) {
+    node.manager
+        .peer_manager_mutex()
+        .lock()
+        .await
+        .get_peer_mut(&TransportAddr::Tcp(node.peer))
+        .unwrap()
+        .set_outbound_role(role);
+}
+
+#[tokio::test]
+async fn address_gossip_from_a_block_relay_only_peer_is_ignored() {
+    use crate::network::peer::OutboundRole;
+    use crate::network::protocol::{AddrMessage, AddrV2Message};
+    use blvm_protocol::network::{AddressType, NetworkAddressV2};
+
+    let mut node = wired().await;
+    set_role(&node, Some(OutboundRole::BlockRelayOnly)).await;
+    let too_many = node.manager.protocol_limits().max_addr_to_send + 1;
+    let v2 = NetworkAddressV2 {
+        time: crate::utils::current_timestamp() as u32,
+        services: 1,
+        address_type: AddressType::IPv4,
+        address: vec![8, 8, 4, 4],
+        port: 8333,
+    };
+    let addr = ProtocolMessage::Addr(AddrMessage {
+        addresses: vec![gossip_addr(8)],
+    });
+    for msg in [
+        addr.clone(),
+        ProtocolMessage::Addr(AddrMessage {
+            addresses: vec![gossip_addr(8); too_many],
+        }),
+        ProtocolMessage::AddrV2(AddrV2Message {
+            addresses: vec![v2.clone()],
+        }),
+        ProtocolMessage::AddrV2(AddrV2Message {
+            addresses: vec![v2; too_many],
+        }),
+        ProtocolMessage::GetAddr,
+    ] {
+        node.manager
+            .dispatch_protocol_message(node.peer, &msg, Vec::new())
+            .await
+            .unwrap();
+    }
+    assert_eq!(node.manager.address_database().read().await.len(), 0);
+    assert!(node.incoming.try_recv().is_err());
+    assert!(node.manager.ban_list().read().await.is_empty());
+    assert!(node.manager.drain_peer_messages_for_test().await.is_empty());
+
+    set_role(&node, Some(OutboundRole::FullRelay)).await;
+    for msg in [addr, ProtocolMessage::GetAddr] {
+        node.manager
+            .dispatch_protocol_message(node.peer, &msg, Vec::new())
+            .await
+            .unwrap();
+    }
+    assert_eq!(node.manager.address_database().read().await.len(), 1);
+    assert!(node.incoming.try_recv().is_ok());
+}
+
+#[tokio::test]
+async fn address_relay_skips_block_relay_only_peers_and_feelers() {
+    use crate::network::peer::OutboundRole;
+
+    // The wired peer sorts first, so it would be chosen if it were eligible.
+    let mut node = wired().await;
+    set_role(&node, Some(OutboundRole::BlockRelayOnly)).await;
+    let mut receivers = Vec::new();
+    for (port, role) in [
+        (20001, OutboundRole::Feeler),
+        (20002, OutboundRole::FullRelay),
+        (20003, OutboundRole::FullRelay),
+    ] {
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let (mut peer, rx) = Peer::pair_for_testing(addr);
+        peer.set_outbound_role(Some(role));
+        node.manager
+            .peer_manager_mutex()
+            .lock()
+            .await
+            .add_peer(TransportAddr::Tcp(addr), peer)
+            .unwrap();
+        receivers.push(rx);
+    }
+    let mut received = |node: &mut Wired| {
+        let mut got = vec![node.incoming.try_recv().is_ok()];
+        got.extend(receivers.iter_mut().map(|rx| rx.try_recv().is_ok()));
+        got
+    };
+    node.manager
+        .relay_addresses("9.9.9.9:8333".parse().unwrap(), &[gossip_addr(4)])
+        .await
+        .unwrap();
+    assert_eq!(received(&mut node), [false, false, true, true]);
+    node.manager
+        .advertise_self("8.8.8.8:8333".parse().unwrap(), 1)
+        .await
+        .unwrap();
+    assert_eq!(received(&mut node), [false, false, true, true]);
+}
+
+#[tokio::test]
+async fn a_connected_block_relay_only_address_is_not_relayed() {
+    use crate::network::peer::OutboundRole;
+    let mut node = wired().await;
+    let hidden: SocketAddr = "8.8.8.8:8333".parse().unwrap();
+    let (mut peer, mut hidden_rx) = Peer::pair_for_testing(hidden);
+    peer.set_outbound_role(Some(OutboundRole::BlockRelayOnly));
+    node.manager
+        .peer_manager_mutex()
+        .lock()
+        .await
+        .add_peer(TransportAddr::Tcp(hidden), peer)
+        .unwrap();
+    assert!(node.manager.outbound_role_is_block_only(hidden).await);
+    assert!(!node.manager.outbound_role_is_block_only(node.peer).await);
+    let sender: SocketAddr = "9.9.9.9:8333".parse().unwrap();
+    node.manager
+        .relay_addresses(sender, &[gossip_addr(8)])
+        .await
+        .unwrap();
+    assert!(node.incoming.try_recv().is_err());
+    node.manager
+        .relay_addresses(sender, &[gossip_addr(4)])
+        .await
+        .unwrap();
+    assert!(node.incoming.try_recv().is_ok());
+    assert!(hidden_rx.try_recv().is_err());
+}

@@ -453,7 +453,7 @@ impl Node {
                     &mempool_policy.mempool_persistence_path,
                 );
                 if path.exists() {
-                    match self.mempool_manager.load_from_disk(&path) {
+                    match self.mempool_manager.restore_from_disk(&path) {
                         Ok(()) => info!("Loaded mempool from {}", path.display()),
                         Err(e) => warn!("Failed to load mempool from {}: {}", path.display(), e),
                     }
@@ -817,6 +817,11 @@ impl Node {
             self.storage.as_ref(),
             self.storage.blocks().as_ref(),
         )?;
+        match crate::node::reorg_executor::unindex_invalid_blocks(self.storage.as_ref()) {
+            Ok(0) => {}
+            Ok(removed) => info!("[START_COMPONENTS] removed {removed} stale indexed transactions"),
+            Err(e) => warn!("[START_COMPONENTS] stale transaction index cleanup failed: {e}"),
+        }
 
         // Fresh datadir: no `chain_info` yet — anchor with this network's genesis so RPC mining
         // (`generatetoaddress`, templates) and tip queries work without a prior sync.
@@ -4080,6 +4085,59 @@ mod resume_snapshot_tests {
         storage.clear_ibd_snapshot_trees();
         storage.utxos().add_utxo(&coin, &utxo_row).unwrap();
         assert!(super::live_utxo_state_ready(storage, 10).unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(ibd)]
+    async fn node_start_clears_stale_index_rows_of_invalid_blocks() {
+        struct EnvGuard(Option<String>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => unsafe { std::env::set_var("BLVM_SERVE_ONLY", v) },
+                    None => unsafe { std::env::remove_var("BLVM_SERVE_ONLY") },
+                }
+            }
+        }
+        let _guard = EnvGuard(std::env::var("BLVM_SERVE_ONLY").ok());
+        unsafe { std::env::set_var("BLVM_SERVE_ONLY", "1") };
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut node = Node::new(
+            temp.path().to_str().unwrap(),
+            addr,
+            addr,
+            Some(ProtocolVersion::BitcoinV1),
+        )
+        .unwrap();
+        node.config = Some(NodeConfig::default());
+        let genesis = node.protocol.get_network_params().genesis_block.clone();
+        let storage = Arc::clone(&node.storage);
+        storage.chain().initialize(&genesis.header).unwrap();
+        let tip = storage.chain().get_tip_hash().unwrap().unwrap();
+        storage
+            .blocks()
+            .store_header(&tip, &genesis.header)
+            .unwrap();
+        storage.blocks().store_height(0, &tip).unwrap();
+        let mut header = genesis.header.clone();
+        header.prev_block_hash = tip;
+        let stale = storage.blocks().get_header_hash(&header);
+        storage.blocks().store_header(&stale, &header).unwrap();
+        storage.blocks().store_hash_height(1, &stale).unwrap();
+        let mut tx = genesis.transactions[0].clone();
+        tx.lock_time = 5;
+        let index = storage.transactions();
+        index.index_transaction(&tx, &stale, 1, 0).unwrap();
+        index.index_block(&genesis, &tip, 0).unwrap();
+        storage.chain().mark_invalid(&stale).unwrap();
+        storage.chain().mark_invalid(&tip).unwrap();
+
+        node.start_components().await.unwrap();
+        assert!(!index.has_block_rows(&stale).unwrap());
+        assert!(index.has_block_rows(&tip).unwrap());
+        node.stop().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

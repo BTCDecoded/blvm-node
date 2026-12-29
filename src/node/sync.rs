@@ -3,13 +3,13 @@
 //! Handles blockchain synchronization, header download, block validation,
 //! and chain reorganization.
 
+#[cfg(feature = "production")]
+use crate::node::block_processor::{
+    index_block_spends, validate_block_protocol_only, validate_block_with_context_and_undo,
+};
 use crate::node::block_processor::{
     mtp_headers_before, parse_block_from_wire, prepare_block_validation_context,
     store_block_with_context_and_index, validate_block_with_context,
-};
-#[cfg(feature = "production")]
-use crate::node::block_processor::{
-    validate_block_protocol_only, validate_block_with_context_and_undo,
 };
 use crate::node::event_publisher::EventPublisher;
 use crate::node::metrics::MetricsCollector;
@@ -811,6 +811,8 @@ impl SyncCoordinator {
 
                 block_hash = blockstore.get_block_hash(&block);
                 blockstore.store_undo_log(&block_hash, &undo_log)?;
+                // Indexing above ran before this log existed.
+                index_block_spends(&storage.transactions(), &block, &undo_log);
                 storage.chain().cache_block_chainwork(
                     &block_hash,
                     &block.header,

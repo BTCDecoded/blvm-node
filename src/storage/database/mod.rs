@@ -836,6 +836,7 @@ pub(crate) mod redb_impl {
                             let _ = write_txn.open_table(CHAIN_INFO_TABLE)?;
                             let _ = write_txn.open_table(WORK_CACHE_TABLE)?;
                             let _ = write_txn.open_table(TX_BY_HASH_TABLE)?;
+                            let _ = write_txn.open_table(TX_BY_WTXID_TABLE)?;
                             let _ = write_txn.open_table(TX_BY_BLOCK_TABLE)?;
                             let _ = write_txn.open_table(TX_METADATA_TABLE)?;
                             let _ = write_txn.open_table(ADDRESS_TX_INDEX_TABLE)?;
@@ -861,6 +862,7 @@ pub(crate) mod redb_impl {
                             let _ = write_txn.open_table(UTXO_COMMITMENTS_TABLE)?;
                             let _ = write_txn.open_table(UTXO_COMMITMENT_SNAPSHOT_TABLE)?;
                             let _ = write_txn.open_table(COMMITMENT_HEIGHT_INDEX_TABLE)?;
+                            let _ = write_txn.open_table(PRUNE_UTXO_SNAPSHOT_TABLE)?;
                             // Module DB tables (blvm-sdk open_module_db)
                             let _ = write_txn.open_table(SCHEMA_TABLE)?;
                             let _ = write_txn.open_table(ITEMS_TABLE)?;
@@ -906,6 +908,7 @@ pub(crate) mod redb_impl {
                 let _ = write_txn.open_table(CHAIN_INFO_TABLE)?;
                 let _ = write_txn.open_table(WORK_CACHE_TABLE)?;
                 let _ = write_txn.open_table(TX_BY_HASH_TABLE)?;
+                let _ = write_txn.open_table(TX_BY_WTXID_TABLE)?;
                 let _ = write_txn.open_table(TX_BY_BLOCK_TABLE)?;
                 let _ = write_txn.open_table(TX_METADATA_TABLE)?;
                 let _ = write_txn.open_table(ADDRESS_TX_INDEX_TABLE)?;
@@ -924,6 +927,7 @@ pub(crate) mod redb_impl {
                 let _ = write_txn.open_table(UTXO_COMMITMENTS_TABLE)?;
                 let _ = write_txn.open_table(UTXO_COMMITMENT_SNAPSHOT_TABLE)?;
                 let _ = write_txn.open_table(COMMITMENT_HEIGHT_INDEX_TABLE)?;
+                let _ = write_txn.open_table(PRUNE_UTXO_SNAPSHOT_TABLE)?;
                 // Payment system tables
                 let _ = write_txn.open_table(VAULTS_TABLE)?;
                 let _ = write_txn.open_table(POOLS_TABLE)?;

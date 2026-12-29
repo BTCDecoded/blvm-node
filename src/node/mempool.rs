@@ -1635,12 +1635,16 @@ impl MempoolManager {
         Ok(())
     }
 
-    /// Backdate or refresh one entry. Expiry tests use this.
+    /// Backdate or refresh one entry.
     pub(crate) fn set_entry_time(&self, hash: &Hash, timestamp: u64) {
-        self.tx_timestamps
+        let mut timestamps = self
+            .tx_timestamps
             .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(*hash, timestamp);
+            .unwrap_or_else(|e| e.into_inner());
+        // Capacity eviction may already have removed a reloaded entry.
+        if let Some(slot) = timestamps.get_mut(hash) {
+            *slot = timestamp;
+        }
     }
 
     /// Initialize mempool
@@ -4243,6 +4247,10 @@ impl MempoolManager {
         matched
     }
 
+    pub(crate) fn contains_transaction(&self, hash: &Hash) -> bool {
+        self.pool_lock().transactions.contains_key(hash)
+    }
+
     /// Get transaction by hash
     pub fn get_transaction(&self, hash: &Hash) -> Option<Transaction> {
         self.pool_lock().transactions.get(hash).cloned()
@@ -5299,7 +5307,7 @@ impl MempoolManager {
                     CoreMempoolTx {
                         tx: tx.clone(),
                         witnesses: self.get_transaction_witnesses(&hash),
-                        time: 0,
+                        time: i64::try_from(self.accepted_at(&hash)).unwrap_or(0),
                         fee_delta: self.get_fee_delta(&hash),
                     }
                 })
@@ -5428,8 +5436,17 @@ impl MempoolManager {
     /// read leaves the pool unchanged. An admission refusal rolls back the
     /// transactions this load added and returns the error.
     pub fn load_from_disk<P: AsRef<std::path::Path>>(&self, path: P) -> Result<()> {
+        self.load_dump(path.as_ref(), false)
+    }
+
+    /// Reload this node's own dump at startup. Entries keep their saved
+    /// acceptance time, and expired ones are left out with their descendants.
+    pub(crate) fn restore_from_disk<P: AsRef<std::path::Path>>(&self, path: P) -> Result<()> {
+        self.load_dump(path.as_ref(), true)
+    }
+
+    fn load_dump(&self, path: &std::path::Path, keep_times: bool) -> Result<()> {
         let _loading = FlagHold::enter(&self.loading_from_disk);
-        let path = path.as_ref();
         let file_len = std::fs::metadata(path)?.len();
         let byte_cap = self.max_mempool_bytes();
         // Dump encoding adds per-tx trailers, so the file can exceed the in-memory cap.
@@ -5450,15 +5467,71 @@ impl MempoolManager {
                     self.max_mempool_txs(),
                 )
                 .map_err(|err| anyhow::anyhow!(err))?;
-                return self.admit_core_dump(dump);
+                return self.admit_core_dump_with(dump, keep_times);
             }
         }
         self.load_legacy_bytes(&bytes)
     }
 
-    fn admit_core_dump(&self, dump: crate::node::core_mempool_dat::CoreMempoolDat) -> Result<()> {
+    /// Drop expired entries and everything in `txs` that descends from them.
+    /// This runs before admission, where one refusal would fail the whole load.
+    fn drop_expired_dump_entries(
+        &self,
+        txs: &mut Vec<crate::node::core_mempool_dat::CoreMempoolTx>,
+        now: u64,
+    ) {
+        use blvm_protocol::block::calculate_tx_id;
+        let Some(expiry) = self
+            .effective_policy()
+            .mempool_expiry_hours
+            .checked_mul(3600)
+        else {
+            return;
+        };
+        let ids: Vec<Hash> = txs.iter().map(|entry| calculate_tx_id(&entry.tx)).collect();
+        let mut children: HashMap<Hash, Vec<Hash>> = HashMap::new();
+        let mut stack = Vec::new();
+        for (entry, id) in txs.iter().zip(&ids) {
+            for input in entry.tx.inputs.iter() {
+                children.entry(input.prevout.hash).or_default().push(*id);
+            }
+            if let Some(time) = saved_entry_time(entry.time, now)
+                && now - time > expiry
+            {
+                stack.push(*id);
+            }
+        }
+        if stack.is_empty() {
+            return;
+        }
+        let mut expired = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if expired.insert(id)
+                && let Some(next) = children.remove(&id)
+            {
+                stack.extend(next);
+            }
+        }
+        let before = txs.len();
+        let mut ids = ids.into_iter();
+        txs.retain(|_| ids.next().is_some_and(|id| !expired.contains(&id)));
+        info!(
+            "Skipped {} expired mempool.dat transactions",
+            before - txs.len()
+        );
+    }
+
+    fn admit_core_dump_with(
+        &self,
+        dump: crate::node::core_mempool_dat::CoreMempoolDat,
+        keep_times: bool,
+    ) -> Result<()> {
         use blvm_protocol::block::calculate_tx_id;
         let mut pending = dump.txs;
+        let now = Self::current_timestamp();
+        if keep_times {
+            self.drop_expired_dump_entries(&mut pending, now);
+        }
         let mut added = Vec::new();
         while !pending.is_empty() {
             let mut created_by_pending: HashMap<OutPoint, Hash> = HashMap::new();
@@ -5487,6 +5560,9 @@ impl MempoolManager {
                     Ok(true) => {
                         if entry.fee_delta != 0 {
                             self.prioritise_transaction(&hash, entry.fee_delta);
+                        }
+                        if keep_times && let Some(time) = saved_entry_time(entry.time, now) {
+                            self.set_entry_time(&hash, time);
                         }
                         added.push(hash);
                         progress = true;
@@ -5578,6 +5654,14 @@ impl MempoolManager {
 
         Ok(())
     }
+}
+
+/// Acceptance time from a dump. Older dumps wrote 0, which means unknown.
+fn saved_entry_time(time: i64, now: u64) -> Option<u64> {
+    u64::try_from(time)
+        .ok()
+        .filter(|time| *time > 0)
+        .map(|time| time.min(now))
 }
 
 fn encode_persisted_tx(tx: &Transaction, witnesses: Option<&[Witness]>) -> Result<Vec<u8>> {

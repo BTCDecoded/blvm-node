@@ -188,7 +188,7 @@ impl NetworkManager {
 
         let mut peer_addrs: Vec<SocketAddr> = {
             let pm = self.peer_manager_ref().lock().await;
-            pm.peer_socket_addresses()
+            pm.addr_relay_socket_addresses()
                 .into_iter()
                 .filter(|addr| *addr != sender_addr)
                 .collect()
