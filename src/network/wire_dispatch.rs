@@ -6,6 +6,7 @@
 use blvm_spec_lock::spec_locked;
 
 use crate::network::NetworkMessage;
+use crate::network::compact_relay::{CompactFallback, CompactRelay, take_expired};
 use crate::network::network_manager::NetworkManager;
 use crate::network::protocol::{
     BlockMessage, HeadersMessage, ProtocolMessage, ProtocolParser, VersionMessage,
@@ -84,15 +85,17 @@ pub(crate) fn split_ibd_refused_inventory(
 enum StagedCompact {
     Fetch {
         current: Option<[u8; 32]>,
-        expired: Vec<(SocketAddr, [u8; 32])>,
+        expired: Vec<CompactFallback>,
     },
     Complete {
         pending: crate::network::compact_blocks::PendingCompact,
-        expired: Vec<(SocketAddr, [u8; 32])>,
+        expired: Vec<CompactFallback>,
     },
     Holes {
         indices: Vec<u16>,
-        expired: Vec<(SocketAddr, [u8; 32])>,
+        /// Start time of an assembly this message created.
+        fresh: Option<std::time::Instant>,
+        expired: Vec<CompactFallback>,
     },
 }
 
@@ -347,6 +350,7 @@ impl NetworkManager {
                 "Dropping completed compact block: {} already queued in pending_blocks",
                 UNSOLICITED_BLOCK_QUEUE_CAP
             );
+            CompactRelay::of(self).untrack(&block_hash_from_header(&assembly.header));
             return Ok(());
         }
         let (block, witnesses) = completed_compact_block(assembly)?;
@@ -363,6 +367,7 @@ impl NetworkManager {
         let bytes =
             blvm_protocol::serialization::serialize_block_with_witnesses(&block, &witnesses, true);
         self.queue_block(bytes);
+        self.note_compact_completed(block_hash_from_header(&assembly.header));
         Ok(())
     }
 
@@ -375,16 +380,22 @@ impl NetworkManager {
     ) -> Result<()> {
         use crate::network::compact_blocks::MAX_COMPACT_BLOCK_TXS;
 
+        if !blvm_protocol::pow::check_proof_of_work(&compact.header).unwrap_or(false) {
+            return Ok(());
+        }
         let block_hash = block_hash_from_header(&compact.header);
+        if !self
+            .admit_compact_header(peer_addr, block_hash, &compact.header)
+            .await?
+        {
+            return Ok(());
+        }
         let total = compact
             .short_ids
             .len()
             .saturating_add(compact.prefilled_txs.len());
         if total > MAX_COMPACT_BLOCK_TXS {
             self.send_witness_block_getdata(peer_addr, block_hash).await;
-            return Ok(());
-        }
-        if !blvm_protocol::pow::check_proof_of_work(&compact.header).unwrap_or(false) {
             return Ok(());
         }
 
@@ -398,21 +409,32 @@ impl NetworkManager {
         let staged = self.stage_compact_block(peer_addr, block_hash, compact, &matches)?;
         match staged {
             StagedCompact::Fetch { current, expired } => {
-                self.send_expired_compact_getdata(&expired).await;
+                self.send_expired_compact_getdata(expired).await;
                 if let Some(hash) = current {
                     self.send_witness_block_getdata(peer_addr, hash).await;
                 }
             }
             StagedCompact::Complete { pending, expired } => {
-                self.send_expired_compact_getdata(&expired).await;
+                self.send_expired_compact_getdata(expired).await;
+                // Held in flight until the main loop stores it; catch-up retries later.
+                CompactRelay::of(self).track(peer_addr, block_hash);
                 if let Err(error) = self.queue_completed_compact(&pending.assembly) {
                     self.send_witness_block_getdata(pending.peer_addr, block_hash)
                         .await;
                     return Err(error);
                 }
             }
-            StagedCompact::Holes { indices, expired } => {
-                self.send_expired_compact_getdata(&expired).await;
+            StagedCompact::Holes {
+                indices,
+                fresh,
+                expired,
+            } => {
+                self.send_expired_compact_getdata(expired).await;
+                let relay = CompactRelay::of(self);
+                relay.track(peer_addr, block_hash);
+                if let Some(started) = fresh {
+                    relay.expire_later(block_hash, started);
+                }
                 let msg =
                     ProtocolMessage::GetBlockTxn(crate::network::protocol::GetBlockTxnMessage {
                         block_hash,
@@ -426,9 +448,9 @@ impl NetworkManager {
         Ok(())
     }
 
-    async fn send_expired_compact_getdata(&self, expired: &[(SocketAddr, [u8; 32])]) {
-        for (owner, hash) in expired {
-            self.send_witness_block_getdata(*owner, *hash).await;
+    async fn send_expired_compact_getdata(&self, expired: Vec<CompactFallback>) {
+        if !expired.is_empty() {
+            CompactRelay::of(self).fall_back(expired).await;
         }
     }
 
@@ -461,19 +483,11 @@ impl NetworkManager {
                 });
             }
         };
-        let now = Instant::now();
-        let mut expired = Vec::new();
-        pending.retain(|hash, pending_compact| {
-            if pending_compact.expired_at(now) {
-                expired.push((pending_compact.peer_addr, *hash));
-                false
-            } else {
-                true
-            }
-        });
-        if let Some(existing) = pending.get(&block_hash)
+        let expired = take_expired(&mut pending, Instant::now());
+        if let Some(existing) = pending.get_mut(&block_hash)
             && existing.peer_addr != peer_addr
         {
+            existing.alternate.get_or_insert(peer_addr);
             return Ok(StagedCompact::Fetch {
                 current: None,
                 expired,
@@ -521,6 +535,7 @@ impl NetworkManager {
                 held.peer_addr = peer_addr;
                 if same_hash && let Some(previous) = pending.get(&block_hash) {
                     held.assembly.started = previous.assembly.started;
+                    held.alternate = previous.alternate;
                 }
                 let indices = held
                     .assembly
@@ -530,8 +545,13 @@ impl NetworkManager {
                         u16::try_from(*index).expect("decide_compact_block rejects a non-u16 index")
                     })
                     .collect::<Vec<_>>();
+                let fresh = (!same_hash).then_some(held.assembly.started);
                 pending.insert(block_hash, held);
-                StagedCompact::Holes { indices, expired }
+                StagedCompact::Holes {
+                    indices,
+                    fresh,
+                    expired,
+                }
             }
         };
         Ok(staged)
@@ -546,8 +566,12 @@ impl NetworkManager {
                 hash: block_hash,
             }],
         });
-        if let Ok(wire) = ProtocolParser::serialize_message(&msg) {
-            let _ = self.send_to_peer(peer_addr, wire).await;
+        let relay = CompactRelay::of(self);
+        relay.untrack(&block_hash);
+        if let Ok(wire) = ProtocolParser::serialize_message(&msg)
+            && self.send_to_peer(peer_addr, wire).await.is_ok()
+        {
+            relay.track(peer_addr, block_hash);
         }
     }
 
@@ -595,6 +619,7 @@ impl NetworkManager {
         match action {
             Fill::Ignore => Ok(()),
             Fill::Complete(held) => {
+                CompactRelay::of(self).track(peer_addr, msg.block_hash);
                 if let Err(error) = self.queue_completed_compact(&held.assembly) {
                     self.send_witness_block_getdata(held.peer_addr, msg.block_hash)
                         .await;

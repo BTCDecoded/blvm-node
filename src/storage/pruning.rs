@@ -409,6 +409,10 @@ impl PruningManager {
     /// Below the keep line nothing is kept: a pruned node cannot reorg deeper than it keeps.
     /// Each pass walks from height 0, so an already-pruned height is only read, not written.
     fn prune_block(&self, hash: &blvm_protocol::Hash, stats: &mut PruningStats) -> Result<()> {
+        // Witness first. This also clears rows left by passes that kept them.
+        if self.blockstore.has_witness_blob(hash)? {
+            self.blockstore.remove_witness(hash)?;
+        }
         if !self.blockstore.has_block_body(hash)? && !self.blockstore.has_undo_log(hash)? {
             return Ok(());
         }
@@ -485,10 +489,8 @@ impl PruningManager {
         // Prune blocks up to actual_prune_height
         for height in 0..actual_prune_height {
             if let Some(hash) = self.blockstore.get_hash_by_height(height)? {
-                // Remove block body (keep header)
+                // Remove block body and witness (keep header)
                 self.prune_block(&hash, &mut stats)?;
-
-                self.blockstore.remove_witness(&hash)?;
 
                 // Handle BIP158 filters if configured
                 if let Some(ref filter_service) = self.filter_service {
@@ -1021,5 +1023,56 @@ mod prune_undo_tests {
         manager.prune_to_height(712, 1000, false).unwrap();
         assert_eq!(manager.get_stats().blocks_kept, first);
         assert_eq!(first, 288);
+    }
+
+    #[test]
+    fn normal_pruning_drops_witness_rows() {
+        let temp_dir = TempDir::new().unwrap();
+        let db = Arc::from(create_database(temp_dir.path(), default_backend(), None).unwrap());
+        let blockstore = Arc::new(BlockStore::new(Arc::clone(&db)).unwrap());
+        let config = PruningConfig {
+            mode: PruningMode::Normal,
+            keep_blocks: 288,
+            ..PruningConfig::default()
+        };
+        let manager = PruningManager::new(config, Arc::clone(&blockstore));
+        let witness = vec![vec![vec![vec![0xab]]]];
+
+        let block = blvm_protocol::Block {
+            header: blvm_protocol::BlockHeader {
+                version: 1,
+                prev_block_hash: [0; 32],
+                merkle_root: [1; 32],
+                timestamp: 1,
+                bits: 0x207f_ffff,
+                nonce: 1,
+            },
+            transactions: Vec::new().into_boxed_slice(),
+        };
+        let full = blockstore.get_block_hash(&block);
+        let (leftover, kept) = ([2u8; 32], [3u8; 32]);
+        blockstore.store_block(&block).unwrap();
+        blockstore.store_height(1, &full).unwrap();
+        blockstore.store_witness(&full, &witness).unwrap();
+        // A witness row whose body an earlier pass already removed.
+        blockstore.store_height(2, &leftover).unwrap();
+        blockstore
+            .store_witness_at_height(&leftover, 2, &witness)
+            .unwrap();
+        blockstore.store_height(800, &kept).unwrap();
+        blockstore
+            .store_witness_at_height(&kept, 800, &witness)
+            .unwrap();
+
+        let stats = manager.prune_to_height(712, 1000, false).unwrap();
+        assert_eq!(stats.blocks_pruned, 1);
+        for hash in [full, leftover] {
+            assert!(!blockstore.has_block_body(&hash).unwrap());
+            assert!(!blockstore.has_witness_blob(&hash).unwrap());
+            assert!(!blockstore.has_nonempty_witness(&hash).unwrap());
+        }
+        assert!(blockstore.has_witness_blob(&kept).unwrap());
+        let again = manager.prune_to_height(712, 1000, false).unwrap();
+        assert_eq!(again.blocks_pruned, 0);
     }
 }

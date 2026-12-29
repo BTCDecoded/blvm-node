@@ -222,7 +222,7 @@ impl<C: Clock> DandelionRelay<C> {
     ) -> Option<String> {
         // Get or create stem path for current peer
         let next_peer = if let Some(path) = self.stem_paths.get(&current_peer) {
-            if path.expiry > Instant::now() {
+            if path.expiry > self.clock.now() {
                 Some(path.next_peer.clone())
             } else {
                 // Path expired, create new one
@@ -236,8 +236,15 @@ impl<C: Clock> DandelionRelay<C> {
             // Jitter: draw deadline from [stem_timeout, stem_timeout * 1.5).
             // The 50% window spreads the fluff signal across time, defeating
             // timing-based origin inference against a known fixed deadline.
-            let jitter_ms = self.rng.gen_range(0..self.stem_timeout.as_millis() / 2) as u64;
-            let stem_deadline = self.stem_timeout + Duration::from_millis(jitter_ms);
+            let window_ms = u64::try_from(self.stem_timeout.as_millis() / 2).unwrap_or(u64::MAX);
+            let jitter_ms = if window_ms == 0 {
+                0
+            } else {
+                self.rng.gen_range(0..window_ms)
+            };
+            let stem_deadline = self
+                .stem_timeout
+                .saturating_add(Duration::from_millis(jitter_ms));
 
             let stem_state = StemState {
                 current_peer: current_peer.clone(),
@@ -371,7 +378,8 @@ impl<C: Clock> DandelionRelay<C> {
         // Use stem_deadline * 2 as the eviction window so jittered deadlines
         // don't cause premature cleanup.
         self.stem_txs.retain(|_, state| {
-            self.clock.now().duration_since(state.stem_start) < state.stem_deadline * 2
+            self.clock.now().duration_since(state.stem_start)
+                < state.stem_deadline.saturating_mul(2)
         });
     }
 
@@ -464,5 +472,29 @@ mod tests {
         clock.advance(Duration::from_millis(100));
         d.clock = clock.clone();
         assert!(d.should_fluff(&tx));
+    }
+
+    #[test]
+    fn extreme_stem_timeouts_do_not_panic() {
+        for timeout in [Duration::ZERO, Duration::from_millis(1), Duration::MAX] {
+            let mut relay = DandelionRelay::with_params(timeout, 0.0, 2);
+            assert!(
+                relay
+                    .start_stem_phase([1; 32], "local".into(), &peers())
+                    .is_some()
+            );
+            relay.cleanup_expired();
+        }
+    }
+
+    #[test]
+    fn stem_path_expiry_follows_the_injected_clock() {
+        let mut clock = TestClock::new(Instant::now());
+        let mut relay = DandelionRelay::with_rng_and_clock(StdRng::seed_from_u64(1), clock.clone());
+        relay.initialize_stem_path("local".into(), &["a".into()]);
+        clock.advance(Duration::from_secs(601));
+        relay.set_clock(clock);
+        let next = relay.start_stem_phase([1; 32], "local".into(), &["b".into()]);
+        assert_eq!(next.as_deref(), Some("b"));
     }
 }

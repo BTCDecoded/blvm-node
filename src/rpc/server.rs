@@ -606,19 +606,17 @@ impl RpcServer {
         // Extract headers before consuming request body
         let headers = req.headers().clone();
 
-        // Authenticate from headers before buffering the body.
-        if let Some(auth_manager) = &server.auth_manager {
-            let auth_result = auth_manager.authenticate_request(&headers, addr).await;
-            if auth_result.user_id.is_none() && auth_manager.is_authentication_required() {
-                return Ok(Self::http_error_response(
-                    StatusCode::UNAUTHORIZED,
-                    auth_result
-                        .error
-                        .as_deref()
-                        .unwrap_or("Authentication required"),
-                ));
+        // Authenticate once, from headers, before buffering the body.
+        let auth_result = match &server.auth_manager {
+            Some(auth_manager) => {
+                let auth_result = auth_manager.authenticate_request(&headers, addr).await;
+                if let Some(error) = auth_result.error.as_deref() {
+                    return Ok(Self::http_error_response(StatusCode::UNAUTHORIZED, error));
+                }
+                Some(auth_result)
             }
-        }
+            None => None,
+        };
 
         // Check Content-Type
         if let Some(content_type) = headers.get("content-type")
@@ -661,8 +659,14 @@ impl RpcServer {
             }
         };
 
-        match Self::dispatch_json_rpc_post_body(Arc::clone(&server), &headers, addr, &json_body)
-            .await
+        match Self::dispatch_authenticated_post_body(
+            Arc::clone(&server),
+            &headers,
+            addr,
+            &json_body,
+            auth_result,
+        )
+        .await
         {
             DispatchJsonRpcPostOutcome::Success {
                 response_json,
@@ -1134,12 +1138,29 @@ impl RpcServer {
         serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// Dispatch JSON-RPC POST: authentication, rate limits, and handler invocation (HTTP/1 + HTTP/3).
+    /// Dispatch JSON-RPC POST, authenticating from `headers`.
+    #[cfg(test)]
     pub(crate) async fn dispatch_json_rpc_post_body(
         server: Arc<Self>,
         headers: &HeaderMap,
         addr: SocketAddr,
         json_body: &str,
+    ) -> DispatchJsonRpcPostOutcome {
+        let auth_result = match &server.auth_manager {
+            Some(auth_manager) => Some(auth_manager.authenticate_request(headers, addr).await),
+            None => None,
+        };
+        Self::dispatch_authenticated_post_body(server, headers, addr, json_body, auth_result).await
+    }
+
+    /// Dispatch JSON-RPC POST: rate limits and handler invocation (HTTP/1 + HTTP/3).
+    /// `auth_result` comes from the caller's single authentication of this request.
+    pub(crate) async fn dispatch_authenticated_post_body(
+        server: Arc<Self>,
+        headers: &HeaderMap,
+        addr: SocketAddr,
+        json_body: &str,
+        auth_result: Option<auth::AuthResult>,
     ) -> DispatchJsonRpcPostOutcome {
         if json_body.len() > server.max_request_size {
             return DispatchJsonRpcPostOutcome::Error {
@@ -1192,12 +1213,6 @@ impl RpcServer {
         };
 
         Span::current().record("method", &method_name);
-
-        let auth_result = if let Some(ref auth_manager) = server.auth_manager {
-            Some(auth_manager.authenticate_request(headers, addr).await)
-        } else {
-            None
-        };
 
         if let Some(ref auth_manager) = server.auth_manager {
             if let Some(ref auth_result) = auth_result {

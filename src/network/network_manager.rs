@@ -301,6 +301,8 @@ pub struct NetworkManager {
     /// Compact blocks waiting on `blocktxn` for the positions `getblocktxn` asked for.
     pub(crate) pending_compact:
         Arc<std::sync::Mutex<HashMap<[u8; 32], crate::network::compact_blocks::PendingCompact>>>,
+    /// Compact blocks rebuilt and queued, before their bodies reach disk.
+    pub(crate) recent_compact: Arc<std::sync::Mutex<super::compact_relay::RecentCompact>>,
     /// Per-peer transaction getdata, capped separately from the mempool.
     tx_requests: Arc<std::sync::Mutex<crate::network::tx_inflight::TxRequestTracker>>,
     /// Network statistics
@@ -725,6 +727,7 @@ impl NetworkManager {
             pending_blocks: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             module_service_bits: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pending_compact: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            recent_compact: Arc::default(),
             tx_requests: Arc::new(std::sync::Mutex::new(
                 crate::network::tx_inflight::TxRequestTracker::default(),
             )),
@@ -1548,6 +1551,8 @@ impl NetworkManager {
     }
 
     /// Ask a connected peer for one full block via existing GetData (not persisted).
+    /// A body that does not match its header's merkle root drops that peer and
+    /// the next peer is asked.
     pub async fn request_block(
         &self,
         block_hash: blvm_protocol::Hash,
@@ -1585,7 +1590,22 @@ impl NetworkManager {
                 continue;
             }
             match tokio::time::timeout(fetch_timeout, block_rx).await {
-                Ok(Ok((block, witnesses, _wire))) => return Some((block, witnesses)),
+                Ok(Ok((block, witnesses, _wire))) => {
+                    if crate::node::block_processor::verify_block_merkle_root(&block) {
+                        return Some((block, witnesses));
+                    }
+                    warn!(
+                        "Peer {peer_addr} sent a body for {} that does not match its merkle root",
+                        hex::encode(block_hash)
+                    );
+                    let _ = self
+                        .disconnect_for_protocol_violation(
+                            peer_addr,
+                            "block body does not match merkle root",
+                            false,
+                        )
+                        .await;
+                }
                 _ => self.cancel_block_request(peer_addr, block_hash),
             }
         }
@@ -3672,6 +3692,24 @@ impl NetworkManager {
             return;
         };
         write_process_bans(dir, bans);
+    }
+
+    /// Close the connection at `addr` for an operator and finish its cleanup.
+    pub(crate) async fn disconnect_peer(self: &Arc<Self>, addr: SocketAddr) -> bool {
+        super::network_message_dispatch::disconnect_on_request(self, addr).await
+    }
+
+    /// Close every connection from any of `ips`.
+    pub(crate) async fn close_connections_from(&self, ips: &HashSet<IpAddr>) {
+        if ips.is_empty() {
+            return;
+        }
+        let mut pm = self.peer_manager.lock().await;
+        for (transport, peer) in pm.peers_mut().iter_mut() {
+            if transport_socket(transport).is_some_and(|s| ips.contains(&s.ip())) {
+                self.close_banned_connection(transport, peer);
+            }
+        }
     }
 
     /// Close one connection and queue its cleanup once.

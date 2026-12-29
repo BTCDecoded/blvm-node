@@ -27,6 +27,27 @@ pub fn parse_block_from_wire(data: &[u8]) -> Result<(Block, Vec<Vec<Witness>>)> 
     Ok((block, witnesses))
 }
 
+/// Verify that a block's transactions hash to `block.header.merkle_root` and contain
+/// no CVE-2012-2459 duplicate-tail merkle tree mutation.
+///
+/// Security boundary: runs on every untrusted WAN block before persistence (`persist_lane` /
+/// `blockstore`) or pipeline admission, preventing a single corrupt or malicious peer from
+/// poisoning `data.mdb` with a valid header + invalid body and aborting IBD at validation.
+pub fn verify_block_merkle_root(block: &Block) -> bool {
+    if block.transactions.is_empty() {
+        return false;
+    }
+    // Compute txids serially via compute_block_tx_ids (reuses one thread-local scratch buffer
+    // per thread) instead of blvm_protocol::mining::calculate_merkle_root, which allocates a
+    // Vec<Vec<u8>> of 100 KiB prealloc_tx_buffer() slabs per tx (~344 MiB/block × N workers =
+    // 1.5–2.2 GiB of 114688B live heap at h=350k+ and oversubscribes the global Rayon pool).
+    let tx_ids = blvm_protocol::block::compute_block_tx_ids(block);
+    matches!(
+        blvm_protocol::mining::calculate_merkle_root_from_tx_ids(&tx_ids),
+        Ok(root) if root == block.header.merkle_root
+    )
+}
+
 /// Empty witness stacks (one per input) for pre-SegWit blocks.
 fn empty_witnesses_for_block(block: &Block) -> Vec<Vec<Witness>> {
     block
@@ -418,7 +439,7 @@ pub fn validate_block_protocol_only(
         network_time,
     )?;
 
-    if !crate::node::parallel_ibd::local_block::verify_block_merkle_root(block) {
+    if !verify_block_merkle_root(block) {
         return Ok(ValidationResult::Invalid(
             "Invalid block merkle root".to_string(),
         ));

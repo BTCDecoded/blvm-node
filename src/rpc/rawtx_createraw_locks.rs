@@ -688,3 +688,37 @@ fn testnet_p2pkh_and_regtest_p2sh_become_scripts() {
     assert_eq!(*script.last().unwrap(), OP_EQUAL);
     assert_eq!(&script[2..22], &[0x22; 20]);
 }
+
+#[tokio::test]
+async fn an_array_output_may_map_one_address_to_its_amount() {
+    let rpc = RawTxRpc::new();
+    let address = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+    let inputs = json!([{"txid": "11".repeat(32), "vout": 0}]);
+    let expected = rpc
+        .createrawtransaction(&json!([inputs, {address: 0.1}]))
+        .await
+        .unwrap();
+    for outputs in [
+        json!([{address: 0.1}]),
+        json!([{address: "0.1"}]),
+        json!([{"address": address, "amount": 0.1}]),
+    ] {
+        let built = rpc
+            .createrawtransaction(&json!([inputs, outputs]))
+            .await
+            .unwrap();
+        assert_eq!(built, expected);
+    }
+    for outputs in [
+        json!([{}]),
+        json!([{address: 0.1, "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa": 0.2}]),
+        json!([{address: "lots"}]),
+        json!([{"not-an-address": 0.1}]),
+    ] {
+        assert!(
+            rpc.createrawtransaction(&json!([inputs, outputs]))
+                .await
+                .is_err()
+        );
+    }
+}

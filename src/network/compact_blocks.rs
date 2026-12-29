@@ -199,6 +199,8 @@ pub(crate) struct PendingCompact {
     pub assembly: CompactAssembly,
     /// Peer that sent the `cmpctblock`. Only that peer may fill or replace it.
     pub peer_addr: SocketAddr,
+    /// Another peer that announced the same block, asked if the owner fails.
+    pub alternate: Option<SocketAddr>,
     /// Short id expected at each block index. Prefill positions are `None`.
     pub expected_short_ids: Vec<Option<ShortTxId>>,
 }
@@ -395,6 +397,7 @@ pub(crate) fn begin_pending_compact(
             short_id_bytes: 6usize.saturating_mul(compact_block.short_ids.len()),
         },
         peer_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+        alternate: None,
         expected_short_ids,
     })
 }
@@ -617,24 +620,17 @@ pub fn create_optimized_sendcmpct(
     }
 }
 
-/// Get recommended compact block version based on transport
+/// Get recommended compact block version.
 ///
-/// Returns the compact block version to negotiate based on transport capabilities.
-/// Version 2 adds prefilled transaction index optimization which works well with QUIC.
+/// Version 2 carries witness data and is the only version current peers accept.
 ///
 /// # Arguments
-/// * `transport_type` - The transport type being used
+/// * `_transport_type` - The transport type being used
 ///
 /// # Returns
-/// Recommended compact block version (1 or 2)
-pub fn recommended_compact_block_version(transport_type: TransportType) -> u64 {
-    match transport_type {
-        TransportType::Tcp => 1, // Version 1 is sufficient for TCP
-        #[cfg(feature = "quinn")]
-        TransportType::Quinn => 2, // Version 2 for QUIC (better prefilled optimization)
-        #[cfg(feature = "iroh")]
-        TransportType::Iroh => 2, // Version 2 for Iroh (NAT traversal benefits from optimization)
-    }
+/// Recommended compact block version (always 2)
+pub fn recommended_compact_block_version(_transport_type: TransportType) -> u64 {
+    2
 }
 
 /// Check if transport supports QUIC (Iroh or Quinn)

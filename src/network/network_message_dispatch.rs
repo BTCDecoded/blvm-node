@@ -34,7 +34,7 @@ async fn publish_peer_payment(
     nm: &NetworkManager,
     command: &str,
     payload: Vec<u8>,
-    peer_addr: std::net::SocketAddr,
+    peer_addr: SocketAddr,
 ) {
     let event = EventPayload::PeerPayment {
         command: command.to_string(),
@@ -419,8 +419,40 @@ async fn handle_peer_connected(nm: &NetworkManager, addr: TransportAddr) {
     }
 }
 
-#[allow(irrefutable_let_patterns)] // TransportAddr is TCP-only without quinn/iroh features
 async fn handle_peer_disconnected(nm: &NetworkManager, addr: TransportAddr) {
+    clean_up_disconnected_peer(nm, addr, true).await;
+}
+
+/// Close `addr` at the operator's request and run the full disconnect cleanup.
+/// Returns false when no open connection has that address.
+pub(crate) async fn disconnect_on_request(nm: &Arc<NetworkManager>, addr: SocketAddr) -> bool {
+    let transport = {
+        let mut pm = nm.peer_manager_mutex().lock().await;
+        let Some(transport) = pm.find_transport_addr_by_socket(addr) else {
+            return false;
+        };
+        let Some(peer) = pm
+            .get_peer_mut(&transport)
+            .filter(|peer| peer.is_connected())
+        else {
+            return false;
+        };
+        // Closing under the lock claims the connection for this caller.
+        peer.shutdown_connection();
+        transport
+    };
+    // A dropped or timed-out RPC must not stop the cleanup halfway.
+    let nm = Arc::clone(nm);
+    if let Err(e) =
+        tokio::spawn(async move { clean_up_disconnected_peer(&nm, transport, false).await }).await
+    {
+        warn!("Cleanup after disconnecting {addr} failed: {e}");
+    }
+    true
+}
+
+#[allow(irrefutable_let_patterns)] // TransportAddr is TCP-only without quinn/iroh features
+async fn clean_up_disconnected_peer(nm: &NetworkManager, addr: TransportAddr, penalize: bool) {
     info!("Peer disconnected: {:?}", addr);
 
     let sock_opt: Option<std::net::SocketAddr> = match &addr {
@@ -456,6 +488,7 @@ async fn handle_peer_disconnected(nm: &NetworkManager, addr: TransportAddr) {
     drop(pm);
 
     if let Some(sock) = sock_opt
+        && penalize
         && (!handshake_done || short_lived_outbound)
     {
         crate::network::peer_connections::note_dial_failure(sock);
@@ -489,6 +522,7 @@ async fn handle_peer_disconnected(nm: &NetworkManager, addr: TransportAddr) {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .forget_peer(sock);
+        nm.abandon_compact_from(sock).await;
         nm.peer_states().write().await.remove(&sock);
         nm.fill_high_bandwidth_slots().await;
 
@@ -769,5 +803,54 @@ mod tests {
         handle_network_message(&nm, NetworkMessage::ModuleByHashReceived(vec![], addr))
             .await
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn requested_disconnect_closes_the_socket_and_cleans_up() {
+        use tokio::io::AsyncReadExt;
+        let nm = Arc::new(manager());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut remote = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (local, addr) = listener.accept().await.unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let peer = crate::network::peer::Peer::from_tcp_stream_split(local, addr, tx, 4_000_000);
+        nm.peer_manager_mutex()
+            .lock()
+            .await
+            .add_peer(TransportAddr::Tcp(addr), peer)
+            .unwrap();
+        nm.connections_per_ip().lock().await.insert(addr.ip(), 1);
+        nm.peer_states()
+            .write()
+            .await
+            .insert(addr, blvm_protocol::network::PeerState::new());
+        nm.add_persistent_peer(addr);
+
+        let rpc = crate::rpc::network::NetworkRpc::with_dependencies(Arc::clone(&nm));
+        let params = serde_json::json!([addr.to_string()]);
+        rpc.disconnect_node(&params).await.unwrap();
+
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            remote.read(&mut [0u8; 1]),
+        )
+        .await
+        .expect("the remote side sees the close");
+        assert_eq!(read.unwrap(), 0);
+        assert_eq!(nm.peer_manager_mutex().lock().await.peer_count(), 0);
+        assert!(nm.connections_per_ip().lock().await.is_empty());
+        assert!(nm.peer_states().read().await.is_empty());
+        assert!(
+            nm.peer_reconnection_queue()
+                .lock()
+                .await
+                .contains_key(&addr)
+        );
+        assert!(!crate::network::peer_connections::dial_is_cooled(addr));
+
+        let err = rpc.disconnect_node(&params).await.unwrap_err();
+        assert!(err.message.contains("is not connected"), "{}", err.message);
     }
 }

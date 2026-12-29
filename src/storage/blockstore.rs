@@ -1714,11 +1714,11 @@ impl BlockStore {
     pub fn has_witness_blob(&self, block_hash: &Hash) -> Result<bool> {
         if let Some(h) = self.get_height_by_hash(block_hash)? {
             let k = block_height_row_key(h, block_hash);
-            if self.witnesses.get(&k)?.is_some() {
+            if self.witnesses.contains_key(&k)? {
                 return Ok(true);
             }
         }
-        Ok(self.witnesses.get(block_hash.as_slice())?.is_some())
+        self.witnesses.contains_key(block_hash.as_slice())
     }
 
     /// Store witness at the IBD row key (`height || hash`). Prefer this when height is known.
@@ -3138,6 +3138,18 @@ impl BlockStore {
             }
         }
         self.blocks.contains_key(hash.as_slice())
+    }
+
+    /// True when the only stored body is the hash-keyed row [`Self::store_block`] writes.
+    #[cfg(feature = "production")]
+    pub(crate) fn has_only_hash_keyed_body(&self, hash: &Hash) -> Result<bool> {
+        if !self.blocks.contains_key(hash.as_slice())? {
+            return Ok(false);
+        }
+        match self.get_height_by_hash(hash)? {
+            Some(h) => Ok(!self.blocks.contains_key(&block_height_row_key(h, hash))?),
+            None => Ok(true),
+        }
     }
 
     /// True when the stored block body is a `BLVW` raw wire blob (which embeds witnesses).

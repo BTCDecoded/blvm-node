@@ -521,6 +521,65 @@ impl NetworkManager {
         hashes
     }
 
+    /// Whether to rebuild a compact block. Its header is checked and stored like
+    /// any announced header, and the sender is credited for it.
+    ///
+    /// Only blocks near the tip whose parent is here or on its way are rebuilt.
+    /// Catch-up covers the rest.
+    pub(crate) async fn admit_compact_header(
+        &self,
+        peer_addr: SocketAddr,
+        hash: Hash,
+        header: &blvm_protocol::BlockHeader,
+    ) -> Result<bool> {
+        let Some(storage) = self.storage().as_ref() else {
+            return Ok(!self.compact_recently_completed(&hash));
+        };
+        let (tip_hash, tip_height) = storage.chain().get_tip_hash_and_height()?;
+        if tip_height == 0
+            || crate::node::parallel_ibd::PARALLEL_IBD_SESSION_ACTIVE
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(false);
+        }
+        let blocks = storage.blocks();
+        let parent = header.prev_block_hash;
+        let parent_height = if parent == tip_hash {
+            tip_height
+        } else if let Some(height) = blocks.get_height_by_hash(&parent)? {
+            height
+        } else {
+            debug!("Compact block from {peer_addr} has an unknown parent");
+            return Ok(false);
+        };
+        let height = parent_height.saturating_add(1);
+
+        if blocks.has_block_body(&hash)? || self.compact_recently_completed(&hash) {
+            self.note_known_header_height(peer_addr, height).await;
+            self.note_block_announcement(peer_addr).await;
+            return Ok(false);
+        }
+        // A sibling of the tip, or a short run above it.
+        if height < tip_height || height > tip_height + MAX_BLOCK_REQUESTS_PER_INV as u64 {
+            return Ok(false);
+        }
+        let stored =
+            self.store_headers_linking_to_tip(tip_hash, tip_height, std::slice::from_ref(header));
+        if stored.stored == 0 {
+            debug!("Compact block from {peer_addr} has an unacceptable header");
+            return Ok(false);
+        }
+        self.note_known_header_height(peer_addr, height).await;
+        self.note_block_announcement(peer_addr).await;
+        self.bump_peer_best_height(peer_addr, height).await;
+
+        Ok(
+            parent == tip_hash
+                || blocks.has_block_body(&parent)?
+                || self.compact_in_flight(&parent),
+        )
+    }
+
     /// Store the prefix of `headers` that connects to the tip or to a known ancestor.
     ///
     /// A header that misses the required work or breaks the chain ends the prefix.
@@ -1112,8 +1171,8 @@ mod high_bandwidth_tests {
     fn announce_true_and_false_are_the_two_sendcmpct_flags() {
         let on = SendCmpctMessage::for_transport(TransportType::Tcp, true);
         let off = SendCmpctMessage::for_transport(TransportType::Tcp, false);
-        assert_eq!(on.version, 1);
-        assert_eq!(off.version, 1);
+        assert_eq!(on.version, 2);
+        assert_eq!(off.version, 2);
         assert_eq!(on.prefer_cmpct, 1);
         assert_eq!(off.prefer_cmpct, 0);
     }

@@ -283,7 +283,7 @@ fn test_should_prefer_compact_blocks_iroh() {
 #[test]
 fn test_recommended_compact_block_version_tcp() {
     // TCP: version 1 is sufficient
-    assert_eq!(recommended_compact_block_version(TransportType::Tcp), 1);
+    assert_eq!(recommended_compact_block_version(TransportType::Tcp), 2);
 }
 
 #[cfg(feature = "quinn")]
