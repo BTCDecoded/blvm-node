@@ -3140,16 +3140,21 @@ impl BlockStore {
         self.blocks.contains_key(hash.as_slice())
     }
 
-    /// True when the only stored body is the hash-keyed row [`Self::store_block`] writes.
+    /// True when the body read for `hash` came from the hash-keyed row
+    /// [`Self::store_block`] writes. A later height-keyed write reuses that
+    /// row's flat-file locator, so a shared row counts too.
     #[cfg(feature = "production")]
-    pub(crate) fn has_only_hash_keyed_body(&self, hash: &Hash) -> Result<bool> {
-        if !self.blocks.contains_key(hash.as_slice())? {
+    pub(crate) fn has_hash_keyed_origin(&self, hash: &Hash) -> Result<bool> {
+        let Some(legacy) = self.blocks.get(hash.as_slice())? else {
             return Ok(false);
-        }
-        match self.get_height_by_hash(hash)? {
-            Some(h) => Ok(!self.blocks.contains_key(&block_height_row_key(h, hash))?),
-            None => Ok(true),
-        }
+        };
+        let Some(h) = self.get_height_by_hash(hash)? else {
+            return Ok(true);
+        };
+        Ok(match self.blocks.get(&block_height_row_key(h, hash))? {
+            Some(row) => row == legacy,
+            None => true,
+        })
     }
 
     /// True when the stored block body is a `BLVW` raw wire blob (which embeds witnesses).

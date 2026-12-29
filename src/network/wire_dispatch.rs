@@ -340,9 +340,10 @@ impl NetworkManager {
 
     fn queue_completed_compact(
         &self,
-        assembly: &crate::network::compact_blocks::CompactAssembly,
+        held: &crate::network::compact_blocks::PendingCompact,
     ) -> Result<()> {
         use crate::network::compact_blocks::completed_compact_block;
+        let assembly = &held.assembly;
         if self.pending_block_queue_len() >= UNSOLICITED_BLOCK_QUEUE_CAP {
             debug!(
                 "Dropping completed compact block: {} already queued in pending_blocks",
@@ -364,8 +365,11 @@ impl NetworkManager {
         }
         let bytes =
             blvm_protocol::serialization::serialize_block_with_witnesses(&block, &witnesses, true);
+        // Recorded before queueing, so the main loop finds it.
+        let hash = block_hash_from_header(&assembly.header);
+        self.note_compact_completed(hash);
+        self.note_compact_source(&hash, held);
         self.queue_block(bytes);
-        self.note_compact_completed(block_hash_from_header(&assembly.header));
         Ok(())
     }
 
@@ -386,6 +390,7 @@ impl NetworkManager {
             .admit_compact_header(peer_addr, block_hash, &compact.header)
             .await?
         {
+            self.note_compact_alternate(&block_hash, peer_addr);
             return Ok(());
         }
         let total = compact
@@ -416,8 +421,9 @@ impl NetworkManager {
                 self.send_expired_compact_getdata(expired).await;
                 // Held in flight until the main loop has handled it.
                 CompactRelay::of(self).track(peer_addr, block_hash);
-                if let Err(error) = self.queue_completed_compact(&pending.assembly) {
-                    self.send_witness_block_getdata(pending.peer_addr, block_hash)
+                if let Err(error) = self.queue_completed_compact(&pending) {
+                    CompactRelay::of(self)
+                        .fall_back(vec![CompactFallback::of(block_hash, &pending)])
                         .await;
                     return Err(error);
                 }
@@ -522,6 +528,7 @@ impl NetworkManager {
                 held.peer_addr = peer_addr;
                 if same_hash && let Some(previous) = pending.get(&block_hash) {
                     held.assembly.started = previous.assembly.started;
+                    held.alternate = previous.alternate;
                 }
                 pending.remove(&block_hash);
                 StagedCompact::Complete {
@@ -584,8 +591,7 @@ impl NetworkManager {
             Ignore,
             Complete(crate::network::compact_blocks::PendingCompact),
             Fallback {
-                peer: SocketAddr,
-                hash: [u8; 32],
+                fallback: CompactFallback,
                 error: anyhow::Error,
             },
         }
@@ -607,8 +613,7 @@ impl NetworkManager {
                 {
                     Ok(()) => Fill::Complete(held),
                     Err(error) => Fill::Fallback {
-                        peer: held.peer_addr,
-                        hash: msg.block_hash,
+                        fallback: CompactFallback::of(msg.block_hash, &held),
                         error,
                     },
                 }
@@ -618,15 +623,16 @@ impl NetworkManager {
             Fill::Ignore => Ok(()),
             Fill::Complete(held) => {
                 CompactRelay::of(self).track(peer_addr, msg.block_hash);
-                if let Err(error) = self.queue_completed_compact(&held.assembly) {
-                    self.send_witness_block_getdata(held.peer_addr, msg.block_hash)
+                if let Err(error) = self.queue_completed_compact(&held) {
+                    CompactRelay::of(self)
+                        .fall_back(vec![CompactFallback::of(msg.block_hash, &held)])
                         .await;
                     return Err(error);
                 }
                 Ok(())
             }
-            Fill::Fallback { peer, hash, error } => {
-                self.send_witness_block_getdata(peer, hash).await;
+            Fill::Fallback { fallback, error } => {
+                CompactRelay::of(self).fall_back(vec![fallback]).await;
                 Err(error)
             }
         }

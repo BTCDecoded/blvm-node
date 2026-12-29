@@ -497,4 +497,133 @@ mod tests {
         let next = relay.start_stem_phase([1; 32], "local".into(), &["b".into()]);
         assert_eq!(next.as_deref(), Some("b"));
     }
+
+    fn clocked(timeout: Duration) -> (DandelionRelay<TestClock>, TestClock) {
+        let clock = TestClock::new(Instant::now());
+        let mut relay = DandelionRelay::with_rng_and_clock(StdRng::seed_from_u64(3), clock.clone());
+        relay.set_stem_timeout(timeout);
+        relay.set_fluff_probability(0.0);
+        (relay, clock)
+    }
+
+    fn stem(relay: &mut DandelionRelay<TestClock>, id: u8) -> Duration {
+        assert!(
+            relay
+                .start_stem_phase([id; 32], "local".into(), &peers())
+                .is_some()
+        );
+        relay.stem_txs[&[id; 32]].stem_deadline
+    }
+
+    #[test]
+    fn jitter_stays_inside_its_window() {
+        for micros in [0, 500, 1_999, 2_000, 3_000, 10_000_000] {
+            let timeout = Duration::from_micros(micros);
+            let window = Duration::from_millis((timeout.as_millis() / 2) as u64);
+            let (mut relay, _) = clocked(timeout);
+            let mut spread = std::collections::HashSet::new();
+            for id in 0..100 {
+                let deadline = stem(&mut relay, id);
+                if window.is_zero() {
+                    assert_eq!(deadline, timeout);
+                } else {
+                    assert!(deadline >= timeout && deadline < timeout + window);
+                }
+                spread.insert(deadline);
+            }
+            if micros == 10_000_000 {
+                assert!(spread.len() > 1, "deadlines lost their jitter");
+            }
+        }
+    }
+
+    #[test]
+    fn a_zero_timeout_fluffs_at_once_and_is_cleaned_up() {
+        let (mut relay, _) = clocked(Duration::ZERO);
+        stem(&mut relay, 1);
+        assert!(relay.should_fluff(&[1; 32]));
+        relay.cleanup_expired();
+        assert!(relay.stem_txs.is_empty());
+    }
+
+    #[test]
+    fn oversized_timeouts_keep_the_stem_phase() {
+        for timeout in [
+            Duration::from_secs(u64::MAX),
+            Duration::from_secs(u64::MAX - 1),
+            Duration::from_secs(u64::MAX / 2 + 1),
+            Duration::from_millis(u64::MAX) * 2,
+            Duration::MAX,
+        ] {
+            let (mut relay, mut clock) = clocked(timeout);
+            for id in 0..20 {
+                assert!(stem(&mut relay, id) >= timeout);
+            }
+            clock.advance(Duration::from_secs(3600));
+            relay.set_clock(clock);
+            assert!(!relay.should_fluff(&[1; 32]));
+            relay.cleanup_expired();
+            assert_eq!(relay.stem_txs.len(), 20);
+        }
+    }
+
+    #[test]
+    fn cleanup_evicts_at_twice_the_deadline() {
+        let (mut relay, mut clock) = clocked(Duration::from_secs(10));
+        let deadline = stem(&mut relay, 1);
+        clock.advance(deadline * 2 - Duration::from_millis(1));
+        relay.set_clock(clock.clone());
+        relay.cleanup_expired();
+        assert_eq!(relay.stem_txs.len(), 1);
+        clock.advance(Duration::from_millis(1));
+        relay.set_clock(clock);
+        relay.cleanup_expired();
+        assert!(relay.stem_txs.is_empty());
+    }
+
+    #[test]
+    fn a_stem_path_lives_until_its_expiry() {
+        let (mut relay, mut clock) = clocked(Duration::from_secs(10));
+        relay.initialize_stem_path("local".into(), &["a".into()]);
+        clock.advance(Duration::from_secs(599));
+        relay.set_clock(clock.clone());
+        let next = relay.start_stem_phase([1; 32], "local".into(), &["b".into()]);
+        assert_eq!(next.as_deref(), Some("a"));
+        clock.advance(Duration::from_secs(1));
+        relay.set_clock(clock);
+        assert_eq!(relay.start_stem_phase([2; 32], "local".into(), &[]), None);
+        assert!(!relay.stem_txs.contains_key(&[2; 32]));
+        let next = relay.start_stem_phase([3; 32], "local".into(), &["b".into()]);
+        assert_eq!(next.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn configured_extreme_timeouts_relay_without_panicking() {
+        use crate::network::relay::{RelayManager, RelayPolicies};
+        for (seconds, stems_again) in [(0, false), (u64::MAX, true)] {
+            let policies = RelayPolicies {
+                enable_dandelion: true,
+                ..RelayPolicies::default()
+            };
+            let config = crate::config::DandelionConfig {
+                stem_timeout_seconds: seconds,
+                fluff_probability: 0.0,
+                max_stem_hops: 2,
+            };
+            let mut relay = RelayManager::with_policies_and_dandelion(policies, Some(&config));
+            assert!(
+                relay
+                    .relay_transaction_dandelion([1; 32], "local".into(), &peers())
+                    .is_some()
+            );
+            assert_eq!(
+                relay
+                    .relay_transaction_dandelion([1; 32], "local".into(), &peers())
+                    .is_some(),
+                stems_again
+            );
+            relay.relay_transaction_dandelion([2; 32], "local".into(), &peers());
+            relay.cleanup_dandelion();
+        }
+    }
 }

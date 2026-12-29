@@ -722,3 +722,87 @@ async fn an_array_output_may_map_one_address_to_its_amount() {
         );
     }
 }
+
+#[tokio::test]
+async fn array_output_pairs_keep_their_order_and_may_repeat() {
+    let rpc = RawTxRpc::new();
+    let segwit = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+    let legacy = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+    let built = rpc
+        .createrawtransaction(&json!([
+            [{"txid": "11".repeat(32), "vout": 0}],
+            [
+                {segwit: 0.00000001},
+                {"data": "abcd"},
+                {legacy: "0.5"},
+                {"address": segwit, "amount": 2},
+                {segwit: 0.25},
+            ]
+        ]))
+        .await
+        .unwrap();
+    let bytes = hex::decode(built.as_str().unwrap()).unwrap();
+    let (tx, _) = RawTxRpc::deserialize_transaction_with_witness(&bytes).unwrap();
+    let values: Vec<i64> = tx.outputs.iter().map(|output| output.value).collect();
+    assert_eq!(values, [1, 0, 50_000_000, 200_000_000, 25_000_000]);
+    let script = |i: usize| tx.outputs[i].script_pubkey.as_slice();
+    assert_eq!(
+        hex::encode(script(0)),
+        "0014751e76e8199196d454941c45d1b3a323f1433bd6"
+    );
+    assert_eq!(script(1), [0x6a, 0x02, 0xab, 0xcd]);
+    assert_eq!(
+        hex::encode(script(2)),
+        "76a91462e907b15cbf27d5425399ebf6f0fb50ebb88f1888ac"
+    );
+    assert_eq!(script(3), script(0));
+    assert_eq!(script(4), script(0));
+}
+
+#[tokio::test]
+async fn both_output_forms_judge_amounts_alike() {
+    let rpc = RawTxRpc::new();
+    let address = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+    let inputs = json!([{"txid": "11".repeat(32), "vout": 0}]);
+    let build = async |outputs: serde_json::Value| {
+        rpc.createrawtransaction(&json!([inputs, outputs]))
+            .await
+            .map_err(|e| e.to_string())
+    };
+    for (amount, valid) in [
+        (json!(0.29), true),
+        (json!("1.5"), true),
+        (json!(21_000_000), true),
+        (json!(-0.1), false),
+        (json!("-1"), false),
+        (json!(21_000_001), false),
+        (json!("NaN"), false),
+        (json!("inf"), false),
+        (json!(""), false),
+        (json!(null), false),
+        (json!(true), false),
+        (json!([1]), false),
+        (json!({"amount": 1}), false),
+    ] {
+        let object = build(json!({address: amount})).await;
+        let array = build(json!([{address: amount}])).await;
+        assert_eq!(object.is_ok(), valid, "{amount}: {object:?}");
+        assert_eq!(array, object, "{amount}");
+    }
+    let object = build(json!({"not-an-address": 1})).await;
+    assert!(object.is_err());
+    assert_eq!(build(json!([{"not-an-address": 1}])).await, object);
+
+    for bad in [
+        json!({}),
+        json!({"address": address}),
+        json!({"amount": 1}),
+        json!({"": 1}),
+        json!("text"),
+    ] {
+        let err = build(json!([{address: 1}, bad])).await.unwrap_err();
+        assert!(!err.is_empty());
+    }
+    let err = build(json!([{address: 1}, {}])).await.unwrap_err();
+    assert!(err.contains("Output 1"), "{err}");
+}

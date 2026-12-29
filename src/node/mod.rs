@@ -3264,7 +3264,7 @@ fn reset_catch_up_seed_blocked() {
 /// Seconds before a tip-relay `getdata` that has not yet delivered a block is
 /// re-requested from a different connected peer.
 #[cfg(feature = "production")]
-const RELAY_CATCH_UP_GETDATA_RETRY_SECS: u64 = 15;
+pub(crate) const RELAY_CATCH_UP_GETDATA_RETRY_SECS: u64 = 15;
 
 /// True when post-IBD block connects advanced both `chain_tip` and the durable
 /// heed3 snapshot (`export_height` / `ibd_utxo_watermark`) past the last
@@ -4190,5 +4190,58 @@ mod resume_snapshot_tests {
             node.stop().await.unwrap();
             assert_eq!(idx::job_state(&storage), None);
         }
+    }
+
+    #[cfg(feature = "production")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(ibd)]
+    async fn the_run_loop_releases_a_rebuilt_compact_block() {
+        use crate::network::inventory::MSG_WITNESS_BLOCK;
+        use tokio::time::{Duration, timeout};
+
+        super::reset_catch_up_seed_blocked();
+        let temp = tempfile::TempDir::new().unwrap();
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut node = Node::new(
+            temp.path().to_str().unwrap(),
+            addr,
+            addr,
+            Some(ProtocolVersion::Regtest),
+        )
+        .unwrap();
+        let network = Arc::clone(&node.network);
+        let peer: SocketAddr = "127.0.0.1:18444".parse().unwrap();
+        let (rebuilt, unrelated) = (vec![1u8; 80], vec![2u8; 80]);
+        let rebuilt_hash = super::run_loop::block_hash_from_wire_prefix(&rebuilt).unwrap();
+        let other_hash = super::run_loop::block_hash_from_wire_prefix(&unrelated).unwrap();
+        for hash in [rebuilt_hash, other_hash] {
+            network
+                .inventory()
+                .lock()
+                .unwrap()
+                .request_data(hash, MSG_WITNESS_BLOCK, &peer.to_string())
+                .unwrap();
+        }
+        network.note_compact_completed(rebuilt_hash);
+        network.queue_block(unrelated);
+        network.queue_block(rebuilt);
+
+        let held = |hash| {
+            network
+                .inventory()
+                .lock()
+                .unwrap()
+                .has_pending_request(&hash)
+        };
+        let released = async {
+            while held(rebuilt_hash) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            ended = super::run_loop::run(&mut node) => panic!("run loop ended: {ended:?}"),
+            waited = timeout(Duration::from_secs(20), released) => waited.unwrap(),
+        }
+        assert!(held(other_hash));
     }
 }

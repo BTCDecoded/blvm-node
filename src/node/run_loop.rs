@@ -119,7 +119,9 @@ pub(crate) async fn run(node: &mut super::Node) -> Result<()> {
                 Some(Arc::clone(&node.profiler)),
             );
             // Before catch-up runs, so a rejected block is fetched again at once.
-            node.network.finish_compact(&block_hash_for_validation);
+            node.network
+                .finish_compact(&block_hash_for_validation, matches!(processed, Ok(true)))
+                .await;
             match processed {
                 Ok(true) => {
                     info!("Block accepted at height {}", current_height);

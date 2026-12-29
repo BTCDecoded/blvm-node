@@ -72,6 +72,9 @@ use super::transport::TransportAddr;
 pub struct PeerManager {
     peers: HashMap<TransportAddr, peer::Peer>,
     max_peers: usize,
+    /// Inbound Iroh slots, held for as long as their connection is in `peers`.
+    #[cfg(feature = "iroh")]
+    iroh_slots: HashMap<TransportAddr, super::startup::IrohInboundSlot>,
 }
 
 impl PeerManager {
@@ -79,18 +82,36 @@ impl PeerManager {
         Self {
             peers: HashMap::new(),
             max_peers,
+            #[cfg(feature = "iroh")]
+            iroh_slots: HashMap::new(),
         }
+    }
+
+    #[cfg(feature = "iroh")]
+    pub(crate) fn add_iroh_inbound(
+        &mut self,
+        addr: TransportAddr,
+        peer: peer::Peer,
+        slot: super::startup::IrohInboundSlot,
+    ) -> Result<()> {
+        self.add_peer(addr.clone(), peer)?;
+        self.iroh_slots.insert(addr, slot);
+        Ok(())
     }
 
     pub fn add_peer(&mut self, addr: TransportAddr, peer: peer::Peer) -> Result<()> {
         if self.peers.len() >= self.max_peers {
             return Err(anyhow::anyhow!("Maximum peer limit reached"));
         }
+        #[cfg(feature = "iroh")]
+        self.iroh_slots.remove(&addr);
         self.peers.insert(addr, peer);
         Ok(())
     }
 
     pub fn remove_peer(&mut self, addr: &TransportAddr) -> Option<peer::Peer> {
+        #[cfg(feature = "iroh")]
+        self.iroh_slots.remove(addr);
         self.peers.remove(addr)
     }
 

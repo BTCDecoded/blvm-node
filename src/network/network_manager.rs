@@ -3050,6 +3050,8 @@ impl NetworkManager {
                 let mut pm = self.peer_manager.lock().await;
                 pm.remove_peer(&addr);
                 drop(pm);
+                #[cfg(feature = "iroh")]
+                self.forget_iroh_connection(&addr).await;
 
                 // Cancel all in-flight block requests for this peer so their
                 // oneshot receivers resolve immediately with RecvError rather
@@ -4128,6 +4130,48 @@ impl NetworkManager {
         }
         let port = u16::from(endpoint.first().copied().unwrap_or(1)).saturating_add(1);
         SocketAddr::from((ip, port))
+    }
+
+    /// Drop the per-connection state of a disconnected Iroh endpoint.
+    #[cfg(feature = "iroh")]
+    pub(crate) async fn forget_iroh_connection(&self, addr: &TransportAddr) {
+        let TransportAddr::Iroh(endpoint) = addr else {
+            return;
+        };
+        let sock = Self::iroh_dispatch_socket(endpoint);
+        self.iroh_peer_states.lock().await.remove(endpoint);
+        self.iroh_message_rates.lock().await.remove(endpoint);
+        self.socket_to_transport
+            .lock()
+            .await
+            .retain(|_, mapped| mapped != addr);
+        self.getaddr_responded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&sock);
+        self.mempool_reply_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&sock);
+        self.peer_tx_rate_limiters().lock().await.remove(&sock);
+        self.peer_tx_byte_rate_limiters().lock().await.remove(&sock);
+        self.peer_message_rates().lock().await.remove(&sock);
+        self.pre_handshake_rates().lock().await.remove(&sock);
+        self.pre_handshake_ignores().lock().await.remove(&sock);
+        self.inventory()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_peer(&sock.to_string());
+        self.tx_requests()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .forget_peer(sock);
+        self.peer_states.write().await.remove(&sock);
+    }
+
+    #[cfg(all(test, feature = "iroh"))]
+    pub(crate) fn iroh_dispatch_socket_for_test(endpoint: &[u8]) -> SocketAddr {
+        Self::iroh_dispatch_socket(endpoint)
     }
 
     /// Ban, rate-limit, and handshake lookups for a queued frame.

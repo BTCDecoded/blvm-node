@@ -483,4 +483,204 @@ mod tests {
             assert_eq!(list.ban_entries[0].addr.ip, legacy_ban_entry(0).addr.ip);
         }
     }
+
+    fn trusting(peer: SocketAddr) -> NetworkManager {
+        let mut nm = NetworkManager::new("127.0.0.1:0".parse().unwrap());
+        nm.ban_list_sharing_config = Some(crate::config::BanListSharingConfig {
+            trusted_peers: vec![peer.to_string()],
+            min_ban_duration_to_share: 0,
+            ..crate::config::BanListSharingConfig::default()
+        });
+        nm
+    }
+
+    fn ban_entry(ip: &str, unban_timestamp: u64) -> BanEntry {
+        let mut entry = legacy_ban_entry(0);
+        entry.addr.ip = encode_ban_ip(ip.parse().unwrap()).unwrap();
+        entry.unban_timestamp = unban_timestamp;
+        entry
+    }
+
+    fn full_list(entries: Vec<BanEntry>) -> BanListMessage {
+        BanListMessage {
+            is_full: true,
+            ban_list_hash: calculate_ban_list_hash(&entries),
+            ban_entries: entries,
+            timestamp: current_timestamp(),
+        }
+    }
+
+    async fn connect(
+        nm: &NetworkManager,
+        addr: SocketAddr,
+    ) -> tokio::sync::mpsc::Receiver<Vec<u8>> {
+        use crate::network::{peer::Peer, transport::TransportAddr};
+        let (conn, rx) = Peer::pair_for_testing(addr);
+        nm.peer_manager_mutex()
+            .lock()
+            .await
+            .add_peer(TransportAddr::Tcp(addr), conn)
+            .unwrap();
+        rx
+    }
+
+    fn received(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>) -> BanListMessage {
+        let frame = rx.try_recv().unwrap();
+        let ProtocolMessage::BanList(list) = ProtocolParser::parse_message(&frame).unwrap() else {
+            panic!("expected a ban list");
+        };
+        list
+    }
+
+    #[test]
+    fn ban_addresses_round_trip_except_the_ambiguous_ones() {
+        for ip in ["0.0.0.0", "0.0.0.1", "::", "::1"] {
+            assert_eq!(encode_ban_ip(ip.parse().unwrap()), None, "{ip}");
+        }
+        for ip in [
+            "0.0.0.2",
+            "0.0.1.0",
+            "127.0.0.1",
+            "255.255.255.255",
+            "::1:0:0",
+            "::ffff:203.0.113.1",
+            "2001:db8::1",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert_eq!(decode_ban_ip(encode_ban_ip(ip).unwrap()), Some(ip));
+        }
+        assert_eq!(
+            encode_ban_ip("203.0.113.1".parse().unwrap()),
+            Some(legacy_ban_entry(0).addr.ip)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shared_ban_list_is_accepted_by_another_node() {
+        let sender_addr: SocketAddr = "127.0.0.1:18428".parse().unwrap();
+        let sender = trusting(sender_addr);
+        let mut rx = connect(&sender, sender_addr).await;
+        let until = current_timestamp() + 3600;
+        let shared: [SocketAddr; 2] = [
+            "203.0.113.9:0".parse().unwrap(),
+            "[2001:db8::9]:0".parse().unwrap(),
+        ];
+        {
+            let mut bans = sender.ban_list().write().await;
+            for addr in shared {
+                bans.insert(addr, until);
+            }
+            for addr in ["0.0.0.0:0", "0.0.0.1:0", "[::]:0", "[::1]:0"] {
+                bans.insert(addr.parse().unwrap(), until);
+            }
+        }
+
+        let mut hashes = Vec::new();
+        for request_full in [false, true] {
+            sender
+                .handle_get_ban_list(
+                    sender_addr,
+                    crate::network::protocol::GetBanListMessage {
+                        request_full,
+                        min_ban_duration: 0,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        broadcast_ban_list(
+            sender.ban_list(),
+            sender.peer_manager_mutex(),
+            0,
+            sender.event_publisher(),
+        )
+        .await;
+        let lists = [received(&mut rx), received(&mut rx), received(&mut rx)];
+        for list in lists {
+            hashes.push(list.ban_list_hash);
+            let receiver = trusting(sender_addr);
+            let _kept = connect(&receiver, sender_addr).await;
+            let full = list.is_full;
+            receiver.handle_ban_list(sender_addr, list).await.unwrap();
+            assert!(receiver.is_peer_connected(sender_addr).await);
+            let bans = receiver.ban_list().read().await;
+            if full {
+                assert_eq!(bans.len(), 2);
+                for addr in shared {
+                    assert_eq!(bans.get(&addr), Some(&until));
+                }
+            } else {
+                assert!(bans.is_empty());
+            }
+        }
+        assert!(hashes.iter().all(|hash| *hash == hashes[0]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_accepted_bans_close_connections() {
+        let peer: SocketAddr = "127.0.0.1:18429".parse().unwrap();
+        let nm = trusting(peer);
+        let now = current_timestamp();
+        let first: SocketAddr = "[2001:db8::1]:40000".parse().unwrap();
+        let second: SocketAddr = "[2001:db8::1]:40001".parse().unwrap();
+        let extended: SocketAddr = "203.0.113.20:40000".parse().unwrap();
+        let spared: [SocketAddr; 4] = [
+            "203.0.113.21:40000".parse().unwrap(),
+            "203.0.113.22:40000".parse().unwrap(),
+            "203.0.113.23:40000".parse().unwrap(),
+            "203.0.113.24:40000".parse().unwrap(),
+        ];
+        let mut kept = Vec::new();
+        for addr in [peer, first, second, extended].into_iter().chain(spared) {
+            kept.push(connect(&nm, addr).await);
+        }
+        {
+            let mut bans = nm.ban_list().write().await;
+            bans.insert("203.0.113.20:0".parse().unwrap(), now + 600);
+            bans.insert("203.0.113.24:0".parse().unwrap(), now + 7200);
+        }
+        let entries = vec![
+            ban_entry("2001:db8::1", now + 3600),
+            ban_entry("2001:db8::1", now + 3600),
+            ban_entry("203.0.113.20", now + 3600),
+            ban_entry("203.0.113.21", now - 10),
+            ban_entry("203.0.113.22", u64::MAX),
+            ban_entry("203.0.113.23", now + 365 * 24 * 3600),
+            ban_entry("203.0.113.24", now + 3600),
+        ];
+
+        nm.handle_ban_list(first, full_list(entries.clone()))
+            .await
+            .unwrap();
+        let mut hash_only = full_list(entries.clone());
+        hash_only.is_full = false;
+        nm.handle_ban_list(peer, hash_only).await.unwrap();
+        assert!(nm.is_peer_connected(first).await);
+        assert!(nm.is_peer_connected(extended).await);
+
+        nm.handle_ban_list(peer, full_list(entries)).await.unwrap();
+        for addr in [first, second, extended] {
+            assert!(!nm.is_peer_connected(addr).await, "{addr}");
+        }
+        for addr in spared.into_iter().chain([peer]) {
+            assert!(nm.is_peer_connected(addr).await, "{addr}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sender_that_bans_itself_is_closed() {
+        let peer: SocketAddr = "203.0.113.30:18430".parse().unwrap();
+        let nm = trusting(peer);
+        let _kept = connect(&nm, peer).await;
+        let list = full_list(vec![ban_entry("203.0.113.30", current_timestamp() + 3600)]);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            nm.handle_ban_list(peer, list),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!nm.is_peer_connected(peer).await);
+        assert_eq!(nm.ban_list().read().await.len(), 1);
+    }
 }

@@ -1000,3 +1000,152 @@ fn update_tip_syncs_once() {
     let both = fdatasync_total("tip");
     assert_eq!(both - open, 1, "open={open} tip={both}");
 }
+
+fn prune_manager(blockstore: &Arc<BlockStore>, mode: PruningMode) -> PruningManager {
+    let config = PruningConfig {
+        mode,
+        keep_blocks: 292,
+        ..PruningConfig::default()
+    };
+    PruningManager::new(config, Arc::clone(blockstore))
+}
+
+/// Every way a witness is stored goes with its body, and only below the line.
+fn check_witness_pruning(backend: DatabaseBackend, mode: PruningMode) {
+    let dir = tempfile::tempdir().unwrap();
+    let db: Arc<dyn super::database::Database> =
+        Arc::from(create_database(dir.path(), backend, None).unwrap());
+    let store = Arc::new(BlockStore::new(Arc::clone(&db)).unwrap());
+    let blocks: Vec<Block> = (0..9).map(sample_block).collect();
+    let hashes: Vec<[u8; 32]> = blocks.iter().map(|b| header_hash(&b.header)).collect();
+    let filled = witness_rows(true);
+    for (height, hash) in hashes.iter().enumerate() {
+        store.store_height(height as u64, hash).unwrap();
+    }
+
+    store
+        .store_block_with_witness(&blocks[0], &filled, 0)
+        .unwrap();
+    store
+        .store_block_with_witness(&blocks[1], &witness_rows(false), 1)
+        .unwrap();
+    store
+        .store_block_wire_bytes(&blocks[2], 2, &wire_with(&blocks[2], true))
+        .unwrap();
+    // Both the height-keyed and the hash-keyed row.
+    store
+        .store_block_with_witness(&blocks[3], &filled, 3)
+        .unwrap();
+    store.store_witness(&hashes[3], &filled).unwrap();
+    // Witness and undo without a body.
+    store.store_height(4, &hashes[4]).unwrap();
+    store.store_witness(&hashes[4], &filled).unwrap();
+    store
+        .store_undo_log(&hashes[4], &BlockUndoLog::new())
+        .unwrap();
+    // A legacy row with no witnessed bit.
+    store.store_height(5, &hashes[5]).unwrap();
+    store.store_witness(&hashes[5], &filled).unwrap();
+    db.open_tree("block_witnessed")
+        .unwrap()
+        .remove(hashes[5].as_slice())
+        .unwrap();
+    store.store_block_with_witness(&blocks[6], &[], 6).unwrap();
+    store
+        .store_block_with_witness(&blocks[7], &filled, 7)
+        .unwrap();
+    store
+        .store_block_with_witness(&blocks[8], &filled, 8)
+        .unwrap();
+    store
+        .store_witness_at_height(&hashes[1], 1, &witness_rows(false))
+        .unwrap();
+    assert!(store.has_witness_blob(&hashes[1]).unwrap());
+
+    let manager = prune_manager(&store, mode);
+    let stats = manager.prune_to_height(8, 300, false).unwrap();
+    assert_eq!(stats.blocks_pruned, 7);
+    for (height, hash) in hashes.iter().enumerate().take(8) {
+        assert!(!store.has_block_body(hash).unwrap(), "{height}");
+        assert!(!store.has_undo_log(hash).unwrap(), "{height}");
+        assert!(!store.has_witness_blob(hash).unwrap(), "{height}");
+        assert_eq!(stored_bit(&db, hash), None, "{height}");
+        assert!(store.get_witness(hash).unwrap().is_none(), "{height}");
+        assert_eq!(
+            store.get_hash_by_height(height as u64).unwrap(),
+            Some(*hash)
+        );
+    }
+    assert!(store.get_header(&hashes[0]).unwrap().is_some());
+    assert!(store.has_block_body(&hashes[8]).unwrap());
+    assert_eq!(store.get_witness(&hashes[8]).unwrap(), Some(filled));
+    assert_eq!(stored_bit(&db, &hashes[8]), Some(true));
+    assert_eq!(
+        manager
+            .prune_to_height(8, 300, false)
+            .unwrap()
+            .blocks_pruned,
+        0
+    );
+}
+
+#[test]
+fn normal_prune_drops_every_witness_layout() {
+    for backend in [
+        DatabaseBackend::Heed3,
+        #[cfg(feature = "rocksdb")]
+        DatabaseBackend::RocksDB,
+        #[cfg(feature = "redb")]
+        DatabaseBackend::Redb,
+    ] {
+        check_witness_pruning(backend, PruningMode::Normal);
+    }
+}
+
+#[cfg(feature = "utxo-commitments")]
+#[test]
+fn aggressive_prune_drops_every_witness_layout() {
+    check_witness_pruning(DatabaseBackend::Heed3, PruningMode::Aggressive);
+}
+
+#[test]
+fn a_refused_prune_keeps_witness_rows() {
+    let (_dir, db) = temp_db();
+    let store = Arc::new(BlockStore::new(db).unwrap());
+    let block = sample_block(1);
+    let hash = header_hash(&block.header);
+    store
+        .store_block_with_witness(&block, &witness_rows(true), 1)
+        .unwrap();
+    let manager = prune_manager(&store, PruningMode::Normal);
+    assert!(manager.prune_to_height(8, 300, true).is_err());
+    assert!(manager.prune_to_height(9, 300, false).is_err());
+    assert!(manager.prune_to_height(300, 300, false).is_err());
+    let disabled = prune_manager(&store, PruningMode::Disabled);
+    assert!(disabled.prune_to_height(8, 300, false).is_err());
+    assert!(store.has_witness_blob(&hash).unwrap());
+    assert!(store.has_nonempty_witness(&hash).unwrap());
+}
+
+#[test]
+fn witness_presence_covers_both_keys() {
+    let (_dir, db) = temp_db();
+    let store = BlockStore::new(db).unwrap();
+    let (legacy, indexed) = ([1u8; 32], [2u8; 32]);
+    assert!(!store.has_witness_blob(&legacy).unwrap());
+    store.store_witness(&legacy, &witness_rows(false)).unwrap();
+    assert!(store.has_witness_blob(&legacy).unwrap());
+    store.store_height(1, &legacy).unwrap();
+    assert!(store.has_witness_blob(&legacy).unwrap());
+
+    store.store_height(2, &indexed).unwrap();
+    assert!(!store.has_witness_blob(&indexed).unwrap());
+    store
+        .store_witness_at_height(&indexed, 2, &witness_rows(true))
+        .unwrap();
+    assert!(store.has_witness_blob(&indexed).unwrap());
+    for hash in [legacy, indexed] {
+        store.remove_witness(&hash).unwrap();
+        assert!(!store.has_witness_blob(&hash).unwrap());
+    }
+}

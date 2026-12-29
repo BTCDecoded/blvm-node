@@ -487,6 +487,8 @@ async fn clean_up_disconnected_peer(nm: &NetworkManager, addr: TransportAddr, pe
     }
     pm.remove_peer(&addr);
     drop(pm);
+    #[cfg(feature = "iroh")]
+    nm.forget_iroh_connection(&addr).await;
 
     if let Some(sock) = sock_opt
         && penalize
@@ -935,5 +937,203 @@ mod tests {
         assert!(nm.disconnect_peer(addr).await);
         assert_eq!(nm.peer_manager_mutex().lock().await.peer_count(), 0);
         assert!(nm.connections_per_ip().lock().await.is_empty());
+    }
+
+    async fn add_test_peer(
+        nm: &NetworkManager,
+        addr: SocketAddr,
+    ) -> tokio::sync::mpsc::Receiver<Vec<u8>> {
+        let (mut peer, rx) = crate::network::peer::Peer::pair_for_testing(addr);
+        peer.set_is_outbound(true);
+        nm.peer_manager_mutex()
+            .lock()
+            .await
+            .add_peer(TransportAddr::Tcp(addr), peer)
+            .unwrap();
+        rx
+    }
+
+    async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+        let wait = async {
+            while !done().await {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), wait)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_message_loop_drops_events_left_after_a_requested_disconnect() {
+        use crate::network::peer_connections::dial_is_cooled;
+        use crate::network::transport::PeerIdentity;
+        let nm = Arc::new(manager());
+        let addr: SocketAddr = "198.51.100.64:8333".parse().unwrap();
+        let bystander: SocketAddr = "198.51.100.65:8333".parse().unwrap();
+        let transport = TransportAddr::Tcp(addr);
+        let _rx = add_test_peer(&nm, addr).await;
+        assert!(nm.disconnect_peer(addr).await);
+
+        let looping = Arc::clone(&nm);
+        let task = tokio::spawn(async move { looping.process_messages().await });
+        let send = |message| nm.peer_tx().send(message).unwrap();
+        let drain = async || {
+            nm.peer_tx()
+                .send(NetworkMessage::BlockReceived(vec![1]))
+                .unwrap();
+            until("the loop drains", async || nm.try_recv_block().is_some()).await;
+        };
+
+        let mut oversized = vec![0u8; 64 * 1024];
+        oversized[4..9].copy_from_slice(b"block");
+        crate::network::parse_offload::note_peer_rx_enqueue();
+        send(NetworkMessage::RawMessageReceived(
+            oversized,
+            PeerIdentity::Socket(addr),
+        ));
+        send(NetworkMessage::PeerDisconnected(transport.clone()));
+        send(NetworkMessage::PeerDisconnected(TransportAddr::Tcp(
+            bystander,
+        )));
+        drain().await;
+        drain().await;
+        assert!(!dial_is_cooled(addr));
+        assert!(dial_is_cooled(bystander), "other addresses are unaffected");
+
+        // A connection announced here ends the suppression even if its entry
+        // is already gone when its disconnect is handled.
+        send(NetworkMessage::PeerConnected(transport.clone()));
+        send(NetworkMessage::PeerDisconnected(transport));
+        drain().await;
+        assert!(dial_is_cooled(addr));
+        task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_connection_event_ends_suppression_in_pending_processing() {
+        let nm = Arc::new(manager());
+        let addr: SocketAddr = "198.51.100.66:8333".parse().unwrap();
+        let _rx = add_test_peer(&nm, addr).await;
+        assert!(nm.disconnect_peer(addr).await);
+        for event in [
+            NetworkMessage::PeerConnected(TransportAddr::Tcp(addr)),
+            NetworkMessage::PeerDisconnected(TransportAddr::Tcp(addr)),
+        ] {
+            nm.peer_tx().send(event).unwrap();
+        }
+        nm.process_pending_messages().await.unwrap();
+        assert!(crate::network::peer_connections::dial_is_cooled(addr));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cleanup_blocked_midway_finishes_after_the_caller_leaves() {
+        let nm = Arc::new(manager());
+        let addr: SocketAddr = "198.51.100.68:8333".parse().unwrap();
+        let _rx = add_test_peer(&nm, addr).await;
+        nm.add_persistent_peer(addr);
+        let waiting = nm.register_block_request(addr, [4; 32]);
+
+        let gate = nm.peer_reconnection_queue().lock().await;
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            nm.disconnect_peer(addr),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        assert!(waiting.await.is_err(), "pending fetches are released");
+        drop(gate);
+        until("cleanup finishes", async || {
+            nm.peer_reconnection_queue()
+                .lock()
+                .await
+                .contains_key(&addr)
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_one_of_two_disconnect_requests_wins() {
+        let nm = Arc::new(manager());
+        let addr: SocketAddr = "198.51.100.69:8333".parse().unwrap();
+        let other: SocketAddr = "198.51.100.69:8334".parse().unwrap();
+        assert!(!nm.disconnect_peer(addr).await);
+
+        let _rx = add_test_peer(&nm, addr).await;
+        let _other_rx = add_test_peer(&nm, other).await;
+        nm.connections_per_ip().lock().await.insert(addr.ip(), 2);
+        let (a, b) = tokio::join!(nm.disconnect_peer(addr), nm.disconnect_peer(addr));
+        assert!(a != b);
+        assert_eq!(
+            nm.connections_per_ip().lock().await.get(&addr.ip()),
+            Some(&1)
+        );
+        assert!(nm.is_peer_connected(other).await);
+        assert!(nm.peer_reconnection_queue().lock().await.is_empty());
+        assert!(!crate::network::peer_connections::dial_is_cooled(addr));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn many_requested_disconnects_keep_the_latest_suppressed() {
+        let nm = Arc::new(manager());
+        for port in 0..300u16 {
+            nm.note_closed_on_request(SocketAddr::from(([198, 51, 100, 70], port)));
+        }
+        let latest = SocketAddr::from(([198, 51, 100, 70], 299));
+        nm.peer_tx()
+            .send(NetworkMessage::PeerDisconnected(TransportAddr::Tcp(latest)))
+            .unwrap();
+        nm.process_pending_messages().await.unwrap();
+        assert!(!crate::network::peer_connections::dial_is_cooled(latest));
+    }
+
+    #[cfg(feature = "iroh")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_disconnected_iroh_peer_leaves_no_connection_state() {
+        use crate::network::transport::PeerIdentity;
+        for pending in [false, true] {
+            let nm = manager();
+            let endpoint = vec![7u8; 32];
+            let transport = TransportAddr::Iroh(endpoint.clone());
+            let other = TransportAddr::Iroh(vec![8u8; 32]);
+            let id = PeerIdentity::Iroh(endpoint.clone());
+            let sock = NetworkManager::iroh_dispatch_socket_for_test(&endpoint);
+            let mapped: SocketAddr = "0.0.0.0:0".parse().unwrap();
+            let kept: SocketAddr = "8.8.8.8:1".parse().unwrap();
+            let _rx = {
+                let (peer, rx) = crate::network::peer::Peer::pair_for_testing(mapped);
+                nm.peer_manager_mutex()
+                    .lock()
+                    .await
+                    .add_peer(transport.clone(), peer)
+                    .unwrap();
+                rx
+            };
+            nm.remember_handshake(&id).await;
+            nm.note_message_rate(&id).await;
+            nm.socket_to_transport()
+                .lock()
+                .await
+                .extend([(mapped, transport.clone()), (kept, other)]);
+            nm.peer_states()
+                .write()
+                .await
+                .insert(sock, blvm_protocol::network::PeerState::new());
+            nm.getaddr_responded.lock().unwrap().insert(sock);
+
+            let event = NetworkMessage::PeerDisconnected(transport);
+            if pending {
+                nm.peer_tx().send(event).unwrap();
+                nm.process_pending_messages().await.unwrap();
+            } else {
+                handle_network_message(&nm, event).await.unwrap();
+            }
+            assert!(!nm.handshake_known(&id).await);
+            assert_eq!(nm.identity_rate_entries(&id, &id).await, 0);
+            let map = nm.socket_to_transport().lock().await;
+            assert_eq!(map.keys().collect::<Vec<_>>(), [&kept]);
+            assert!(!nm.peer_states().read().await.contains_key(&sock));
+            assert!(nm.getaddr_responded.lock().unwrap().is_empty());
+        }
     }
 }

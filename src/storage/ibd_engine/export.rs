@@ -362,35 +362,38 @@ impl<'a> CheckpointChunkWriter<'a> {
                 let n = kvs.len();
                 let shards = rayon::current_num_threads().clamp(1, 64).min(n.max(1));
                 let shard_len = n.div_ceil(shards);
-                let parts: Vec<Result<(MuHash3072, Vec<(Vec<u8>, Vec<u8>)>)>> = (0..shards)
-                    .into_par_iter()
-                    .map(|shard| -> Result<(MuHash3072, Vec<(Vec<u8>, Vec<u8>)>)> {
-                        let start = shard * shard_len;
-                        let end = (start + shard_len).min(n);
-                        let mut mh = MuHash3072::new();
-                        let mut pairs = Vec::with_capacity(end.saturating_sub(start));
-                        for (off, kv) in kvs[start..end].iter().enumerate() {
-                            let rank = start + off;
-                            let Some(detail) = details.get(rank) else {
-                                continue;
-                            };
-                            let op = output_key_to_outpoint(&kv.key);
-                            let rocks_key = outpoint_to_key(&op);
-                            let utxo = &detail.utxo;
-                            let preimage = serialize_coin_for_muhash(
-                                &op.hash,
-                                op.index,
-                                utxo.height as u32,
-                                utxo.is_coinbase,
-                                utxo.value,
-                                utxo.script_pubkey.as_ref(),
-                            );
-                            mh.insert_mut(&preimage);
-                            let row = encode_utxo_with_codec(codec, utxo)?;
-                            pairs.push((rocks_key.to_vec(), row));
-                        }
-                        Ok((mh, pairs))
-                    })
+                // Rounding up can leave fewer chunks than `shards`.
+                let parts: Vec<Result<(MuHash3072, Vec<(Vec<u8>, Vec<u8>)>)>> = kvs
+                    .par_chunks(shard_len)
+                    .enumerate()
+                    .map(
+                        |(shard, chunk)| -> Result<(MuHash3072, Vec<(Vec<u8>, Vec<u8>)>)> {
+                            let start = shard * shard_len;
+                            let mut mh = MuHash3072::new();
+                            let mut pairs = Vec::with_capacity(chunk.len());
+                            for (off, kv) in chunk.iter().enumerate() {
+                                let rank = start + off;
+                                let Some(detail) = details.get(rank) else {
+                                    continue;
+                                };
+                                let op = output_key_to_outpoint(&kv.key);
+                                let rocks_key = outpoint_to_key(&op);
+                                let utxo = &detail.utxo;
+                                let preimage = serialize_coin_for_muhash(
+                                    &op.hash,
+                                    op.index,
+                                    utxo.height as u32,
+                                    utxo.is_coinbase,
+                                    utxo.value,
+                                    utxo.script_pubkey.as_ref(),
+                                );
+                                mh.insert_mut(&preimage);
+                                let row = encode_utxo_with_codec(codec, utxo)?;
+                                pairs.push((rocks_key.to_vec(), row));
+                            }
+                            Ok((mh, pairs))
+                        },
+                    )
                     .collect();
                 for part in parts {
                     let (mh, pairs) = part?;
@@ -2135,5 +2138,45 @@ mod tests {
             !run_dir.exists(),
             "AppendDir drop must remove blvm-export-e4-* after failed spill"
         );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    #[serial_test::serial(ibd)]
+    fn export_shards_cover_counts_that_do_not_divide_evenly() {
+        struct RestoreFence;
+        impl Drop for RestoreFence {
+            fn drop(&mut self) {
+                crate::storage::ibd_engine::set_gc_fence(i32::MAX);
+            }
+        }
+        let _restore_fence = RestoreFence;
+        let pool = |threads| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+        };
+        let (one, four) = (pool(1), pool(4));
+        let tmp = NamedTempFile::new().unwrap();
+        let db = UtxoDatabase::open(tmp.path(), 0).unwrap();
+        let export = |pool: &rayon::ThreadPool, height: i32| {
+            let mock = Arc::new(MockTree::new());
+            let tree: Arc<dyn Tree> = mock.clone();
+            crate::storage::ibd_engine::set_gc_fence(height);
+            let (muhash, live, _) = pool
+                .install(|| {
+                    run_checkpoint_export_piggyback(&db, &tree, height, ValueCodec::Bincode)
+                })
+                .unwrap();
+            assert_eq!(live, height as usize);
+            let rows = mock.data.lock().unwrap().clone();
+            (muhash.serialize_running_state(), rows)
+        };
+        for h in 1..=9i32 {
+            let block = make_block(vec![make_coinbase(1_000_000 * h as i64)]);
+            let _pin = db.append(&block, &[[h as u8 + 40; 32]], h).unwrap();
+            assert_eq!(export(&four, h), export(&one, h));
+        }
     }
 }

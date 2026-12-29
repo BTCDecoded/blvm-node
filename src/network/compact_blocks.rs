@@ -132,7 +132,13 @@ pub fn reconstruct_block(
     mempool_txs: &HashMap<Hash, Transaction>,
 ) -> Result<Vec<usize>> {
     let mut missing_indices = Vec::new();
-    let mut reconstructed_txs = Vec::new();
+    // Inputs spent by prefilled transactions and by matches accepted so far.
+    // Two transactions that spend a common input conflict (BIP125 rule 4).
+    let mut spent: HashSet<blvm_protocol::OutPoint> = compact_block
+        .prefilled_txs
+        .iter()
+        .flat_map(|(_, tx, _)| tx.inputs.iter().map(|input| input.prevout))
+        .collect();
     let prefilled: HashSet<usize> = compact_block
         .prefilled_txs
         .iter()
@@ -158,18 +164,10 @@ pub fn reconstruct_block(
         let matches = by_short.get(&short_id).map(Vec::as_slice).unwrap_or(&[]);
 
         if let [tx] = matches {
-            let tx = *tx;
-            let conflicts_match = reconstructed_txs
-                .iter()
-                .any(|(_, existing_tx)| has_conflict_with_tx(tx, existing_tx));
-            let conflicts_prefilled = compact_block
-                .prefilled_txs
-                .iter()
-                .any(|(_, existing_tx, _)| has_conflict_with_tx(tx, existing_tx));
-            if conflicts_match || conflicts_prefilled {
+            if tx.inputs.iter().any(|input| spent.contains(&input.prevout)) {
                 missing_indices.push(block_index);
             } else {
-                reconstructed_txs.push((block_index, (*tx).clone()));
+                spent.extend(tx.inputs.iter().map(|input| input.prevout));
             }
         } else {
             missing_indices.push(block_index);
@@ -203,12 +201,6 @@ pub(crate) struct PendingCompact {
     pub alternate: Option<SocketAddr>,
     /// Short id expected at each block index. Prefill positions are `None`.
     pub expected_short_ids: Vec<Option<ShortTxId>>,
-}
-
-impl PendingCompact {
-    pub fn expired_at(&self, now: Instant) -> bool {
-        self.assembly.expired_at(now)
-    }
 }
 
 impl CompactAssembly {
@@ -481,21 +473,6 @@ pub fn completed_compact_block(
         },
         witnesses,
     ))
-}
-
-/// Check if two transactions conflict (BIP125 requirement #4)
-///
-/// A conflict exists if tx1 and tx2 spend at least one common input.
-/// Used during compact block reconstruction to detect RBF conflicts.
-fn has_conflict_with_tx(tx1: &Transaction, tx2: &Transaction) -> bool {
-    for input1 in &tx1.inputs {
-        for input2 in &tx2.inputs {
-            if input1.prevout == input2.prevout {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Create compact block from full block

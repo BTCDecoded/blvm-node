@@ -170,7 +170,7 @@ fn trusted_local_body(blocks: &BlockStore, hash: &Hash) -> Result<Option<Block>>
     let Some(block) = blocks.get_block(hash)? else {
         return Ok(None);
     };
-    if blocks.has_only_hash_keyed_body(hash)? && !verify_block_merkle_root(&block) {
+    if blocks.has_hash_keyed_origin(hash)? && !verify_block_merkle_root(&block) {
         warn!(
             "[UNDO_REPAIR] dropping stored body {} that does not match its merkle root",
             hex::encode(hash)
@@ -516,6 +516,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_forged_creator_body_is_refused_and_the_next_peer_is_asked() {
+        let _turn = MEMO_TURN.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::new(dir.path()).unwrap();
         let blocks = storage.blocks();
@@ -638,5 +639,284 @@ mod tests {
             .unwrap();
         blocks.store_height(4, &hash).unwrap();
         assert!(trusted_local_body(&blocks, &hash).unwrap().is_some());
+    }
+
+    /// Tests that go through the process-wide retry memory take turns.
+    static MEMO_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn offline() -> NetworkManager {
+        NetworkManager::new("127.0.0.1:0".parse().unwrap())
+    }
+
+    fn store_at(blocks: &BlockStore, height: u64, block: &Block) -> Hash {
+        let hash = blocks.get_block_hash(block);
+        blocks.store_block(block).unwrap();
+        blocks.store_height(height, &hash).unwrap();
+        hash
+    }
+
+    fn memo_anchor() -> Option<Hash> {
+        FETCH_MEMO.lock().unwrap().as_ref().map(|memo| memo.anchor)
+    }
+
+    #[test]
+    fn only_whole_unmutated_bodies_pass_the_merkle_check() {
+        let body = block_with([0; 32], vec![coinbase(1), coinbase(2), coinbase(3)]);
+        assert!(verify_block_merkle_root(&body));
+        let mut empty = body.clone();
+        empty.transactions = Vec::new().into_boxed_slice();
+        assert!(!verify_block_merkle_root(&empty));
+        let mut mutated = body.clone();
+        mutated.transactions =
+            vec![coinbase(1), coinbase(2), coinbase(3), coinbase(3)].into_boxed_slice();
+        assert!(!verify_block_merkle_root(&mutated));
+        let mut reordered = body;
+        reordered.transactions.swap(1, 2);
+        assert!(!verify_block_merkle_root(&reordered));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn request_block_gives_up_when_every_peer_forges() {
+        use crate::network::transport::TransportAddr;
+        let body = block_with([0; 32], vec![coinbase(80), coinbase(81), coinbase(82)]);
+        let hash = crate::storage::hashing::header_double_sha256(&body.header);
+        let mut mutated = body.clone();
+        mutated.transactions =
+            vec![coinbase(80), coinbase(81), coinbase(82), coinbase(82)].into_boxed_slice();
+        let mut empty = body.clone();
+        empty.transactions = Vec::new().into_boxed_slice();
+
+        let network = std::sync::Arc::new(offline());
+        let kept = connect(&network).await;
+        let (first, second) = (kept[0].0, kept[1].0);
+        network
+            .peer_manager_mutex()
+            .lock()
+            .await
+            .get_peer_mut(&TransportAddr::Tcp(second))
+            .unwrap()
+            .set_is_manual(true);
+        let server = serve(network.clone(), vec![(first, mutated), (second, empty)]);
+        let got = network.request_block(hash).await;
+        server.abort();
+        assert!(got.is_none());
+        assert!(!network.is_peer_connected(first).await);
+        assert!(
+            network.is_peer_connected(second).await,
+            "a manual peer stays connected but its body is refused"
+        );
+        assert!(network.ban_list().read().await.is_empty());
+
+        let server = serve(network.clone(), vec![(second, body.clone())]);
+        let (got, _) = network.request_block(hash).await.unwrap();
+        server.abort();
+        assert_eq!(got, body);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_repair_is_remembered_until_it_succeeds() {
+        let _turn = MEMO_TURN.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let blocks = storage.blocks();
+        let (early, late) = (coinbase(90), coinbase(91));
+        let low = block_with([0; 32], vec![early.clone()]);
+        let low_hash = blocks.get_block_hash(&low);
+        let high = block_with(low_hash, vec![late.clone()]);
+        let high_hash = blocks.get_block_hash(&high);
+        blocks.store_height(3, &low_hash).unwrap();
+        blocks.store_height(4, &high_hash).unwrap();
+        let tip = block_with(
+            high_hash,
+            vec![
+                coinbase(92),
+                spender(calculate_tx_id(&early)),
+                spender(calculate_tx_id(&late)),
+            ],
+        );
+        let tip_hash = store_at(&blocks, 5, &tip);
+
+        let network = std::sync::Arc::new(offline());
+        let kept = connect(&network).await;
+        let serve_only = |body: &Block| {
+            serve(
+                network.clone(),
+                kept.iter().map(|(addr, _)| (*addr, body.clone())).collect(),
+            )
+        };
+        // Answer the unavailable height with a body for another header.
+        let refuse = |hash: Hash| {
+            let (network, peers, other) = (
+                network.clone(),
+                kept.iter().map(|(addr, _)| *addr).collect::<Vec<_>>(),
+                block_with([7; 32], vec![coinbase(93)]),
+            );
+            tokio::spawn(async move {
+                loop {
+                    for peer in &peers {
+                        network.complete_block_request(*peer, hash, other.clone(), Vec::new());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+            })
+        };
+
+        let (a, b) = (serve_only(&high), refuse(low_hash));
+        let failed = repair_missing_active_undo(&network, &storage, 5, 5).await;
+        a.abort();
+        b.abort();
+        assert!(failed.is_err());
+        assert_eq!(memo_anchor(), Some(tip_hash));
+
+        // The body seen before is no longer offered.
+        let (a, b) = (serve_only(&low), refuse(high_hash));
+        let repaired = repair_missing_active_undo(&network, &storage, 5, 5).await;
+        a.abort();
+        b.abort();
+        assert_eq!(repaired.unwrap(), 1);
+        assert_eq!(memo_anchor(), None);
+        let mut heights: Vec<u64> = blocks
+            .get_undo_log(&tip_hash)
+            .unwrap()
+            .unwrap()
+            .entries
+            .iter()
+            .filter_map(|entry| entry.previous_utxo.as_ref().map(|utxo| utxo.height))
+            .collect();
+        heights.sort();
+        assert_eq!(heights, [3, 4]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retry_memory_is_not_reused_for_another_repair() {
+        let _turn = MEMO_TURN.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let blocks = storage.blocks();
+        let creator = coinbase(94);
+        let creator_id = calculate_tx_id(&creator);
+        let body = block_with([0; 32], vec![creator]);
+        let body_hash = blocks.get_block_hash(&body);
+        blocks.store_height(4, &body_hash).unwrap();
+        let tip = block_with(body_hash, vec![coinbase(95), spender(creator_id)]);
+        let tip_hash = store_at(&blocks, 5, &tip);
+
+        let remembered = |anchor: Hash, wanted: HashSet<Hash>| {
+            let mut found = HashMap::new();
+            note_outputs(&body, 4, &HashSet::from([creator_id]), &mut found);
+            *FETCH_MEMO.lock().unwrap() = Some(FetchMemo {
+                anchor,
+                wanted,
+                scanned: HashSet::from([body_hash]),
+                found,
+            });
+        };
+        let network = offline();
+        remembered([1; 32], HashSet::from([creator_id]));
+        assert!(
+            repair_missing_active_undo(&network, &storage, 5, 5)
+                .await
+                .is_err()
+        );
+        remembered(tip_hash, HashSet::from([creator_id, [2; 32]]));
+        assert!(
+            repair_missing_active_undo(&network, &storage, 5, 5)
+                .await
+                .is_err()
+        );
+        assert!(!blocks.has_undo_log(&tip_hash).unwrap());
+        remembered(tip_hash, HashSet::from([creator_id]));
+        assert_eq!(
+            repair_missing_active_undo(&network, &storage, 5, 5)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_body_forged_during_the_fetch_pass_is_refetched() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let blocks = storage.blocks();
+        let creator = coinbase(96);
+        let wanted = HashSet::from([calculate_tx_id(&creator)]);
+        let body = block_with([0; 32], vec![creator.clone()]);
+        let mut forged = body.clone();
+        forged.transactions = vec![coinbase(97), creator].into_boxed_slice();
+        let hash = store_at(&blocks, 4, &forged);
+
+        let network = std::sync::Arc::new(offline());
+        let kept = connect(&network).await;
+        let server = serve(
+            network.clone(),
+            kept.iter().map(|(addr, _)| (*addr, body.clone())).collect(),
+        );
+        let mut found = HashMap::new();
+        let mut memo = FetchMemo::default();
+        fetch_prevouts(&network, &blocks, 5, &wanted, &mut found, &mut memo)
+            .await
+            .unwrap();
+        server.abort();
+        assert!(found.values().all(|utxo| utxo.is_coinbase));
+        assert_eq!(found.len(), 1);
+        assert!(memo.scanned.contains(&hash));
+        assert!(!blocks.has_block_body(&hash).unwrap());
+    }
+
+    #[test]
+    fn stored_bodies_are_judged_by_how_they_were_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let blocks = storage.blocks();
+        assert!(trusted_local_body(&blocks, &[5; 32]).unwrap().is_none());
+        assert!(!blocks.has_hash_keyed_origin(&[5; 32]).unwrap());
+
+        let good = block_with([0; 32], vec![coinbase(98)]);
+        let good_hash = store_at(&blocks, 4, &good);
+        assert!(blocks.has_hash_keyed_origin(&good_hash).unwrap());
+        assert_eq!(trusted_local_body(&blocks, &good_hash).unwrap(), Some(good));
+
+        let mut forged = block_with([0; 32], vec![coinbase(99)]);
+        forged.transactions = vec![coinbase(100)].into_boxed_slice();
+        let hash = blocks.get_block_hash(&forged);
+        blocks.store_block(&forged).unwrap();
+        assert!(blocks.has_hash_keyed_origin(&hash).unwrap());
+        assert!(trusted_local_body(&blocks, &hash).unwrap().is_none());
+        assert!(blocks.get_header(&hash).unwrap().is_some());
+
+        let real = block_with([0; 32], vec![coinbase(101)]);
+        let mut stale = real.clone();
+        stale.transactions = vec![coinbase(102)].into_boxed_slice();
+        let real_hash = store_at(&blocks, 6, &stale);
+        blocks
+            .store_block_with_witness(&real, &[vec![Vec::new()]], 6)
+            .unwrap();
+        // With flat files the later write inherits the stale bytes.
+        let read = trusted_local_body(&blocks, &real_hash).unwrap();
+        if crate::storage::flat_block_files::flat_block_files_enabled() {
+            assert!(read.is_none());
+            assert!(!blocks.has_block_body(&real_hash).unwrap());
+        } else {
+            assert_eq!(read, Some(real.clone()));
+        }
+
+        // Without flat files the height-keyed row is its own body.
+        let inline_dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::from(
+            crate::storage::database::create_database(
+                inline_dir.path(),
+                crate::storage::database::default_backend(),
+                None,
+            )
+            .unwrap(),
+        );
+        let inline = BlockStore::new(db).unwrap();
+        store_at(&inline, 6, &stale);
+        inline
+            .store_block_with_witness(&real, &[vec![Vec::new()]], 6)
+            .unwrap();
+        assert!(!inline.has_hash_keyed_origin(&real_hash).unwrap());
+        assert_eq!(trusted_local_body(&inline, &real_hash).unwrap(), Some(real));
     }
 }

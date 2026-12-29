@@ -291,3 +291,44 @@ async fn quic_bad_token_counts_as_one_failure_when_auth_is_optional() {
     assert!(body.contains("Too many authentication failures"), "{body}");
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn quic_dispatch_keeps_the_callers_privileges() {
+    let placeholder: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let read = r#"{"jsonrpc":"2.0","method":"uptime","params":[],"id":1}"#;
+    let admin = r#"{"jsonrpc":"2.0","method":"getblocktemplate","params":[],"id":1}"#;
+    let batch = format!("[{read},{admin}]");
+
+    for (required, port) in [(true, 18337), (false, 18338)] {
+        let quinn_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let auth = Arc::new(RpcAuthManager::new(required));
+        auth.add_token("reader".into()).await.unwrap();
+        auth.add_admin_token("owner".into()).await.unwrap();
+        let rpc = Arc::new(RpcServer::with_auth(placeholder, auth));
+        let server = QuinnRpcServer::new(quinn_addr, rpc);
+        let server_handle = tokio::spawn(async move {
+            let _ = server.start().await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+        let mut cases = vec![(Some("owner"), 200, 200), (Some("reader"), 200, 403)];
+        if !required {
+            cases.push((None, 200, 403));
+        }
+        for (bearer, read_status, admin_status) in cases {
+            for (body, expected) in [
+                (read, read_status),
+                (admin, admin_status),
+                (batch.as_str(), admin_status),
+            ] {
+                let (status, reply) = h3_json_rpc_as(quinn_addr, body, bearer).await.expect("h3");
+                assert_eq!(
+                    status.as_u16(),
+                    expected,
+                    "{bearer:?} required={required} {body}: {reply}"
+                );
+            }
+        }
+        server_handle.abort();
+    }
+}
