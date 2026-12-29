@@ -101,6 +101,17 @@ fn drain_and_retire_collected(
             state.blocks_synced += 1;
             let n_txs = flat_block.tx_count();
             let n_inputs = flat_block.total_inputs();
+            // Queued before the storage branch so both paths index every block.
+            if let Some(filter) = vres.basic_filter {
+                state
+                    .filter_writer
+                    .submit(crate::storage::basic_filter_index::PendingFilter {
+                        height: next_height,
+                        hash: block_hash,
+                        prev: flat_block.header().prev_block_hash,
+                        filter,
+                    });
+            }
             let (_drain_skipchk_us, flush_ms) = persist_and_flush_validated_block(
                 state,
                 workers,

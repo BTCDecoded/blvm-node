@@ -5,6 +5,7 @@
 
 pub mod assumeutxo;
 pub mod basic_filter;
+pub(crate) mod basic_filter_index;
 pub mod bitcoin_core_blocks;
 pub mod bitcoin_core_format;
 #[cfg(feature = "rocksdb")]

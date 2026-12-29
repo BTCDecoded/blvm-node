@@ -1535,6 +1535,11 @@ impl MiningCoordinator {
             anyhow::bail!("Mined block rejected at height {connect_height}");
         }
         let block_hash = storage.blocks().get_block_hash(&block);
+        if !crate::node::sync::mined_block_is_active(storage, &block_hash)? {
+            // Another block won this height. The next template builds on it.
+            warn!("Mined block at height {connect_height} is stale and was not connected");
+            return Ok(());
+        }
         let obs = crate::node::fee_estimator::block_observation(
             &block,
             &witnesses,

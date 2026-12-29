@@ -293,6 +293,7 @@ struct ValidationLoopState {
     verified_skip_undo_floor: u64,
     #[cfg(feature = "production")]
     skip_undo_flusher: SkipUndoFlusher,
+    filter_writer: crate::storage::basic_filter_index::IbdFilterWriter,
     deferred_dropper: DeferredDropper,
     tip_syncer: TipSyncer,
 
@@ -542,6 +543,8 @@ impl ValidationLoopState {
         };
         #[cfg(feature = "production")]
         let skip_undo_flusher = SkipUndoFlusher::spawn(Arc::clone(&params.blockstore));
+        let filter_writer =
+            crate::storage::basic_filter_index::IbdFilterWriter::spawn(Arc::clone(&params.storage));
 
         let bip30_index = if bip30_index_dropped {
             Bip30Index::default()
@@ -636,6 +639,7 @@ impl ValidationLoopState {
             verified_skip_undo_floor,
             #[cfg(feature = "production")]
             skip_undo_flusher,
+            filter_writer,
             deferred_dropper,
             tip_syncer,
 

@@ -26,6 +26,7 @@ fn protocol_network(protocol: &BitcoinProtocolEngine) -> Network {
 fn load_reorg_block(blockstore: &BlockStore, hash: &Hash) -> Result<Block> {
     blockstore
         .get_block(hash)?
+        .or_else(|| crate::storage::basic_filter::known_genesis_block(hash))
         .with_context(|| format!("missing block {hash:?} for reorg"))
 }
 
@@ -328,7 +329,28 @@ pub(crate) fn commit_utxo_snapshot_delta(
     disconnect_tip_first: &[&BlockUndoLog],
     connect_low_to_high: &[&BlockUndoLog],
     journal_tip: Option<(u64, Hash)>,
+    muhash: Option<&mut blvm_muhash::MuHash3072>,
+) -> Result<usize> {
+    commit_snapshot_delta_with(
+        tree,
+        codec,
+        disconnect_tip_first,
+        connect_low_to_high,
+        journal_tip,
+        muhash,
+        None,
+    )
+}
+
+/// [`commit_utxo_snapshot_delta`] with one more record in the same batch.
+fn commit_snapshot_delta_with(
+    tree: &dyn Tree,
+    codec: ValueCodec,
+    disconnect_tip_first: &[&BlockUndoLog],
+    connect_low_to_high: &[&BlockUndoLog],
+    journal_tip: Option<(u64, Hash)>,
     mut muhash: Option<&mut blvm_muhash::MuHash3072>,
+    extra: Option<(&[u8], &[u8])>,
 ) -> Result<usize> {
     use crate::storage::ibd_engine::types::is_provably_unspendable;
 
@@ -383,6 +405,9 @@ pub(crate) fn commit_utxo_snapshot_delta(
         }
     }
     let mut batch = tree.batch()?;
+    if let Some((key, value)) = extra {
+        batch.put(key, value);
+    }
     for (key, value) in &net {
         match value {
             None => batch.delete(key),
@@ -615,6 +640,191 @@ fn align_snapshot_slot_height(storage: &Storage, height: u64) -> Result<()> {
         .set_engine_ckpt_slot_height(slot, slot_height)
 }
 
+/// Invalidation committed with a coin batch. Startup finishes it.
+const INVALIDATION_JOURNAL_KEY: &[u8] = b"blvm-invalidate-journal";
+
+struct InvalidationJournal {
+    new_height: u64,
+    new_tip: Hash,
+    snapshot: bool,
+    count: Option<u64>,
+    /// Disconnected blocks, tip first.
+    disconnected: Vec<Hash>,
+}
+
+impl InvalidationJournal {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = encode_reorg_journal(self.new_height, &self.new_tip);
+        out.push(u8::from(self.snapshot));
+        out.push(u8::from(self.count.is_some()));
+        out.extend_from_slice(&self.count.unwrap_or(0).to_be_bytes());
+        for hash in &self.disconnected {
+            out.extend_from_slice(hash);
+        }
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let (new_height, new_tip) = parse_reorg_journal(bytes.get(..40)?)?;
+        let snapshot = *bytes.get(40)? != 0;
+        let has_count = *bytes.get(41)? != 0;
+        let count = u64::from_be_bytes(bytes.get(42..50)?.try_into().ok()?);
+        let rest = &bytes[50..];
+        if !rest.len().is_multiple_of(32) {
+            return None;
+        }
+        let disconnected = rest
+            .chunks_exact(32)
+            .map(|chunk| {
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(chunk);
+                hash
+            })
+            .collect();
+        Some(Self {
+            new_height,
+            new_tip,
+            snapshot,
+            count: has_count.then_some(count),
+            disconnected,
+        })
+    }
+}
+
+/// Undo `disconnected` (tip first) and move the tip to `new_tip`.
+///
+/// The coin changes, the MuHash, and a journal naming every disconnected block
+/// commit in one batch. A crash after that batch is finished by
+/// [`recover_snapshot_commit`], so the coins and the tip cannot disagree.
+pub(crate) fn commit_invalidation(
+    storage: &Storage,
+    disconnected: &[Hash],
+    new_height: u64,
+    new_tip: Hash,
+) -> Result<()> {
+    let blockstore = storage.blocks();
+    let (tree, journal) = commit_invalidation_coins(storage, disconnected, new_height, new_tip)?;
+    recover_if_snapshot_step_failed(
+        finish_invalidation(storage, &blockstore, tree.as_ref(), &journal),
+        || recover_snapshot_commit(storage, &blockstore),
+    )?;
+    crate::storage::basic_filter_index::chain_rewound(storage);
+    Ok(())
+}
+
+fn commit_invalidation_coins(
+    storage: &Storage,
+    disconnected: &[Hash],
+    new_height: u64,
+    new_tip: Hash,
+) -> Result<(std::sync::Arc<dyn Tree>, InvalidationJournal)> {
+    let blockstore = storage.blocks();
+    let undos = disconnected
+        .iter()
+        .map(|hash| {
+            blockstore
+                .get_undo_log(hash)?
+                .context("missing undo log for invalidated block")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let refs: Vec<&BlockUndoLog> = undos.iter().collect();
+    let old_height = new_height + disconnected.len() as u64;
+
+    let snapshot = storage.open_engine_resume_snapshot()?;
+    let mut journal = InvalidationJournal {
+        new_height,
+        new_tip,
+        snapshot: snapshot.is_some(),
+        count: None,
+        disconnected: disconnected.to_vec(),
+    };
+    let tree = if let Some((_, tree)) = snapshot {
+        if let Some(stored) = storage.chain().get_engine_export_utxo_count()?
+            && stored > 0
+        {
+            let current = export_count_including_unrecorded_connects(storage, old_height, stored)?;
+            let delta = snapshot_batch_coin_delta(&refs, &[]);
+            journal.count = Some((current as i64).saturating_add(delta).max(0) as u64);
+        }
+        let mut muhash = running_hash_from_read(storage.chain().get_ibd_utxo_muhash_running())?
+            .map(|bytes| blvm_muhash::MuHash3072::deserialize_running_state(&bytes));
+        commit_snapshot_delta_with(
+            tree.as_ref(),
+            storage.utxo_value_codec(),
+            &refs,
+            &[],
+            Some((new_height, new_tip)),
+            muhash.as_mut(),
+            Some((INVALIDATION_JOURNAL_KEY, &journal.encode())),
+        )?;
+        tree
+    } else {
+        let mut ops = Vec::new();
+        for undo in &undos {
+            for entry in &undo.entries {
+                if entry.new_utxo.is_some() {
+                    ops.push((&entry.outpoint, None));
+                }
+                if let Some(prev) = &entry.previous_utxo
+                    && !crate::storage::ibd_engine::types::is_provably_unspendable(
+                        &prev.script_pubkey,
+                    )
+                {
+                    ops.push((&entry.outpoint, Some(prev.as_ref())));
+                }
+            }
+        }
+        storage.utxos().commit_outpoint_batch_with(
+            &ops,
+            Some((INVALIDATION_JOURNAL_KEY, &journal.encode())),
+        )?;
+        storage.utxos().utxo_tree()
+    };
+    Ok((tree, journal))
+}
+
+/// Every step here can run again after an interruption.
+fn finish_invalidation(
+    storage: &Storage,
+    blockstore: &BlockStore,
+    tree: &dyn Tree,
+    journal: &InvalidationJournal,
+) -> Result<()> {
+    let chain = storage.chain();
+    if let Some(count) = journal.count {
+        chain.force_set_engine_export_utxo_count_through(count, journal.new_height)?;
+    }
+    if chain.get_tip_hash()? != Some(journal.new_tip) {
+        let header = blockstore
+            .get_header(&journal.new_tip)?
+            .context("missing parent header for invalidated block")?;
+        chain.update_tip(&journal.new_tip, &header, journal.new_height)?;
+    }
+    for (offset, hash) in journal.disconnected.iter().rev().enumerate() {
+        let height = journal.new_height + 1 + offset as u64;
+        if blockstore.get_hash_by_height(height)?.as_ref() == Some(hash) {
+            blockstore.clear_height_index(height)?;
+        }
+        chain.mark_invalid(hash)?;
+    }
+    if journal.snapshot {
+        rewind_snapshot_height(storage, journal.new_height)?;
+        // Rewinding to genesis drops the running MuHash.
+        if journal.new_height > 0
+            && let Some(bytes) = tree.get(SNAPSHOT_MUHASH_KEY)?
+            && let Ok(running) =
+                <[u8; blvm_muhash::MUHASH_RUNNING_STATE_BYTES]>::try_from(bytes.as_slice())
+        {
+            chain.persist_ibd_utxo_muhash_running_only(&running)?;
+        }
+    }
+    let mut batch = tree.batch()?;
+    batch.delete(INVALIDATION_JOURNAL_KEY);
+    batch.delete(SNAPSHOT_REORG_JOURNAL_KEY);
+    batch.delete(SNAPSHOT_MUHASH_KEY);
+    batch.commit()
+}
+
 /// Finish a snapshot commit whose tip update did not reach disk.
 ///
 /// The journal is written in the same batch as the coin delta. A crash after
@@ -626,6 +836,16 @@ pub(crate) fn recover_snapshot_commit(storage: &Storage, blockstore: &BlockStore
     } else {
         storage.utxos().utxo_tree()
     };
+    if let Some(raw) = tree.get(INVALIDATION_JOURNAL_KEY)? {
+        let journal =
+            InvalidationJournal::decode(&raw).context("unreadable invalidation journal")?;
+        finish_invalidation(storage, blockstore, tree.as_ref(), &journal)?;
+        info!(
+            "[REORG] finished committed invalidation at height {}",
+            journal.new_height
+        );
+        return Ok(());
+    }
     if let Some(raw) = tree.get(SNAPSHOT_REORG_ROLLBACK_KEY)? {
         let connect_finished = tree.get(SNAPSHOT_REORG_JOURNAL_KEY)?.is_some();
         if !connect_finished {
@@ -908,12 +1128,26 @@ fn witnesses_for_chain(
             .get(&hash)?
             .map(|e| e.height)
             .unwrap_or(0);
-        let witnesses = crate::node::block_processor::load_witnesses_for_block(
+        let witnesses = match crate::node::block_processor::load_witnesses_for_block(
             blockstore,
             block,
             height,
             protocol_version,
-        )?;
+        ) {
+            Ok(witnesses) => witnesses,
+            // Genesis has no witness data, and its body is usually not stored.
+            Err(_)
+                if height == 0
+                    && crate::storage::basic_filter::known_genesis_block(&hash).is_some() =>
+            {
+                block
+                    .transactions
+                    .iter()
+                    .map(|tx| vec![Witness::default(); tx.inputs.len()])
+                    .collect()
+            }
+            Err(error) => return Err(error),
+        };
         out.push(witnesses);
     }
     Ok(out)
@@ -1683,17 +1917,6 @@ pub fn try_activate_heavier_fork(
         storage
             .chain()
             .update_tip(&new_tip_hash, &new_tip_block.header, new_height)?;
-        for (offset, block) in result.connected_blocks.iter().enumerate() {
-            let hash = blockstore.get_block_hash(block);
-            let height = consensus_height
-                .saturating_add(offset as u64)
-                .saturating_add(1);
-            if let Err(e) = crate::network::bip157_handler::persist_connected_basic_filter(
-                storage, &hash, height,
-            ) {
-                tracing::warn!("Failed to persist compact filter at height {height}: {e}");
-            }
-        }
         Ok((new_tip_hash, new_height, new_tip_block))
     })();
     let (new_tip_hash, new_height, new_tip_block) = match finish {
@@ -1761,6 +1984,15 @@ pub fn try_activate_heavier_fork(
         ancestor_height,
         protocol,
     );
+    // Filters are chained only once the height index names the new branch.
+    for (offset, block) in result.connected_blocks.iter().enumerate() {
+        let hash = blockstore.get_block_hash(block);
+        let height = ancestor_height + offset as u64 + 1;
+        if let Err(e) = crate::storage::basic_filter_index::index_connected(storage, &hash, height)
+        {
+            tracing::warn!("Failed to persist compact filter at height {height}: {e}");
+        }
+    }
     if let Some(pool) = mempool {
         let disconnected_witnesses =
             witnesses_for_chain_best_effort(blockstore, storage, disconnected, protocol);
@@ -3979,5 +4211,438 @@ mod snapshot_delta_tests {
                 .unwrap(),
             "the recreating spend leaves a new unspent output of T"
         );
+    }
+}
+
+#[cfg(test)]
+mod invalidation_tests {
+    use super::*;
+    use blvm_consensus::reorganization::UndoEntry;
+    use blvm_protocol::{BlockHeader, OutPoint, UTXO};
+    use std::sync::Arc;
+
+    fn header(prev: Hash, n: u64) -> BlockHeader {
+        BlockHeader {
+            version: 1,
+            prev_block_hash: prev,
+            merkle_root: [0u8; 32],
+            timestamp: 1_600_000_000 + n,
+            bits: 0,
+            nonce: n,
+        }
+    }
+
+    fn coin(n: u8) -> (OutPoint, UTXO) {
+        (
+            OutPoint {
+                hash: [n; 32],
+                index: 0,
+            },
+            UTXO {
+                value: 10_000 + i64::from(n),
+                script_pubkey: vec![0x51].into(),
+                height: u64::from(n),
+                is_coinbase: false,
+            },
+        )
+    }
+
+    fn muhash(coins: &[(OutPoint, UTXO)]) -> blvm_muhash::MuHash3072 {
+        let mut m = blvm_muhash::MuHash3072::new();
+        for (o, u) in coins {
+            crate::storage::ibd_utxo_muhash::apply_snapshot_coin(&mut m, o, u, true);
+        }
+        m
+    }
+
+    /// Genesis plus three blocks, each creating one coin. Block 4 is a header only.
+    fn chain(dir: &std::path::Path, snapshot: bool) -> (Storage, Vec<Hash>) {
+        chain_on(Storage::new(dir).unwrap(), snapshot)
+    }
+
+    fn chain_on(s: Storage, snapshot: bool) -> (Storage, Vec<Hash>) {
+        let genesis = header([0u8; 32], 0);
+        s.chain().initialize(&genesis).unwrap();
+        let mut hashes = vec![s.chain().get_tip_hash().unwrap().unwrap()];
+        s.blocks().store_header(&hashes[0], &genesis).unwrap();
+        s.blocks().store_height(0, &hashes[0]).unwrap();
+        let tree = s
+            .open_tree(crate::storage::ibd_engine::ckpt_tree_for_slot(0))
+            .unwrap();
+        let coins: Vec<_> = (0..4).map(coin).collect();
+        for (o, u) in &coins {
+            if snapshot {
+                let bytes = crate::storage::utxo_value_codec::encode_utxo_with_codec(
+                    s.utxo_value_codec(),
+                    u,
+                )
+                .unwrap();
+                tree.insert(&crate::storage::disk_utxo::outpoint_to_key(o), &bytes)
+                    .unwrap();
+            } else {
+                s.utxos().add_utxo(o, u).unwrap();
+            }
+        }
+        for h in 1..4u64 {
+            let hdr = header(hashes[h as usize - 1], h);
+            let hash = s.blocks().get_header_hash(&hdr);
+            s.blocks().store_header(&hash, &hdr).unwrap();
+            s.blocks().store_height(h, &hash).unwrap();
+            let mut undo = BlockUndoLog::new();
+            undo.push(UndoEntry {
+                outpoint: coins[h as usize].0,
+                previous_utxo: None,
+                new_utxo: Some(Arc::new(coins[h as usize].1.clone())),
+            });
+            s.blocks().store_undo_log(&hash, &undo).unwrap();
+            s.chain().update_tip(&hash, &hdr, h).unwrap();
+            hashes.push(hash);
+        }
+        s.blocks().store_height(4, &[0x44; 32]).unwrap();
+        if snapshot {
+            rewind_snapshot_height(&s, 3).unwrap();
+            s.chain()
+                .force_set_engine_export_utxo_count_through(4, 3)
+                .unwrap();
+            s.chain()
+                .persist_ibd_utxo_muhash_running_only(&muhash(&coins).serialize_running_state())
+                .unwrap();
+        }
+        (s, hashes)
+    }
+
+    #[test]
+    fn interrupted_invalidation_is_finished_by_recovery() {
+        for snapshot in [true, false] {
+            for stage in 0..4 {
+                let dir = tempfile::TempDir::new().unwrap();
+                let (s, hashes) = chain(dir.path(), snapshot);
+                let (tree, journal) =
+                    commit_invalidation_coins(&s, &[hashes[3], hashes[2]], 1, hashes[1]).unwrap();
+                assert_eq!(journal.snapshot, snapshot);
+                assert!(tree.get(SNAPSHOT_REORG_ROLLBACK_KEY).unwrap().is_none());
+                // Stop partway through the follow-up steps.
+                if stage >= 1
+                    && let Some(count) = journal.count
+                {
+                    s.chain()
+                        .force_set_engine_export_utxo_count_through(count, 1)
+                        .unwrap();
+                }
+                if stage >= 2 {
+                    let hdr = s.blocks().get_header(&hashes[1]).unwrap().unwrap();
+                    s.chain().update_tip(&hashes[1], &hdr, 1).unwrap();
+                }
+                if stage >= 3 {
+                    s.blocks().clear_height_index(2).unwrap();
+                    s.chain().mark_invalid(&hashes[2]).unwrap();
+                }
+                recover_snapshot_commit(&s, &s.blocks()).unwrap();
+                recover_snapshot_commit(&s, &s.blocks()).unwrap();
+
+                assert_eq!(s.chain().get_tip_hash().unwrap(), Some(hashes[1]));
+                assert_eq!(s.blocks().get_hash_by_height(1).unwrap(), Some(hashes[1]));
+                for h in 2..4 {
+                    assert_eq!(s.blocks().get_hash_by_height(h).unwrap(), None);
+                    assert!(s.chain().is_invalid(&hashes[h as usize]).unwrap());
+                }
+                assert!(!s.chain().is_invalid(&hashes[1]).unwrap());
+                assert_eq!(s.blocks().get_hash_by_height(4).unwrap(), Some([0x44; 32]));
+                for n in 0..4 {
+                    assert_eq!(s.read_chain_prevout(&coin(n).0).unwrap().is_some(), n < 2);
+                }
+                assert!(tree.get(INVALIDATION_JOURNAL_KEY).unwrap().is_none());
+                assert!(tree.get(SNAPSHOT_REORG_JOURNAL_KEY).unwrap().is_none());
+                if snapshot {
+                    assert_eq!(s.chain().get_engine_export_utxo_count().unwrap(), Some(2));
+                    let running = s.chain().get_ibd_utxo_muhash_running().unwrap().unwrap();
+                    assert_eq!(
+                        blvm_muhash::MuHash3072::deserialize_running_state(&running).finalize(),
+                        muhash(&[coin(0), coin(1)]).finalize()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalidating_down_to_genesis_drops_the_muhash() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (s, hashes) = chain(dir.path(), true);
+        commit_invalidation(&s, &[hashes[3], hashes[2], hashes[1]], 0, hashes[0]).unwrap();
+        assert_eq!(s.chain().get_tip_hash().unwrap(), Some(hashes[0]));
+        assert!(s.chain().get_ibd_utxo_muhash_running().unwrap().is_none());
+    }
+
+    fn spend(n: u8) -> UndoEntry {
+        let (outpoint, utxo) = coin(n);
+        UndoEntry {
+            outpoint,
+            previous_utxo: Some(Arc::new(utxo)),
+            new_utxo: None,
+        }
+    }
+
+    fn create(n: u8) -> UndoEntry {
+        let (outpoint, utxo) = coin(n);
+        UndoEntry {
+            outpoint,
+            previous_utxo: None,
+            new_utxo: Some(Arc::new(utxo)),
+        }
+    }
+
+    fn undo(entries: Vec<UndoEntry>) -> BlockUndoLog {
+        let mut log = BlockUndoLog::new();
+        for entry in entries {
+            log.push(entry);
+        }
+        log
+    }
+
+    fn live(s: &Storage) -> Vec<u8> {
+        (0..10)
+            .filter(|n| s.read_chain_prevout(&coin(*n).0).unwrap().is_some())
+            .collect()
+    }
+
+    fn forget_header(s: &Storage, hash: &Hash) {
+        let tree = s.open_tree("headers").unwrap();
+        let keys: Vec<_> = tree.iter().map(|row| row.unwrap().0).collect();
+        for key in keys.iter().filter(|k| k.ends_with(hash)) {
+            tree.remove(key).unwrap();
+        }
+        assert!(s.blocks().get_header(hash).unwrap().is_none());
+    }
+
+    async fn invalidate(s: &Arc<Storage>, hash: &Hash) -> Result<serde_json::Value> {
+        crate::rpc::blockchain::BlockchainRpc::with_dependencies(Arc::clone(s))
+            .invalidate_block(&serde_json::json!([
+                crate::storage::hashing::hash_to_rpc_hex(hash)
+            ]))
+            .await
+    }
+
+    #[test]
+    fn journal_round_trips_and_rejects_damage() {
+        for count in [None, Some(0), Some(42)] {
+            let journal = InvalidationJournal {
+                new_height: 7,
+                new_tip: [1; 32],
+                snapshot: true,
+                count,
+                disconnected: vec![[2; 32], [3; 32]],
+            };
+            let bytes = journal.encode();
+            let back = InvalidationJournal::decode(&bytes).unwrap();
+            assert_eq!(back.encode(), bytes);
+            assert_eq!(back.count, count);
+            for len in [0, 39, 40, 41, 49, 51] {
+                assert!(InvalidationJournal::decode(&bytes[..len]).is_none());
+            }
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let (s, _) = chain(dir.path(), false);
+        s.utxos()
+            .utxo_tree()
+            .insert(INVALIDATION_JOURNAL_KEY, b"short")
+            .unwrap();
+        assert!(recover_snapshot_commit(&s, &s.blocks()).is_err());
+    }
+
+    #[test]
+    fn invalidation_restores_coins_spent_across_blocks() {
+        for snapshot in [true, false] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (s, hashes) = chain(dir.path(), snapshot);
+            // Block 2 spends coin 1 for coin 5, block 3 spends coin 5 for coin 3.
+            // Coin 2 stays outside these logs.
+            s.blocks()
+                .store_undo_log(&hashes[2], &undo(vec![spend(1), create(5)]))
+                .unwrap();
+            let mut burn = spend(9);
+            burn.previous_utxo = Some(Arc::new(UTXO {
+                script_pubkey: vec![0x6a].into(),
+                ..coin(9).1
+            }));
+            s.blocks()
+                .store_undo_log(&hashes[3], &undo(vec![spend(5), create(3), burn]))
+                .unwrap();
+            let (op, _) = coin(1);
+            if snapshot {
+                let (_, tree) = s.open_engine_resume_snapshot().unwrap().unwrap();
+                tree.remove(&crate::storage::disk_utxo::outpoint_to_key(&op))
+                    .unwrap();
+                s.chain()
+                    .force_set_engine_export_utxo_count_through(3, 3)
+                    .unwrap();
+                s.chain()
+                    .persist_ibd_utxo_muhash_running_only(
+                        &muhash(&[coin(0), coin(2), coin(3)]).serialize_running_state(),
+                    )
+                    .unwrap();
+            } else {
+                s.utxos().remove_utxo(&op).unwrap();
+            }
+
+            commit_invalidation(&s, &[hashes[3], hashes[2]], 1, hashes[1]).unwrap();
+            assert_eq!(live(&s), vec![0, 1, 2], "snapshot={snapshot}");
+            assert_eq!(s.read_chain_prevout(&op).unwrap().unwrap().value, 10_001);
+            if snapshot {
+                assert_eq!(s.chain().get_engine_export_utxo_count().unwrap(), Some(3));
+                assert_eq!(s.chain().get_engine_export_count_height().unwrap(), 1);
+                assert_eq!(s.chain().get_engine_export_height().unwrap(), Some(1));
+                let running = s.chain().get_ibd_utxo_muhash_running().unwrap().unwrap();
+                assert_eq!(
+                    blvm_muhash::MuHash3072::deserialize_running_state(&running).finalize(),
+                    muhash(&[coin(0), coin(1), coin(2)]).finalize()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalidation_folds_unrecorded_connects_and_skips_an_unknown_count() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (s, hashes) = chain(dir.path(), true);
+        // The stored count covers only height 1.
+        s.chain()
+            .force_set_engine_export_utxo_count_through(2, 1)
+            .unwrap();
+        commit_invalidation(&s, &[hashes[3]], 2, hashes[2]).unwrap();
+        assert_eq!(s.chain().get_engine_export_utxo_count().unwrap(), Some(3));
+
+        s.chain()
+            .force_set_engine_export_utxo_count_through(0, 2)
+            .unwrap();
+        commit_invalidation(&s, &[hashes[2]], 1, hashes[1]).unwrap();
+        assert_eq!(s.chain().get_engine_export_utxo_count().unwrap(), Some(0));
+        assert_eq!(s.chain().get_engine_export_count_height().unwrap(), 2);
+    }
+
+    #[test]
+    fn recovery_finishes_an_invalidation_after_reopening() {
+        for snapshot in [true, false] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (s, hashes) = chain(dir.path(), snapshot);
+            commit_invalidation_coins(&s, &[hashes[3], hashes[2]], 1, hashes[1]).unwrap();
+            s.flush().unwrap();
+            drop(s);
+            let s = Storage::new(dir.path()).unwrap();
+            // Startup runs this before journal recovery.
+            s.recover_chain_tip_from_blockstore().unwrap();
+            recover_snapshot_commit(&s, &s.blocks()).unwrap();
+            assert_eq!(s.chain().get_tip_hash().unwrap(), Some(hashes[1]));
+            assert!(s.chain().is_invalid(&hashes[2]).unwrap());
+            assert_eq!(live(&s), vec![0, 1]);
+            assert!(s.utxos().get_all_utxos().is_ok());
+        }
+    }
+
+    #[test]
+    fn failed_follow_up_keeps_the_journal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (s, hashes) = chain(dir.path(), false);
+        let parent = s.blocks().get_header(&hashes[2]).unwrap().unwrap();
+        forget_header(&s, &hashes[2]);
+        assert!(commit_invalidation(&s, &[hashes[3]], 2, hashes[2]).is_err());
+        assert_eq!(s.chain().get_tip_hash().unwrap(), Some(hashes[3]));
+        assert!(!s.chain().is_invalid(&hashes[3]).unwrap());
+        s.blocks().store_header(&hashes[2], &parent).unwrap();
+        recover_snapshot_commit(&s, &s.blocks()).unwrap();
+        assert_eq!(s.chain().get_tip_hash().unwrap(), Some(hashes[2]));
+        assert!(s.chain().is_invalid(&hashes[3]).unwrap());
+    }
+
+    #[tokio::test]
+    async fn rpc_changes_nothing_when_history_is_incomplete() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (s, hashes) = chain(dir.path(), false);
+        let s = Arc::new(s);
+        let parent = s.blocks().get_header(&hashes[2]).unwrap().unwrap();
+        forget_header(&s, &hashes[2]);
+        let err = invalidate(&s, &hashes[3]).await.unwrap_err();
+        assert!(err.to_string().contains("missing parent header"), "{err}");
+        s.blocks().store_header(&hashes[2], &parent).unwrap();
+
+        s.blocks().remove_block(&hashes[2]).unwrap();
+        assert!(invalidate(&s, &hashes[1]).await.is_err());
+        assert!(commit_invalidation(&s, &[hashes[3], hashes[2]], 1, hashes[1]).is_err());
+        assert_eq!(live(&s), vec![0, 1, 2, 3]);
+        assert_eq!(s.chain().get_tip_hash().unwrap(), Some(hashes[3]));
+        assert!(!s.chain().is_invalid(&hashes[3]).unwrap());
+    }
+
+    #[tokio::test]
+    async fn rpc_invalidates_several_blocks_and_genesis() {
+        for snapshot in [true, false] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (s, hashes) = chain(dir.path(), snapshot);
+            let s = Arc::new(s);
+            invalidate(&s, &hashes[2]).await.unwrap();
+            assert_eq!(s.chain().get_tip_hash().unwrap(), Some(hashes[1]));
+            assert!(s.chain().is_invalid(&hashes[2]).unwrap());
+            assert!(s.chain().is_invalid(&hashes[3]).unwrap());
+            assert_eq!(live(&s), vec![0, 1]);
+
+            s.blocks()
+                .store_undo_log(&hashes[0], &undo(vec![create(0)]))
+                .unwrap();
+            invalidate(&s, &hashes[0]).await.unwrap();
+            assert_eq!(s.chain().get_tip_hash().unwrap(), Some(hashes[0]));
+            assert!(s.chain().is_invalid(&hashes[0]).unwrap());
+            assert!(s.chain().is_invalid(&hashes[1]).unwrap());
+            assert!(s.read_chain_prevout(&coin(1).0).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn reorgs_load_genesis_without_a_stored_body() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = Storage::new(dir.path()).unwrap();
+        let protocol = BitcoinProtocolEngine::new(blvm_protocol::ProtocolVersion::Regtest).unwrap();
+        let genesis = protocol.get_network_params().genesis_block.clone();
+        let hash = s.blocks().get_block_hash(&genesis);
+        let loaded = load_reorg_block(&s.blocks(), &hash).unwrap();
+        assert_eq!(s.blocks().get_block_hash(&loaded), hash);
+        let witnesses = witnesses_for_chain(&s.blocks(), &s, &[loaded], &protocol).unwrap();
+        assert_eq!(witnesses[0].len(), 1);
+
+        assert!(load_reorg_block(&s.blocks(), &[7; 32]).is_err());
+        let mut other = genesis;
+        other.header.nonce += 1;
+        assert!(witnesses_for_chain(&s.blocks(), &s, &[other], &protocol).is_err());
+    }
+
+    #[test]
+    fn invalidation_works_on_every_backend() {
+        use crate::storage::database::DatabaseBackend;
+        // Redb has no checkpoint tables, so `open_engine_resume_snapshot` fails there.
+        let backends: &[DatabaseBackend] = &[
+            #[cfg(feature = "heed3")]
+            DatabaseBackend::Heed3,
+            #[cfg(feature = "rocksdb")]
+            DatabaseBackend::RocksDB,
+        ];
+        for &backend in backends {
+            for snapshot in [true, false] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let (s, hashes) = chain_on(
+                    Storage::with_backend(dir.path(), backend).unwrap(),
+                    snapshot,
+                );
+                // One log that replaces coin 1, so a batch deletes and rewrites it.
+                let mut replace = spend(1);
+                replace.new_utxo = Some(Arc::new(coin(1).1));
+                s.blocks()
+                    .store_undo_log(&hashes[3], &undo(vec![replace, create(3)]))
+                    .unwrap();
+                commit_invalidation_coins(&s, &[hashes[3], hashes[2]], 1, hashes[1]).unwrap();
+                recover_snapshot_commit(&s, &s.blocks()).unwrap();
+                assert_eq!(live(&s), vec![0, 1]);
+                assert_eq!(s.chain().get_tip_hash().unwrap(), Some(hashes[1]));
+                assert!(s.chain().is_invalid(&hashes[2]).unwrap());
+            }
+        }
     }
 }

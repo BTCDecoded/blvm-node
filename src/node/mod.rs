@@ -400,14 +400,6 @@ impl Node {
         self.network = network;
         self.mempool_manager
             .set_utxo_set_arc(self.network.utxo_set_arc());
-        if config.serve_compact_filters
-            && let Ok(Some(height)) = self.storage.chain().get_height()
-            && let Ok(stop) = u32::try_from(height)
-            && let Err(e) =
-                crate::network::bip157_handler::persist_filters_through(&self.storage, stop)
-        {
-            warn!("Failed to persist compact filters through height {height}: {e}");
-        }
         self.config = Some(config.clone());
 
         // Apply RPC config (max request size, request timeouts, connection limits).
@@ -1211,6 +1203,7 @@ impl Node {
             }
             _ => true,
         };
+        let mut ibd_completed = false;
         if is_ibd && next_header_ok {
             info!(
                 "[START_COMPONENTS] Need to sync (synced_tip {} < target {}), checking for parallel IBD support...",
@@ -1279,6 +1272,7 @@ impl Node {
                         .await
                     {
                         Ok(true) => {
+                            ibd_completed = true;
                             info!("[START_COMPONENTS] Parallel IBD completed successfully");
                             if let Err(e) =
                                 crate::storage::ibd_autorepair::clear_ibd_utxo_repair_flag(
@@ -1349,6 +1343,21 @@ impl Node {
                 synced_tip
             );
         }
+
+        // Recovery and download are done. Every node repairs gaps it can fill
+        // from stored data; only a node serving filters backfills from genesis.
+        // If download still has to re-validate blocks above `synced_tip`, don't
+        // start a scratch backfill for those blocks before download fills them.
+        let backfill = self
+            .config
+            .as_ref()
+            .is_some_and(|config| config.serve_compact_filters);
+        let resume_ceiling = (!serve_only && is_ibd && !ibd_completed).then_some(synced_tip);
+        crate::storage::basic_filter_index::start_background_with_ceiling(
+            &self.storage,
+            backfill,
+            resume_ceiling,
+        );
 
         #[cfg(feature = "utxo-commitments")]
         crate::storage::tip_commitment::spawn_tip_commitment_refresh(Arc::clone(&self.storage));
@@ -3026,6 +3035,7 @@ impl Node {
     /// Stop the node
     pub async fn stop(&mut self) -> Result<()> {
         info!("Stopping node");
+        crate::storage::basic_filter_index::stop_background(&self.storage);
         if let Some(policy) = self.config.as_ref().and_then(|cfg| cfg.mempool.as_ref())
             && policy.persist_mempool
         {
@@ -3415,6 +3425,7 @@ mod resume_snapshot_tests {
 
     #[cfg(feature = "production")]
     #[tokio::test]
+    #[serial_test::serial(ibd)]
     async fn a_refused_export_height_sets_the_catch_up_stop() {
         super::reset_catch_up_seed_blocked();
         let temp = tempfile::TempDir::new().unwrap();
@@ -3865,6 +3876,7 @@ mod resume_snapshot_tests {
 
     #[cfg(feature = "production")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(ibd)]
     async fn try_catch_up_ibd_requests_short_tip_gap_via_relay_without_ibd() {
         use crate::network::protocol::{ProtocolMessage, ProtocolParser};
         use tokio::io::AsyncReadExt;
@@ -4068,5 +4080,57 @@ mod resume_snapshot_tests {
         storage.clear_ibd_snapshot_trees();
         storage.utxos().add_utxo(&coin, &utxo_row).unwrap();
         assert!(super::live_utxo_state_ready(storage, 10).unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(ibd)]
+    async fn node_lifecycle_starts_and_stops_filter_catch_up() {
+        use crate::storage::basic_filter_index as idx;
+
+        struct EnvGuard(&'static str, Option<String>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(v) => unsafe { std::env::set_var(self.0, v) },
+                    None => unsafe { std::env::remove_var(self.0) },
+                }
+            }
+        }
+        let prev = std::env::var("BLVM_SERVE_ONLY").ok();
+        let _guard = EnvGuard("BLVM_SERVE_ONLY", prev);
+        unsafe { std::env::set_var("BLVM_SERVE_ONLY", "1") };
+
+        for serve in [false, true] {
+            let temp = tempfile::TempDir::new().unwrap();
+            let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            // Mainnet keeps the default process-wide network magic.
+            let mut node = Node::new(
+                temp.path().to_str().unwrap(),
+                addr,
+                addr,
+                Some(ProtocolVersion::BitcoinV1),
+            )
+            .unwrap();
+            node.config = Some(NodeConfig {
+                serve_compact_filters: serve,
+                ..Default::default()
+            });
+
+            node.start_components().await.unwrap();
+            let storage = Arc::clone(&node.storage);
+            for _ in 0..500 {
+                if idx::indexed_tip(&storage).unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(idx::job_state(&storage), Some((!serve, None)));
+            assert_eq!(
+                idx::indexed_tip(&storage).unwrap().map(|tip| tip.height),
+                Some(0)
+            );
+            node.stop().await.unwrap();
+            assert_eq!(idx::job_state(&storage), None);
+        }
     }
 }

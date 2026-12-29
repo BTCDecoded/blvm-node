@@ -271,6 +271,7 @@ fn spawn_engine_append_pipeline(
                             "IBD engine append: height {job_h} below next expected {expected}"
                         )),
                         undo_log: blvm_consensus::reorganization::BlockUndoLog::new(),
+                        basic_filter: None,
                         bip30_post: job.bip30_index,
                         elapsed: Duration::ZERO,
                         view_build_ms: 0,
@@ -321,6 +322,7 @@ fn spawn_engine_append_pipeline(
                                     job.height
                                 ))),
                                 undo_log: blvm_consensus::reorganization::BlockUndoLog::new(),
+                                basic_filter: None,
                                 bip30_post: job.bip30_index,
                                 elapsed: Duration::ZERO,
                                 view_build_ms: 0,

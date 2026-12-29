@@ -3465,9 +3465,9 @@ fn two_parents_are_priced_once() {
 }
 
 #[test]
-fn a_parent_may_carry_a_child_under_the_relay_floor() {
+fn a_parent_cannot_carry_a_child_under_the_relay_floor() {
     let (prevout, script_sig) = p2sh_of_op_1();
-    let keeps_child = |child_fee: i64| {
+    let keeps = |child_fee: i64| {
         let mut parent = legacy_empty_script();
         parent.inputs[0].script_sig = script_sig.clone();
         parent.outputs[0].value = 10_000;
@@ -3489,13 +3489,16 @@ fn a_parent_may_carry_a_child_under_the_relay_floor() {
             50_000,
         ))));
         let _ = mempool.add_package(vec![parent, child]);
-        mempool.get_transaction(&child_id).is_some()
+        (
+            mempool.get_transaction(&parent_id).is_some(),
+            mempool.get_transaction(&child_id).is_some(),
+        )
     };
-    let paying = keeps_child(100);
-    let carried = keeps_child(0);
+    let (parent_with_paying, paying) = keeps(100);
+    let (parent_with_zero, carried) = keeps(0);
     eprintln!("child fee 100 admitted={paying}; child fee 0 admitted={carried}");
-    assert!(paying);
-    assert!(carried);
+    assert!(parent_with_paying && paying);
+    assert!(parent_with_zero && !carried);
 }
 
 #[test]

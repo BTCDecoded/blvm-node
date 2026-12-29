@@ -855,6 +855,8 @@ struct ValidateResult {
     /// avoid an `into_owned()` alloc (Vec<Hash> memcpy) per block on the IBD hot path.
     result: Result<Option<UtxoDelta>>,
     undo_log: blvm_consensus::reorganization::BlockUndoLog,
+    /// Basic filter built from this block's resolved inputs.
+    basic_filter: Option<blvm_protocol::bip158::CompactBlockFilter>,
     /// BIP30 index after applying this block's coinbase rules.
     bip30_post: Bip30Index,
     /// Wall time spent inside the worker (view-build + `validate_block_only`).
@@ -1067,6 +1069,7 @@ fn run_validation_worker_shared(
                             height,
                             result: Err(e.context("IBD engine Phase 2 failed")),
                             undo_log: blvm_consensus::reorganization::BlockUndoLog::new(),
+                            basic_filter: None,
                             bip30_post: ej.bip30_index,
                             elapsed: std::time::Duration::ZERO,
                             view_build_ms: 0,
@@ -1134,11 +1137,28 @@ fn run_validation_worker_shared(
                 // on in `collect_wait`. Send (or park) the result first; fold afterwards and
                 // ship the sub on the side channel. The orchestrator folds in height order.
                 let result_ok = result.is_ok();
+                // `details` holds exactly the inputs spent from earlier blocks.
+                let basic_filter = if result_ok
+                    && session.resolved_external_count == session.sorted_keys.len()
+                {
+                    let hash = super::types::flat_block_hash(&ej.flat_block);
+                    crate::storage::basic_filter_index::build_from_flat(
+                        ej.flat_block.as_ref(),
+                        &hash,
+                        session
+                            .details
+                            .iter()
+                            .map(|detail| &detail.utxo.script_pubkey[..]),
+                    )
+                } else {
+                    None
+                };
                 let fold_muhash = result_ok && crate::config::ibd::ibd_engine_muhash_enabled();
                 let mut vr_opt = Some(ValidateResult {
                     height,
                     result,
                     undo_log,
+                    basic_filter,
                     bip30_post: ej.bip30_index,
                     elapsed,
                     view_build_ms,

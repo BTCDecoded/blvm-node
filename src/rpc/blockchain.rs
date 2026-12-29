@@ -126,21 +126,6 @@ fn encode_hash32_rpc(hash: &[u8; 32]) -> String {
     crate::storage::hashing::hash_to_rpc_hex(hash)
 }
 
-fn previous_filter_header(storage: &Storage, prev_block_hash: &[u8; 32]) -> Result<[u8; 32]> {
-    if *prev_block_hash == [0u8; 32] {
-        return Ok([0u8; 32]);
-    }
-    match storage.blocks().get_filter_header(prev_block_hash)? {
-        Some(prev) => Ok(prev),
-        None => Err(anyhow::anyhow!("parent filter header is absent")),
-    }
-}
-
-fn chain_filter_header(filter: &[u8], prev: &[u8; 32]) -> [u8; 32] {
-    let filter_hash = blvm_protocol::bip157::hash256(filter);
-    blvm_protocol::bip157::hash256_concat(&filter_hash, prev)
-}
-
 fn require_address_index(storage: &Storage, method: &str) -> Result<()> {
     let index_on = storage
         .transactions()
@@ -185,8 +170,30 @@ fn filter_index_synced(storage: &Storage, tip_height: u64) -> bool {
     if tip_hash == blvm_protocol::Hash::default() {
         return false;
     }
+    if !crate::storage::basic_filter_index::headers_trusted(storage).unwrap_or(false) {
+        return false;
+    }
+    if let Ok(Some(indexed)) = crate::storage::basic_filter_index::indexed_tip(storage)
+        && indexed.height == tip_height
+        && indexed.hash == tip_hash
+    {
+        return true;
+    }
+    let floor = match crate::storage::basic_filter_index::indexed_tip(storage) {
+        Ok(Some(indexed))
+            if storage
+                .blocks()
+                .get_hash_by_height(indexed.height)
+                .ok()
+                .flatten()
+                == Some(indexed.hash) =>
+        {
+            indexed.height
+        }
+        _ => 0,
+    };
     // Missing headers are at the tip until the index catches up, so stop there.
-    for height in (0..=tip_height).rev() {
+    for height in (floor..=tip_height).rev() {
         let Ok(Some(hash)) = storage.blocks().get_hash_by_height(height) else {
             return false;
         };
@@ -2078,22 +2085,36 @@ impl BlockchainRpc {
                 ));
             }
         }
-        // A snapshot with rows is the chain. The table is the chain only when
-        // that snapshot is absent. Undoing the table while the snapshot still
-        // has the block's outputs leaves those coins spendable.
-        let snapshot = storage.open_engine_resume_snapshot()?;
-        for hash in &chain {
-            let header = storage
-                .blocks()
-                .get_header(hash)?
-                .ok_or_else(|| anyhow::anyhow!("missing header for invalidated block"))?;
+        let header = storage
+            .blocks()
+            .get_header(target)?
+            .ok_or_else(|| anyhow::anyhow!("missing header for invalidated block"))?;
+        let tip_height = storage.chain().get_height()?.unwrap_or(0);
+        let depth = chain.len() as u64;
+        if tip_height < depth {
+            if tip_height + 1 != depth {
+                return Err(anyhow::anyhow!(
+                    "invalidateblock stopped at genesis before the target"
+                ));
+            }
+            // Genesis has no parent to move the tip to. Keep the original
+            // behavior: undo its coins in place and leave the tip on it.
             let undo = storage
                 .blocks()
-                .get_undo_log(hash)?
+                .get_undo_log(target)?
                 .ok_or_else(|| anyhow::anyhow!("missing undo log for invalidated block"))?;
-            if let Some((_, tree)) = &snapshot {
-                let delta = crate::node::reorg_executor::snapshot_batch_coin_delta(&[&undo], &[]);
-                crate::node::reorg_executor::commit_utxo_snapshot_delta(
+            if depth > 1 {
+                crate::node::reorg_executor::commit_invalidation(
+                    storage,
+                    &chain[..chain.len() - 1],
+                    0,
+                    *target,
+                )?;
+            }
+            if let Some((_, tree)) = storage.open_engine_resume_snapshot()? {
+                use crate::node::reorg_executor as reorg;
+                let delta = reorg::snapshot_batch_coin_delta(&[&undo], &[]);
+                reorg::commit_utxo_snapshot_delta(
                     tree.as_ref(),
                     storage.utxo_value_codec(),
                     &[&undo],
@@ -2101,7 +2122,9 @@ impl BlockchainRpc {
                     None,
                     None,
                 )?;
-                crate::node::reorg_executor::record_snapshot_coin_delta(storage, delta, None)?;
+                reorg::record_snapshot_coin_delta(storage, delta, None)?;
+                reorg::rewind_snapshot_height(storage, 0)?;
+                tree.remove(reorg::SNAPSHOT_REORG_ROLLBACK_KEY)?;
             } else {
                 for entry in &undo.entries {
                     if entry.new_utxo.is_some() {
@@ -2116,39 +2139,20 @@ impl BlockchainRpc {
                     }
                 }
             }
-            let height = storage.chain().get_height()?.unwrap_or(0);
-            if height == 0 {
-                if *hash == *target {
-                    if snapshot.is_some() {
-                        crate::node::reorg_executor::rewind_snapshot_height(storage, 0)?;
-                    }
-                    break;
-                }
-                return Err(anyhow::anyhow!(
-                    "invalidateblock stopped at genesis before the target"
-                ));
-            }
-            storage.blocks().clear_height_index(height)?;
-            let parent = header.prev_block_hash;
-            let parent_header = storage
-                .blocks()
-                .get_header(&parent)?
-                .ok_or_else(|| anyhow::anyhow!("missing parent header for invalidated block"))?;
-            storage
-                .chain()
-                .update_tip(&parent, &parent_header, height - 1)?;
-            if snapshot.is_some() {
-                crate::node::reorg_executor::rewind_snapshot_height(storage, height - 1)?;
-            }
-            if *hash != *target {
-                storage.chain().mark_invalid(hash)?;
-            }
+            return Ok(chain);
         }
-        if snapshot.is_some()
-            && let Some((_, tree)) = storage.open_engine_resume_snapshot()?
-        {
-            tree.remove(crate::node::reorg_executor::SNAPSHOT_REORG_ROLLBACK_KEY)?;
+        let parent = header.prev_block_hash;
+        if storage.blocks().get_header(&parent)?.is_none() {
+            return Err(anyhow::anyhow!(
+                "missing parent header for invalidated block"
+            ));
         }
+        crate::node::reorg_executor::commit_invalidation(
+            storage,
+            &chain,
+            tip_height - depth,
+            parent,
+        )?;
         Ok(chain)
     }
 
@@ -2189,6 +2193,14 @@ impl BlockchainRpc {
                 {
                     ep.publish_chain_reorg(&hash, &new_tip).await;
                 }
+            }
+
+            // The invalidation is committed. A fork that fails to activate
+            // leaves the node on the parent.
+            if !disconnected.is_empty()
+                && let Err(error) = self.activate_best_valid_tip(storage)
+            {
+                warn!("invalidateblock: no other fork activated: {error:#}");
             }
 
             Ok(Value::Null)
@@ -2264,6 +2276,8 @@ impl BlockchainRpc {
         pool.evict_transactions_missing_inputs(storage);
     }
 
+    /// Clear the invalid mark on `hash`, its descendants, and its ancestors.
+    /// Other branches that fork off an ancestor keep their marks.
     fn reset_block_failure_flags(
         &self,
         storage: &Storage,
@@ -2272,6 +2286,18 @@ impl BlockchainRpc {
         let entries = storage.chain().block_index().all_entries()?;
         let mut related = HashSet::new();
         related.insert(*hash);
+
+        // Collect descendants before adding ancestors, or every block below
+        // genesis would count as related.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (candidate, entry) in &entries {
+                if related.contains(&entry.prev_hash) && related.insert(*candidate) {
+                    changed = true;
+                }
+            }
+        }
 
         let mut cursor = *hash;
         loop {
@@ -2283,16 +2309,6 @@ impl BlockchainRpc {
                 break;
             }
             cursor = entry.prev_hash;
-        }
-
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (candidate, entry) in &entries {
-                if related.contains(&entry.prev_hash) && related.insert(*candidate) {
-                    changed = true;
-                }
-            }
         }
 
         for candidate in related {
@@ -2307,38 +2323,31 @@ impl BlockchainRpc {
             let Some(protocol) = self.protocol.as_ref() else {
                 return Ok(());
             };
-            let tips = storage.chain().block_index().chain_tips()?;
-            let mut best: Option<(blvm_protocol::Hash, blvm_consensus::pow::U256)> = None;
-            for (tip, _) in tips {
-                if storage.blocks().get_block(&tip)?.is_none() {
-                    continue;
-                }
-                if self.tip_has_invalid_ancestor(storage, &tip)? {
-                    continue;
-                }
-                let work = crate::node::chain_selector::chainwork_at(storage, &tip)?;
-                match best {
-                    Some((_, best_work)) if work <= best_work => {}
-                    _ => best = Some((tip, work)),
+            let (active, _) = storage.chain().get_tip_hash_and_height()?;
+            let mut failure = None;
+            for tip in Self::heavier_valid_tips(storage, &active)? {
+                let mut utxo_set = blvm_protocol::UtxoSet::default();
+                let mempool = self.mempool.as_ref().map(|pool| pool.as_ref());
+                match crate::node::reorg_executor::try_activate_heavier_fork(
+                    storage,
+                    storage.blocks().as_ref(),
+                    protocol,
+                    &tip,
+                    &mut utxo_set,
+                    self.event_publisher.as_ref(),
+                    mempool,
+                ) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(error) => {
+                        warn!("could not activate {}: {error:#}", encode_hash32_rpc(&tip));
+                        failure.get_or_insert(error);
+                    }
                 }
             }
-            let Some((best_tip, _)) = best else {
-                return Ok(());
-            };
-            if storage.chain().get_tip_hash()?.as_ref() == Some(&best_tip) {
-                return Ok(());
+            if let Some(error) = failure {
+                return Err(error);
             }
-            let mut utxo_set = blvm_protocol::UtxoSet::default();
-            let mempool = self.mempool.as_ref().map(|pool| pool.as_ref());
-            crate::node::reorg_executor::try_activate_heavier_fork(
-                storage,
-                storage.blocks().as_ref(),
-                protocol,
-                &best_tip,
-                &mut utxo_set,
-                self.event_publisher.as_ref(),
-                mempool,
-            )?;
         }
         #[cfg(not(feature = "production"))]
         {
@@ -2347,25 +2356,90 @@ impl BlockchainRpc {
         Ok(())
     }
 
-    fn tip_has_invalid_ancestor(
-        &self,
+    /// Ends of valid branches with more work than `active`, heaviest first.
+    /// A block whose children are all invalid or bodiless ends its branch.
+    #[cfg(feature = "production")]
+    fn heavier_valid_tips(
         storage: &Storage,
-        tip: &blvm_protocol::Hash,
-    ) -> Result<bool> {
-        let mut cursor = *tip;
-        loop {
-            if storage.chain().is_invalid(&cursor)? {
-                return Ok(true);
+        active: &blvm_protocol::Hash,
+    ) -> Result<Vec<blvm_protocol::Hash>> {
+        use crate::node::chain_selector::chainwork_at;
+        use std::collections::HashMap;
+
+        let invalid: HashSet<_> = storage.chain().get_invalid_blocks()?.into_iter().collect();
+        let parents: HashMap<_, _> = storage
+            .chain()
+            .block_index()
+            .all_entries()?
+            .into_iter()
+            .map(|(hash, entry)| (hash, entry.prev_hash))
+            .collect();
+        let referenced: HashSet<_> = parents.values().copied().collect();
+        let active_work = chainwork_at(storage, active)?;
+
+        let mut candidates = Vec::new();
+        let mut visited = HashSet::new();
+        for leaf in parents.keys().filter(|hash| !referenced.contains(*hash)) {
+            // Step down past blocks that cannot end a branch.
+            let mut cursor = *leaf;
+            while cursor != *active && visited.insert(cursor) {
+                let Some(&parent) = parents.get(&cursor) else {
+                    break;
+                };
+                let work = chainwork_at(storage, &cursor)?;
+                if work <= active_work {
+                    break;
+                }
+                if invalid.contains(&cursor) || !storage.blocks().has_block(&cursor)? {
+                    cursor = parent;
+                    continue;
+                }
+                match Self::lowest_invalid_ancestor(storage, &parent, &invalid)? {
+                    Some(below) => cursor = below,
+                    None => {
+                        candidates.push((cursor, work));
+                        break;
+                    }
+                }
             }
-            let Some(entry) = storage.chain().block_index().get(&cursor)? else {
-                break;
-            };
-            if entry.prev_hash == [0u8; 32] || entry.prev_hash == cursor {
-                break;
-            }
-            cursor = entry.prev_hash;
         }
-        Ok(false)
+        // Equal work falls back to hash order, so the choice is repeatable.
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        Ok(candidates.into_iter().map(|(hash, _)| hash).collect())
+    }
+
+    /// Walk stored headers from `start` down to the active chain. Returns the
+    /// parent of the lowest invalid block on the way.
+    #[cfg(feature = "production")]
+    fn lowest_invalid_ancestor(
+        storage: &Storage,
+        start: &blvm_protocol::Hash,
+        invalid: &HashSet<blvm_protocol::Hash>,
+    ) -> Result<Option<blvm_protocol::Hash>> {
+        let mut below = None;
+        if invalid.is_empty() {
+            return Ok(below);
+        }
+        let tip_height = storage.chain().get_height()?.unwrap_or(0);
+        let mut cursor = *start;
+        let mut seen = HashSet::new();
+        while cursor != [0u8; 32] && seen.insert(cursor) {
+            let bad = invalid.contains(&cursor);
+            // Entries above the tip can be headers that were never connected.
+            if !bad
+                && let Some(height) = storage.blocks().get_height_by_hash(&cursor)?
+                && height <= tip_height
+                && storage.blocks().get_hash_by_height(height)? == Some(cursor)
+            {
+                break;
+            }
+            let header = storage.blocks().get_header(&cursor)?;
+            cursor = header.map_or([0u8; 32], |header| header.prev_block_hash);
+            if bad {
+                below = Some(cursor);
+            }
+        }
+        Ok(below)
     }
 
     /// Wait for new block
@@ -2553,42 +2627,15 @@ impl BlockchainRpc {
             decode_hash32(blockhash).map_err(|e| anyhow::anyhow!("Invalid block hash: {e}"))?;
 
         if let Some(ref storage) = self.storage {
-            let Some(outputs) = storage
-                .blocks()
-                .output_scripts_and_prev_hash(&hash)
-                .ok()
-                .flatten()
+            let Some((filter, header)) =
+                crate::storage::basic_filter_index::lookup_or_build(storage, &hash)?
             else {
                 return Err(BlockNotFoundError::new("").into());
             };
-            let spent =
-                crate::storage::basic_filter::spent_scripts_for_basic_filter(storage, &hash)?;
-            let spent_refs: Vec<&[u8]> = spent.iter().map(Vec::as_slice).collect();
-            let mut scripts = outputs.scripts.slices();
-            scripts.extend(spent_refs);
-            let prev_block_hash = outputs.prev_hash;
-            match blvm_protocol::bip158::build_block_filter_output_scripts(&hash, scripts, &[]) {
-                Ok(filter) => {
-                    if previous_filter_header(storage, &prev_block_hash).is_err()
-                        && let Ok(Some(height)) = storage.blocks().get_height_by_hash(&hash)
-                        && height > 0
-                    {
-                        let _ = crate::network::bip157_handler::ensure_filter_headers_through(
-                            storage,
-                            &crate::network::filter_service::BlockFilterService::new(),
-                            u32::try_from(height - 1).unwrap_or(0),
-                        );
-                    }
-                    let prev_header = previous_filter_header(storage, &prev_block_hash)?;
-                    let header = chain_filter_header(filter.filter_data.as_slice(), &prev_header);
-                    storage.blocks().store_filter_header(&hash, &header)?;
-                    Ok(json!({
-                        "filter": hex::encode(filter.filter_data.as_slice()),
-                        "header": hex::encode(header),
-                    }))
-                }
-                Err(e) => Err(anyhow::anyhow!("Failed to build filter: {e}")),
-            }
+            Ok(json!({
+                "filter": hex::encode(filter),
+                "header": hex::encode(header),
+            }))
         } else {
             // Graceful degradation: return informative error instead of failing silently
             Err(anyhow::anyhow!(STORAGE_NOT_AVAILABLE_MSG))

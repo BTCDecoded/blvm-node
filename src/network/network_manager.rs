@@ -4510,7 +4510,11 @@ impl NetworkManager {
             services_with_filters |= standard::NODE_NETWORK;
         }
 
-        if self.serve_compact_filters {
+        if self.serve_compact_filters
+            && self.storage.as_ref().is_none_or(|storage| {
+                crate::storage::basic_filter_index::ready_to_serve(storage).unwrap_or(false)
+            })
+        {
             services_with_filters |= NODE_COMPACT_FILTERS;
         }
 
