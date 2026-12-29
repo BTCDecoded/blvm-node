@@ -209,11 +209,41 @@ impl NetworkManager {
             || lock(self.inventory()).has_pending_request(hash)
     }
 
+    /// The whole body arrived, so nothing is still owed for it.
+    pub(crate) fn settle_compact(&self, hash: &Hash) {
+        lock(&self.pending_compact).remove(hash);
+        lock(self.inventory()).mark_fulfilled(hash);
+    }
+
+    /// Release the in-flight mark of a rebuilt block the main loop has handled.
+    pub(crate) fn finish_compact(&self, hash: &Hash) {
+        if self.compact_recently_completed(hash) {
+            lock(self.inventory()).mark_fulfilled(hash);
+        }
+    }
+
     /// Hand the assemblies of a disconnected peer to whoever else announced them.
     pub(crate) async fn abandon_compact_from(&self, gone: SocketAddr) {
         let orphaned = take_owned_by(&mut lock(&self.pending_compact), gone);
         if !orphaned.is_empty() {
             CompactRelay::of(self).fall_back(orphaned).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_compact_blocks_are_bounded_and_age_out() {
+        let mut recent = RecentCompact::default();
+        let now = Instant::now();
+        for tag in 0..=RECENT_COMPACT_LIMIT as u8 {
+            recent.note([tag; 32], now);
+        }
+        assert!(!recent.contains(&[0; 32], now));
+        assert!(recent.contains(&[1; 32], now));
+        assert!(!recent.contains(&[1; 32], now + COMPACT_ASSEMBLY_DEADLINE));
     }
 }

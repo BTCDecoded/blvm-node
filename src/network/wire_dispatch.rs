@@ -179,9 +179,7 @@ impl NetworkManager {
             return Ok(());
         }
         self.queue_block(payload);
-        if let Ok(mut inv) = self.inventory().lock() {
-            inv.mark_fulfilled(&block_hash);
-        }
+        self.settle_compact(&block_hash);
         debug!(
             "Block from {} (hash {}) queued for main loop ({} payload bytes)",
             peer_addr,
@@ -416,7 +414,7 @@ impl NetworkManager {
             }
             StagedCompact::Complete { pending, expired } => {
                 self.send_expired_compact_getdata(expired).await;
-                // Held in flight until the main loop stores it; catch-up retries later.
+                // Held in flight until the main loop has handled it.
                 CompactRelay::of(self).track(peer_addr, block_hash);
                 if let Err(error) = self.queue_completed_compact(&pending.assembly) {
                     self.send_witness_block_getdata(pending.peer_addr, block_hash)

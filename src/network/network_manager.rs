@@ -429,6 +429,8 @@ pub struct NetworkManager {
     /// Nonces we placed in our own outbound Version messages.
     /// Any incoming Version that echoes one of these nonces is a self-connection.
     pub(crate) local_version_nonces: Arc<std::sync::Mutex<HashSet<u64>>>,
+    /// Addresses an operator disconnected, until a new connection takes them.
+    closed_on_request: std::sync::Mutex<HashSet<SocketAddr>>,
     /// Peers that have already received a GetAddr response this connection.
     /// We answer GetAddr at most once per connection (Core behaviour).
     pub(crate) getaddr_responded: Arc<std::sync::Mutex<HashSet<SocketAddr>>>,
@@ -777,6 +779,7 @@ impl NetworkManager {
             block_serve_maintenance: Arc::new(AtomicBool::new(false)),
             ibd_evicted_ips: Arc::new(std::sync::RwLock::new(HashSet::new())),
             local_version_nonces: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            closed_on_request: Default::default(),
             getaddr_responded: Arc::new(std::sync::Mutex::new(HashSet::new())),
             mempool_reply_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
             #[cfg(feature = "stratum-v2")]
@@ -2919,6 +2922,9 @@ impl NetworkManager {
 
     /// Handle a single network message (extracted for reuse)
     async fn handle_network_message(&self, message: NetworkMessage) {
+        if self.is_left_from_closed_on_request(&message).await {
+            return;
+        }
         match message {
             NetworkMessage::PeerConnected(addr) => {
                 info!("Peer connected: {:?}", addr);
@@ -3169,6 +3175,9 @@ impl NetworkManager {
                 Some(m) => m,
                 None => continue,
             };
+            if self.is_left_from_closed_on_request(&message).await {
+                continue;
+            }
             super::network_message_dispatch::handle_network_message(self, message).await?;
         }
         Ok(())
@@ -3697,6 +3706,71 @@ impl NetworkManager {
     /// Close the connection at `addr` for an operator and finish its cleanup.
     pub(crate) async fn disconnect_peer(self: &Arc<Self>, addr: SocketAddr) -> bool {
         super::network_message_dispatch::disconnect_on_request(self, addr).await
+    }
+
+    pub(crate) fn note_closed_on_request(&self, addr: SocketAddr) {
+        const LIMIT: usize = 256;
+        let mut closed = self
+            .closed_on_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if closed.len() >= LIMIT {
+            closed.clear();
+        }
+        closed.insert(addr);
+    }
+
+    fn forget_closed_on_request(&self, addr: &TransportAddr) {
+        if let Some(sock) = transport_socket(addr) {
+            self.closed_on_request
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&sock);
+        }
+    }
+
+    /// True for an event left over from a connection an operator already
+    /// disconnected and cleaned up. Acting on it would penalize the address
+    /// or bring back state for a peer that is gone.
+    async fn is_left_from_closed_on_request(&self, message: &NetworkMessage) -> bool {
+        let sock = match message {
+            NetworkMessage::PeerConnected(addr) => {
+                self.forget_closed_on_request(addr);
+                return false;
+            }
+            NetworkMessage::PeerDisconnected(addr) => transport_socket(addr),
+            NetworkMessage::RawMessageReceived(_, super::transport::PeerIdentity::Socket(sock)) => {
+                Some(*sock)
+            }
+            _ => None,
+        };
+        let Some(sock) = sock else {
+            return false;
+        };
+        if !self
+            .closed_on_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&sock)
+        {
+            return false;
+        }
+        let live = {
+            let pm = self.peer_manager.lock().await;
+            // A closed entry is the same connection, with its cleanup under way.
+            pm.find_transport_addr_by_socket(sock)
+                .filter(|addr| pm.get_peer(addr).is_some_and(|peer| peer.is_connected()))
+        };
+        match live {
+            Some(addr) => {
+                self.forget_closed_on_request(&addr);
+                false
+            }
+            None => {
+                debug!("Dropping a leftover event for disconnected peer {sock}");
+                true
+            }
+        }
     }
 
     /// Close every connection from any of `ips`.

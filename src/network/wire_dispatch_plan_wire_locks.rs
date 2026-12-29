@@ -3546,6 +3546,11 @@ async fn a_connected_block_relay_only_address_is_not_relayed() {
     assert!(hidden_rx.try_recv().is_err());
 }
 
+const COMPACT_FIXTURE_COIN: OutPoint = OutPoint {
+    hash: [0x77; 32],
+    index: 0,
+};
+
 /// A wired node whose tip is one block above genesis.
 async fn wired_at_height_one() -> (Wired, BlockHeader) {
     let (node, genesis_hash, genesis) = unsolicited_genesis().await;
@@ -3561,6 +3566,18 @@ async fn wired_at_height_one() -> (Wired, BlockHeader) {
         .store_headers_batch(&[(tip_hash, tip.clone(), 1)])
         .unwrap();
     node.storage.chain().update_tip(&tip_hash, &tip, 1).unwrap();
+    node.storage
+        .utxos()
+        .add_utxo(
+            &COMPACT_FIXTURE_COIN,
+            &UTXO {
+                value: 50_000,
+                script_pubkey: vec![OP_1].into(),
+                height: 1,
+                is_coinbase: true,
+            },
+        )
+        .unwrap();
     (node, tip)
 }
 
@@ -3773,5 +3790,56 @@ async fn a_departed_cmpctblock_owner_hands_off_to_another_announcer() {
         requested_block(&mut other_rx),
         Some(block_hash_from_header(&block.header))
     );
+    assert!(node.manager.pending_compact.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cmpctblock_waits_for_live_utxo_state() {
+    let (mut node, tip) = wired_at_height_one().await;
+    node.storage
+        .utxos()
+        .remove_utxo(&COMPACT_FIXTURE_COIN)
+        .unwrap();
+    node.manager
+        .handle_cmpctblock(node.peer, &compact_of(&compact_child(&tip, 1), false))
+        .await
+        .unwrap();
+    assert!(next_reply(&mut node).is_none());
+    assert!(node.manager.pending_compact.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_rebuilt_cmpctblock_stays_in_flight_until_processed() {
+    let (node, tip) = wired_at_height_one().await;
+    let in_flight = |hash| {
+        node.manager
+            .inventory()
+            .lock()
+            .unwrap()
+            .has_pending_request(&hash)
+    };
+    let block = compact_child(&tip, 1);
+    let hash = block_hash_from_header(&block.header);
+    node.manager
+        .handle_cmpctblock(node.peer, &compact_of(&block, true))
+        .await
+        .unwrap();
+    assert!(in_flight(hash));
+    node.manager.finish_compact(&hash);
+    assert!(!in_flight(hash));
+
+    // A full body that arrives first ends the assembly.
+    let other = compact_child(&tip, 2);
+    let other_hash = block_hash_from_header(&other.header);
+    node.manager
+        .handle_cmpctblock(node.peer, &compact_of(&other, false))
+        .await
+        .unwrap();
+    assert!(in_flight(other_hash));
+    node.manager
+        .enqueue_unsolicited_block_payload(node.peer, other_hash, vec![0; 80])
+        .await
+        .unwrap();
+    assert!(!in_flight(other_hash));
     assert!(node.manager.pending_compact.lock().unwrap().is_empty());
 }

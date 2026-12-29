@@ -60,6 +60,14 @@ async fn h3_json_rpc(
     quinn_addr: SocketAddr,
     body: &str,
 ) -> Result<(http::StatusCode, String), Box<dyn std::error::Error + Send + Sync>> {
+    h3_json_rpc_as(quinn_addr, body, None).await
+}
+
+async fn h3_json_rpc_as(
+    quinn_addr: SocketAddr,
+    body: &str,
+    bearer: Option<&str>,
+) -> Result<(http::StatusCode, String), Box<dyn std::error::Error + Send + Sync>> {
     let mut tls = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(SkipServerCert))
@@ -80,15 +88,22 @@ async fn h3_json_rpc(
         let _ = poll_fn(|cx| conn_driver.poll_close(cx)).await;
     });
 
-    let req = Request::post("https://localhost/")
-        .header("content-type", "application/json")
-        .body(())?;
+    let mut req = Request::post("https://localhost/").header("content-type", "application/json");
+    if let Some(token) = bearer {
+        req = req.header("authorization", format!("Bearer {token}"));
+    }
+    let req = req.body(())?;
 
     let mut stream = send_req.send_request(req).await?;
-    stream
+    // A server that refuses the credentials may answer without reading the body.
+    let sent = stream
         .send_data(bytes::Bytes::copy_from_slice(body.as_bytes()))
-        .await?;
-    stream.finish().await?;
+        .await;
+    let finished = stream.finish().await;
+    if bearer.is_none() {
+        sent?;
+        finished?;
+    }
 
     let resp = stream.recv_response().await?;
     let status = resp.status();
@@ -221,4 +236,58 @@ async fn quic_unauthenticated_request_is_rejected_before_the_body() {
     assert_eq!(resp.status().as_u16(), 401);
     drop(send_req);
     driver.abort();
+}
+
+#[tokio::test]
+async fn quic_bad_token_counts_as_one_failure_when_auth_is_optional() {
+    let quinn_addr: SocketAddr = "127.0.0.1:18336".parse().unwrap();
+    let placeholder: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let token = "goodtoken1234567890";
+
+    let mut headers = http::HeaderMap::new();
+    headers.insert("authorization", "Bearer bad".parse().unwrap());
+    let reference = RpcAuthManager::new(false);
+    reference.add_token(token.into()).await.unwrap();
+    let mut allowed = 0;
+    while reference
+        .authenticate_request(&headers, quinn_addr)
+        .await
+        .error
+        .as_deref()
+        == Some("Invalid authentication token")
+    {
+        allowed += 1;
+        assert!(allowed < 100, "failures never lock out");
+    }
+    assert!(allowed > 0);
+
+    let auth_manager = Arc::new(RpcAuthManager::new(false));
+    auth_manager.add_token(token.into()).await.unwrap();
+    let rpc = Arc::new(RpcServer::with_auth(placeholder, auth_manager));
+    let server = QuinnRpcServer::new(quinn_addr, rpc);
+    let server_handle = tokio::spawn(async move {
+        let _ = server.start().await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    let request = r#"{"jsonrpc":"2.0","method":"uptime","params":[],"id":1}"#;
+    let (status, body) = h3_json_rpc_as(quinn_addr, request, Some(token))
+        .await
+        .expect("h3");
+    assert!(status.is_success(), "{status}: {body}");
+    for attempt in 0..allowed {
+        let (status, body) = h3_json_rpc_as(quinn_addr, request, Some("bad"))
+            .await
+            .expect("h3");
+        assert_eq!(status.as_u16(), 401);
+        assert!(
+            body.contains("Invalid authentication token"),
+            "attempt {attempt}: {body}"
+        );
+    }
+    let (_, body) = h3_json_rpc_as(quinn_addr, request, Some("bad"))
+        .await
+        .expect("h3");
+    assert!(body.contains("Too many authentication failures"), "{body}");
+    server_handle.abort();
 }

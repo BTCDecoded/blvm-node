@@ -155,7 +155,7 @@ pub(crate) fn active_blocks_missing_undo(
         if blocks.get_undo_log(&hash)?.is_some() {
             break;
         }
-        let Some(block) = blocks.get_block(&hash)? else {
+        let Some(block) = trusted_local_body(blocks, &hash)? else {
             info!("[UNDO_REPAIR] height {height} body is pruned; repairing undo above it");
             break;
         };
@@ -430,7 +430,7 @@ mod tests {
         let storage = Storage::new(dir.path()).unwrap();
         let pruned = [9u8; 32];
         storage.blocks().store_height(4, &pruned).unwrap();
-        let tip = Block {
+        let mut tip = Block {
             header: BlockHeader {
                 version: 1,
                 prev_block_hash: pruned,
@@ -441,6 +441,8 @@ mod tests {
             },
             transactions: vec![coinbase(10)].into_boxed_slice(),
         };
+        tip.header.merkle_root =
+            blvm_protocol::mining::calculate_merkle_root(&tip.transactions).unwrap();
         let tip_hash = storage.blocks().get_block_hash(&tip);
         storage.blocks().store_block(&tip).unwrap();
         storage.blocks().store_height(5, &tip_hash).unwrap();
@@ -599,5 +601,42 @@ mod tests {
                 .is_err()
         );
         assert_eq!(again.len(), 1);
+    }
+
+    #[test]
+    fn a_forged_stored_body_in_the_repaired_range_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let blocks = storage.blocks();
+        let mut forged = block_with([0; 32], vec![coinbase(70)]);
+        forged.transactions = vec![coinbase(71)].into_boxed_slice();
+        let forged_hash = blocks.get_block_hash(&forged);
+        let tip = block_with(forged_hash, vec![coinbase(72)]);
+        let tip_hash = blocks.get_block_hash(&tip);
+        for (height, hash, block) in [(4, forged_hash, &forged), (5, tip_hash, &tip)] {
+            blocks.store_block(block).unwrap();
+            blocks.store_height(height, &hash).unwrap();
+        }
+
+        let missing = active_blocks_missing_undo(&blocks, 5, 4).unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].1, tip_hash);
+        assert!(!blocks.has_block_body(&forged_hash).unwrap());
+    }
+
+    #[test]
+    fn a_normally_stored_body_is_not_rechecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let blocks = storage.blocks();
+        // Stands in for a body a filter module stripped before storing.
+        let mut stripped = block_with([0; 32], vec![coinbase(73), coinbase(74)]);
+        stripped.transactions = vec![coinbase(73)].into_boxed_slice();
+        let hash = blocks.get_block_hash(&stripped);
+        blocks
+            .store_block_with_witness(&stripped, &[vec![Vec::new()]], 4)
+            .unwrap();
+        blocks.store_height(4, &hash).unwrap();
+        assert!(trusted_local_body(&blocks, &hash).unwrap().is_some());
     }
 }

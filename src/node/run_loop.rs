@@ -108,7 +108,7 @@ pub(crate) async fn run(node: &mut super::Node) -> Result<()> {
                 .map(|h| h.bits)
                 .unwrap_or(0);
             let prev_tip = node.storage.chain().get_tip_hash_and_height().ok();
-            match node.sync_coordinator.process_block(
+            let processed = node.sync_coordinator.process_block(
                 &blocks_arc,
                 &node.protocol,
                 Some(&node.storage),
@@ -117,7 +117,10 @@ pub(crate) async fn run(node: &mut super::Node) -> Result<()> {
                 &mut utxo_set,
                 Some(Arc::clone(&node.metrics)),
                 Some(Arc::clone(&node.profiler)),
-            ) {
+            );
+            // Before catch-up runs, so a rejected block is fetched again at once.
+            node.network.finish_compact(&block_hash_for_validation);
+            match processed {
                 Ok(true) => {
                     info!("Block accepted at height {}", current_height);
 

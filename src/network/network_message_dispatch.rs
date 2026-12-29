@@ -439,6 +439,7 @@ pub(crate) async fn disconnect_on_request(nm: &Arc<NetworkManager>, addr: Socket
         };
         // Closing under the lock claims the connection for this caller.
         peer.shutdown_connection();
+        nm.note_closed_on_request(addr);
         transport
     };
     // A dropped or timed-out RPC must not stop the cleanup halfway.
@@ -852,5 +853,87 @@ mod tests {
 
         let err = rpc.disconnect_node(&params).await.unwrap_err();
         assert!(err.message.contains("is not connected"), "{}", err.message);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn events_left_after_a_requested_disconnect_are_dropped() {
+        use crate::network::{peer::Peer, transport::PeerIdentity};
+        let nm = Arc::new(manager());
+        let addr: SocketAddr = "198.51.100.61:8333".parse().unwrap();
+        let transport = TransportAddr::Tcp(addr);
+        let (peer, _rx) = Peer::pair_for_testing(addr);
+        nm.peer_manager_mutex()
+            .lock()
+            .await
+            .add_peer(transport.clone(), peer)
+            .unwrap();
+        assert!(nm.disconnect_peer(addr).await);
+
+        // While cleanup is under way the closed entry is still in the table.
+        let closing: SocketAddr = "198.51.100.63:8333".parse().unwrap();
+        let (mut peer, _closing_rx) = Peer::pair_for_testing(closing);
+        peer.shutdown_connection();
+        nm.note_closed_on_request(closing);
+        nm.peer_manager_mutex()
+            .lock()
+            .await
+            .add_peer(TransportAddr::Tcp(closing), peer)
+            .unwrap();
+        nm.peer_tx()
+            .send(NetworkMessage::PeerDisconnected(TransportAddr::Tcp(
+                closing,
+            )))
+            .unwrap();
+        nm.process_pending_messages().await.unwrap();
+        assert!(!crate::network::peer_connections::dial_is_cooled(closing));
+
+        let mut oversized = vec![0u8; 64 * 1024];
+        oversized[4..9].copy_from_slice(b"block");
+        crate::network::parse_offload::note_peer_rx_enqueue();
+        let events = [
+            NetworkMessage::RawMessageReceived(oversized, PeerIdentity::Socket(addr)),
+            NetworkMessage::PeerDisconnected(transport.clone()),
+        ];
+        for event in events {
+            nm.peer_tx().send(event).unwrap();
+        }
+        nm.process_pending_messages().await.unwrap();
+        assert!(!crate::network::peer_connections::dial_is_cooled(addr));
+
+        // A new connection at the same address is handled normally.
+        let (peer, _rx) = Peer::pair_for_testing(addr);
+        nm.peer_manager_mutex()
+            .lock()
+            .await
+            .add_peer(transport.clone(), peer)
+            .unwrap();
+        nm.peer_tx()
+            .send(NetworkMessage::PeerDisconnected(transport.clone()))
+            .unwrap();
+        nm.process_pending_messages().await.unwrap();
+        assert!(
+            nm.peer_manager_mutex()
+                .lock()
+                .await
+                .get_peer(&transport)
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "quinn")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requested_disconnect_closes_a_quic_peer() {
+        let nm = Arc::new(manager());
+        let addr: SocketAddr = "198.51.100.62:8333".parse().unwrap();
+        let (peer, _rx) = crate::network::peer::Peer::pair_for_testing(addr);
+        nm.peer_manager_mutex()
+            .lock()
+            .await
+            .add_peer(TransportAddr::Quinn(addr), peer)
+            .unwrap();
+        nm.connections_per_ip().lock().await.insert(addr.ip(), 1);
+        assert!(nm.disconnect_peer(addr).await);
+        assert_eq!(nm.peer_manager_mutex().lock().await.peer_count(), 0);
+        assert!(nm.connections_per_ip().lock().await.is_empty());
     }
 }

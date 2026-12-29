@@ -2077,7 +2077,7 @@ impl RawTxRpc {
             .and_then(|p| p.as_array())
             .ok_or_else(|| RpcError::missing_parameter("inputs", Some("array")))?;
 
-        // Parse outputs - can be object (address->amount) or array (with "address" or "data" keys)
+        // Parse outputs - can be object (address->amount) or array of one-pair objects
         let outputs = params
             .get(1)
             .ok_or_else(|| RpcError::missing_parameter("outputs", Some("object or array")))?;

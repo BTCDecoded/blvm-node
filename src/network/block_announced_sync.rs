@@ -573,6 +573,11 @@ impl NetworkManager {
         self.note_block_announcement(peer_addr).await;
         self.bump_peer_best_height(peer_addr, height).await;
 
+        // The same condition catch-up applies before connecting relayed blocks.
+        if !crate::node::live_utxo_state_ready(storage, tip_height)? {
+            debug!("Compact block from {peer_addr} left to catch-up: no live UTXO state");
+            return Ok(false);
+        }
         Ok(
             parent == tip_hash
                 || blocks.has_block_body(&parent)?
