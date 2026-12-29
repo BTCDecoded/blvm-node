@@ -469,6 +469,10 @@ async fn handle_peer_disconnected(nm: &NetworkManager, addr: TransportAddr) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&sock);
+        nm.mempool_reply_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&sock);
 
         // Remove per-peer rate limiter entries to prevent unbounded map growth
         // on nodes with many transient peers.

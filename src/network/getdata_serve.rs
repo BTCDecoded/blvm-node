@@ -109,6 +109,7 @@ impl NetworkManager {
         }
 
         let mut missing: Vec<InventoryVector> = Vec::new();
+        let tx_state = Arc::new(std::sync::Mutex::new(TxServeState::default()));
 
         for item in &getdata.inventory {
             match item.inv_type {
@@ -154,13 +155,28 @@ impl NetworkManager {
                     let res = if self.is_tx_serve_denied(&item.hash) {
                         Ok(None)
                     } else {
-                        build_tx_wire(
-                            &txindex,
-                            blockstore.as_ref(),
-                            mempool_mgr,
-                            &item.hash,
-                            inventory_includes_witness(inv_type),
-                        )
+                        let txindex = Arc::clone(&txindex);
+                        let bs = Arc::clone(&blockstore);
+                        let mm = mempool_mgr.cloned();
+                        let hash = item.hash;
+                        let include_witness = inventory_includes_witness(inv_type);
+                        let state = Arc::clone(&tx_state);
+                        let join = tokio::task::spawn_blocking(move || {
+                            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                            build_tx_wire_bounded(
+                                txindex.as_ref(),
+                                bs.as_ref(),
+                                mm.as_ref(),
+                                &hash,
+                                include_witness,
+                                &mut state,
+                            )
+                        })
+                        .await;
+                        match join {
+                            Ok(inner) => inner,
+                            Err(e) => Err(anyhow::anyhow!("getdata tx join: {e}")),
+                        }
                     };
                     match res {
                         Ok(Some(wire)) => {
@@ -221,6 +237,7 @@ impl NetworkManager {
             (0..n).map(|_| None).collect();
         let mut launched = vec![false; n];
         let mut missing: Vec<InventoryVector> = Vec::new();
+        let tx_state = Arc::new(std::sync::Mutex::new(TxServeState::default()));
 
         for send_i in 0..n {
             let prefetch_end = (send_i + pipe).min(n);
@@ -282,13 +299,28 @@ impl NetworkManager {
                     let res = if self.is_tx_serve_denied(&item.hash) {
                         Ok(None)
                     } else {
-                        build_tx_wire(
-                            &txindex,
-                            blockstore.as_ref(),
-                            mempool_mgr,
-                            &item.hash,
-                            inventory_includes_witness(inv_type),
-                        )
+                        let txindex = Arc::clone(&txindex);
+                        let bs = Arc::clone(&blockstore);
+                        let mm = mempool_mgr.cloned();
+                        let hash = item.hash;
+                        let include_witness = inventory_includes_witness(inv_type);
+                        let state = Arc::clone(&tx_state);
+                        let join = tokio::task::spawn_blocking(move || {
+                            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                            build_tx_wire_bounded(
+                                txindex.as_ref(),
+                                bs.as_ref(),
+                                mm.as_ref(),
+                                &hash,
+                                include_witness,
+                                &mut state,
+                            )
+                        })
+                        .await;
+                        match join {
+                            Ok(inner) => inner,
+                            Err(e) => Err(anyhow::anyhow!("getdata tx join: {e}")),
+                        }
                     };
                     match res {
                         Ok(Some(wire)) => {
@@ -416,23 +448,62 @@ fn build_block_wire(
     Ok(Some(ProtocolParser::serialize_message(&msg)?))
 }
 
+/// Per-`getdata` witness cache and unique-block budget for indexed TX serves.
+#[derive(Default)]
+struct TxServeState {
+    witness_cache:
+        std::collections::HashMap<blvm_protocol::Hash, Vec<Vec<blvm_protocol::segwit::Witness>>>,
+    indexed_blocks: std::collections::HashSet<blvm_protocol::Hash>,
+    unbounded: bool,
+}
+
+#[cfg(test)]
+impl TxServeState {
+    fn unbounded() -> Self {
+        Self {
+            unbounded: true,
+            ..Self::default()
+        }
+    }
+}
+
 fn witnesses_for_indexed_tx(
     txindex: &crate::storage::txindex::TxIndex,
     blockstore: &crate::storage::blockstore::BlockStore,
     hash: &blvm_protocol::Hash,
-) -> Vec<blvm_protocol::segwit::Witness> {
+    state: &mut TxServeState,
+) -> Result<Option<Vec<blvm_protocol::segwit::Witness>>> {
     let Ok(Some(meta)) = txindex.get_metadata(hash) else {
-        return Vec::new();
+        return Ok(Some(Vec::new()));
     };
-    let Ok(Some(block_witnesses)) = blockstore.get_witness(&meta.block_hash) else {
-        return Vec::new();
-    };
-    block_witnesses
+    if !state.unbounded && !state.indexed_blocks.contains(&meta.block_hash) {
+        if state.indexed_blocks.len() >= MAX_GETDATA_BLOCK_BODIES {
+            return Ok(None);
+        }
+        state.indexed_blocks.insert(meta.block_hash);
+    } else if state.unbounded {
+        state.indexed_blocks.insert(meta.block_hash);
+    }
+    if let Some(cached) = state.witness_cache.get(&meta.block_hash) {
+        return Ok(Some(
+            cached
+                .get(meta.tx_index as usize)
+                .cloned()
+                .unwrap_or_default(),
+        ));
+    }
+    let block_witnesses = blockstore
+        .get_witness(&meta.block_hash)?
+        .unwrap_or_default();
+    let stack = block_witnesses
         .get(meta.tx_index as usize)
         .cloned()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    state.witness_cache.insert(meta.block_hash, block_witnesses);
+    Ok(Some(stack))
 }
 
+#[cfg(test)]
 fn build_tx_wire(
     txindex: &crate::storage::txindex::TxIndex,
     blockstore: &crate::storage::blockstore::BlockStore,
@@ -440,10 +511,32 @@ fn build_tx_wire(
     hash: &blvm_protocol::Hash,
     include_witness: bool,
 ) -> Result<Option<Vec<u8>>> {
+    let mut state = TxServeState::unbounded();
+    build_tx_wire_bounded(
+        txindex,
+        blockstore,
+        mempool_mgr,
+        hash,
+        include_witness,
+        &mut state,
+    )
+}
+
+fn build_tx_wire_bounded(
+    txindex: &crate::storage::txindex::TxIndex,
+    blockstore: &crate::storage::blockstore::BlockStore,
+    mempool_mgr: Option<&std::sync::Arc<crate::node::mempool::MempoolManager>>,
+    hash: &blvm_protocol::Hash,
+    include_witness: bool,
+    state: &mut TxServeState,
+) -> Result<Option<Vec<u8>>> {
     if let Ok(Some((_txid, tx))) = txindex.get_transaction_by_wtxid(hash) {
         let txid = blvm_protocol::block::calculate_tx_id(&tx);
         let mut witnesses = if include_witness {
-            witnesses_for_indexed_tx(txindex, blockstore, &txid)
+            match witnesses_for_indexed_tx(txindex, blockstore, &txid, state)? {
+                Some(w) => w,
+                None => return Ok(None),
+            }
         } else {
             Vec::new()
         };
@@ -462,7 +555,10 @@ fn build_tx_wire(
     }
     if let Ok(Some(tx)) = txindex.get_transaction(hash) {
         let mut witnesses = if include_witness {
-            witnesses_for_indexed_tx(txindex, blockstore, hash)
+            match witnesses_for_indexed_tx(txindex, blockstore, hash, state)? {
+                Some(w) => w,
+                None => return Ok(None),
+            }
         } else {
             Vec::new()
         };

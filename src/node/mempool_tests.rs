@@ -6626,3 +6626,181 @@ fn package_admit_waits_while_waiver_session_is_held() {
     drop(guard);
     worker.join().expect("package admit thread");
 }
+
+fn p2wsh_op_true() -> (Vec<u8>, Vec<blvm_protocol::segwit::Witness>) {
+    use blvm_protocol::opcodes::{OP_0, OP_1, PUSH_32_BYTES};
+    use sha2::{Digest, Sha256};
+
+    let witness_script = vec![OP_1];
+    let script_hash = Sha256::digest(&witness_script);
+    let mut script_pubkey = vec![OP_0, PUSH_32_BYTES];
+    script_pubkey.extend_from_slice(&script_hash);
+    (script_pubkey, vec![vec![witness_script]])
+}
+
+#[test]
+fn reverse_wtxid_lookup_follows_admit_and_remove() {
+    use blvm_protocol::block::calculate_tx_id;
+    use std::sync::Arc;
+
+    let (script_pubkey, witness) = p2wsh_op_true();
+    let mut tx = legacy_empty_script();
+    tx.outputs[0].value = 50_000;
+    let mempool = MempoolManager::new();
+    mempool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(funded(
+        script_pubkey,
+        100_000,
+    ))));
+    assert!(
+        mempool
+            .add_transaction_with_witness(tx.clone(), Some(witness.clone()))
+            .unwrap()
+    );
+    let txid = calculate_tx_id(&tx);
+    let wtxid = crate::network::txhash::calculate_wtxid(&tx, Some(&witness));
+    assert_ne!(txid, wtxid);
+    assert!(mempool.has_txid_or_wtxid(&txid));
+    assert!(mempool.has_txid_or_wtxid(&wtxid));
+    let found = mempool.get_transaction_by_wtxid(&wtxid).expect("wtxid row");
+    assert_eq!(found.0, txid);
+    assert!(mempool.get_transaction_by_wtxid(&txid).is_none());
+    assert!(mempool.remove_transaction(&txid));
+    assert!(!mempool.has_txid_or_wtxid(&txid));
+    assert!(!mempool.has_txid_or_wtxid(&wtxid));
+    assert!(mempool.get_transaction_by_wtxid(&wtxid).is_none());
+}
+
+#[test]
+fn rbf_restore_puts_the_reverse_wtxid_row_back() {
+    use blvm_protocol::block::calculate_tx_id;
+    use std::sync::Arc;
+
+    let (script_pubkey, witness) = p2wsh_op_true();
+    let mut tx = legacy_empty_script();
+    tx.outputs[0].value = 50_000;
+    let mempool = MempoolManager::new();
+    mempool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(funded(
+        script_pubkey,
+        100_000,
+    ))));
+    assert!(
+        mempool
+            .add_transaction_with_witness(tx.clone(), Some(witness.clone()))
+            .unwrap()
+    );
+    let txid = calculate_tx_id(&tx);
+    let wtxid = crate::network::txhash::calculate_wtxid(&tx, Some(&witness));
+    mempool.rbf_restore_roundtrip_for_test(&txid);
+    assert!(mempool.has_txid_or_wtxid(&wtxid));
+    assert_eq!(
+        mempool.get_transaction_by_wtxid(&wtxid).map(|row| row.0),
+        Some(txid)
+    );
+}
+
+#[test]
+fn pooled_inventory_uses_one_snapshot_and_keeps_txid_fee_keys() {
+    use blvm_protocol::block::calculate_tx_id;
+    use blvm_protocol::opcodes::OP_1;
+    use std::sync::Arc;
+
+    let mempool = MempoolManager::new();
+    mempool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(funded(
+        vec![OP_1],
+        50_000,
+    ))));
+    let tx = legacy_empty_script();
+    assert!(mempool.add_transaction(tx.clone()).unwrap());
+    let txid = calculate_tx_id(&tx);
+    let wtxid = mempool.get_wtxid(&txid).unwrap();
+    let by_txid = mempool.pooled_inventory(false);
+    assert_eq!(by_txid.len(), 1);
+    assert_eq!(by_txid[0].0, txid);
+    assert_eq!(by_txid[0].1, txid);
+    let by_wtxid = mempool.pooled_inventory(true);
+    assert_eq!(by_wtxid[0].0, txid);
+    assert_eq!(by_wtxid[0].1, wtxid);
+    assert_eq!(by_wtxid[0].2, mempool.cached_fee_basis(&txid));
+}
+
+/// A pool holding one P2WSH spend. Returns (pool, txid, wtxid).
+fn pool_with_witness_spend(mempool: MempoolManager) -> (MempoolManager, [u8; 32], [u8; 32]) {
+    let (script_pubkey, witness) = p2wsh_op_true();
+    let mut tx = legacy_empty_script();
+    tx.outputs[0].value = 50_000;
+    mempool.set_utxo_set_arc(std::sync::Arc::new(tokio::sync::Mutex::new(funded(
+        script_pubkey,
+        100_000,
+    ))));
+    assert!(
+        mempool
+            .add_transaction_with_witness(tx.clone(), Some(witness.clone()))
+            .unwrap()
+    );
+    let txid = blvm_protocol::block::calculate_tx_id(&tx);
+    let wtxid = crate::network::txhash::calculate_wtxid(&tx, Some(&witness));
+    assert_ne!(txid, wtxid);
+    (mempool, txid, wtxid)
+}
+
+#[test]
+fn pooled_inventory_pairs_a_distinct_wtxid_with_the_txid_fee() {
+    let (mempool, txid, wtxid) = pool_with_witness_spend(MempoolManager::with_rbf_config(None));
+    let basis = mempool.cached_fee_basis(&txid);
+    assert!(basis.is_some());
+    assert_eq!(mempool.pooled_inventory(true), vec![(txid, wtxid, basis)]);
+    assert_eq!(mempool.pooled_inventory(false), vec![(txid, txid, basis)]);
+    let (_, _, witnesses) = mempool.get_transaction_by_wtxid(&wtxid).unwrap();
+    assert_eq!(witnesses, Some(p2wsh_op_true().1));
+    assert!(!mempool.has_txid_or_wtxid(&[0xee; 32]));
+    assert!(mempool.get_transaction_by_wtxid(&[0xee; 32]).is_none());
+}
+
+#[test]
+fn replacement_moves_the_reverse_wtxid_row() {
+    use blvm_protocol::block::calculate_tx_id;
+    let (script_pubkey, witness) = p2wsh_op_true();
+    let mempool = MempoolManager::new();
+    mempool.set_policy_config(Some(crate::config::MempoolPolicyConfig::default()));
+    mempool.set_utxo_set_arc(std::sync::Arc::new(tokio::sync::Mutex::new(funded(
+        script_pubkey,
+        10_000,
+    ))));
+    let spend = |fee: i64| {
+        let mut tx = legacy_empty_script();
+        tx.inputs[0].sequence = 0xfffffffd;
+        tx.outputs[0].value = 10_000 - fee;
+        tx
+    };
+    let (old, new) = (spend(1_000), spend(2_000));
+    for tx in [&old, &new] {
+        assert!(
+            mempool
+                .add_transaction_with_witness(tx.clone(), Some(witness.clone()))
+                .unwrap()
+        );
+    }
+    let old_wtxid = crate::network::txhash::calculate_wtxid(&old, Some(&witness));
+    let new_wtxid = crate::network::txhash::calculate_wtxid(&new, Some(&witness));
+    assert!(!mempool.has_txid_or_wtxid(&calculate_tx_id(&old)));
+    assert!(!mempool.has_txid_or_wtxid(&old_wtxid));
+    assert!(mempool.get_transaction_by_wtxid(&old_wtxid).is_none());
+    assert_eq!(
+        mempool
+            .get_transaction_by_wtxid(&new_wtxid)
+            .map(|row| row.0),
+        Some(calculate_tx_id(&new))
+    );
+    let pool = mempool.pool_lock();
+    assert_eq!(pool.by_wtxid.len(), 1);
+}
+
+#[test]
+fn cleared_pool_forgets_its_wtxids() {
+    let (mempool, txid, wtxid) = pool_with_witness_spend(MempoolManager::new());
+    mempool.clear();
+    assert!(!mempool.has_txid_or_wtxid(&txid));
+    assert!(!mempool.has_txid_or_wtxid(&wtxid));
+    assert!(mempool.get_transaction_by_wtxid(&wtxid).is_none());
+    assert!(mempool.pooled_inventory(true).is_empty());
+}

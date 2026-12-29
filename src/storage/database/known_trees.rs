@@ -24,6 +24,7 @@ pub const KNOWN_TREE_NAMES: &[&str] = &[
     "block_index",
     "block_undo",
     "block_metadata",
+    "block_witnessed",
     "tx_by_hash",
     "tx_by_wtxid",
     "tx_by_block",

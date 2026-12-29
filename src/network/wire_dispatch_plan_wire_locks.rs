@@ -1021,10 +1021,12 @@ async fn getblocks_reply_for_a_witness_block_uses_witness_inventory() {
         block_locator_hashes: vec![],
         hash_stop: hash,
     });
+    let before = node.storage.blocks().witness_load_count();
     node.manager
         .dispatch_protocol_message(node.peer, &parsed, Vec::new())
         .await
         .unwrap();
+    assert_eq!(node.storage.blocks().witness_load_count() - before, 0);
     let bytes = node.incoming.recv().await.unwrap();
     match ProtocolParser::parse_message(&bytes).unwrap() {
         ProtocolMessage::Inv(InvMessage { inventory }) => {
@@ -1333,20 +1335,23 @@ fn mempool_inv_chunks_stay_within_fifty_thousand() {
 }
 
 fn header() -> BlockHeader {
-    BlockHeader {
+    let mut header = BlockHeader {
         version: 4,
         prev_block_hash: [0u8; 32],
         merkle_root: [1u8; 32],
         timestamp: 1_700_000_000,
         bits: 0x207f_ffff,
-        nonce: 1,
-    }
+        nonce: 0,
+    };
+    blvm_protocol::pow::meet_regtest_proof_of_work(&mut header);
+    header
 }
 
 #[tokio::test]
 async fn compact_relay_accepts_twelve_thousand_and_rejects_past_fifty_thousand() {
     use crate::network::protocol::{BlockTxnMessage, CompactBlockMessage, GetBlockTxnMessage};
     let node = wired().await;
+    assert!(blvm_protocol::pow::check_proof_of_work(&header()).unwrap_or(false));
     let compact = blvm_protocol::bip152::CompactBlock {
         header: header(),
         nonce: 1,
@@ -2443,4 +2448,962 @@ async fn oversized_pre_handshake_iroh_frame_disconnects_the_iroh_peer() {
             .get_peer(&iroh)
             .is_none()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inv_of_unknown_hashes_probes_the_pool_once_per_hash() {
+    use crate::network::protocol::InvMessage;
+    let node = wired().await;
+    let mut inventory = Vec::new();
+    for i in 0..50_000u32 {
+        let mut hash = [0u8; 32];
+        hash[..4].copy_from_slice(&i.to_le_bytes());
+        inventory.push(InventoryVector {
+            inv_type: MSG_TX,
+            hash,
+        });
+    }
+    let before = node.mempool.membership_probe_count();
+    node.manager
+        .dispatch_protocol_message(
+            node.peer,
+            &ProtocolMessage::Inv(InvMessage { inventory }),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(node.mempool.membership_probe_count() - before, 50_000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inv_that_repeats_one_pooled_txid_probes_once() {
+    use crate::network::protocol::InvMessage;
+    use blvm_protocol::block::calculate_tx_id;
+    let node = wired().await;
+    node.mempool
+        .set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(funded_op_true())));
+    let mut tx = spend(
+        OutPoint {
+            hash: [1u8; 32],
+            index: 0,
+        },
+        1000,
+    );
+    tx.inputs[0].script_sig = vec![OP_1];
+    assert!(node.mempool.add_transaction(tx.clone()).unwrap());
+    let txid = calculate_tx_id(&tx);
+    let inventory = vec![
+        InventoryVector {
+            inv_type: MSG_TX,
+            hash: txid,
+        };
+        50_000
+    ];
+    let before = node.mempool.membership_probe_count();
+    node.manager
+        .dispatch_protocol_message(
+            node.peer,
+            &ProtocolMessage::Inv(InvMessage { inventory }),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(node.mempool.membership_probe_count() - before, 1);
+}
+
+fn funded_op_true() -> UtxoSet {
+    let mut set = UtxoSet::default();
+    set.insert(
+        OutPoint {
+            hash: [1u8; 32],
+            index: 0,
+        },
+        Arc::new(UTXO {
+            value: 50_000,
+            script_pubkey: vec![OP_1].into(),
+            height: 1,
+            is_coinbase: false,
+        }),
+    );
+    set
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn getblocks_w5_body_without_a_witness_row_uses_witness_inventory() {
+    use crate::network::inventory::{MSG_BLOCK, MSG_WITNESS_BLOCK};
+    use crate::network::protocol::GetBlocksMessage;
+    let mut node = wired().await;
+    let header = BlockHeader {
+        version: 4,
+        prev_block_hash: [0u8; 32],
+        merkle_root: [8u8; 32],
+        timestamp: 1_700_000_014,
+        bits: 0x207fffff,
+        nonce: 7,
+    };
+    let tx = spend(
+        OutPoint {
+            hash: [9u8; 32],
+            index: 0,
+        },
+        1000,
+    );
+    let block = blvm_protocol::Block {
+        header: header.clone(),
+        transactions: vec![tx].into(),
+    };
+    let hash = blvm_consensus::block::block_header_hash(&header);
+    let witnesses: Vec<Vec<Vec<Vec<u8>>>> = vec![vec![vec![vec![0x01]]]];
+    let wire = blvm_protocol::serialization::block::serialize_block_with_witnesses(
+        &block, &witnesses, true,
+    );
+    node.storage
+        .blocks()
+        .store_block_wire_bytes(&block, 0, &wire)
+        .unwrap();
+    let before = node.storage.blocks().witness_load_count();
+    node.manager
+        .dispatch_protocol_message(
+            node.peer,
+            &ProtocolMessage::GetBlocks(GetBlocksMessage {
+                version: 70016,
+                block_locator_hashes: vec![],
+                hash_stop: hash,
+            }),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(node.storage.blocks().witness_load_count() - before, 0);
+    let bytes = node.incoming.recv().await.unwrap();
+    match ProtocolParser::parse_message(&bytes).unwrap() {
+        ProtocolMessage::Inv(InvMessage { inventory }) => {
+            assert!(
+                inventory
+                    .iter()
+                    .any(|item| item.inv_type == MSG_WITNESS_BLOCK && item.hash == hash)
+            );
+            assert!(inventory.iter().all(|item| item.inv_type != MSG_BLOCK));
+        }
+        other => panic!("expected inv, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn getblocks_w5_body_with_empty_stacks_stays_msg_block() {
+    use crate::network::inventory::{MSG_BLOCK, MSG_WITNESS_BLOCK};
+    use crate::network::protocol::GetBlocksMessage;
+    let mut node = wired().await;
+    let header = BlockHeader {
+        version: 4,
+        prev_block_hash: [0u8; 32],
+        merkle_root: [9u8; 32],
+        timestamp: 1_700_000_015,
+        bits: 0x207fffff,
+        nonce: 8,
+    };
+    let tx = spend(
+        OutPoint {
+            hash: [9u8; 32],
+            index: 0,
+        },
+        1000,
+    );
+    let block = blvm_protocol::Block {
+        header: header.clone(),
+        transactions: vec![tx].into(),
+    };
+    let hash = blvm_consensus::block::block_header_hash(&header);
+    let witnesses: Vec<Vec<Vec<Vec<u8>>>> = vec![vec![vec![]]];
+    let wire = blvm_protocol::serialization::block::serialize_block_with_witnesses(
+        &block, &witnesses, true,
+    );
+    node.storage
+        .blocks()
+        .store_block_wire_bytes(&block, 0, &wire)
+        .unwrap();
+    node.manager
+        .dispatch_protocol_message(
+            node.peer,
+            &ProtocolMessage::GetBlocks(GetBlocksMessage {
+                version: 70016,
+                block_locator_hashes: vec![],
+                hash_stop: hash,
+            }),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let bytes = node.incoming.recv().await.unwrap();
+    match ProtocolParser::parse_message(&bytes).unwrap() {
+        ProtocolMessage::Inv(InvMessage { inventory }) => {
+            assert!(
+                inventory
+                    .iter()
+                    .any(|item| item.inv_type == MSG_BLOCK && item.hash == hash)
+            );
+            assert!(
+                inventory
+                    .iter()
+                    .all(|item| item.inv_type != MSG_WITNESS_BLOCK)
+            );
+        }
+        other => panic!("expected inv, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn getblocktxn_sends_nothing_when_the_block_is_denied() {
+    use crate::network::inventory::MSG_WITNESS_BLOCK;
+    use blvm_protocol::Block;
+    let mut node = wired().await;
+    let tx = spend(
+        OutPoint {
+            hash: [9u8; 32],
+            index: 0,
+        },
+        1000,
+    );
+    let block = Block {
+        header: BlockHeader {
+            version: 4,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [4u8; 32],
+            timestamp: 1_700_000_010,
+            bits: 0x207fffff,
+            nonce: 3,
+        },
+        transactions: vec![tx].into(),
+    };
+    let hash = node.storage.blocks().get_block_hash(&block);
+    node.storage.blocks().store_block(&block).unwrap();
+    node.storage
+        .blocks()
+        .store_witness(&hash, &[vec![vec![vec![0x09]]]])
+        .unwrap();
+    node.manager.merge_block_serve_denylist(&[hash]);
+    node.manager
+        .serve_getdata_request(
+            node.peer,
+            &GetDataMessage {
+                inventory: vec![InventoryVector {
+                    inv_type: MSG_WITNESS_BLOCK,
+                    hash,
+                }],
+            },
+            ProtocolVersion::Regtest,
+        )
+        .await
+        .unwrap();
+    let denied = node.incoming.recv().await.unwrap();
+    match ProtocolParser::parse_message(&denied).unwrap() {
+        ProtocolMessage::NotFound(_) => {}
+        other => panic!("expected notfound, got {other:?}"),
+    }
+    node.manager
+        .handle_getblocktxn(
+            node.peer,
+            &crate::network::protocol::GetBlockTxnMessage {
+                block_hash: hash,
+                indices: vec![0],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(node.incoming.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn getblocktxn_sends_nothing_in_maintenance_mode() {
+    use blvm_protocol::Block;
+    let mut node = wired().await;
+    let tx = spend(
+        OutPoint {
+            hash: [9u8; 32],
+            index: 0,
+        },
+        1000,
+    );
+    let block = Block {
+        header: BlockHeader {
+            version: 4,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [4u8; 32],
+            timestamp: 1_700_000_010,
+            bits: 0x207fffff,
+            nonce: 3,
+        },
+        transactions: vec![tx].into(),
+    };
+    let hash = node.storage.blocks().get_block_hash(&block);
+    node.storage.blocks().store_block(&block).unwrap();
+    node.storage
+        .blocks()
+        .store_witness(&hash, &[vec![vec![vec![0x09]]]])
+        .unwrap();
+    node.manager.set_block_serve_maintenance_mode(true);
+    node.manager
+        .handle_getblocktxn(
+            node.peer,
+            &crate::network::protocol::GetBlockTxnMessage {
+                block_hash: hash,
+                indices: vec![0],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(node.incoming.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn getblocktxn_w5_load_returns_the_stored_witness() {
+    use blvm_protocol::Block;
+    let mut node = wired().await;
+    let tx = spend(
+        OutPoint {
+            hash: [9u8; 32],
+            index: 0,
+        },
+        1000,
+    );
+    let block = Block {
+        header: BlockHeader {
+            version: 4,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [4u8; 32],
+            timestamp: 1_700_000_010,
+            bits: 0x207fffff,
+            nonce: 3,
+        },
+        transactions: vec![tx].into(),
+    };
+    let hash = node.storage.blocks().get_block_hash(&block);
+    let stacks: Vec<Vec<Vec<Vec<u8>>>> = vec![vec![vec![vec![0x09u8, 0x08, 0x07]]]];
+    let wire =
+        blvm_protocol::serialization::block::serialize_block_with_witnesses(&block, &stacks, true);
+    node.storage
+        .blocks()
+        .store_block_wire_bytes(&block, 0, &wire)
+        .unwrap();
+    node.manager
+        .handle_getblocktxn(
+            node.peer,
+            &crate::network::protocol::GetBlockTxnMessage {
+                block_hash: hash,
+                indices: vec![0],
+            },
+        )
+        .await
+        .unwrap();
+    let bytes = node.incoming.recv().await.unwrap();
+    match ProtocolParser::parse_message(&bytes).unwrap() {
+        ProtocolMessage::BlockTxn(msg) => {
+            assert_eq!(msg.witnesses.as_ref(), Some(&stacks));
+        }
+        other => panic!("expected blocktxn, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn getblocktxn_sends_nothing_when_the_witness_row_is_short() {
+    use blvm_protocol::Block;
+    let mut node = wired().await;
+    let coinbase = spend(
+        OutPoint {
+            hash: [0u8; 32],
+            index: 0xffff_ffff,
+        },
+        1000,
+    );
+    let spend_tx = spend(
+        OutPoint {
+            hash: [9u8; 32],
+            index: 0,
+        },
+        1000,
+    );
+    let block = Block {
+        header: BlockHeader {
+            version: 4,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [4u8; 32],
+            timestamp: 1_700_000_010,
+            bits: 0x207fffff,
+            nonce: 3,
+        },
+        transactions: vec![coinbase, spend_tx].into(),
+    };
+    let hash = node.storage.blocks().get_block_hash(&block);
+    node.storage.blocks().store_block(&block).unwrap();
+    node.storage.blocks().store_height(1, &hash).unwrap();
+    node.storage
+        .blocks()
+        .store_witness(&hash, &[vec![vec![vec![0x01]]]])
+        .unwrap();
+    node.manager
+        .handle_getblocktxn(
+            node.peer,
+            &crate::network::protocol::GetBlockTxnMessage {
+                block_hash: hash,
+                indices: vec![0],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(node.incoming.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mempool_reply_uses_wtxids_when_the_peer_negotiated_them() {
+    use blvm_protocol::block::calculate_tx_id;
+    let mut node = wired().await;
+    {
+        let mut states = node.manager.peer_states().write().await;
+        states.get_mut(&node.peer).unwrap().wtxid_relay = true;
+    }
+    node.mempool
+        .set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(funded_op_true())));
+    let mut tx = spend(
+        OutPoint {
+            hash: [1u8; 32],
+            index: 0,
+        },
+        1000,
+    );
+    tx.inputs[0].script_sig = vec![OP_1];
+    assert!(node.mempool.add_transaction(tx.clone()).unwrap());
+    let txid = calculate_tx_id(&tx);
+    let wtxid = node.mempool.get_wtxid(&txid).unwrap();
+    node.manager
+        .dispatch_protocol_message(node.peer, &ProtocolMessage::MemPool, Vec::new())
+        .await
+        .unwrap();
+    let bytes = node.incoming.recv().await.unwrap();
+    match ProtocolParser::parse_message(&bytes).unwrap() {
+        ProtocolMessage::Inv(InvMessage { inventory }) => {
+            assert_eq!(inventory.len(), 1);
+            assert_eq!(inventory[0].hash, wtxid);
+        }
+        other => panic!("expected inv, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn later_mempool_request_sees_a_newly_admitted_tx() {
+    use blvm_protocol::block::calculate_tx_id;
+    let mut node = wired().await;
+    node.mempool
+        .set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(funded_op_true())));
+    node.manager
+        .dispatch_protocol_message(node.peer, &ProtocolMessage::MemPool, Vec::new())
+        .await
+        .unwrap();
+    let _ = node.incoming.recv().await;
+    let mut tx = spend(
+        OutPoint {
+            hash: [1u8; 32],
+            index: 0,
+        },
+        1000,
+    );
+    tx.inputs[0].script_sig = vec![OP_1];
+    assert!(node.mempool.add_transaction(tx.clone()).unwrap());
+    let txid = calculate_tx_id(&tx);
+    node.manager
+        .dispatch_protocol_message(node.peer, &ProtocolMessage::MemPool, Vec::new())
+        .await
+        .unwrap();
+    let bytes = node.incoming.recv().await.unwrap();
+    match ProtocolParser::parse_message(&bytes).unwrap() {
+        ProtocolMessage::Inv(InvMessage { inventory }) => {
+            assert!(inventory.iter().any(|item| item.hash == txid));
+        }
+        other => panic!("expected inv, got {other:?}"),
+    }
+}
+
+/// Admit a P2WSH spend whose wtxid differs from its txid. Returns (txid, wtxid).
+fn admit_witness_spend(node: &Wired) -> ([u8; 32], [u8; 32]) {
+    use blvm_protocol::block::calculate_tx_id;
+    use blvm_protocol::opcodes::{OP_0, PUSH_32_BYTES};
+    use sha2::{Digest, Sha256};
+
+    let witness_script = vec![OP_1];
+    let mut script_pubkey = vec![OP_0, PUSH_32_BYTES];
+    script_pubkey.extend_from_slice(&Sha256::digest(&witness_script));
+    let prevout = OutPoint {
+        hash: [1u8; 32],
+        index: 0,
+    };
+    let mut set = UtxoSet::default();
+    set.insert(
+        prevout,
+        Arc::new(UTXO {
+            value: 100_000,
+            script_pubkey: script_pubkey.into(),
+            height: 0,
+            is_coinbase: false,
+        }),
+    );
+    node.mempool
+        .set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(set)));
+    let mut tx = spend(prevout, 50_000);
+    let mut output_script = vec![0x00, 0x14];
+    output_script.extend_from_slice(&[0u8; 20]);
+    tx.outputs[0].script_pubkey = output_script;
+    let witness = vec![vec![witness_script]];
+    assert!(
+        node.mempool
+            .add_transaction_with_witness(tx.clone(), Some(witness.clone()))
+            .unwrap()
+    );
+    let txid = calculate_tx_id(&tx);
+    let wtxid = crate::network::txhash::calculate_wtxid(&tx, Some(&witness));
+    assert_ne!(txid, wtxid);
+    (txid, wtxid)
+}
+
+async fn enable_wtxid_relay(node: &Wired, min_fee_rate: Option<u64>) {
+    let mut states = node.manager.peer_states().write().await;
+    let state = states.get_mut(&node.peer).unwrap();
+    state.wtxid_relay = true;
+    state.min_fee_rate = min_fee_rate;
+}
+
+async fn dispatch(node: &Wired, msg: ProtocolMessage) {
+    node.manager
+        .dispatch_protocol_message(node.peer, &msg, Vec::new())
+        .await
+        .unwrap();
+}
+
+fn next_reply(node: &mut Wired) -> Option<ProtocolMessage> {
+    node.incoming
+        .try_recv()
+        .ok()
+        .map(|bytes| ProtocolParser::parse_message(&bytes).unwrap())
+}
+
+fn inv_of(inv_type: u32, hashes: &[[u8; 32]]) -> ProtocolMessage {
+    ProtocolMessage::Inv(InvMessage {
+        inventory: hashes
+            .iter()
+            .map(|hash| InventoryVector {
+                inv_type,
+                hash: *hash,
+            })
+            .collect(),
+    })
+}
+
+fn requested_hashes(node: &mut Wired) -> Vec<[u8; 32]> {
+    match next_reply(node) {
+        Some(ProtocolMessage::GetData(GetDataMessage { inventory })) => {
+            inventory.into_iter().map(|item| item.hash).collect()
+        }
+        other => panic!("expected getdata, got {other:?}"),
+    }
+}
+
+fn announced(node: &mut Wired) -> Vec<(u32, [u8; 32])> {
+    match next_reply(node) {
+        Some(ProtocolMessage::Inv(InvMessage { inventory })) => inventory
+            .into_iter()
+            .map(|item| (item.inv_type, item.hash))
+            .collect(),
+        other => panic!("expected inv, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn inv_requests_only_the_unknown_hash_once() {
+    use crate::network::inventory::MSG_WTX;
+    let mut node = wired().await;
+    enable_wtxid_relay(&node, None).await;
+    let (pooled_txid, pooled_wtxid) = admit_witness_spend(&node);
+
+    let confirmed = spend(
+        OutPoint {
+            hash: [7u8; 32],
+            index: 0,
+        },
+        1000,
+    );
+    let witness = vec![vec![vec![0xab]]];
+    let index = node.storage.transactions();
+    index
+        .index_transaction(&confirmed, &[8u8; 32], 1, 0)
+        .unwrap();
+    index.index_wtxid(&confirmed, Some(&witness)).unwrap();
+    let confirmed_txid = blvm_protocol::block::calculate_tx_id(&confirmed);
+    let confirmed_wtxid = crate::network::txhash::calculate_wtxid(&confirmed, Some(&witness));
+    assert_ne!(confirmed_txid, confirmed_wtxid);
+
+    let unknown = [0x77u8; 32];
+    dispatch(
+        &node,
+        inv_of(
+            MSG_WTX,
+            &[
+                pooled_wtxid,
+                pooled_txid,
+                confirmed_wtxid,
+                confirmed_txid,
+                unknown,
+                unknown,
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(requested_hashes(&mut node), vec![unknown]);
+}
+
+#[tokio::test]
+async fn inv_requests_a_wtxid_again_after_it_leaves_the_pool() {
+    use crate::network::inventory::MSG_WTX;
+    let mut node = wired().await;
+    enable_wtxid_relay(&node, None).await;
+    let (txid, wtxid) = admit_witness_spend(&node);
+    dispatch(&node, inv_of(MSG_WTX, &[wtxid])).await;
+    assert!(next_reply(&mut node).is_none());
+    assert!(node.mempool.remove_transaction(&txid));
+    dispatch(&node, inv_of(MSG_WTX, &[wtxid])).await;
+    assert_eq!(requested_hashes(&mut node), vec![wtxid]);
+}
+
+fn serve_fixture_block(transactions: Vec<Transaction>) -> blvm_protocol::Block {
+    blvm_protocol::Block {
+        header: header(),
+        transactions: transactions.into(),
+    }
+}
+
+fn fixture_spend(tag: u8) -> Transaction {
+    spend(
+        OutPoint {
+            hash: [tag; 32],
+            index: 0,
+        },
+        1000,
+    )
+}
+
+fn coinbase_with_commitment() -> Transaction {
+    let mut coinbase = spend(
+        OutPoint {
+            hash: [0u8; 32],
+            index: 0xffff_ffff,
+        },
+        1000,
+    );
+    let mut script = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+    script.extend_from_slice(&[0x55; 32]);
+    coinbase.outputs[0].script_pubkey = script;
+    coinbase
+}
+
+async fn ask_blocktxn(
+    node: &mut Wired,
+    block_hash: [u8; 32],
+    indices: Vec<u16>,
+) -> Option<crate::network::protocol::BlockTxnMessage> {
+    node.manager
+        .handle_getblocktxn(
+            node.peer,
+            &crate::network::protocol::GetBlockTxnMessage {
+                block_hash,
+                indices,
+            },
+        )
+        .await
+        .unwrap();
+    match next_reply(node) {
+        None => None,
+        Some(ProtocolMessage::BlockTxn(msg)) => Some(msg),
+        Some(other) => panic!("expected blocktxn, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn getblocks_reply_follows_the_stored_witnessed_bit() {
+    use crate::network::inventory::{MSG_BLOCK, MSG_WITNESS_BLOCK};
+    use crate::network::protocol::GetBlocksMessage;
+    let mut node = wired().await;
+    let block = serve_fixture_block(vec![fixture_spend(9)]);
+    let hash = node.storage.blocks().get_block_hash(&block);
+    node.storage.blocks().store_block(&block).unwrap();
+    node.storage.blocks().store_height(0, &hash).unwrap();
+    let ask = || {
+        ProtocolMessage::GetBlocks(GetBlocksMessage {
+            version: 70016,
+            block_locator_hashes: vec![],
+            hash_stop: hash,
+        })
+    };
+    dispatch(&node, ask()).await;
+    assert_eq!(announced(&mut node), vec![(MSG_BLOCK, hash)]);
+    // No witness data exists, so only the stored bit can change the reply.
+    node.storage.blocks().write_back_witnessed(&[(hash, true)]);
+    dispatch(&node, ask()).await;
+    assert_eq!(announced(&mut node), vec![(MSG_WITNESS_BLOCK, hash)]);
+
+    // Without a bit the reply falls back and stores the computed one.
+    node.storage.blocks().remove_witness(&hash).unwrap();
+    let mut missing = Vec::new();
+    node.storage
+        .blocks()
+        .nonempty_witness_deferred(&hash, &mut missing)
+        .unwrap();
+    assert_eq!(missing, vec![(hash, false)]);
+    dispatch(&node, ask()).await;
+    assert_eq!(announced(&mut node), vec![(MSG_BLOCK, hash)]);
+    missing.clear();
+    node.storage
+        .blocks()
+        .nonempty_witness_deferred(&hash, &mut missing)
+        .unwrap();
+    assert!(missing.is_empty());
+}
+
+#[tokio::test]
+async fn cmpctblock_that_misses_its_target_gets_no_reply() {
+    use std::collections::HashSet;
+    let mut node = wired().await;
+    let mut block = serve_fixture_block(vec![fixture_spend(1), fixture_spend(2)]);
+    let ids: Vec<_> = block
+        .transactions
+        .iter()
+        .map(blvm_protocol::block::calculate_tx_id)
+        .collect();
+    block.header.merkle_root =
+        blvm_protocol::mining::calculate_merkle_root_from_tx_ids(&ids).unwrap();
+    blvm_protocol::pow::meet_regtest_proof_of_work(&mut block.header);
+    let honest = block.clone();
+    // A valid target whose hash misses it: `check_proof_of_work` returns Ok(false).
+    while blvm_protocol::pow::check_proof_of_work(&block.header).unwrap() {
+        block.header.nonce += 1;
+    }
+    for prefilled in [HashSet::from([0]), HashSet::from([0, 1])] {
+        let compact = crate::network::compact_blocks::create_compact_block(&block, 7, &prefilled);
+        node.manager
+            .handle_cmpctblock(node.peer, &compact)
+            .await
+            .unwrap();
+        assert!(next_reply(&mut node).is_none());
+    }
+    assert!(node.manager.pending_compact.lock().unwrap().is_empty());
+    assert_eq!(node.manager.pending_block_queue_len(), 0);
+
+    let compact =
+        crate::network::compact_blocks::create_compact_block(&honest, 7, &HashSet::from([0]));
+    node.manager
+        .handle_cmpctblock(node.peer, &compact)
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_reply(&mut node),
+        Some(ProtocolMessage::GetBlockTxn(_))
+    ));
+}
+
+#[tokio::test]
+async fn getblocktxn_sends_nothing_when_a_requested_tx_is_denied() {
+    let mut node = wired().await;
+    let block = serve_fixture_block(vec![fixture_spend(1), fixture_spend(2)]);
+    let hash = node.storage.blocks().get_block_hash(&block);
+    let rows = vec![vec![vec![vec![0x01]]], vec![vec![vec![0x02]]]];
+    node.storage.blocks().store_block(&block).unwrap();
+    node.storage.blocks().store_witness(&hash, &rows).unwrap();
+    let denied = blvm_protocol::block::calculate_tx_id(&block.transactions[1]);
+    node.manager.merge_tx_serve_denylist(&[denied]);
+
+    assert!(ask_blocktxn(&mut node, hash, vec![0, 1]).await.is_none());
+    let reply = ask_blocktxn(&mut node, hash, vec![0])
+        .await
+        .expect("an allowed index is still served");
+    assert_eq!(reply.transactions, vec![block.transactions[0].clone()]);
+    assert_eq!(reply.witnesses, Some(vec![rows[0].clone()]));
+}
+
+#[tokio::test]
+async fn getblocktxn_returns_rows_in_request_order_from_one_load() {
+    let mut node = wired().await;
+    let block = serve_fixture_block(vec![fixture_spend(1), fixture_spend(2), fixture_spend(3)]);
+    let hash = node.storage.blocks().get_block_hash(&block);
+    let rows: Vec<Vec<Vec<Vec<u8>>>> = (1..=3u8).map(|i| vec![vec![vec![i]]]).collect();
+    node.storage.blocks().store_block(&block).unwrap();
+    node.storage.blocks().store_witness(&hash, &rows).unwrap();
+    let before = node.storage.blocks().witness_load_count();
+    let reply = ask_blocktxn(&mut node, hash, vec![2, 0]).await.unwrap();
+    assert_eq!(node.storage.blocks().witness_load_count() - before, 1);
+    assert_eq!(
+        reply.transactions,
+        vec![block.transactions[2].clone(), block.transactions[0].clone()]
+    );
+    assert_eq!(
+        reply.witnesses,
+        Some(vec![rows[2].clone(), rows[0].clone()])
+    );
+}
+
+#[tokio::test]
+async fn getblocktxn_sends_nothing_for_a_stripped_witness_block() {
+    let mut node = wired().await;
+    let block = serve_fixture_block(vec![coinbase_with_commitment(), fixture_spend(2)]);
+    let hash = node.storage.blocks().get_block_hash(&block);
+    node.storage.blocks().store_block(&block).unwrap();
+
+    // Unknown height: the commitment alone marks the block as segwit.
+    assert!(ask_blocktxn(&mut node, hash, vec![1]).await.is_none());
+    // Known height with segwit active.
+    node.storage.blocks().store_height(1, &hash).unwrap();
+    assert!(ask_blocktxn(&mut node, hash, vec![1]).await.is_none());
+    // Empty stacks are as stripped as a missing row.
+    node.storage
+        .blocks()
+        .store_witness(&hash, &[vec![vec![]], vec![vec![]]])
+        .unwrap();
+    assert!(ask_blocktxn(&mut node, hash, vec![1]).await.is_none());
+
+    let rows = vec![vec![vec![vec![0u8; 32]]], vec![vec![vec![0x02]]]];
+    node.storage.blocks().store_witness(&hash, &rows).unwrap();
+    let reply = ask_blocktxn(&mut node, hash, vec![1]).await.unwrap();
+    assert_eq!(reply.witnesses, Some(vec![rows[1].clone()]));
+}
+
+#[tokio::test]
+async fn getblocktxn_reads_segwit_activation_from_the_stored_height() {
+    // Mainnet segwit is off at height 1, so empty witnesses are acceptable there.
+    let dir = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(Storage::new(dir.path()).unwrap());
+    let mempool = Arc::new(MempoolManager::new());
+    let protocol = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::BitcoinV1).unwrap());
+    let manager = NetworkManager::new("127.0.0.1:0".parse().unwrap()).with_dependencies(
+        protocol,
+        Arc::clone(&storage),
+        Arc::clone(&mempool),
+    );
+    let peer: SocketAddr = "127.0.0.1:18445".parse().unwrap();
+    let (peer_conn, incoming) = Peer::pair_for_testing(peer);
+    manager
+        .peer_manager_mutex()
+        .lock()
+        .await
+        .add_peer(TransportAddr::Tcp(peer), peer_conn)
+        .unwrap();
+    let mut node = Wired {
+        manager,
+        peer,
+        incoming,
+        storage,
+        mempool,
+        _dir: dir,
+    };
+    let block = serve_fixture_block(vec![coinbase_with_commitment()]);
+    let hash = node.storage.blocks().get_block_hash(&block);
+    node.storage.blocks().store_block(&block).unwrap();
+    node.storage.blocks().store_height(1, &hash).unwrap();
+    let reply = ask_blocktxn(&mut node, hash, vec![0])
+        .await
+        .expect("pre-segwit height serves without witnesses");
+    assert_eq!(reply.transactions.len(), 1);
+    assert!(reply.witnesses.is_none());
+}
+
+#[tokio::test]
+async fn getblocktxn_serves_a_legacy_block_without_witnesses() {
+    let mut node = wired().await;
+    let block = serve_fixture_block(vec![fixture_spend(1)]);
+    let hash = node.storage.blocks().get_block_hash(&block);
+    assert!(ask_blocktxn(&mut node, hash, vec![0]).await.is_none());
+    node.storage.blocks().store_block(&block).unwrap();
+    let reply = ask_blocktxn(&mut node, hash, vec![0]).await.unwrap();
+    assert_eq!(reply.transactions, vec![block.transactions[0].clone()]);
+    assert!(reply.witnesses.is_none());
+}
+
+#[tokio::test]
+async fn getblocktxn_index_past_the_end_is_still_an_error() {
+    let node = wired().await;
+    let block = serve_fixture_block(vec![fixture_spend(1)]);
+    let hash = node.storage.blocks().get_block_hash(&block);
+    node.storage.blocks().store_block(&block).unwrap();
+    let err = node
+        .manager
+        .handle_getblocktxn(
+            node.peer,
+            &crate::network::protocol::GetBlockTxnMessage {
+                block_hash: hash,
+                indices: vec![1],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("past end"), "{err}");
+}
+
+#[tokio::test]
+async fn mempool_reply_filters_by_txid_fee_and_announces_the_wtxid() {
+    use crate::network::inventory::MSG_WTX;
+    let mut node = wired().await;
+    let (txid, wtxid) = admit_witness_spend(&node);
+    let (fee, vsize) = node.mempool.cached_fee_basis(&txid).expect("fee basis");
+    let rate = fee * 1000 / vsize;
+
+    enable_wtxid_relay(&node, Some(rate)).await;
+    dispatch(&node, ProtocolMessage::MemPool).await;
+    assert_eq!(announced(&mut node), vec![(MSG_WTX, wtxid)]);
+
+    enable_wtxid_relay(&node, Some(rate + 1)).await;
+    dispatch(&node, ProtocolMessage::MemPool).await;
+    assert!(announced(&mut node).is_empty());
+}
+
+#[tokio::test]
+async fn mempool_request_is_dropped_only_while_that_peers_reply_is_in_flight() {
+    let mut node = wired().await;
+    let (txid, _) = admit_witness_spend(&node);
+    let other: SocketAddr = "127.0.0.1:18999".parse().unwrap();
+    node.manager
+        .mempool_reply_inflight
+        .lock()
+        .unwrap()
+        .extend([node.peer, other]);
+
+    dispatch(&node, ProtocolMessage::MemPool).await;
+    assert!(next_reply(&mut node).is_none());
+    // The dropped request must not release the reply that is still running.
+    assert!(
+        node.manager
+            .mempool_reply_inflight
+            .lock()
+            .unwrap()
+            .remove(&node.peer)
+    );
+
+    dispatch(&node, ProtocolMessage::MemPool).await;
+    assert_eq!(announced(&mut node), vec![(MSG_WITNESS_TX, txid)]);
+    let inflight = node.manager.mempool_reply_inflight.lock().unwrap();
+    assert!(!inflight.contains(&node.peer));
+    assert!(inflight.contains(&other));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_clears_the_in_flight_mempool_reply() {
+    let node = wired().await;
+    let other: SocketAddr = "127.0.0.1:18999".parse().unwrap();
+    node.manager
+        .mempool_reply_inflight
+        .lock()
+        .unwrap()
+        .extend([node.peer, other]);
+    crate::network::network_message_dispatch::handle_network_message(
+        &node.manager,
+        crate::network::NetworkMessage::PeerDisconnected(TransportAddr::Tcp(node.peer)),
+    )
+    .await
+    .unwrap();
+    let inflight = node.manager.mempool_reply_inflight.lock().unwrap();
+    assert!(!inflight.contains(&node.peer));
+    assert!(inflight.contains(&other));
 }

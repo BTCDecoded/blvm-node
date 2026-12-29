@@ -641,6 +641,7 @@ impl Heed3Database {
         header_data: &[std::sync::Arc<Vec<u8>>],
         witness_blobs: &[Option<Vec<u8>>],
         metadata_blobs: &[Vec<u8>],
+        witnessed: &[bool],
         recent_entries: &[(u64, Vec<u8>)],
     ) -> Result<()> {
         use crate::storage::blockstore::block_height_row_key;
@@ -651,6 +652,7 @@ impl Heed3Database {
         let db_height = self.tree_db("height_index")?;
         let db_h2h = self.tree_db("hash_to_height")?;
         let db_meta = self.tree_db("block_metadata")?;
+        let db_witnessed = self.tree_db("block_witnessed")?;
         let db_recent = self.tree_db("recent_headers")?;
 
         let _guard = self.write_lock.lock();
@@ -669,6 +671,11 @@ impl Heed3Database {
             db_height.put(&mut wtxn, &height_key, block_hashes[i].as_slice())?;
             db_h2h.put(&mut wtxn, block_hashes[i].as_slice(), &height_key)?;
             db_meta.put(&mut wtxn, key.as_slice(), metadata_blobs[i].as_slice())?;
+            db_witnessed.put(
+                &mut wtxn,
+                block_hashes[i].as_slice(),
+                &[u8::from(witnessed[i])],
+            )?;
         }
 
         for &(height, ref header_bytes) in recent_entries {

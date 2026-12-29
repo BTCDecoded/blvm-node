@@ -30,6 +30,23 @@ pub fn is_wire_body_blob(data: &[u8]) -> bool {
     data.len() >= 8 && data[..4] == WIRE_BODY_MAGIC[..]
 }
 
+/// Rows a write is about to replace, as the witnessed bit they imply.
+#[derive(Clone, Copy, Default)]
+struct PendingWitnessRows {
+    witness_at_height: Option<bool>,
+    /// `Some(None)` is a bincode body; `Some(Some(bit))` is a W5 body.
+    body_at_height: Option<Option<bool>>,
+    witness_at_hash: Option<bool>,
+    /// A bincode body under the hash key.
+    body_at_hash: bool,
+}
+
+fn witness_rows_nonempty(witnesses: &[Vec<Witness>]) -> bool {
+    witnesses
+        .iter()
+        .any(|tx| tx.iter().any(|stack| !stack.is_empty()))
+}
+
 /// Tag a P2P block payload for LMDB storage.
 pub fn encode_wire_body_blob(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + payload.len());
@@ -540,6 +557,9 @@ pub struct BlockStore {
     witnesses: Arc<dyn Tree>,
     recent_headers: Arc<dyn Tree>, // For median time-past: stores last 11+ headers by height
     block_metadata: Arc<dyn Tree>, // hash → BlockMetadata (for fast TX count lookup)
+    /// hash → one byte, 1 when the stored block has a non-empty witness stack.
+    /// Written in the same commit as the rows it describes.
+    block_witnessed: Arc<dyn Tree>,
     block_undo: Arc<dyn Tree>,
     height_headers: Arc<Mutex<HeightHeaderCache>>,
     /// High-water height (exclusive) already submitted for async elevator-sorted
@@ -564,6 +584,9 @@ pub struct BlockStore {
     flat_files: Option<Arc<crate::storage::flat_block_files::FlatBlockFiles>>,
     /// Summary of any corrupt/truncated flat-file locators repaired on open.
     flat_repair_report: Arc<Mutex<FlatRepairReport>>,
+    /// Test-only count of [`Self::get_witness`] calls.
+    #[cfg(test)]
+    witness_loads: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Summary of flat-file tail verification and repair executed on `BlockStore` open.
@@ -585,6 +608,7 @@ impl Clone for BlockStore {
             witnesses: Arc::clone(&self.witnesses),
             recent_headers: Arc::clone(&self.recent_headers),
             block_metadata: Arc::clone(&self.block_metadata),
+            block_witnessed: Arc::clone(&self.block_witnessed),
             block_undo: Arc::clone(&self.block_undo),
             height_headers: Arc::clone(&self.height_headers),
             gap_willneed_through: Arc::clone(&self.gap_willneed_through),
@@ -602,6 +626,8 @@ impl Clone for BlockStore {
             bitcoin_core_reader: self.bitcoin_core_reader.clone(),
             flat_files: self.flat_files.clone(),
             flat_repair_report: Arc::clone(&self.flat_repair_report),
+            #[cfg(test)]
+            witness_loads: Arc::clone(&self.witness_loads),
         }
     }
 }
@@ -715,6 +741,7 @@ impl BlockStore {
         let witnesses = Arc::from(db.open_tree("witnesses")?);
         let recent_headers = Arc::from(db.open_tree("recent_headers")?);
         let block_metadata = Arc::from(db.open_tree("block_metadata")?);
+        let block_witnessed = Arc::from(db.open_tree("block_witnessed")?);
         let block_undo = Arc::from(db.open_tree("block_undo")?);
 
         let gap_willneed_through = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -734,6 +761,7 @@ impl BlockStore {
             witnesses,
             recent_headers,
             block_metadata,
+            block_witnessed,
             block_undo,
             height_headers: Arc::new(Mutex::new(HeightHeaderCache::new())),
             gap_willneed_through,
@@ -751,6 +779,8 @@ impl BlockStore {
             bitcoin_core_reader,
             flat_files: None,
             flat_repair_report: Arc::new(Mutex::new(FlatRepairReport::default())),
+            #[cfg(test)]
+            witness_loads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
@@ -979,6 +1009,9 @@ impl BlockStore {
             }
         }
         for (k, h) in bad_body_keys {
+            if k.len() >= 32 {
+                self.block_witnessed.remove(&k[k.len() - 32..])?;
+            }
             self.blocks.remove(&k)?;
             report.repaired_body_heights.push(h);
         }
@@ -1163,6 +1196,14 @@ impl BlockStore {
             n_tx: block.transactions.len() as u32,
         };
         let metadata_data = bincode::serialize(&metadata)?;
+        let bit = [u8::from(self.witnessed_after(
+            &block_hash,
+            self.get_height_by_hash(&block_hash)?,
+            PendingWitnessRows {
+                body_at_hash: true,
+                ..Default::default()
+            },
+        )?)];
         crate::storage::database::commit_keyed(&[
             (
                 self.blocks.as_ref(),
@@ -1178,6 +1219,11 @@ impl BlockStore {
                 self.block_metadata.as_ref(),
                 block_hash.as_slice(),
                 Some(metadata_data.as_slice()),
+            ),
+            (
+                self.block_witnessed.as_ref(),
+                block_hash.as_slice(),
+                Some(bit.as_slice()),
             ),
         ])?;
 
@@ -1210,6 +1256,11 @@ impl BlockStore {
             n_tx: block.transactions.len() as u32,
         };
         let metadata_data = bincode::serialize(&metadata)?;
+        let bit = [u8::from(self.witnessed_after_wire(
+            &block_hash,
+            height,
+            wire_payload,
+        )?)];
         let height_bytes = height.to_be_bytes();
         let mut ops = vec![
             (
@@ -1242,12 +1293,18 @@ impl BlockStore {
                 height_bytes.as_slice(),
                 Some(header_data.as_slice()),
             ),
+            (
+                self.block_witnessed.as_ref(),
+                block_hash.as_slice(),
+                Some(bit.as_slice()),
+            ),
         ];
         let remove_bytes = height.saturating_sub(12).to_be_bytes();
         if height > 11 {
             ops.push((self.recent_headers.as_ref(), remove_bytes.as_slice(), None));
         }
-        crate::storage::database::commit_keyed(&ops)
+        crate::storage::database::commit_keyed(&ops)?;
+        Ok(())
     }
 
     /// Store a block with witness data and height
@@ -1297,6 +1354,8 @@ impl BlockStore {
             None
         };
 
+        let bit = self.witnessed_after_bincode(&block_hash, height, witnesses)?;
+
         // S0: one LMDB txn (blocks+headers+meta+witness+recent) instead of 5
         // Tree::insert commits. Select-loop GAP_PERSIST was ~200ms/block on cold home LVM.
         #[cfg(feature = "heed3")]
@@ -1310,6 +1369,7 @@ impl BlockStore {
                 &[Arc::new(header_data.clone())],
                 std::slice::from_ref(&witness_blob),
                 std::slice::from_ref(&metadata_data),
+                &[bit],
                 &[(height, header_data.clone())],
             )? {
                 return Ok(());
@@ -1329,6 +1389,7 @@ impl BlockStore {
             self.witnesses.insert(row_key.as_slice(), witness_blob)?;
         }
         self.store_recent_header(height, &block.header)?;
+        self.block_witnessed.insert(&block_hash, &[u8::from(bit)])?;
 
         Ok(())
     }
@@ -1355,6 +1416,7 @@ impl BlockStore {
             let mut headers = Vec::with_capacity(n);
             let mut witness_blobs = Vec::with_capacity(n);
             let mut metas = Vec::with_capacity(n);
+            let mut bits = Vec::with_capacity(n);
             let mut recent = Vec::with_capacity(n);
             for (i, (block, witnesses, height)) in items.iter().enumerate() {
                 let block_hash = self.block_hash(block);
@@ -1390,6 +1452,7 @@ impl BlockStore {
                 headers.push(Arc::new(header_data.clone()));
                 witness_blobs.push(witness_blob);
                 metas.push(metadata_data);
+                bits.push(self.witnessed_after_bincode(&block_hash, *height, witnesses)?);
                 recent.push((*height, header_data));
             }
             if self.try_ibd_flush_heed3_unified(
@@ -1400,6 +1463,7 @@ impl BlockStore {
                 &headers,
                 &witness_blobs,
                 &metas,
+                &bits,
                 &recent,
             )? {
                 return Ok(());
@@ -1426,6 +1490,7 @@ impl BlockStore {
             n_tx: flat.tx_count() as u32,
         };
         let metadata_data = bincode::serialize(&metadata)?;
+        let bit = [u8::from(flat.total_witness_items() > 0)];
         let height_bytes = height.to_be_bytes();
         let mut ops = vec![
             (
@@ -1458,12 +1523,18 @@ impl BlockStore {
                 height_bytes.as_slice(),
                 Some(header_data.as_slice()),
             ),
+            (
+                self.block_witnessed.as_ref(),
+                block_hash.as_slice(),
+                Some(bit.as_slice()),
+            ),
         ];
         let remove_bytes = height.saturating_sub(12).to_be_bytes();
         if height > 11 {
             ops.push((self.recent_headers.as_ref(), remove_bytes.as_slice(), None));
         }
-        crate::storage::database::commit_keyed(&ops)
+        crate::storage::database::commit_keyed(&ops)?;
+        Ok(())
     }
 
     /// Batched wire-bytes store for [`blvm_primitives::FlatBlock`] (`P7` Phase B).
@@ -1487,6 +1558,7 @@ impl BlockStore {
             let mut headers = Vec::with_capacity(n);
             let mut witness_blobs: Vec<Option<Vec<u8>>> = Vec::with_capacity(n);
             let mut metas = Vec::with_capacity(n);
+            let mut bits = Vec::with_capacity(n);
             let mut recent = Vec::with_capacity(n);
             for (i, (flat, height)) in items.iter().enumerate() {
                 let block_hash = self.get_header_hash(flat.header());
@@ -1502,6 +1574,7 @@ impl BlockStore {
                 headers.push(Arc::new(header_data.clone()));
                 witness_blobs.push(None);
                 metas.push(metadata_data);
+                bits.push(flat.total_witness_items() > 0);
                 recent.push((*height, header_data));
             }
             if self.try_ibd_flush_heed3_unified(
@@ -1512,6 +1585,7 @@ impl BlockStore {
                 &headers,
                 &witness_blobs,
                 &metas,
+                &bits,
                 &recent,
             )? {
                 return Ok(());
@@ -1597,6 +1671,7 @@ impl BlockStore {
             let mut headers = Vec::with_capacity(n);
             let mut witness_blobs: Vec<Option<Vec<u8>>> = Vec::with_capacity(n);
             let mut metas = Vec::with_capacity(n);
+            let mut bits = Vec::with_capacity(n);
             let mut recent = Vec::with_capacity(n);
             for (i, (block, height, wire_payload)) in items.iter().enumerate() {
                 let block_hash = self.block_hash(block);
@@ -1612,6 +1687,7 @@ impl BlockStore {
                 headers.push(Arc::new(header_data.clone()));
                 witness_blobs.push(None);
                 metas.push(metadata_data);
+                bits.push(self.witnessed_after_wire(&block_hash, *height, wire_payload)?);
                 recent.push((*height, header_data));
             }
             if self.try_ibd_flush_heed3_unified(
@@ -1622,6 +1698,7 @@ impl BlockStore {
                 &headers,
                 &witness_blobs,
                 &metas,
+                &bits,
                 &recent,
             )? {
                 return Ok(());
@@ -1665,8 +1742,12 @@ impl BlockStore {
         #[cfg(not(feature = "witness-compression"))]
         let data_to_store = witness_data;
 
-        self.witnesses.insert(row_key.as_slice(), &data_to_store)?;
-        Ok(())
+        self.commit_witness_row(
+            &row_key,
+            &data_to_store,
+            block_hash,
+            witness_rows_nonempty(witness),
+        )
     }
 
     /// Store witness data for a block
@@ -1688,9 +1769,15 @@ impl BlockStore {
         #[cfg(not(feature = "witness-compression"))]
         let data_to_store = witness_data;
 
-        self.witnesses
-            .insert(block_hash.as_slice(), &data_to_store)?;
-        Ok(())
+        let bit = self.witnessed_after(
+            block_hash,
+            self.get_height_by_hash(block_hash)?,
+            PendingWitnessRows {
+                witness_at_hash: Some(witness_rows_nonempty(witness)),
+                ..Default::default()
+            },
+        )?;
+        self.commit_witness_row(block_hash, &data_to_store, block_hash, bit)
     }
 
     /// Get witness data for a block
@@ -1699,6 +1786,11 @@ impl BlockStore {
     /// W5: when no witness tree row exists but the body is a wire blob, return witnesses
     /// parsed from that payload (single wire deser).
     pub fn get_witness(&self, block_hash: &Hash) -> Result<Option<Vec<Vec<Witness>>>> {
+        #[cfg(test)]
+        {
+            self.witness_loads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(h) = self.get_height_by_hash(block_hash)? {
             let k = block_height_row_key(h, block_hash);
             if let Some(data) = self.witnesses.get(&k)? {
@@ -1720,6 +1812,12 @@ impl BlockStore {
         } else {
             Ok(None)
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn witness_load_count(&self) -> u64 {
+        self.witness_loads
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn decode_witness_blob(data: &[u8]) -> Result<Vec<Vec<Witness>>> {
@@ -1972,6 +2070,7 @@ impl BlockStore {
         header_data: &[Arc<Vec<u8>>],
         witness_blobs: &[Option<Vec<u8>>],
         metadata_blobs: &[Vec<u8>],
+        witnessed: &[bool],
         recent_entries: &[(u64, Vec<u8>)],
     ) -> Result<bool> {
         use crate::storage::database::rocksdb_impl::RocksDBDatabase;
@@ -1990,6 +2089,7 @@ impl BlockStore {
             header_data,
             witness_blobs,
             metadata_blobs,
+            witnessed,
             recent_entries,
         )?;
         Ok(true)
@@ -2008,6 +2108,7 @@ impl BlockStore {
         header_data: &[Arc<Vec<u8>>],
         witness_blobs: &[Option<Vec<u8>>],
         metadata_blobs: &[Vec<u8>],
+        witnessed: &[bool],
         recent_entries: &[(u64, Vec<u8>)],
     ) -> Result<bool> {
         use crate::storage::database::redb_impl::RedbDatabase;
@@ -2026,6 +2127,7 @@ impl BlockStore {
             header_data,
             witness_blobs,
             metadata_blobs,
+            witnessed,
             recent_entries,
         )?;
         Ok(true)
@@ -2042,6 +2144,7 @@ impl BlockStore {
         header_data: &[Arc<Vec<u8>>],
         witness_blobs: &[Option<Vec<u8>>],
         metadata_blobs: &[Vec<u8>],
+        witnessed: &[bool],
         recent_entries: &[(u64, Vec<u8>)],
     ) -> Result<bool> {
         use crate::storage::database::Heed3Database;
@@ -2060,6 +2163,7 @@ impl BlockStore {
             header_data,
             witness_blobs,
             metadata_blobs,
+            witnessed,
             recent_entries,
         )?;
         Ok(true)
@@ -2743,6 +2847,159 @@ impl BlockStore {
         }
     }
 
+    fn read_witnessed_bit(&self, hash: &Hash) -> Result<Option<bool>> {
+        Ok(self
+            .block_witnessed
+            .get(hash.as_slice())?
+            .and_then(|data| data.first().copied())
+            .map(|b| b != 0))
+    }
+
+    fn commit_witness_row(&self, key: &[u8], row: &[u8], hash: &Hash, bit: bool) -> Result<()> {
+        let bit = [u8::from(bit)];
+        crate::storage::database::commit_keyed(&[
+            (self.witnesses.as_ref(), key, Some(row)),
+            (
+                self.block_witnessed.as_ref(),
+                hash.as_slice(),
+                Some(bit.as_slice()),
+            ),
+        ])
+    }
+
+    /// One commit for an IBD chunk on backends without a unified flush.
+    pub(crate) fn record_witnessed_batch(&self, hashes: &[Hash], bits: &[bool]) -> Result<()> {
+        let mut batch = self.block_witnessed.batch()?;
+        for (hash, bit) in hashes.iter().zip(bits) {
+            batch.put(hash.as_slice(), &[u8::from(*bit)]);
+        }
+        batch.commit_no_wal()
+    }
+
+    /// The bit for `hash` once `pending` is written. Follows the order of
+    /// [`Self::get_witness`], then a W5 body under the hash key.
+    fn witnessed_after(
+        &self,
+        hash: &Hash,
+        height: Option<u64>,
+        pending: PendingWitnessRows,
+    ) -> Result<bool> {
+        if let Some(bit) = pending.witness_at_height {
+            return Ok(bit);
+        }
+        if let Some(h) = height {
+            let k = block_height_row_key(h, hash);
+            if let Some(data) = self.witnesses.get(&k)? {
+                return Ok(witness_rows_nonempty(&Self::decode_witness_blob(&data)?));
+            }
+            let wire = match pending.body_at_height {
+                Some(wire) => wire,
+                None => self.stored_wire_witnessed(&k)?,
+            };
+            if let Some(bit) = wire {
+                return Ok(bit);
+            }
+        }
+        if let Some(bit) = pending.witness_at_hash {
+            return Ok(bit);
+        }
+        if let Some(data) = self.witnesses.get(hash.as_slice())? {
+            return Ok(witness_rows_nonempty(&Self::decode_witness_blob(&data)?));
+        }
+        if pending.body_at_hash {
+            return Ok(false);
+        }
+        Ok(self
+            .stored_wire_witnessed(hash.as_slice())?
+            .unwrap_or(false))
+    }
+
+    fn stored_wire_witnessed(&self, key: &[u8]) -> Result<Option<bool>> {
+        let Some(body) = self.blocks.get(key)? else {
+            return Ok(None);
+        };
+        let body = self.resolve_block_blob(body)?;
+        Ok(decode_wire_body_blob(&body).map(Self::wire_payload_has_witness))
+    }
+
+    fn witnessed_after_wire(&self, hash: &Hash, height: u64, payload: &[u8]) -> Result<bool> {
+        self.witnessed_after(
+            hash,
+            Some(height),
+            PendingWitnessRows {
+                body_at_height: Some(Some(Self::wire_payload_has_witness(payload))),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Callers may store the body before `store_height`, so `height` comes
+    /// from the caller and not from the hash-to-height row.
+    fn witnessed_after_bincode(
+        &self,
+        hash: &Hash,
+        height: u64,
+        witnesses: &[Vec<Witness>],
+    ) -> Result<bool> {
+        self.witnessed_after(
+            hash,
+            Some(height),
+            PendingWitnessRows {
+                witness_at_height: (!witnesses.is_empty())
+                    .then(|| witness_rows_nonempty(witnesses)),
+                body_at_height: Some(None),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// A W5 payload that is not a parseable block has no serveable witness.
+    /// Store of that blob must still succeed (`wire_body_is_indexed_by_hash`).
+    fn wire_payload_has_witness(payload: &[u8]) -> bool {
+        blvm_primitives::FlatBlock::parse(Arc::from(payload))
+            .map(|flat| flat.total_witness_items() > 0)
+            .unwrap_or(false)
+    }
+
+    /// True when the stored block has at least one non-empty witness stack.
+    /// Reads the persist-time bit; old rows fall back to the witness tree or a W5 parse.
+    pub fn has_nonempty_witness(&self, hash: &Hash) -> Result<bool> {
+        let mut missing = Vec::new();
+        let witnessed = self.nonempty_witness_deferred(hash, &mut missing)?;
+        self.write_back_witnessed(&missing);
+        Ok(witnessed)
+    }
+
+    /// [`Self::has_nonempty_witness`] that queues a computed bit in `missing`,
+    /// so a walk over many blocks writes them back in one commit.
+    pub(crate) fn nonempty_witness_deferred(
+        &self,
+        hash: &Hash,
+        missing: &mut Vec<(Hash, bool)>,
+    ) -> Result<bool> {
+        if let Some(bit) = self.read_witnessed_bit(hash)? {
+            return Ok(bit);
+        }
+        let height = self.get_height_by_hash(hash)?;
+        let witnessed = self.witnessed_after(hash, height, PendingWitnessRows::default())?;
+        missing.push((*hash, witnessed));
+        Ok(witnessed)
+    }
+
+    /// Best effort. A failed write only repeats the fallback on the next read.
+    pub(crate) fn write_back_witnessed(&self, missing: &[(Hash, bool)]) {
+        if missing.is_empty() {
+            return;
+        }
+        let Ok(mut batch) = self.block_witnessed.batch() else {
+            return;
+        };
+        for (hash, bit) in missing {
+            batch.put(hash.as_slice(), &[u8::from(*bit)]);
+        }
+        let _ = batch.commit();
+    }
+
     /// Get all blocks in a height range
     pub fn get_blocks_by_height_range(&self, start: u64, end: u64) -> Result<Vec<Block>> {
         let mut blocks = Vec::new();
@@ -2790,8 +3047,22 @@ impl BlockStore {
     /// Height-range strips use this. A connected chain can lose its body and
     /// still need the undo for `invalidateblock`.
     pub fn remove_block_body(&self, hash: &Hash) -> Result<()> {
-        if let Some(h) = self.get_height_by_hash(hash)? {
-            let k = block_height_row_key(h, hash);
+        let row_key = self
+            .get_height_by_hash(hash)?
+            .map(|h| block_height_row_key(h, hash));
+        // Pruning revisits every pruned height on each pass. Drop the bit
+        // only when it exists, in the same commit as the rows.
+        if self.block_witnessed.contains_key(hash.as_slice())? {
+            let tree = self.blocks.as_ref();
+            let mut ops: Vec<(&dyn Tree, &[u8], Option<&[u8]>)> =
+                vec![(self.block_witnessed.as_ref(), hash.as_slice(), None)];
+            if let Some(k) = row_key.as_ref() {
+                ops.push((tree, k.as_slice(), None));
+            }
+            ops.push((tree, hash.as_slice(), None));
+            return crate::storage::database::commit_keyed(&ops);
+        }
+        if let Some(k) = row_key {
             self.blocks.remove(&k)?;
         }
         self.blocks.remove(hash.as_slice())?;
@@ -2810,8 +3081,22 @@ impl BlockStore {
 
     /// Remove witness data for a block
     pub fn remove_witness(&self, hash: &Hash) -> Result<()> {
-        if let Some(h) = self.get_height_by_hash(hash)? {
-            let k = block_height_row_key(h, hash);
+        let row_key = self
+            .get_height_by_hash(hash)?
+            .map(|h| block_height_row_key(h, hash));
+        // Pruning revisits every pruned height on each pass. Drop the bit
+        // only when it exists, in the same commit as the rows.
+        if self.block_witnessed.contains_key(hash.as_slice())? {
+            let tree = self.witnesses.as_ref();
+            let mut ops: Vec<(&dyn Tree, &[u8], Option<&[u8]>)> =
+                vec![(self.block_witnessed.as_ref(), hash.as_slice(), None)];
+            if let Some(k) = row_key.as_ref() {
+                ops.push((tree, k.as_slice(), None));
+            }
+            ops.push((tree, hash.as_slice(), None));
+            return crate::storage::database::commit_keyed(&ops);
+        }
+        if let Some(k) = row_key {
             self.witnesses.remove(&k)?;
         }
         self.witnesses.remove(hash.as_slice())?;
