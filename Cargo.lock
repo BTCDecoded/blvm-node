@@ -6326,3 +6326,23 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
+
+[[patch.unused]]
+name = "blvm-consensus"
+version = "0.1.100"
+
+[[patch.unused]]
+name = "blvm-muhash"
+version = "0.1.11"
+
+[[patch.unused]]
+name = "blvm-primitives"
+version = "0.1.49"
+
+[[patch.unused]]
+name = "blvm-protocol"
+version = "0.1.63"
+
+[[patch.unused]]
+name = "blvm-secp256k1"
+version = "0.1.17"

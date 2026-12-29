@@ -1501,3 +1501,510 @@ fn checkmultisig_counts_as_twenty_and_a_push_payload_does_not() {
         let _ = rpc;
     }
 }
+
+mod side_blocks {
+    use super::*;
+    use crate::module::api::events::EventManager;
+    use crate::module::traits::EventType;
+    use crate::node::event_publisher::EventPublisher;
+    use blvm_protocol::block::calculate_tx_id;
+    use blvm_protocol::serialization::serialize_block_with_witnesses;
+    use blvm_protocol::{BitcoinProtocolEngine, Block, Hash, ProtocolVersion};
+
+    fn setup() -> (
+        tempfile::TempDir,
+        Arc<Storage>,
+        Arc<MempoolManager>,
+        MiningRpc,
+        Arc<BitcoinProtocolEngine>,
+    ) {
+        let (dir, storage, pool, mining) = regtest_mining();
+        let protocol = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap());
+        let genesis = &protocol.get_network_params().genesis_block.header;
+        let hash = storage.chain().get_tip_hash().unwrap().unwrap();
+        storage.blocks().store_header(&hash, genesis).unwrap();
+        storage.blocks().store_height(0, &hash).unwrap();
+        storage.blocks().store_recent_header(0, genesis).unwrap();
+        (dir, storage, pool, mining, protocol)
+    }
+
+    async fn mine(storage: &Storage, mining: &MiningRpc) -> Hash {
+        mining
+            .generate_to_address(&one_block_params())
+            .await
+            .unwrap();
+        storage.chain().get_tip_hash().unwrap().unwrap()
+    }
+
+    fn sibling(storage: &Storage, of: &Hash, extra: Option<Transaction>) -> Block {
+        let mut block = storage.blocks().get_block(of).unwrap().unwrap();
+        if let Some(tx) = extra {
+            let mut txs = block.transactions.to_vec();
+            txs.push(tx);
+            block.transactions = txs.into_boxed_slice();
+        }
+        let ids: Vec<_> = block.transactions.iter().map(calculate_tx_id).collect();
+        block.header.merkle_root =
+            blvm_protocol::mining::calculate_merkle_root_from_tx_ids(&ids).unwrap();
+        loop {
+            block.header.nonce = block.header.nonce.wrapping_add(1);
+            if blvm_protocol::pow::check_proof_of_work(&block.header).unwrap_or(false) {
+                break;
+            }
+        }
+        block
+    }
+
+    async fn submit(storage: &Storage, mining: &MiningRpc, of: &Hash, block: &Block) -> Hash {
+        let mut witnesses = storage
+            .blocks()
+            .get_witness(of)
+            .unwrap()
+            .unwrap_or_default();
+        witnesses.resize(block.transactions.len(), vec![Vec::new()]);
+        let bytes = serialize_block_with_witnesses(block, &witnesses, true);
+        let result = mining
+            .submit_block(&serde_json::json!([hex::encode(&bytes)]))
+            .await
+            .unwrap();
+        assert!(result.is_null());
+        let hash = storage.blocks().get_block_hash(block);
+        assert!(storage.blocks().get_block(&hash).unwrap().is_some());
+        hash
+    }
+
+    #[tokio::test]
+    async fn stale_sibling_keeps_mempool_and_emits_no_event() {
+        let (_dir, storage, pool, mining, protocol) = setup();
+        let tip = mine(&storage, &mining).await;
+        let funding = OutPoint {
+            hash: [4u8; 32],
+            index: 0,
+        };
+        let utxo = UTXO {
+            value: 60_000,
+            script_pubkey: vec![OP_1].into(),
+            height: 0,
+            is_coinbase: false,
+        };
+        storage.utxos().add_utxo(&funding, &utxo).unwrap();
+        let mut set = UtxoSet::default();
+        set.insert(funding, Arc::new(utxo));
+        pool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(set)));
+        let mut policy = crate::config::mempool::MempoolPolicyConfig::default();
+        policy.require_standard = false;
+        pool.set_policy_config(Some(policy));
+        let mut tx = spend(funding, 50_000);
+        tx.inputs[0].script_sig = vec![OP_1];
+        assert!(pool.add_transaction(tx.clone()).unwrap());
+
+        let events = Arc::new(EventManager::new());
+        let (sender, mut rx) = tokio::sync::mpsc::channel(4);
+        events
+            .subscribe_module("stale".into(), vec![EventType::BlockMined], sender)
+            .await
+            .unwrap();
+        let rpc = MiningRpc::with_dependencies(Arc::clone(&storage), Arc::clone(&pool))
+            .with_protocol_engine(protocol)
+            .with_event_publisher(Some(Arc::new(EventPublisher::new(events))));
+
+        let block = sibling(&storage, &tip, Some(tx.clone()));
+        submit(&storage, &rpc, &tip, &block).await;
+        assert_eq!(storage.chain().get_tip_hash().unwrap(), Some(tip));
+        assert!(pool.get_transaction(&calculate_tx_id(&tx)).is_some());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn invalidateblock_activates_a_stored_sibling() {
+        for depth in [1u64, 2] {
+            let (_dir, storage, _pool, mining, protocol) = setup();
+            let mut tip = [0u8; 32];
+            for _ in 0..depth {
+                tip = mine(&storage, &mining).await;
+            }
+            let other = submit(&storage, &mining, &tip, &sibling(&storage, &tip, None)).await;
+            assert_eq!(storage.chain().get_tip_hash().unwrap(), Some(tip));
+
+            let rpc = crate::rpc::blockchain::BlockchainRpc::with_dependencies_and_protocol(
+                Arc::clone(&storage),
+                protocol,
+            );
+            rpc.invalidate_block(&serde_json::json!([
+                crate::storage::hashing::hash_to_rpc_hex(&tip)
+            ]))
+            .await
+            .unwrap();
+            assert_eq!(storage.chain().get_tip_hash().unwrap(), Some(other));
+            assert_eq!(
+                storage.blocks().get_hash_by_height(depth).unwrap(),
+                Some(other)
+            );
+            assert!(storage.chain().is_invalid(&tip).unwrap());
+            assert_eq!(
+                crate::storage::basic_filter_index::indexed_tip(&storage)
+                    .unwrap()
+                    .map(|t| (t.height, t.hash)),
+                Some((depth, other))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reorg_moves_the_filter_index() {
+        let (_dir, storage, _pool, mining, _protocol) = setup();
+        let tip = mine(&storage, &mining).await;
+        let other = submit(&storage, &mining, &tip, &sibling(&storage, &tip, None)).await;
+        let mut child = storage.blocks().get_block(&tip).unwrap().unwrap();
+        child.header.prev_block_hash = other;
+        child.header.timestamp += 1;
+        let mut txs = child.transactions.to_vec();
+        txs[0].inputs[0].script_sig = vec![0x52, 0x00];
+        child.transactions = txs.into_boxed_slice();
+        let ids: Vec<_> = child.transactions.iter().map(calculate_tx_id).collect();
+        child.header.merkle_root =
+            blvm_protocol::mining::calculate_merkle_root_from_tx_ids(&ids).unwrap();
+        while !blvm_protocol::pow::check_proof_of_work(&child.header).unwrap_or(false) {
+            child.header.nonce = child.header.nonce.wrapping_add(1);
+        }
+        let new_tip = submit(&storage, &mining, &tip, &child).await;
+        assert_eq!(storage.chain().get_tip_hash().unwrap(), Some(new_tip));
+        assert_eq!(
+            crate::storage::basic_filter_index::indexed_tip(&storage)
+                .unwrap()
+                .map(|t| (t.height, t.hash)),
+            Some((2, new_tip))
+        );
+        assert!(crate::node::sync::mined_block_is_active(&storage, &other).unwrap());
+        assert!(!crate::node::sync::mined_block_is_active(&storage, &tip).unwrap());
+    }
+
+    fn chain_rpc(
+        storage: &Arc<Storage>,
+        protocol: Arc<BitcoinProtocolEngine>,
+    ) -> crate::rpc::blockchain::BlockchainRpc {
+        crate::rpc::blockchain::BlockchainRpc::with_dependencies_and_protocol(
+            Arc::clone(storage),
+            protocol,
+        )
+    }
+
+    fn param(hash: &Hash) -> serde_json::Value {
+        serde_json::json!([crate::storage::hashing::hash_to_rpc_hex(hash)])
+    }
+
+    fn tip_of(storage: &Storage) -> Hash {
+        storage.chain().get_tip_hash().unwrap().unwrap()
+    }
+
+    /// Store a child of `parent` at `height`, copying the coinbase of `like`.
+    async fn extend(
+        storage: &Storage,
+        mining: &MiningRpc,
+        parent: &Hash,
+        like: &Hash,
+        height: u8,
+        extra: Option<Transaction>,
+    ) -> Hash {
+        let mut block = storage.blocks().get_block(like).unwrap().unwrap();
+        let above = storage.blocks().get_header(parent).unwrap().unwrap();
+        block.header.prev_block_hash = *parent;
+        block.header.timestamp = above.timestamp + 1;
+        let mut txs = vec![block.transactions[0].clone()];
+        txs[0].inputs[0].script_sig =
+            blvm_consensus::bip_validation::encode_bip34_coinbase_script(u64::from(height));
+        txs[0].inputs[0].script_sig.push(0x00);
+        let commits = extra.is_some();
+        txs.extend(extra);
+        block.transactions = txs.into_boxed_slice();
+        if commits {
+            let nested = vec![vec![vec![vec![0u8; 32]]], vec![Vec::new()]];
+            let root = blvm_consensus::segwit::compute_witness_merkle_root_from_nested(
+                &block, &nested, None,
+            )
+            .unwrap();
+            block.transactions[0]
+                .outputs
+                .last_mut()
+                .unwrap()
+                .script_pubkey =
+                blvm_consensus::segwit::witness_commitment_script(&root, &[0u8; 32]);
+        }
+        let ids: Vec<_> = block.transactions.iter().map(calculate_tx_id).collect();
+        block.header.merkle_root =
+            blvm_protocol::mining::calculate_merkle_root_from_tx_ids(&ids).unwrap();
+        while !blvm_protocol::pow::check_proof_of_work(&block.header).unwrap_or(false) {
+            block.header.nonce = block.header.nonce.wrapping_add(1);
+        }
+        submit(storage, mining, like, &block).await
+    }
+
+    /// Active chain of `n` blocks and an equally long side branch from genesis.
+    async fn two_branches(storage: &Storage, mining: &MiningRpc, n: u8) -> (Vec<Hash>, Vec<Hash>) {
+        let mut active = Vec::new();
+        for _ in 0..n {
+            active.push(mine(storage, mining).await);
+        }
+        let first = submit(
+            storage,
+            mining,
+            &active[0],
+            &sibling(storage, &active[0], None),
+        )
+        .await;
+        let mut side = vec![first];
+        for height in 2..=n {
+            let parent = *side.last().unwrap();
+            side.push(extend(storage, mining, &parent, &active[0], height, None).await);
+        }
+        assert_eq!(tip_of(storage), *active.last().unwrap());
+        (active, side)
+    }
+
+    #[tokio::test]
+    async fn invalidateblock_picks_the_last_valid_block_of_a_branch() {
+        // The invalid block is the branch tip, then an inner block.
+        for bad in [3usize, 2] {
+            let (_dir, storage, _pool, mining, protocol) = setup();
+            let (active, side) = two_branches(&storage, &mining, 4).await;
+            storage.chain().mark_invalid(&side[bad]).unwrap();
+            let rpc = chain_rpc(&storage, protocol);
+            rpc.invalidate_block(&param(&active[0])).await.unwrap();
+            assert_eq!(tip_of(&storage), side[bad - 1]);
+            for hash in &active {
+                assert!(storage.chain().is_invalid(hash).unwrap());
+            }
+
+            rpc.reconsider_block(&param(&active[0])).await.unwrap();
+            assert!(storage.chain().is_invalid(&side[bad]).unwrap());
+            assert_eq!(tip_of(&storage), active[3]);
+            let indexed = crate::storage::basic_filter_index::indexed_tip(&storage)
+                .unwrap()
+                .unwrap();
+            assert_eq!((indexed.height, indexed.hash), (4, active[3]));
+        }
+    }
+
+    #[tokio::test]
+    async fn reconsiderblock_clears_only_ancestors_and_descendants() {
+        let (_dir, storage, _pool, mining, protocol) = setup();
+        let (active, side) = two_branches(&storage, &mining, 4).await;
+        // A branch that forks off an ancestor of the reconsidered block.
+        let fork = submit(
+            &storage,
+            &mining,
+            &side[1],
+            &sibling(&storage, &side[1], None),
+        )
+        .await;
+        for hash in side.iter().chain([&fork]) {
+            storage.chain().mark_invalid(hash).unwrap();
+        }
+        let rpc = chain_rpc(&storage, protocol);
+        rpc.reconsider_block(&param(&side[2])).await.unwrap();
+        for hash in &side {
+            assert!(!storage.chain().is_invalid(hash).unwrap());
+        }
+        assert!(storage.chain().is_invalid(&fork).unwrap());
+        assert_eq!(tip_of(&storage), active[3]);
+    }
+
+    #[tokio::test]
+    async fn equal_work_branches_resolve_the_same_way() {
+        let (_dir, storage, _pool, mining, protocol) = setup();
+        let (active, side) = two_branches(&storage, &mining, 1).await;
+        let mut others = vec![side[0]];
+        for _ in 0..4 {
+            let last = *others.last().unwrap();
+            others.push(submit(&storage, &mining, &last, &sibling(&storage, &last, None)).await);
+        }
+        let rpc = chain_rpc(&storage, protocol);
+        rpc.invalidate_block(&param(&active[0])).await.unwrap();
+        assert_eq!(Some(&tip_of(&storage)), others.iter().min());
+    }
+
+    #[tokio::test]
+    async fn invalidateblock_skips_a_bodiless_branch_tip() {
+        let (_dir, storage, _pool, mining, protocol) = setup();
+        let (active, side) = two_branches(&storage, &mining, 2).await;
+        storage.blocks().remove_block_body(&side[1]).unwrap();
+        let rpc = chain_rpc(&storage, protocol);
+        rpc.invalidate_block(&param(&active[0])).await.unwrap();
+        assert_eq!(tip_of(&storage), side[0]);
+    }
+
+    #[tokio::test]
+    async fn invalidateblock_falls_back_when_a_heavier_fork_fails() {
+        for fallback in [true, false] {
+            let (_dir, storage, _pool, mining, protocol) = setup();
+            let (active, side) = two_branches(&storage, &mining, 3).await;
+            let genesis = storage.blocks().get_hash_by_height(0).unwrap().unwrap();
+            let light = extend(&storage, &mining, &genesis, &active[0], 1, None).await;
+            if !fallback {
+                storage.chain().mark_invalid(&light).unwrap();
+            }
+            // The branch tip is stored but its parent is gone.
+            storage.blocks().remove_block_body(&side[1]).unwrap();
+
+            let rpc = chain_rpc(&storage, protocol);
+            let reply = rpc.invalidate_block(&param(&active[0])).await.unwrap();
+            assert!(reply.is_null());
+            assert!(storage.chain().is_invalid(&active[0]).unwrap());
+            let expected = if fallback { light } else { genesis };
+            assert_eq!(tip_of(&storage), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn mined_block_check_follows_the_active_chain() {
+        use crate::node::sync::mined_block_is_active;
+        let (_dir, storage, _pool, mining, _protocol) = setup();
+        let (active, side) = two_branches(&storage, &mining, 3).await;
+        for hash in &active {
+            assert!(mined_block_is_active(&storage, hash).unwrap());
+        }
+        for hash in &side {
+            assert!(!mined_block_is_active(&storage, hash).unwrap());
+        }
+        assert!(!mined_block_is_active(&storage, &[9; 32]).unwrap());
+    }
+
+    #[tokio::test]
+    async fn submitblock_that_reorgs_updates_the_mempool_and_announces() {
+        let (_dir, storage, pool, mining, protocol) = setup();
+        let (active, side) = two_branches(&storage, &mining, 1).await;
+        let funding = OutPoint {
+            hash: [4u8; 32],
+            index: 0,
+        };
+        let utxo = UTXO {
+            value: 60_000,
+            script_pubkey: vec![0x51, 0x75, 0x51].into(),
+            height: 0,
+            is_coinbase: false,
+        };
+        storage.utxos().add_utxo(&funding, &utxo).unwrap();
+        let mut set = UtxoSet::default();
+        set.insert(funding, Arc::new(utxo));
+        pool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(set)));
+        let mut policy = crate::config::mempool::MempoolPolicyConfig::default();
+        policy.require_standard = false;
+        pool.set_policy_config(Some(policy));
+        let tx = spend(funding, 50_000);
+        assert!(pool.add_transaction(tx.clone()).unwrap());
+
+        let events = Arc::new(EventManager::new());
+        let (sender, mut rx) = tokio::sync::mpsc::channel(4);
+        events
+            .subscribe_module("reorg".into(), vec![EventType::BlockMined], sender)
+            .await
+            .unwrap();
+        let rpc = MiningRpc::with_dependencies(Arc::clone(&storage), Arc::clone(&pool))
+            .with_protocol_engine(protocol)
+            .with_event_publisher(Some(Arc::new(EventPublisher::new(events))));
+        let winner = extend(&storage, &rpc, &side[0], &active[0], 2, Some(tx.clone())).await;
+        assert_eq!(tip_of(&storage), winner);
+        assert!(pool.get_transaction(&calculate_tx_id(&tx)).is_none());
+        assert!(rx.try_recv().is_ok());
+
+        // The filter of the reorged block includes the spent script.
+        let block = storage.blocks().get_block(&winner).unwrap().unwrap();
+        let expected = blvm_protocol::bip158::build_block_filter(
+            &winner,
+            &block.transactions,
+            &[vec![0x51, 0x75, 0x51]],
+        )
+        .unwrap();
+        let (_, stored) = storage.blocks().get_filter(&winner).unwrap().unwrap();
+        assert_eq!(&stored, expected.filter_data.as_ref());
+    }
+
+    #[tokio::test]
+    async fn every_connect_mode_indexes_filters() {
+        for mode in ["table", "snapshot", "memory"] {
+            let (_dir, storage, _pool, mining, protocol) = setup();
+            let first = mine(&storage, &mining).await;
+            let funding = OutPoint {
+                hash: [4u8; 32],
+                index: 0,
+            };
+            let utxo = UTXO {
+                value: 60_000,
+                script_pubkey: vec![OP_1].into(),
+                height: 0,
+                is_coinbase: false,
+            };
+            let mut set = UtxoSet::default();
+            if mode == "snapshot" {
+                let tree = storage
+                    .open_tree(crate::storage::ibd_engine::ckpt_tree_for_slot(0))
+                    .unwrap();
+                for (op, coin) in storage.utxos().get_all_utxos().unwrap() {
+                    let bytes = crate::storage::utxo_value_codec::encode_utxo_with_codec(
+                        storage.utxo_value_codec(),
+                        &coin,
+                    )
+                    .unwrap();
+                    tree.insert(&crate::storage::disk_utxo::outpoint_to_key(&op), &bytes)
+                        .unwrap();
+                    storage.utxos().remove_utxo(&op).unwrap();
+                }
+                crate::node::reorg_executor::rewind_snapshot_height(&storage, 1).unwrap();
+                storage
+                    .chain()
+                    .force_set_engine_export_utxo_count_through(1, 1)
+                    .unwrap();
+            } else if mode == "memory" {
+                set.insert(funding, Arc::new(utxo));
+            }
+
+            let mut block = storage.blocks().get_block(&first).unwrap().unwrap();
+            block.header.prev_block_hash = first;
+            block.header.timestamp += 1;
+            block.transactions[0].inputs[0].script_sig = vec![0x52, 0x00];
+            let ids = [calculate_tx_id(&block.transactions[0])];
+            block.header.merkle_root =
+                blvm_protocol::mining::calculate_merkle_root_from_tx_ids(&ids).unwrap();
+            while !blvm_protocol::pow::check_proof_of_work(&block.header).unwrap_or(false) {
+                block.header.nonce = block.header.nonce.wrapping_add(1);
+            }
+            let witnesses = storage.blocks().get_witness(&first).unwrap().unwrap();
+            let mut coord = crate::node::sync::SyncCoordinator::default();
+            assert!(
+                coord
+                    .connect_mined_block(
+                        storage.blocks().as_ref(),
+                        &protocol,
+                        &storage,
+                        &block,
+                        &witnesses,
+                        2,
+                        &mut set,
+                    )
+                    .unwrap(),
+                "{mode}"
+            );
+            let hash = storage.blocks().get_block_hash(&block);
+            let indexed = crate::storage::basic_filter_index::indexed_tip(&storage)
+                .unwrap()
+                .unwrap();
+            assert_eq!((indexed.height, indexed.hash), (2, hash), "{mode}");
+
+            if mode == "snapshot" {
+                let coin = OutPoint {
+                    hash: ids[0],
+                    index: 0,
+                };
+                assert!(storage.read_chain_prevout(&coin).unwrap().is_some());
+                let rpc = chain_rpc(&storage, protocol);
+                rpc.invalidate_block(&param(&hash)).await.unwrap();
+                assert_eq!(tip_of(&storage), first);
+                assert!(storage.read_chain_prevout(&coin).unwrap().is_none());
+                assert_eq!(
+                    storage.chain().get_engine_export_utxo_count().unwrap(),
+                    Some(1)
+                );
+            }
+        }
+    }
+}

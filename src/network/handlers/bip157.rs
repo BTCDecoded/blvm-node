@@ -52,6 +52,12 @@ impl NetworkManager {
 
         let cpu_start = Instant::now();
         let storage_ref = self.storage().as_ref();
+        if request.filter_type == 0
+            && let Some(storage) = storage_ref
+            && !crate::storage::basic_filter_index::servable(storage, &request.stop_hash)?
+        {
+            return Ok(());
+        }
         let responses = handle_getcfilters(&request, self.filter_service(), storage_ref)?;
 
         let cpu_time_ms = cpu_start.elapsed().as_millis() as u64;
@@ -141,6 +147,12 @@ impl NetworkManager {
         };
 
         let storage_ref = self.storage().as_ref();
+        if request.filter_type == 0
+            && let Some(storage) = storage_ref
+            && !crate::storage::basic_filter_index::servable(storage, &request.stop_hash)?
+        {
+            return Ok(());
+        }
         let Some(response) =
             handle_getcfheaders_for_chain(&request, self.filter_service(), storage_ref)?
         else {
@@ -194,6 +206,12 @@ impl NetworkManager {
         };
 
         let storage_ref = self.storage().as_ref();
+        if request.filter_type == 0
+            && let Some(storage) = storage_ref
+            && !crate::storage::basic_filter_index::servable(storage, &request.stop_hash)?
+        {
+            return Ok(());
+        }
         let Some(response) =
             handle_getcfcheckpt_for_chain(&request, self.filter_service(), storage_ref)?
         else {

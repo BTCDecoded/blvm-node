@@ -10,6 +10,7 @@ fn shutdown_validation_loop(
         .close_and_join(&mut state.pending_skip_undos)?;
     #[cfg(not(feature = "production"))]
     let _ = &mut state.pending_skip_undos;
+    state.filter_writer.close_and_join();
     super::local_block::publish_ibd_undo_floor(0);
 
     info!("IBD shutdown: signaling engine append / validation workers");

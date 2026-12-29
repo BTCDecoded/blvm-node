@@ -3040,3 +3040,434 @@ async fn sendrawtransaction_replaces_an_unconfirmed_child() {
     assert!(mempool.get_transaction(&child_id).is_none());
     assert!(mempool.get_transaction(&parent_id).is_some());
 }
+
+mod package_and_replacement {
+    use super::*;
+    use blvm_protocol::block::calculate_tx_id;
+    use blvm_protocol::{Transaction, TransactionInput, TransactionOutput};
+
+    fn spk() -> Vec<u8> {
+        vec![
+            0xa9, 0x14, 0xda, 0x17, 0x45, 0xe9, 0xb5, 0x49, 0xbd, 0x0b, 0xfa, 0x1a, 0x56, 0x99,
+            0x71, 0xc7, 0x7e, 0xba, 0x30, 0xcd, 0x5a, 0x4b, 0x87,
+        ]
+    }
+    fn op(n: u8) -> OutPoint {
+        OutPoint {
+            hash: [n; 32],
+            index: 0,
+        }
+    }
+    fn out(tx: &Transaction, i: u32) -> OutPoint {
+        OutPoint {
+            hash: calculate_tx_id(tx),
+            index: i,
+        }
+    }
+    fn tx(ins: &[OutPoint], outs: &[i64]) -> Transaction {
+        Transaction {
+            version: 1,
+            inputs: ins
+                .iter()
+                .map(|p| TransactionInput {
+                    prevout: *p,
+                    script_sig: vec![0x01, 0x51],
+                    sequence: 0xffffffff,
+                })
+                .collect::<Vec<_>>()
+                .into(),
+            outputs: outs
+                .iter()
+                .map(|v| TransactionOutput {
+                    value: *v,
+                    script_pubkey: spk(),
+                })
+                .collect::<Vec<_>>()
+                .into(),
+            lock_time: 0,
+        }
+    }
+    fn hx(t: &Transaction) -> String {
+        RawTxRpc::serialize_transaction_with_witness(t, None)
+    }
+    fn setup(coins: &[(OutPoint, i64)]) -> (tempfile::TempDir, Arc<MempoolManager>, RawTxRpc) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(temp.path()).unwrap());
+        for (p, v) in coins {
+            let u = UTXO {
+                value: *v,
+                script_pubkey: spk().into(),
+                height: 0,
+                is_coinbase: false,
+            };
+            snapshot_coin(&storage, p, &u);
+        }
+        let pool = Arc::new(MempoolManager::new());
+        pool.set_policy_config(Some(crate::config::MempoolPolicyConfig::default()));
+        pool.set_storage(Arc::clone(&storage));
+        pool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(
+            blvm_protocol::UtxoSet::default(),
+        )));
+        let rpc = RawTxRpc::with_dependencies(storage, Arc::clone(&pool), None, None);
+        (temp, pool, rpc)
+    }
+    fn errors(v: &serde_json::Value) -> Vec<bool> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| !r["error"].is_null())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn submitpackage_admits_a_parent_its_child_pays_for() {
+        for outs in [vec![100_000i64], vec![100_000 - 200, 200]] {
+            let (_t, pool, rpc) = setup(&[(op(1), 100_000)]);
+            let parent = tx(&[op(1)], &outs);
+            let ins: Vec<OutPoint> = (0..outs.len() as u32).map(|i| out(&parent, i)).collect();
+            let child = tx(&ins, &[90_000]);
+            let res = rpc
+                .submitpackage(&json!([[hx(&parent), hx(&child)]]))
+                .await
+                .unwrap();
+            assert_eq!(errors(&res), vec![false, false], "{res}");
+            assert_eq!(pool.size(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn submitpackage_applies_maxfeerate_before_admission() {
+        let (_t, pool, rpc) = setup(&[(op(1), 100_000)]);
+        let parent = tx(&[op(1)], &[100_000]);
+        let child = tx(&[out(&parent, 0)], &[50_000]);
+        let res = rpc
+            .submitpackage(&json!([[hx(&parent), hx(&child)], 0.001]))
+            .await
+            .unwrap();
+        assert_eq!(errors(&res), vec![true, true], "{res}");
+        assert!(
+            res[1]["error"]
+                .as_str()
+                .unwrap()
+                .contains("exceeds maximum"),
+            "{res}"
+        );
+        assert_eq!(pool.size(), 0);
+    }
+
+    #[tokio::test]
+    async fn submitpackage_extends_a_pooled_parent() {
+        let (_t, pool, rpc) = setup(&[(op(1), 100_000), (op(2), 100_000)]);
+        let parent = tx(&[op(1)], &[99_000]);
+        assert!(pool.add_transaction(parent.clone()).unwrap());
+        let child = tx(&[out(&parent, 0)], &[98_000]);
+        let other = tx(&[op(2)], &[99_000]);
+        let res = rpc
+            .submitpackage(&json!([[hx(&parent), hx(&child), hx(&other)]]))
+            .await
+            .unwrap();
+        assert_eq!(res[0]["error"], json!("txn-already-in-mempool"));
+        assert_eq!(errors(&res), vec![true, false, false], "{res}");
+        assert_eq!(pool.size(), 3);
+    }
+
+    #[tokio::test]
+    async fn submitpackage_rejects_malformed_packages() {
+        let (_t, pool, rpc) = setup(&[(op(1), 100_000)]);
+        let a = tx(&[op(1)], &[99_000]);
+        let b = tx(&[op(1)], &[98_000]);
+        assert!(rpc.submitpackage(&json!([[hx(&a), hx(&a)]])).await.is_err());
+        assert!(rpc.submitpackage(&json!([[hx(&a), hx(&b)]])).await.is_err());
+        let many: Vec<String> = (0..26u8)
+            .map(|i| hx(&tx(&[op(i + 10)], &[50_000])))
+            .collect();
+        assert!(rpc.submitpackage(&json!([many])).await.is_err());
+        assert_eq!(pool.size(), 0);
+    }
+
+    #[test]
+    fn package_members_announce_at_the_higher_rate() {
+        assert_eq!(
+            super::super::package_announce_basis(Some((0, 100)), (2_000, 200)),
+            Some((2_000, 200))
+        );
+        assert_eq!(
+            super::super::package_announce_basis(Some((2_000, 100)), (2_000, 200)),
+            Some((2_000, 100))
+        );
+        assert_eq!(
+            super::super::package_announce_basis(None, (2_000, 200)),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn replacement_preview_prices_every_displaced_input() {
+        let coins = [(op(1), 100_000), (op(2), 100_000)];
+        let p = tx(&[op(1)], &[98_000]);
+        let c = tx(&[out(&p, 0), op(2)], &[178_000]);
+        let cases = [
+            (
+                vec![tx(&[op(1), op(2)], &[198_000])],
+                tx(&[op(1)], &[80_000]),
+                true,
+            ),
+            (
+                vec![tx(&[op(1), op(2)], &[180_000])],
+                tx(&[op(1)], &[95_000]),
+                false,
+            ),
+            (vec![p.clone(), c.clone()], tx(&[op(1)], &[88_000]), false),
+            (vec![p, c], tx(&[op(1)], &[70_000]), true),
+        ];
+        for (pooled, repl, expected) in cases {
+            let (_t, pool, rpc) = setup(&coins);
+            for t in pooled {
+                assert!(pool.add_transaction(t).unwrap());
+            }
+            let pre = rpc.testmempoolaccept(&json!([[hx(&repl)]])).await.unwrap();
+            assert_eq!(pre[0]["allowed"], json!(expected), "{pre}");
+            let sent = rpc.sendrawtransaction(&json!([hx(&repl)])).await;
+            assert_eq!(sent.is_ok(), expected);
+        }
+    }
+
+    async fn submit(rpc: &RawTxRpc, txs: &[&Transaction]) -> serde_json::Value {
+        let hexes: Vec<String> = txs.iter().map(|t| hx(t)).collect();
+        rpc.submitpackage(&json!([hexes])).await.unwrap()
+    }
+
+    fn error(res: &serde_json::Value, i: usize) -> &str {
+        res[i]["error"].as_str().unwrap_or("")
+    }
+
+    fn coin(value: i64, script: Vec<u8>) -> UTXO {
+        UTXO {
+            value,
+            script_pubkey: script.into(),
+            height: 0,
+            is_coinbase: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn submitpackage_admits_a_lone_remaining_member() {
+        let (_t, pool, rpc) = setup(&[(op(1), 100_000)]);
+        let pooled = tx(&[op(1)], &[99_000]);
+        let res = submit(&rpc, &[&pooled]).await;
+        assert_eq!(errors(&res), vec![false], "{res}");
+        let child = tx(&[out(&pooled, 0)], &[98_000]);
+        let res = submit(&rpc, &[&pooled, &child]).await;
+        assert_eq!(error(&res, 0), "txn-already-in-mempool");
+        assert_eq!(errors(&res), vec![true, false], "{res}");
+        let res = submit(&rpc, &[&pooled, &child]).await;
+        assert_eq!(error(&res, 1), "txn-already-in-mempool");
+        assert_eq!(pool.size(), 2);
+    }
+
+    #[tokio::test]
+    async fn submitpackage_reports_each_failed_precheck_in_place() {
+        let confirmed = tx(&[op(9)], &[50_000]);
+        let (_t, pool, rpc) = setup(&[
+            (op(1), 100_000),
+            (op(2), 100_000),
+            (out(&confirmed, 0), 50_000),
+        ]);
+        let missing = tx(&[op(8)], &[50_000]);
+        let orphan = tx(&[out(&missing, 0)], &[49_000]);
+        let invalid = tx(&[op(7)], &[-1]);
+        let good = tx(&[op(1)], &[99_000]);
+        let res = submit(&rpc, &[&missing, &confirmed, &orphan, &invalid, &good]).await;
+        assert_eq!(errors(&res), vec![true, true, true, true, false], "{res}");
+        assert!(error(&res, 0).contains("missingorspent"), "{res}");
+        assert!(error(&res, 1).contains("already in utxo set"), "{res}");
+        assert!(error(&res, 2).contains("missingorspent"), "{res}");
+        assert!(error(&res, 3).contains("validation failed"), "{res}");
+        assert_eq!(
+            res[4]["txid"],
+            json!(RawTxRpc::rpc_txid(&calculate_tx_id(&good)))
+        );
+        assert_eq!(pool.size(), 1);
+
+        let a = tx(&[op(6)], &[50_000]);
+        let b = tx(&[op(5)], &[50_000]);
+        let res = submit(&rpc, &[&a, &b]).await;
+        assert_eq!(errors(&res), vec![true, true], "{res}");
+    }
+
+    #[tokio::test]
+    async fn submitpackage_drops_a_parent_whose_paying_child_fails() {
+        let (_t, pool, rpc) = setup(&[(op(1), 100_000), (op(2), 100_000), (op(3), 100_000)]);
+        assert!(pool.add_transaction(tx(&[op(2)], &[80_000])).unwrap());
+        let parent = tx(&[op(1)], &[100_000]);
+        let other = tx(&[op(3)], &[99_000]);
+        // Too little fee to replace the pooled spend of the second coin.
+        let child = tx(&[out(&parent, 0), op(2)], &[195_000]);
+        let res = submit(&rpc, &[&parent, &other, &child]).await;
+        assert_eq!(errors(&res), vec![true, false, true], "{res}");
+        assert!(error(&res, 0).contains("mempool policy"), "{res}");
+        assert_eq!(pool.size(), 2);
+        assert!(pool.get_transaction(&calculate_tx_id(&other)).is_some());
+    }
+
+    #[tokio::test]
+    async fn submitpackage_accepts_the_largest_allowed_package() {
+        let coins: Vec<_> = (1..=25).map(|n| (op(n), 100_000)).collect();
+        let (_t, pool, rpc) = setup(&coins);
+        let txs: Vec<_> = coins.iter().map(|(c, _)| tx(&[*c], &[99_000])).collect();
+        let res = submit(&rpc, &txs.iter().collect::<Vec<_>>()).await;
+        assert_eq!(errors(&res), vec![false; 25], "{res}");
+        assert_eq!(pool.size(), 25);
+    }
+
+    #[tokio::test]
+    async fn submitpackage_keeps_witnesses() {
+        let (_t, pool, rpc) = setup(&[]);
+        // P2WSH of OP_TRUE.
+        let p2wsh =
+            hex::decode("00204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc33260")
+                .unwrap();
+        snapshot_coin(
+            rpc.storage.as_ref().unwrap(),
+            &op(1),
+            &coin(100_000, p2wsh.clone()),
+        );
+        let mut parent = tx(&[op(1)], &[100_000]);
+        parent.inputs[0].script_sig = Vec::new();
+        parent.outputs[0].script_pubkey = p2wsh;
+        let mut child = tx(&[out(&parent, 0)], &[90_000]);
+        child.inputs[0].script_sig = Vec::new();
+        let witness = vec![vec![vec![0x51u8]]];
+        let hexes: Vec<String> = [&parent, &child]
+            .iter()
+            .map(|t| RawTxRpc::serialize_transaction_with_witness(t, Some(&witness)))
+            .collect();
+        let res = rpc.submitpackage(&json!([hexes])).await.unwrap();
+        assert_eq!(errors(&res), vec![false, false], "{res}");
+        for t in [&parent, &child] {
+            assert_eq!(
+                pool.get_transaction_witnesses(&calculate_tx_id(t)),
+                Some(witness.clone())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn submitpackage_announces_a_zero_fee_parent_past_a_fee_filter() {
+        use crate::network::protocol::{ProtocolMessage, ProtocolParser};
+        let (_t, pool, rpc) = setup(&[(op(1), 100_000), (op(2), 100_000)]);
+        let protocol =
+            blvm_protocol::BitcoinProtocolEngine::new(blvm_protocol::ProtocolVersion::Regtest)
+                .unwrap();
+        let network = Arc::new(
+            crate::network::NetworkManager::new("127.0.0.1:0".parse().unwrap()).with_dependencies(
+                Arc::new(protocol),
+                Arc::clone(rpc.storage.as_ref().unwrap()),
+                Arc::clone(&pool),
+            ),
+        );
+        let peer: std::net::SocketAddr = "127.0.0.1:18482".parse().unwrap();
+        let (conn, mut sent) = crate::network::peer::Peer::pair_for_testing(peer);
+        network
+            .peer_manager_mutex()
+            .lock()
+            .await
+            .add_peer(crate::network::transport::TransportAddr::Tcp(peer), conn)
+            .unwrap();
+        let mut state = blvm_protocol::network::PeerState::new();
+        state.version = 70015;
+        state.handshake_complete = true;
+        state.min_fee_rate = Some(1_000);
+        network.peer_states().write().await.insert(peer, state);
+        let rpc = rpc.with_network(Some(network));
+
+        let parent = tx(&[op(1)], &[100_000]);
+        let rejected = tx(&[op(2)], &[100_000]);
+        let child = tx(&[out(&parent, 0)], &[90_000]);
+        let res = submit(&rpc, &[&parent, &rejected, &child]).await;
+        assert_eq!(errors(&res), vec![false, true, false], "{res}");
+        let mut announced = Vec::new();
+        while let Ok(bytes) = sent.try_recv() {
+            if let ProtocolMessage::Inv(inv) = ProtocolParser::parse_message(&bytes).unwrap() {
+                announced.extend(inv.inventory.iter().map(|item| item.hash));
+            }
+        }
+        assert_eq!(
+            announced,
+            vec![calculate_tx_id(&parent), calculate_tx_id(&child)]
+        );
+    }
+
+    #[tokio::test]
+    async fn replacement_preview_reads_in_memory_coins_and_package_members() {
+        let (_t, pool, rpc) = setup(&[(op(1), 100_000), (op(3), 100_000)]);
+        // The second coin exists only in the mempool's in-memory set.
+        let mut set = blvm_protocol::UtxoSet::default();
+        set.insert(op(2), Arc::new(coin(100_000, spk())));
+        pool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(set)));
+        let parent = tx(&[op(1)], &[98_000]);
+        let child = tx(&[out(&parent, 0), op(2)], &[178_000]);
+        assert!(pool.add_transaction(parent).unwrap());
+        assert!(pool.add_transaction(child).unwrap());
+
+        let cheap = tx(&[op(1)], &[88_000]);
+        let pre = rpc.testmempoolaccept(&json!([[hx(&cheap)]])).await.unwrap();
+        assert_eq!(pre[0]["allowed"], json!(false), "{pre}");
+        let other = tx(&[op(3)], &[99_000]);
+        let pre = rpc
+            .testmempoolaccept(&json!([[hx(&other), hx(&cheap)]]))
+            .await
+            .unwrap();
+        assert_eq!(pre[0]["allowed"], json!(true), "{pre}");
+        assert_eq!(pre[1]["allowed"], json!(false), "{pre}");
+        assert_eq!(pool.size(), 2, "a preview removes nothing");
+        assert!(rpc.sendrawtransaction(&json!([hx(&cheap)])).await.is_err());
+
+        let rich = tx(&[op(1)], &[70_000]);
+        let pre = rpc.testmempoolaccept(&json!([[hx(&rich)]])).await.unwrap();
+        assert_eq!(pre[0]["allowed"], json!(true), "{pre}");
+        rpc.sendrawtransaction(&json!([hx(&rich)])).await.unwrap();
+        assert_eq!(pool.size(), 1);
+    }
+
+    #[tokio::test]
+    async fn submitpackage_and_preview_reject_parent_paying_for_child() {
+        // High-fee parent + zero-fee child: parent can be mined alone, so it must not pay for child.
+        let (_t, pool, rpc) = setup(&[(op(1), 100_000)]);
+        let parent = tx(&[op(1)], &[90_000]);
+        let child = tx(&[out(&parent, 0)], &[90_000]);
+        let pre = rpc
+            .testmempoolaccept(&json!([[hx(&parent), hx(&child)]]))
+            .await
+            .unwrap();
+        assert_eq!(pre[0]["allowed"], json!(true), "{pre}");
+        assert_eq!(pre[1]["allowed"], json!(false), "{pre}");
+        let res = submit(&rpc, &[&parent, &child]).await;
+        assert_eq!(errors(&res), vec![false, true], "{res}");
+        assert_eq!(pool.size(), 1);
+        assert!(pool.get_transaction(&calculate_tx_id(&parent)).is_some());
+        assert!(pool.get_transaction(&calculate_tx_id(&child)).is_none());
+
+        // High-fee parent A + zero-fee parent B + zero-fee child: A must not pay for B or child.
+        let (_t, pool, rpc) = setup(&[(op(1), 100_000), (op(2), 100_000)]);
+        let rich_parent = tx(&[op(1)], &[90_000]);
+        let zero_parent = tx(&[op(2)], &[100_000]);
+        let zero_child = tx(&[out(&rich_parent, 0), out(&zero_parent, 0)], &[190_000]);
+        let res = submit(&rpc, &[&rich_parent, &zero_parent, &zero_child]).await;
+        assert_eq!(errors(&res), vec![false, true, true], "{res}");
+        assert_eq!(pool.size(), 1);
+        assert!(
+            pool.get_transaction(&calculate_tx_id(&rich_parent))
+                .is_some()
+        );
+
+        // High-fee parent A + zero-fee parent B + paying child covering B + child: all three admitted.
+        let (_t, pool, rpc) = setup(&[(op(1), 100_000), (op(2), 100_000)]);
+        let rich_parent = tx(&[op(1)], &[90_000]);
+        let zero_parent = tx(&[op(2)], &[100_000]);
+        let paying_child = tx(&[out(&rich_parent, 0), out(&zero_parent, 0)], &[180_000]);
+        let res = submit(&rpc, &[&rich_parent, &zero_parent, &paying_child]).await;
+        assert_eq!(errors(&res), vec![false, false, false], "{res}");
+        assert_eq!(pool.size(), 3);
+    }
+}

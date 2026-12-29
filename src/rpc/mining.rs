@@ -1249,6 +1249,13 @@ impl MiningRpc {
                 )));
             }
             let block_hash = storage.blocks().as_ref().get_block_hash(&mined);
+            let active = crate::node::sync::mined_block_is_active(storage, &block_hash)
+                .map_err(|e| RpcError::internal_error(format!("generatetoaddress: {e}")))?;
+            if !active {
+                return Err(RpcError::internal_error(format!(
+                    "generatetoaddress: block at height {connect_height} did not join the active chain"
+                )));
+            }
             if let Some(ref mempool) = self.mempool {
                 let obs = crate::node::fee_estimator::block_observation(
                     &mined,
@@ -1404,6 +1411,15 @@ impl MiningRpc {
             return Err(RpcError::invalid_params(
                 "submitblock: block was not connected".to_string(),
             ));
+        }
+        // Connect also accepts a block it only stored on a side chain or parked.
+        // Its transactions are unconfirmed and it is not announced.
+        let active =
+            crate::node::sync::mined_block_is_active(storage, &block_hash).map_err(|e| {
+                RpcError::internal_error(format!("submitblock: failed to read chain tip: {e}"))
+            })?;
+        if !active {
+            return Ok(Value::Null);
         }
         if let Some(ref mempool) = self.mempool {
             let obs = crate::node::fee_estimator::block_observation(

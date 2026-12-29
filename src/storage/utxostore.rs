@@ -124,6 +124,15 @@ impl UtxoStore {
 
     /// Spend and create outpoints in one batch. `None` deletes the current and legacy keys.
     pub(crate) fn commit_outpoint_batch(&self, ops: &[(&OutPoint, Option<&UTXO>)]) -> Result<()> {
+        self.commit_outpoint_batch_with(ops, None)
+    }
+
+    /// [`Self::commit_outpoint_batch`] with one more record in the same batch.
+    pub(crate) fn commit_outpoint_batch_with(
+        &self,
+        ops: &[(&OutPoint, Option<&UTXO>)],
+        extra: Option<(&[u8], &[u8])>,
+    ) -> Result<()> {
         let mut encoded = Vec::with_capacity(ops.len());
         for (outpoint, utxo) in ops {
             match utxo {
@@ -138,6 +147,9 @@ impl UtxoStore {
             }
         }
         let mut batch = self.utxos.batch()?;
+        if let Some((key, value)) = extra {
+            batch.put(key, value);
+        }
         for (key, value) in &encoded {
             match value {
                 Some(bytes) => batch.put(key, bytes),

@@ -54,6 +54,21 @@ fn parse_max_feerate_btc_per_kvb(
     })
 }
 
+/// Fee basis used to announce one package member: the higher of its own rate
+/// and the package rate, so a low-fee parent passes the same peer filters as
+/// the child paying for it.
+fn package_announce_basis(own: Option<(u64, u64)>, package: (u64, u64)) -> Option<(u64, u64)> {
+    let (fee, vsize) = own?;
+    let (package_fee, package_vsize) = package;
+    let own_scaled = u128::from(fee) * u128::from(package_vsize);
+    let package_scaled = u128::from(package_fee) * u128::from(vsize);
+    Some(if package_scaled > own_scaled {
+        package
+    } else {
+        (fee, vsize)
+    })
+}
+
 /// Decode a Base58Check-encoded string.
 ///
 /// Returns the decoded payload (without the 4-byte checksum suffix).
@@ -420,87 +435,18 @@ impl RawTxRpc {
                         });
                     }
 
-                    // Look up this transaction's prevouts. A bad row elsewhere in the tree
-                    // is not part of this check.
-                    let mut utxo_set = blvm_protocol::UtxoSet::default();
-                    for input in &tx.inputs {
-                        match storage.read_chain_prevout(&input.prevout) {
-                            Ok(Some(utxo)) => {
-                                utxo_set.insert(input.prevout, std::sync::Arc::new(utxo));
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                return Err(RpcError::internal_error(format!(
-                                    "sendrawtransaction: utxo read failed: {err}"
-                                )));
-                            }
-                        }
-                    }
-
-                    // Check if all inputs exist in the chain set or an unspent pool output.
-                    for input in &tx.inputs {
-                        let in_chain = utxo_set.contains_key(&input.prevout);
-                        let in_pool = !in_chain
-                            && mempool
-                                .get_transaction(&input.prevout.hash)
-                                .and_then(|parent| {
-                                    parent.outputs.get(input.prevout.index as usize).cloned()
-                                })
-                                .is_some();
-                        if !in_chain && !in_pool {
-                            return Err(RpcError::new(
-                                RpcErrorCode::TxMissingInputs,
-                                "bad-txns-inputs-missingorspent",
-                            ));
-                        }
-                    }
-
-                    let has_witness = tx_witnesses.iter().any(|w| !w.is_empty());
-                    let witness_slices = if has_witness {
-                        Some(tx_witnesses.as_slice())
-                    } else {
-                        None
-                    };
-
-                    // Calculate transaction fee and fee rate for maxfeerate check
-                    let fee_satoshis = mempool.calculate_transaction_fee(&tx, &utxo_set);
-
-                    let (_, _, _, vsize) = Self::calculate_segwit_sizes(&tx, witness_slices);
-                    let vsize = vsize as u64;
-
-                    // Calculate fee rate in BTC per kvB
-                    let fee_rate_btc_per_kvb = if vsize > 0 {
-                        (fee_satoshis as f64 / vsize as f64) * 1000.0 / 100_000_000.0
-                    } else {
-                        0.0
-                    };
-
-                    // Check the fee cap. allowhighfees skips it. An omitted maxfeerate is 0.10 BTC/kvB.
-                    if let Some(max_feerate) = max_feerate_cap
-                        && !allowhighfees
-                        && fee_rate_btc_per_kvb > max_feerate
-                    {
-                        return Err(RpcError::with_data(
-                            RpcErrorCode::VerifyRejected,
-                            format!(
-                                "Fee rate {fee_rate_btc_per_kvb} BTC/kvB exceeds maximum allowed {max_feerate} BTC/kvB"
-                            ),
-                            json!({
-                                "txid": txid_hex,
-                                "fee_rate": fee_rate_btc_per_kvb,
-                                "max_feerate": max_feerate,
-                                "reason": "fee_rate_too_high",
-                                "suggestions": [
-                                    "Reduce the transaction fee",
-                                    "Use allowhighfees=true to override this check",
-                                    "Or increase the maxfeerate parameter"
-                                ]
-                            }),
-                        ));
-                    }
+                    Self::check_admission_inputs(
+                        storage,
+                        mempool,
+                        &tx,
+                        &tx_witnesses,
+                        &txid_hex,
+                        max_feerate_cap,
+                        &blvm_protocol::UtxoSet::default(),
+                    )?;
 
                     // Add to mempool — store witness stacks when present (SegWit).
-                    let witness_arg = if has_witness {
+                    let witness_arg = if tx_witnesses.iter().any(|w| !w.is_empty()) {
                         Some(tx_witnesses)
                     } else {
                         None
@@ -526,26 +472,7 @@ impl RawTxRpc {
                         }
                     }
                 }
-                Ok(blvm_protocol::ValidationResult::Invalid(reason)) => {
-                    return Err(RpcError::tx_rejected_with_context(
-                        format!("Transaction validation failed: {reason}"),
-                        Some(&txid_hex),
-                        Some("validation_failed"),
-                        Some(json!({
-                            "validation_reason": reason,
-                            "suggestions": [
-                                "Review the transaction structure and ensure it follows Bitcoin protocol rules",
-                                "Check that all inputs are valid and outputs are properly formatted",
-                                "Verify that the transaction size and weight are within limits"
-                            ]
-                        })),
-                    ));
-                }
-                Err(e) => {
-                    return Err(RpcError::internal_error(format!(
-                        "Transaction validation error: {e}"
-                    )));
-                }
+                other => return Err(Self::admission_validation_error(other, &txid_hex)),
             }
 
             Ok(json!(Self::rpc_txid(&txid)))
@@ -556,18 +483,145 @@ impl RawTxRpc {
         }
     }
 
+    /// Checks `sendrawtransaction` and `submitpackage` run before admission:
+    /// every input exists and the fee rate is within the caller's cap.
+    fn check_admission_inputs(
+        storage: &Storage,
+        mempool: &MempoolManager,
+        tx: &blvm_protocol::Transaction,
+        tx_witnesses: &[blvm_protocol::segwit::Witness],
+        txid_hex: &str,
+        max_feerate_cap: Option<f64>,
+        package_outputs: &blvm_protocol::UtxoSet,
+    ) -> RpcResult<()> {
+        // Look up this transaction's prevouts. A bad row elsewhere in the tree
+        // is not part of this check. `package_outputs` holds outputs of earlier
+        // members of the same package.
+        let mut utxo_set = blvm_protocol::UtxoSet::default();
+        for input in &tx.inputs {
+            if let Some(utxo) = package_outputs.get(&input.prevout) {
+                utxo_set.insert(input.prevout, Arc::clone(utxo));
+                continue;
+            }
+            match storage.read_chain_prevout(&input.prevout) {
+                Ok(Some(utxo)) => {
+                    utxo_set.insert(input.prevout, std::sync::Arc::new(utxo));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return Err(RpcError::internal_error(format!(
+                        "sendrawtransaction: utxo read failed: {err}"
+                    )));
+                }
+            }
+        }
+
+        // Check if all inputs exist in the chain set or an unspent pool output.
+        for input in &tx.inputs {
+            let in_chain = utxo_set.contains_key(&input.prevout);
+            let in_pool = !in_chain
+                && mempool
+                    .get_transaction(&input.prevout.hash)
+                    .and_then(|parent| parent.outputs.get(input.prevout.index as usize).cloned())
+                    .is_some();
+            if !in_chain && !in_pool {
+                return Err(RpcError::new(
+                    RpcErrorCode::TxMissingInputs,
+                    "bad-txns-inputs-missingorspent",
+                ));
+            }
+        }
+
+        let has_witness = tx_witnesses.iter().any(|w| !w.is_empty());
+        let witness_slices = if has_witness {
+            Some(tx_witnesses)
+        } else {
+            None
+        };
+
+        // Calculate transaction fee and fee rate for maxfeerate check
+        let fee_satoshis = mempool.calculate_transaction_fee(tx, &utxo_set);
+
+        let (_, _, _, vsize) = Self::calculate_segwit_sizes(tx, witness_slices);
+        let vsize = vsize as u64;
+
+        // Calculate fee rate in BTC per kvB
+        let fee_rate_btc_per_kvb = if vsize > 0 {
+            (fee_satoshis as f64 / vsize as f64) * 1000.0 / 100_000_000.0
+        } else {
+            0.0
+        };
+
+        // Check the fee cap. allowhighfees skips it. An omitted maxfeerate is 0.10 BTC/kvB.
+        if let Some(max_feerate) = max_feerate_cap
+            && fee_rate_btc_per_kvb > max_feerate
+        {
+            return Err(RpcError::with_data(
+                RpcErrorCode::VerifyRejected,
+                format!(
+                    "Fee rate {fee_rate_btc_per_kvb} BTC/kvB exceeds maximum allowed {max_feerate} BTC/kvB"
+                ),
+                json!({
+                    "txid": txid_hex,
+                    "fee_rate": fee_rate_btc_per_kvb,
+                    "max_feerate": max_feerate,
+                    "reason": "fee_rate_too_high",
+                    "suggestions": [
+                        "Reduce the transaction fee",
+                        "Use allowhighfees=true to override this check",
+                        "Or increase the maxfeerate parameter"
+                    ]
+                }),
+            ));
+        }
+        Ok(())
+    }
+
+    fn admission_validation_error<E: std::fmt::Display>(
+        result: Result<blvm_protocol::ValidationResult, E>,
+        txid_hex: &str,
+    ) -> RpcError {
+        match result {
+            Ok(blvm_protocol::ValidationResult::Invalid(reason)) => {
+                RpcError::tx_rejected_with_context(
+                    format!("Transaction validation failed: {reason}"),
+                    Some(txid_hex),
+                    Some("validation_failed"),
+                    Some(json!({
+                        "validation_reason": reason,
+                        "suggestions": [
+                            "Review the transaction structure and ensure it follows Bitcoin protocol rules",
+                            "Check that all inputs are valid and outputs are properly formatted",
+                            "Verify that the transaction size and weight are within limits"
+                        ]
+                    })),
+                )
+            }
+            Err(e) => RpcError::internal_error(format!("Transaction validation error: {e}")),
+            Ok(_) => RpcError::internal_error("Transaction validation error"),
+        }
+    }
+
     /// Submit a package. Parents must appear before the children that spend them.
     ///
     /// Params: [["hex", ...], maxfeerate (optional), maxburnamount (optional)]
     /// A burn above the cap rejects the call before any member is admitted.
     /// Each result is the txid and, when admission failed, `error`.
     /// A different witness for a txid already in the pool is `other-wtxid` and is not admitted.
+    /// The remaining members are admitted together, so a child can pay for its parent.
     pub async fn submitpackage(&self, params: &Value) -> RpcResult<Value> {
         let rawtxs = param_array(params, 0).ok_or_else(|| {
             RpcError::missing_parameter("package", Some("array of raw transaction hex strings"))
         })?;
         if rawtxs.is_empty() {
             return Err(RpcError::invalid_params("package is empty"));
+        }
+        let max_members =
+            crate::network::package_relay::PackageValidator::default().max_package_size;
+        if rawtxs.len() > max_members {
+            return Err(RpcError::invalid_params(format!(
+                "package has more than {max_members} transactions"
+            )));
         }
         let mut decoded = Vec::with_capacity(rawtxs.len());
         for value in rawtxs {
@@ -594,6 +648,12 @@ impl RawTxRpc {
                 }
             }
         }
+        if decoded.len() > 1 {
+            let members: Vec<_> = decoded.iter().map(|(tx, _)| tx.clone()).collect();
+            if let Some(reason) = Self::validate_package(&members) {
+                return Err(RpcError::invalid_params(reason));
+            }
+        }
         let maxfeerate = params.get(1).cloned().unwrap_or(Value::Null);
         let maxburn = params.get(2).cloned().unwrap_or(Value::Null);
         let burn_cap = maxburn_param_sats(params, 2)?;
@@ -609,7 +669,8 @@ impl RawTxRpc {
             }
         }
         let mut results = Vec::with_capacity(decoded.len());
-        for (tx, witnesses) in &decoded {
+        let mut pending = Vec::new();
+        for (index, (tx, witnesses)) in decoded.iter().enumerate() {
             let txid = blvm_protocol::block::calculate_tx_id(tx);
             let txid_hex = Self::rpc_txid(&txid);
             if let Some(mempool) = &self.mempool
@@ -633,11 +694,117 @@ impl RawTxRpc {
                 }
                 continue;
             }
-            let bytes = Self::serialize_transaction_with_witness(tx, Some(witnesses));
-            let one = json!([bytes, maxfeerate, maxburn]);
-            match self.sendrawtransaction(&one).await {
-                Ok(value) => results.push(json!({"txid": value, "error": Value::Null})),
-                Err(err) => results.push(json!({"txid": txid_hex, "error": err.to_string()})),
+            results.push(json!({"txid": txid_hex, "error": Value::Null}));
+            pending.push(index);
+        }
+        let (Some(storage), Some(mempool), true) = (
+            self.storage.as_ref(),
+            self.mempool.as_ref(),
+            pending.len() > 1,
+        ) else {
+            for index in pending {
+                let (tx, witnesses) = &decoded[index];
+                let bytes = Self::serialize_transaction_with_witness(tx, Some(witnesses));
+                let one = json!([bytes, maxfeerate, maxburn]);
+                if let Err(err) = self.sendrawtransaction(&one).await {
+                    results[index]["error"] = json!(err.to_string());
+                }
+            }
+            return Ok(json!(results));
+        };
+
+        let max_feerate_cap = parse_max_feerate_btc_per_kvb(params, 1, 0.10)?;
+        let consensus = blvm_protocol::ConsensusProof::new();
+        let coin_height = mempool.unconfirmed_coin_height();
+        let mut package_outputs = blvm_protocol::UtxoSet::default();
+        let mut batch = Vec::with_capacity(pending.len());
+        let mut slots = Vec::with_capacity(pending.len());
+        for index in pending {
+            let (tx, witnesses) = &decoded[index];
+            let txid = txids[index];
+            let txid_hex = Self::rpc_txid(&txid);
+            let checked = (|| -> RpcResult<()> {
+                if spendable_output_already_unspent(storage, &txid, tx)? {
+                    return Err(RpcError::new(
+                        RpcErrorCode::TxAlreadyInChain,
+                        "Transaction outputs already in utxo set",
+                    ));
+                }
+                match consensus.validate_transaction(tx) {
+                    Ok(blvm_protocol::ValidationResult::Valid) => {}
+                    other => return Err(Self::admission_validation_error(other, &txid_hex)),
+                }
+                Self::check_admission_inputs(
+                    storage,
+                    mempool,
+                    tx,
+                    witnesses,
+                    &txid_hex,
+                    max_feerate_cap,
+                    &package_outputs,
+                )
+            })();
+            if let Err(err) = checked {
+                results[index]["error"] = json!(err.to_string());
+                continue;
+            }
+            for (vout, output) in tx.outputs.iter().enumerate() {
+                package_outputs.insert(
+                    blvm_protocol::OutPoint {
+                        hash: txid,
+                        index: vout as u32,
+                    },
+                    Arc::new(blvm_protocol::UTXO {
+                        value: output.value,
+                        script_pubkey: output.script_pubkey.clone().into(),
+                        height: coin_height,
+                        is_coinbase: false,
+                    }),
+                );
+            }
+            let witness_arg = witnesses
+                .iter()
+                .any(|w| !w.is_empty())
+                .then(|| witnesses.clone());
+            batch.push((tx.clone(), witness_arg));
+            slots.push(index);
+        }
+
+        let admitted = if batch.len() == 1 {
+            let (tx, witnesses) = batch.remove(0);
+            mempool
+                .add_transaction_with_witness(tx, witnesses)
+                .map(|ok| vec![ok])
+        } else {
+            mempool.add_package_with_witnesses(batch)
+        }
+        .map_err(|e| {
+            RpcError::internal_error(format!("Failed to add transaction to mempool: {e}"))
+        })?;
+
+        let mut accepted = Vec::new();
+        for (index, ok) in slots.into_iter().zip(admitted) {
+            if ok {
+                accepted.push((txids[index], mempool.cached_fee_basis(&txids[index])));
+            } else {
+                let err = RpcError::new(
+                    RpcErrorCode::VerifyRejected,
+                    "Transaction rejected by mempool policy",
+                );
+                results[index]["error"] = json!(err.to_string());
+            }
+        }
+        if let Some(network) = &self.network {
+            let package = accepted
+                .iter()
+                .filter_map(|(_, basis)| *basis)
+                .fold((0u64, 0u64), |(fee, vsize), (f, v)| {
+                    (fee.saturating_add(f), vsize.saturating_add(v))
+                });
+            for (txid, basis) in accepted {
+                network
+                    .announce_accepted_transaction(txid, package_announce_basis(basis, package))
+                    .await;
             }
         }
         Ok(json!(results))

@@ -179,6 +179,8 @@ impl CommitSealWorker {
                         continue;
                     }
                     let t0 = std::time::Instant::now();
+                    // Download resumes here, so filters below this height must be stored first.
+                    crate::storage::basic_filter_index::wait_for_ibd_filters(&storage, job.height);
                     if let Err(e) = storage.flush() {
                         tracing::warn!(
                             "IBD engine: body flush before commit at h={} failed: {e:#}",
@@ -1108,5 +1110,46 @@ mod bip30_in_order_tests {
         // because CommitSealWorker flushed flat files before sealing.
         flat.simulate_os_crash_truncate_unsynced().unwrap();
         assert_eq!(flat.read_block_blob(&loc).unwrap().unwrap(), payload);
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn commit_seal_worker_waits_for_queued_filters() {
+        use crate::storage::ibd_engine::UtxoDatabase;
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(crate::storage::Storage::new(dir.path().join("storage")).unwrap());
+        let db =
+            Arc::new(UtxoDatabase::open_with_commit_mode(&dir.path().join("engine"), 64, true).unwrap());
+        let blk = make_coinbase_block(10, 5_000_000_000, 0x10);
+        let txid = calculate_tx_id(&blk.transactions[0]);
+        db.append(&blk, &[txid], 10).unwrap();
+
+        let held = crate::storage::basic_filter_index::HeldIbdFilters::new(&storage, 10);
+        let mut worker = super::CommitSealWorker::spawn_with_intervals(
+            Arc::clone(&db),
+            Arc::clone(&storage),
+            1,
+            1,
+            3600,
+        )
+        .expect("commit_mode enabled");
+        worker.record_already_durable(super::CommitSealJob {
+            height: 10,
+            tip_hash: [10; 32],
+            undo_log: blvm_consensus::reorganization::BlockUndoLog::new(),
+            persist_tip: false,
+            muhash: None,
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while held.awaited() < 10 {
+            assert!(std::time::Instant::now() < deadline, "seal never waited");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(worker.last_sealed_height.load(Ordering::Acquire), 0);
+        drop(held);
+        worker.finish_and_seal(None);
+        assert_eq!(worker.last_sealed_height.load(Ordering::Acquire), 10);
     }
 }

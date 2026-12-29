@@ -1,8 +1,9 @@
 //! BIP158 basic-filter spent scripts.
 //!
-//! Skip-undo IBD leaves no undo row. Spent scripts then come from the live UTXO
-//! at connect, the transaction index, or a walk of ancestor bodies. A missing
-//! spent script fails closed.
+//! The node itself reads filters through `basic_filter_index`, which never walks
+//! ancestors. The helpers here keep their earlier behavior for outside callers:
+//! spent scripts come from undo, the transaction index, or a walk of ancestor
+//! bodies. A missing spent script fails closed.
 
 use crate::storage::Storage;
 use anyhow::{Result, anyhow};
@@ -14,6 +15,34 @@ use std::sync::{LazyLock, Mutex};
 
 static CONNECT_SPENT_SCRIPTS: LazyLock<Mutex<HashMap<Hash, Vec<Vec<u8>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static GENESIS_BLOCKS: LazyLock<Vec<(Hash, Block)>> = LazyLock::new(|| {
+    use blvm_protocol::types::Network;
+    [
+        Network::Mainnet,
+        Network::Testnet,
+        Network::Testnet4,
+        Network::Regtest,
+        Network::Signet,
+    ]
+    .into_iter()
+    .map(|network| {
+        let block = blvm_protocol::block::genesis_block(network);
+        (
+            crate::storage::hashing::header_double_sha256(&block.header),
+            block,
+        )
+    })
+    .collect()
+});
+
+/// The genesis block of a known network. Startup stores only its header.
+pub(crate) fn known_genesis_block(hash: &Hash) -> Option<Block> {
+    GENESIS_BLOCKS
+        .iter()
+        .find(|(genesis, _)| genesis == hash)
+        .map(|(_, block)| block.clone())
+}
 
 /// Keep spent scripts captured from the live UTXO during skip-undo connect.
 pub fn remember_connect_spent_scripts(hash: Hash, scripts: Vec<Vec<u8>>) {

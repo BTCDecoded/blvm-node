@@ -845,13 +845,11 @@ impl SyncCoordinator {
                                 &block.header,
                                 connect_height,
                             )?;
-                            if let Err(e) =
-                                crate::network::bip157_handler::persist_connected_basic_filter(
-                                    storage,
-                                    &block_hash,
-                                    connect_height,
-                                )
-                            {
+                            if let Err(e) = crate::storage::basic_filter_index::index_connected(
+                                storage,
+                                &block_hash,
+                                connect_height,
+                            ) {
                                 tracing::warn!(
                                     "Failed to persist compact filter at height {connect_height}: {e}"
                                 );
@@ -890,7 +888,7 @@ impl SyncCoordinator {
                     storage
                         .chain()
                         .update_tip(&block_hash, &block.header, connect_height)?;
-                    if let Err(e) = crate::network::bip157_handler::persist_connected_basic_filter(
+                    if let Err(e) = crate::storage::basic_filter_index::index_connected(
                         storage,
                         &block_hash,
                         connect_height,
@@ -905,7 +903,7 @@ impl SyncCoordinator {
                     storage
                         .chain()
                         .update_tip(&block_hash, &block.header, connect_height)?;
-                    if let Err(e) = crate::network::bip157_handler::persist_connected_basic_filter(
+                    if let Err(e) = crate::storage::basic_filter_index::index_connected(
                         storage,
                         &block_hash,
                         connect_height,
@@ -1130,6 +1128,36 @@ impl SyncCoordinator {
             connect_height,
             utxo_set,
         )
+    }
+}
+
+/// Whether a block that [`SyncCoordinator::connect_mined_block`] accepted is on
+/// the active chain. Connect also accepts blocks it only stores on a side chain
+/// or parks, and another block may already extend one that was connected.
+pub(crate) fn mined_block_is_active(storage: &Storage, hash: &blvm_protocol::Hash) -> Result<bool> {
+    #[cfg(feature = "production")]
+    {
+        let (mut cursor, tip_height) = storage.chain().get_tip_hash_and_height()?;
+        if cursor == *hash {
+            return Ok(true);
+        }
+        let blocks = storage.blocks();
+        let Some(height) = blocks.get_height_by_hash(hash)? else {
+            return Ok(false);
+        };
+        for _ in height..tip_height {
+            let Some(header) = blocks.get_header(&cursor)? else {
+                return Ok(false);
+            };
+            cursor = header.prev_block_hash;
+        }
+        Ok(cursor == *hash)
+    }
+    // Without fork choice every accepted block is connected.
+    #[cfg(not(feature = "production"))]
+    {
+        let _ = (storage, hash);
+        Ok(true)
     }
 }
 

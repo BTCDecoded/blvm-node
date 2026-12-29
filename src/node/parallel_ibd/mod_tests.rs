@@ -4804,6 +4804,21 @@ mod invalid_block_marking_c2_tests {
 
         // Tip must stop cleanly at h - 1 = 100.
         assert_eq!(storage.chain().get_height().unwrap(), Some(100));
+        // Filters cover the valid blocks only, even though the loop failed.
+        assert!(
+            storage
+                .blocks()
+                .get_filter_header(&valid_blocks[99].2)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            storage
+                .blocks()
+                .get_filter(&bad_101_hash)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             storage.chain().get_tip_hash().unwrap(),
             Some(valid_blocks[99].2)
@@ -5294,6 +5309,81 @@ mod invalid_block_marking_c2_tests {
         );
         assert!(!storage.chain().is_invalid(&bad_101_hash).unwrap());
         assert!(crate::storage::ibd_autorepair::ibd_utxo_repair_flag_present(dir.path()));
+    }
+
+    #[test]
+    #[serial_test::serial(ibd)]
+    fn ibd_indexes_filters_on_both_storage_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(dir.path()).unwrap());
+        let (genesis, genesis_hash, mut chain, height1_txid) = coinbase_chain(100, vec![0x51]);
+        let (blk, hash) = mine_regtest_block(
+            chain[99].2,
+            genesis.header.timestamp + 1070,
+            vec![
+                regtest_coinbase(101, 0x21, vec![0x52]),
+                spend_of(height1_txid, 0, 4_999_999_000),
+            ],
+        );
+        let expected =
+            blvm_protocol::bip158::build_block_filter(&hash, &blk.transactions, &[vec![0x51]])
+                .unwrap();
+        chain.push((101, blk, hash));
+
+        // The flush path: two earlier coins and a same-block spend in one block.
+        let txid = blvm_consensus::block::calculate_tx_id;
+        let with_script = |mut tx: Transaction, script: u8| {
+            tx.outputs[0].script_pubkey = vec![script];
+            tx
+        };
+        let parent = with_script(
+            spend_of(txid(&chain[100].1.transactions[1]), 0, 4_999_998_000),
+            0x53,
+        );
+        let mut child = with_script(spend_of(txid(&parent), 0, 9_999_997_000), 0x54);
+        let other = spend_of(txid(&chain[1].1.transactions[0]), 0, 0).inputs[0].clone();
+        child.inputs = vec![child.inputs[0].clone(), other].into();
+        let (next, next_hash) = mine_regtest_block(
+            hash,
+            genesis.header.timestamp + 1080,
+            vec![regtest_coinbase(102, 0x22, vec![0x55]), parent, child],
+        );
+        let next_expected = blvm_protocol::bip158::build_block_filter(
+            &next_hash,
+            &next.transactions,
+            &[vec![0x51]],
+        )
+        .unwrap();
+        chain.push((102, next, next_hash));
+        let feed = store_regtest_chain(&storage, &genesis, genesis_hash, &chain);
+        // Bodies already on disk take the skip path.
+        for (h, blk, _) in &chain {
+            if h % 2 == 1 {
+                storage.blocks().store_block(blk).unwrap();
+            }
+        }
+        let engine_path = dir.path().join("ibd_engine").join("utxo.db");
+        std::fs::create_dir_all(engine_path.parent().unwrap()).unwrap();
+        run_loop_over_blocks(Arc::clone(&storage), &engine_path, 1, 102, &feed, true).unwrap();
+
+        for (h, _, hash) in &chain {
+            assert!(
+                storage.blocks().get_filter(hash).unwrap().is_some(),
+                "body {h}"
+            );
+            assert!(
+                storage.blocks().get_filter_header(hash).unwrap().is_some(),
+                "header {h}"
+            );
+        }
+        let (_, stored) = storage.blocks().get_filter(&hash).unwrap().unwrap();
+        assert_eq!(&stored, expected.filter_data.as_ref());
+        let (_, stored) = storage.blocks().get_filter(&next_hash).unwrap().unwrap();
+        assert_eq!(&stored, next_expected.filter_data.as_ref());
+        let tip = crate::storage::basic_filter_index::indexed_tip(&storage)
+            .unwrap()
+            .unwrap();
+        assert_eq!((tip.height, tip.hash), (102, next_hash));
     }
 
     #[test]

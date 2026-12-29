@@ -1794,6 +1794,34 @@ impl Tree for Heed3Tree {
         Box::new(items.into_iter())
     }
 
+    fn range_keys_limit(
+        &self,
+        start: &[u8],
+        end_inclusive: &[u8],
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        use std::ops::Bound;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let _permit = self.txn_gate.enter();
+        let rtxn = self
+            .env
+            .read_txn()
+            .map_err(|e| anyhow::anyhow!("heed3 range_keys_limit read txn: {e}"))?;
+        let bounds = (Bound::Included(start), Bound::Included(end_inclusive));
+        let iter = self
+            .db
+            .range(&rtxn, &bounds)
+            .map_err(|e| anyhow::anyhow!("heed3 range_keys_limit: {e}"))?;
+        let mut keys = Vec::new();
+        for item in iter.take(limit) {
+            let (k, _) = item.map_err(|e| anyhow::anyhow!("heed3 range_keys_limit: {e}"))?;
+            keys.push(k.to_vec());
+        }
+        Ok(keys)
+    }
+
     fn batch(&self) -> Result<Box<dyn BatchWriter + '_>> {
         Ok(Box::new(Heed3BatchWriter {
             env: Arc::clone(&self.env),

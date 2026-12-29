@@ -169,6 +169,23 @@ pub trait Tree: Send + Sync {
         }))
     }
 
+    /// At most `limit` keys in the inclusive range `[start, end_inclusive]`.
+    /// Backends override this so they stop scanning at `limit` and skip value copies.
+    fn range_keys_limit(
+        &self,
+        start: &[u8],
+        end_inclusive: &[u8],
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.range(start, end_inclusive)
+            .take(limit)
+            .map(|item| item.map(|(key, _)| key))
+            .collect()
+    }
+
     /// Bulk-load pre-sorted key-value pairs in a single operation.
     ///
     /// `sorted_kv` **must** be in lexicographically ascending key order (same comparator as the
@@ -1265,6 +1282,28 @@ pub(crate) mod redb_impl {
                 }
             }
             Box::new(items.into_iter())
+        }
+
+        fn range_keys_limit(
+            &self,
+            start: &[u8],
+            end_inclusive: &[u8],
+            limit: usize,
+        ) -> Result<Vec<Vec<u8>>> {
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let read_txn = self.db.begin_read()?;
+            let table = read_txn.open_table(*self.table_def)?;
+            let mut keys = Vec::new();
+            for item_result in table.range::<&[u8]>(start..=end_inclusive)? {
+                let (key, _) = item_result?;
+                keys.push(key.value().to_vec());
+                if keys.len() >= limit {
+                    break;
+                }
+            }
+            Ok(keys)
         }
 
         fn iter(&self) -> Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + '_> {
@@ -2368,6 +2407,34 @@ pub mod rocksdb_impl {
                 }
             }
             Box::new(items.into_iter())
+        }
+
+        fn range_keys_limit(
+            &self,
+            start: &[u8],
+            end_inclusive: &[u8],
+            limit: usize,
+        ) -> Result<Vec<Vec<u8>>> {
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let cf = self.cf()?;
+            let iter = self.db.iterator_cf(
+                cf,
+                rocksdb::IteratorMode::From(start, rocksdb::Direction::Forward),
+            );
+            let mut keys = Vec::new();
+            for item in iter {
+                let (k, _) = item.map_err(|e| anyhow::anyhow!("RocksDB iteration error: {e}"))?;
+                if k.as_ref() > end_inclusive {
+                    break;
+                }
+                keys.push(k.to_vec());
+                if keys.len() >= limit {
+                    break;
+                }
+            }
+            Ok(keys)
         }
 
         fn iter(&self) -> Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + '_> {

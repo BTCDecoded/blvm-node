@@ -29,36 +29,6 @@ fn resolve_active_stop(storage: &Storage, stop_hash: &Hash) -> Result<Option<u32
     }
 }
 
-fn persist_filter_header(
-    storage: &Storage,
-    hash: &Hash,
-    prev_block_hash: &Hash,
-    filter: &[u8],
-) -> Result<()> {
-    let prev_header = if *prev_block_hash == [0u8; 32] {
-        [0u8; 32]
-    } else if let Some(prev) = storage.blocks().get_filter_header(prev_block_hash)? {
-        prev
-    } else {
-        return Ok(());
-    };
-    let filter_hash = blvm_protocol::bip157::hash256(filter);
-    let header = blvm_protocol::bip157::hash256_concat(&filter_hash, &prev_header);
-    storage.blocks().store_filter_header(hash, &header)?;
-    Ok(())
-}
-
-fn persist_filter_body(
-    storage: &Storage,
-    hash: &Hash,
-    filter: &blvm_protocol::bip158::CompactBlockFilter,
-) -> Result<()> {
-    storage
-        .blocks()
-        .store_filter(hash, filter.num_elements, filter.filter_data.as_slice())?;
-    Ok(())
-}
-
 fn stored_basic_filter(
     storage: &Storage,
     hash: &Hash,
@@ -75,142 +45,36 @@ fn stored_basic_filter(
 /// Persist the basic filter and header for one connected block.
 pub fn persist_connected_basic_filter(storage: &Storage, hash: &Hash, height: u64) -> Result<()> {
     let filter_service = BlockFilterService::new();
-    let height = u32::try_from(height).unwrap_or(u32::MAX);
-    let filter = load_or_build_basic_filter(storage, &filter_service, hash, height)?;
-    persist_filter_body(storage, hash, &filter)?;
-    Ok(())
-}
-
-/// Persist stored filters through `stop_height` when the node serves them.
-pub fn persist_filters_through(storage: &Storage, stop_height: u32) -> Result<()> {
-    let filter_service = BlockFilterService::new();
-    ensure_filter_headers_through(storage, &filter_service, stop_height)
-}
-
-fn load_or_build_basic_filter(
-    storage: &Storage,
-    filter_service: &BlockFilterService,
-    hash: &Hash,
-    height: u32,
-) -> Result<blvm_protocol::bip158::CompactBlockFilter> {
     let spent = crate::storage::basic_filter::spent_scripts_for_basic_filter(storage, hash)?;
     let Some(outputs) = storage.blocks().output_scripts_and_prev_hash(hash)? else {
         return Err(anyhow!("block body missing for filter"));
     };
     let spent_refs: Vec<&[u8]> = spent.iter().map(Vec::as_slice).collect();
-    let scripts = outputs.scripts.slices();
     let filter = filter_service.generate_and_cache_filter_for_scripts(
-        scripts,
+        outputs.scripts.slices(),
         &spent_refs,
         *hash,
+        u32::try_from(height).unwrap_or(u32::MAX),
+    )?;
+    let entry = crate::storage::basic_filter_index::PendingFilter {
         height,
-    )?;
-    persist_filter_header(
-        storage,
-        hash,
-        &outputs.prev_hash,
-        filter.filter_data.as_slice(),
-    )?;
-    persist_filter_body(storage, hash, &filter)?;
-    Ok(filter)
-}
-
-pub(crate) fn ensure_filter_headers_through(
-    storage: &Storage,
-    filter_service: &BlockFilterService,
-    stop_height: u32,
-) -> Result<()> {
-    for height in 0..=stop_height {
-        let Some(hash) = storage.blocks().get_hash_by_height(u64::from(height))? else {
-            return Err(anyhow!("active chain missing height {height}"));
-        };
-        let filter = load_or_build_basic_filter(storage, filter_service, &hash, height)?;
-        if storage.blocks().get_filter_header(&hash)?.is_none() {
-            let prev_header = if height == 0 {
-                [0u8; 32]
-            } else {
-                let prev_hash = storage
-                    .blocks()
-                    .get_hash_by_height(u64::from(height - 1))?
-                    .ok_or_else(|| anyhow!("active chain missing height {}", height - 1))?;
-                storage
-                    .blocks()
-                    .get_filter_header(&prev_hash)?
-                    .ok_or_else(|| anyhow!("parent filter header is absent"))?
-            };
-            let filter_hash = blvm_protocol::bip157::hash256(filter.filter_data.as_slice());
-            let header = blvm_protocol::bip157::hash256_concat(&filter_hash, &prev_header);
-            storage.blocks().store_filter_header(&hash, &header)?;
-        }
-    }
+        hash: *hash,
+        prev: outputs.prev_hash,
+        filter,
+    };
+    crate::storage::basic_filter_index::append(storage, std::slice::from_ref(&entry))?;
     Ok(())
 }
 
-/// Persist complete basic filters and headers for blocks flushed during IBD.
-#[cfg(feature = "production")]
-pub(crate) fn persist_ibd_flushed_basic_filters(
-    storage: &Storage,
-    hashes: &[Hash],
-    heights: &[u64],
-    undos: &[blvm_consensus::reorganization::BlockUndoLog],
-) -> Result<()> {
-    let filter_service = BlockFilterService::new();
-    for (i, hash) in hashes.iter().enumerate() {
-        let height = u32::try_from(heights[i]).unwrap_or(u32::MAX);
-        if height > 0 {
-            let parent_missing = match storage.blocks().get_hash_by_height(u64::from(height - 1))? {
-                Some(prev) => storage.blocks().get_filter_header(&prev)?.is_none(),
-                None => true,
-            };
-            if parent_missing {
-                ensure_filter_headers_through(storage, &filter_service, height - 1)?;
-            }
+/// Extend the stored filter index through `stop_height`.
+pub fn persist_filters_through(storage: &Storage, stop_height: u32) -> Result<()> {
+    use crate::storage::basic_filter_index::{CatchUp, catch_up};
+    match catch_up(storage, Some(u64::from(stop_height)))? {
+        CatchUp::MissingBody(height) => {
+            Err(anyhow!("block body missing for filter at height {height}"))
         }
-        let needed = storage
-            .blocks()
-            .get_block(hash)?
-            .map(|block| {
-                block
-                    .transactions
-                    .iter()
-                    .filter(|tx| !blvm_protocol::transaction::is_coinbase(tx))
-                    .map(|tx| tx.inputs.len())
-                    .sum::<usize>()
-            })
-            .unwrap_or(0);
-        let spent = crate::storage::basic_filter::take_connect_spent_scripts(hash)
-            .or_else(|| {
-                undos.get(i).and_then(|undo| {
-                    crate::storage::basic_filter::spent_scripts_from_undo(undo, needed)
-                })
-            })
-            .map(Ok)
-            .unwrap_or_else(|| {
-                crate::storage::basic_filter::spent_scripts_for_basic_filter(storage, hash)
-            })?;
-        let Some(outputs) = storage.blocks().output_scripts_and_prev_hash(hash)? else {
-            return Err(anyhow!("block body missing for filter"));
-        };
-        let spent_refs: Vec<&[u8]> = spent.iter().map(Vec::as_slice).collect();
-        let scripts = outputs.scripts.slices();
-        let filter = filter_service.generate_and_cache_filter_for_scripts(
-            scripts,
-            &spent_refs,
-            *hash,
-            height,
-        )?;
-        persist_filter_header(
-            storage,
-            hash,
-            &outputs.prev_hash,
-            filter.filter_data.as_slice(),
-        )?;
-        persist_filter_body(storage, hash, &filter)?;
-        if storage.blocks().get_filter_header(hash)?.is_none() {
-            return Err(anyhow!("filter header was not stored"));
-        }
+        CatchUp::Done | CatchUp::Stopped => Ok(()),
     }
-    Ok(())
 }
 
 /// Handle GetCfilters request

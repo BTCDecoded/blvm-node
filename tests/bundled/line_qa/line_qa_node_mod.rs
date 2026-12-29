@@ -15,7 +15,9 @@ async fn with_config_rejects_a_fee_estimator_with_both_sources_off() {
         dir.path().to_str().expect("path"),
         network_addr,
         rpc_addr,
-        Some(ProtocolVersion::Regtest),
+        // `Node::new` sets the process-wide network magic. Mainnet keeps the
+        // default that other tests in this binary parse messages with.
+        Some(ProtocolVersion::BitcoinV1),
     )
     .expect("node");
 

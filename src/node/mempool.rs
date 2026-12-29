@@ -2769,6 +2769,35 @@ impl MempoolManager {
         Ok(fee)
     }
 
+    /// Load the confirmed prevouts of every transaction a replacement would remove.
+    fn fill_displaced_prevouts(&self, displaced: &HashSet<Hash>, utxo_set: &mut UtxoSet) {
+        let displaced_txs: Vec<Transaction> = {
+            let pool = self.pool_lock();
+            displaced
+                .iter()
+                .filter_map(|hash| pool.transactions.get(hash).cloned())
+                .collect()
+        };
+        for displaced_tx in &displaced_txs {
+            self.fill_snapshot_misses(displaced_tx, utxo_set);
+            for input in &displaced_tx.inputs {
+                if utxo_set.contains_key(&input.prevout) {
+                    continue;
+                }
+                if let Some(utxo) = self
+                    .utxo_set_arc
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(|arc| arc.try_lock().ok())
+                    .and_then(|guard| guard.get(&input.prevout).cloned())
+                {
+                    utxo_set.insert(input.prevout, utxo);
+                }
+            }
+        }
+    }
+
     /// True when `tx` spends an output a pooled transaction already spends and
     /// admission would refuse the replacement. Does not remove anything.
     fn replacement_rejects(
@@ -2804,6 +2833,11 @@ impl MempoolManager {
             .as_ref()
             .map(|policy| policy.incremental_relay_fee)
             .unwrap_or(100);
+        // Callers load only the candidate's prevouts. Price the displaced
+        // transactions from the same coins admission reads.
+        let mut priced = utxo_set.clone();
+        self.fill_displaced_prevouts(&displaced, &mut priced);
+        let utxo_set = &priced;
         let (displaced_fee, _) = self.package_fee_and_vsize(&displaced, utxo_set);
         let new_fee = self.calculate_transaction_fee(tx, utxo_set) as i64;
         let bandwidth = (incremental as u128)
@@ -3204,9 +3238,10 @@ impl MempoolManager {
         Ok(flags)
     }
 
-    /// Parents and the last transaction whose own fee is below `rate` satoshis per
-    /// 1,000 virtual bytes, when those parents and that child together meet it.
-    /// The child is counted once.
+    /// Parents whose own fee is below `rate` satoshis per 1,000 virtual bytes,
+    /// when those parents and the last transaction together meet it.
+    /// Parents that already meet `rate` on their own are left out so a parent
+    /// cannot pay for a zero-fee child or a sibling parent.
     fn package_relay_waivers(
         &self,
         txs: &[(Transaction, Option<Vec<Witness>>)],
@@ -3233,11 +3268,14 @@ impl MempoolManager {
             }
             let tx_fee = self.calculate_transaction_fee(tx, utxo);
             let tx_vsize = self.admit_vsize(tx, witnesses.as_deref(), utxo).0;
-            fee = fee.saturating_add(tx_fee);
-            vsize = vsize.saturating_add(tx_vsize);
             let own_required = (rate as u128)
                 .saturating_mul(tx_vsize as u128)
                 .div_ceil(1000);
+            if !is_last && (tx_fee as u128) >= own_required {
+                continue;
+            }
+            fee = fee.saturating_add(tx_fee);
+            vsize = vsize.saturating_add(tx_vsize);
             if (tx_fee as u128) < own_required {
                 below.push(ids[index]);
             }
@@ -3828,31 +3866,7 @@ impl MempoolManager {
             // beats each conflict and stays under their sum still deletes both.
             let displaced: HashSet<Hash> = conflicting_tx_hashes.iter().copied().collect();
             if utxo_wired {
-                let displaced_txs: Vec<Transaction> = {
-                    let pool = self.pool_lock();
-                    displaced
-                        .iter()
-                        .filter_map(|hash| pool.transactions.get(hash).cloned())
-                        .collect()
-                };
-                for displaced_tx in &displaced_txs {
-                    self.fill_snapshot_misses(displaced_tx, &mut utxo_snapshot);
-                    for input in &displaced_tx.inputs {
-                        if utxo_snapshot.contains_key(&input.prevout) {
-                            continue;
-                        }
-                        if let Some(utxo) = self
-                            .utxo_set_arc
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .as_ref()
-                            .and_then(|arc| arc.try_lock().ok())
-                            .and_then(|guard| guard.get(&input.prevout).cloned())
-                        {
-                            utxo_snapshot.insert(input.prevout, utxo);
-                        }
-                    }
-                }
+                self.fill_displaced_prevouts(&displaced, &mut utxo_snapshot);
             }
             let (displaced_fee, _) = self.package_fee_and_vsize(&displaced, &utxo_snapshot);
             let new_fee = self.calculate_transaction_fee(&tx, &utxo_snapshot) as i64;
