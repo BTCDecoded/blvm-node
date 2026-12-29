@@ -318,17 +318,11 @@ impl NetworkRpc {
                 "Peer {address} is not connected"
             )));
         };
-        use crate::network::transport::TransportAddr;
-        let transport_addr = TransportAddr::Tcp(addr);
-        let mut peer_manager = network.peer_manager().await;
-        if peer_manager.get_peer(&transport_addr).is_none() {
+        if !network.disconnect_peer(addr).await {
             return Err(RpcError::invalid_params(format!(
                 "Peer {address} is not connected"
             )));
         }
-        peer_manager.remove_peer(&transport_addr);
-        drop(peer_manager);
-        network.peer_states().write().await.remove(&addr);
         Ok(Value::Null)
     }
 

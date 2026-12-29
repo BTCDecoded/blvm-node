@@ -3168,16 +3168,8 @@ async fn getblocks_reply_follows_the_stored_witnessed_bit() {
 #[tokio::test]
 async fn cmpctblock_that_misses_its_target_gets_no_reply() {
     use std::collections::HashSet;
-    let mut node = wired().await;
-    let mut block = serve_fixture_block(vec![fixture_spend(1), fixture_spend(2)]);
-    let ids: Vec<_> = block
-        .transactions
-        .iter()
-        .map(blvm_protocol::block::calculate_tx_id)
-        .collect();
-    block.header.merkle_root =
-        blvm_protocol::mining::calculate_merkle_root_from_tx_ids(&ids).unwrap();
-    blvm_protocol::pow::meet_regtest_proof_of_work(&mut block.header);
+    let (mut node, tip) = wired_at_height_one().await;
+    let mut block = compact_child(&tip, 1);
     let honest = block.clone();
     // A valid target whose hash misses it: `check_proof_of_work` returns Ok(false).
     while blvm_protocol::pow::check_proof_of_work(&block.header).unwrap() {
@@ -3552,4 +3544,923 @@ async fn a_connected_block_relay_only_address_is_not_relayed() {
         .unwrap();
     assert!(node.incoming.try_recv().is_ok());
     assert!(hidden_rx.try_recv().is_err());
+}
+
+const COMPACT_FIXTURE_COIN: OutPoint = OutPoint {
+    hash: [0x77; 32],
+    index: 0,
+};
+
+/// A wired node whose tip is one block above genesis.
+async fn wired_at_height_one() -> (Wired, BlockHeader) {
+    let (node, genesis_hash, genesis) = unsolicited_genesis().await;
+    let tip = BlockHeader {
+        prev_block_hash: genesis_hash,
+        merkle_root: [9u8; 32],
+        timestamp: genesis.timestamp + 1,
+        ..genesis
+    };
+    let tip_hash = block_hash_from_header(&tip);
+    node.storage
+        .blocks()
+        .store_headers_batch(&[(tip_hash, tip.clone(), 1)])
+        .unwrap();
+    node.storage.chain().update_tip(&tip_hash, &tip, 1).unwrap();
+    node.storage
+        .utxos()
+        .add_utxo(
+            &COMPACT_FIXTURE_COIN,
+            &UTXO {
+                value: 50_000,
+                script_pubkey: vec![OP_1].into(),
+                height: 1,
+                is_coinbase: true,
+            },
+        )
+        .unwrap();
+    (node, tip)
+}
+
+fn compact_child(parent: &BlockHeader, tag: u8) -> blvm_protocol::Block {
+    let transactions = vec![fixture_spend(tag), fixture_spend(tag + 100)];
+    let mut header = BlockHeader {
+        version: 4,
+        prev_block_hash: block_hash_from_header(parent),
+        merkle_root: blvm_protocol::mining::calculate_merkle_root(&transactions).unwrap(),
+        timestamp: parent.timestamp + 1,
+        bits: 0x207f_ffff,
+        nonce: 0,
+    };
+    blvm_protocol::pow::meet_regtest_proof_of_work(&mut header);
+    blvm_protocol::Block {
+        header,
+        transactions: transactions.into(),
+    }
+}
+
+fn compact_of(block: &blvm_protocol::Block, whole: bool) -> blvm_protocol::bip152::CompactBlock {
+    let prefilled = if whole {
+        std::collections::HashSet::from([0, 1])
+    } else {
+        std::collections::HashSet::from([0])
+    };
+    crate::network::compact_blocks::create_compact_block(block, 7, &prefilled)
+}
+
+async fn second_peer(node: &Wired) -> (SocketAddr, tokio::sync::mpsc::Receiver<Vec<u8>>) {
+    let addr: SocketAddr = "127.0.0.2:18444".parse().unwrap();
+    let (conn, rx) = Peer::pair_for_testing(addr);
+    node.manager
+        .peer_manager_mutex()
+        .lock()
+        .await
+        .add_peer(TransportAddr::Tcp(addr), conn)
+        .unwrap();
+    (addr, rx)
+}
+
+fn requested_block(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>) -> Option<[u8; 32]> {
+    let bytes = rx.try_recv().ok()?;
+    match ProtocolParser::parse_message(&bytes).unwrap() {
+        ProtocolMessage::GetData(msg) => Some(msg.inventory[0].hash),
+        other => panic!("expected getdata, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn cmpctblock_credits_its_sender_and_is_rebuilt_once() {
+    let (mut node, tip) = wired_at_height_one().await;
+    let block = compact_child(&tip, 1);
+    let hash = block_hash_from_header(&block.header);
+
+    node.manager
+        .handle_cmpctblock(node.peer, &compact_of(&block, true))
+        .await
+        .unwrap();
+    assert_eq!(node.manager.pending_block_queue_len(), 1);
+    assert_eq!(
+        node.storage.blocks().get_hash_by_height(2).unwrap(),
+        Some(hash)
+    );
+    assert_eq!(
+        node.manager.peer_states().read().await[&node.peer].known_header_height,
+        Some(2)
+    );
+    assert!(
+        node.manager
+            .peer_manager_mutex()
+            .lock()
+            .await
+            .get_peer(&TransportAddr::Tcp(node.peer))
+            .unwrap()
+            .last_block_announcement()
+            .is_some()
+    );
+
+    // Queued but not stored yet.
+    node.manager
+        .handle_cmpctblock(node.peer, &compact_of(&block, false))
+        .await
+        .unwrap();
+    assert!(next_reply(&mut node).is_none());
+
+    // Stored, and no longer remembered.
+    *node.manager.recent_compact.lock().unwrap() = Default::default();
+    node.storage.blocks().store_block(&block).unwrap();
+    node.manager
+        .handle_cmpctblock(node.peer, &compact_of(&block, false))
+        .await
+        .unwrap();
+    assert!(next_reply(&mut node).is_none());
+    assert_eq!(node.manager.pending_block_queue_len(), 1);
+}
+
+#[tokio::test]
+async fn cmpctblock_off_the_chain_is_ignored() {
+    let (mut node, tip) = wired_at_height_one().await;
+    let orphan = compact_child(&header(), 1);
+    let mut late = compact_child(&tip, 2);
+    late.header.timestamp = crate::utils::current_timestamp() + 8000;
+    blvm_protocol::pow::meet_regtest_proof_of_work(&mut late.header);
+    // The parent header is known, but nobody is fetching its body.
+    let parent = compact_child(&tip, 3);
+    let parent_hash = block_hash_from_header(&parent.header);
+    node.storage
+        .blocks()
+        .store_headers_batch(&[(parent_hash, parent.header.clone(), 2)])
+        .unwrap();
+    let early = compact_child(&parent.header, 4);
+
+    for block in [&orphan, &late, &early] {
+        node.manager
+            .handle_cmpctblock(node.peer, &compact_of(block, false))
+            .await
+            .unwrap();
+        assert!(next_reply(&mut node).is_none());
+    }
+    assert!(node.manager.pending_compact.lock().unwrap().is_empty());
+
+    for block in [&parent, &early] {
+        node.manager
+            .handle_cmpctblock(node.peer, &compact_of(block, false))
+            .await
+            .unwrap();
+        assert!(matches!(
+            next_reply(&mut node),
+            Some(ProtocolMessage::GetBlockTxn(_))
+        ));
+    }
+
+    // At genesis, initial sync owns block download.
+    let (mut fresh, _, genesis) = unsolicited_genesis().await;
+    fresh
+        .manager
+        .handle_cmpctblock(fresh.peer, &compact_of(&compact_child(&genesis, 1), false))
+        .await
+        .unwrap();
+    assert!(next_reply(&mut fresh).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_cmpctblock_is_fetched_whole_from_another_announcer() {
+    let (mut node, tip) = wired_at_height_one().await;
+    let (other, mut other_rx) = second_peer(&node).await;
+    let block = compact_child(&tip, 1);
+    let hash = block_hash_from_header(&block.header);
+    let compact = compact_of(&block, false);
+    node.manager
+        .handle_cmpctblock(node.peer, &compact)
+        .await
+        .unwrap();
+    node.manager
+        .handle_cmpctblock(other, &compact)
+        .await
+        .unwrap();
+    assert!(next_reply(&mut node).is_some());
+    assert!(other_rx.try_recv().is_err());
+    assert!(
+        node.manager
+            .inventory()
+            .lock()
+            .unwrap()
+            .has_pending_request(&hash)
+    );
+
+    tokio::time::sleep(crate::network::compact_relay::COMPACT_FILL_TIMEOUT * 2).await;
+    assert_eq!(requested_block(&mut other_rx), Some(hash));
+    assert!(next_reply(&mut node).is_none());
+    assert!(node.manager.pending_compact.lock().unwrap().is_empty());
+
+    // With no other announcer the owner is asked.
+    let lone = compact_child(&tip, 2);
+    node.manager
+        .handle_cmpctblock(node.peer, &compact_of(&lone, false))
+        .await
+        .unwrap();
+    assert!(next_reply(&mut node).is_some());
+    tokio::time::sleep(crate::network::compact_relay::COMPACT_FILL_TIMEOUT * 2).await;
+    assert_eq!(
+        requested_block(&mut node.incoming),
+        Some(block_hash_from_header(&lone.header))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_departed_cmpctblock_owner_hands_off_to_another_announcer() {
+    let (node, tip) = wired_at_height_one().await;
+    let (other, mut other_rx) = second_peer(&node).await;
+    let block = compact_child(&tip, 1);
+    let compact = compact_of(&block, false);
+    node.manager
+        .handle_cmpctblock(node.peer, &compact)
+        .await
+        .unwrap();
+    node.manager
+        .handle_cmpctblock(other, &compact)
+        .await
+        .unwrap();
+
+    crate::network::network_message_dispatch::handle_network_message(
+        &node.manager,
+        NetworkMessage::PeerDisconnected(TransportAddr::Tcp(node.peer)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        requested_block(&mut other_rx),
+        Some(block_hash_from_header(&block.header))
+    );
+    assert!(node.manager.pending_compact.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cmpctblock_waits_for_live_utxo_state() {
+    let (mut node, tip) = wired_at_height_one().await;
+    node.storage
+        .utxos()
+        .remove_utxo(&COMPACT_FIXTURE_COIN)
+        .unwrap();
+    node.manager
+        .handle_cmpctblock(node.peer, &compact_of(&compact_child(&tip, 1), false))
+        .await
+        .unwrap();
+    assert!(next_reply(&mut node).is_none());
+    assert!(node.manager.pending_compact.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_rebuilt_cmpctblock_stays_in_flight_until_processed() {
+    let (node, tip) = wired_at_height_one().await;
+    let in_flight = |hash| {
+        node.manager
+            .inventory()
+            .lock()
+            .unwrap()
+            .has_pending_request(&hash)
+    };
+    let block = compact_child(&tip, 1);
+    let hash = block_hash_from_header(&block.header);
+    node.manager
+        .handle_cmpctblock(node.peer, &compact_of(&block, true))
+        .await
+        .unwrap();
+    assert!(in_flight(hash));
+    node.manager.finish_compact(&hash, true).await;
+    assert!(!in_flight(hash));
+
+    // A full body that arrives first ends the assembly once it is accepted.
+    let other = compact_child(&tip, 2);
+    let other_hash = block_hash_from_header(&other.header);
+    node.manager
+        .handle_cmpctblock(node.peer, &compact_of(&other, false))
+        .await
+        .unwrap();
+    assert!(in_flight(other_hash));
+    node.manager
+        .enqueue_unsolicited_block_payload(node.peer, other_hash, vec![0; 80])
+        .await
+        .unwrap();
+    assert!(in_flight(other_hash));
+    node.manager.finish_compact(&other_hash, false).await;
+    assert!(in_flight(other_hash));
+    assert_eq!(node.manager.pending_compact.lock().unwrap().len(), 1);
+    node.manager.finish_compact(&other_hash, true).await;
+    assert!(!in_flight(other_hash));
+    assert!(node.manager.pending_compact.lock().unwrap().is_empty());
+}
+
+fn in_flight(node: &Wired, hash: &[u8; 32]) -> bool {
+    node.manager
+        .inventory()
+        .lock()
+        .unwrap()
+        .has_pending_request(hash)
+}
+
+fn pending_count(node: &Wired) -> usize {
+    node.manager.pending_compact.lock().unwrap().len()
+}
+
+fn fill_of(block: &blvm_protocol::Block) -> crate::network::protocol::BlockTxnMessage {
+    crate::network::protocol::BlockTxnMessage {
+        block_hash: block_hash_from_header(&block.header),
+        transactions: vec![block.transactions[1].clone()],
+        witnesses: None,
+    }
+}
+
+async fn offer(node: &Wired, peer: SocketAddr, block: &blvm_protocol::Block, whole: bool) {
+    node.manager
+        .handle_cmpctblock(peer, &compact_of(block, whole))
+        .await
+        .unwrap();
+}
+
+fn remine(mut block: blvm_protocol::Block) -> blvm_protocol::Block {
+    block.header.nonce = 0;
+    blvm_protocol::pow::meet_regtest_proof_of_work(&mut block.header);
+    block
+}
+
+async fn extra_peer(node: &Wired, host: u8) -> (SocketAddr, tokio::sync::mpsc::Receiver<Vec<u8>>) {
+    let addr = SocketAddr::from(([127, 0, 1, host], 18444));
+    let (conn, rx) = Peer::pair_for_testing(addr);
+    node.manager
+        .peer_manager_mutex()
+        .lock()
+        .await
+        .add_peer(TransportAddr::Tcp(addr), conn)
+        .unwrap();
+    let mut state = PeerState::new();
+    state.handshake_complete = true;
+    node.manager.peer_states().write().await.insert(addr, state);
+    (addr, rx)
+}
+
+#[tokio::test]
+async fn a_filled_cmpctblock_reaches_the_queue_over_the_wire() {
+    use crate::network::protocol::CompactBlockMessage;
+    let (mut node, tip) = wired_at_height_one().await;
+    let block = compact_child(&tip, 1);
+    let hash = block_hash_from_header(&block.header);
+    let wire = |message: ProtocolMessage| {
+        let bytes = ProtocolParser::serialize_message(&message).unwrap();
+        (ProtocolParser::parse_message(&bytes).unwrap(), bytes)
+    };
+    let (message, bytes) = wire(ProtocolMessage::CmpctBlock(CompactBlockMessage {
+        compact_block: compact_of(&block, false),
+    }));
+    node.manager
+        .dispatch_protocol_message(node.peer, &message, bytes)
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_reply(&mut node),
+        Some(ProtocolMessage::GetBlockTxn(_))
+    ));
+    let best = node
+        .manager
+        .peer_manager_mutex()
+        .lock()
+        .await
+        .get_peer(&TransportAddr::Tcp(node.peer))
+        .unwrap()
+        .best_block_height();
+    assert_eq!(best, Some(2));
+
+    // An `inv` for the same block does not start a second download.
+    let inv =
+        ProtocolParser::serialize_message(&inv_of(crate::network::inventory::MSG_BLOCK, &[hash]))
+            .unwrap();
+    node.manager
+        .process_announced_block_inventory(&inv, node.peer)
+        .await
+        .unwrap();
+    assert!(next_reply(&mut node).is_none());
+
+    let (message, bytes) = wire(ProtocolMessage::BlockTxn(fill_of(&block)));
+    node.manager
+        .dispatch_protocol_message(node.peer, &message, bytes)
+        .await
+        .unwrap();
+    let queued = node.manager.try_recv_block().unwrap();
+    let (rebuilt, _) = crate::node::block_processor::parse_block_from_wire(&queued).unwrap();
+    assert_eq!(rebuilt, block);
+    assert!(in_flight(&node, &hash));
+    assert_eq!(pending_count(&node), 0);
+}
+
+#[tokio::test]
+async fn a_later_announcer_of_a_known_cmpctblock_is_credited() {
+    let (node, tip) = wired_at_height_one().await;
+    let (other, mut other_rx) = extra_peer(&node, 1).await;
+    let block = compact_child(&tip, 1);
+    offer(&node, node.peer, &block, true).await;
+    offer(&node, other, &block, false).await;
+    assert!(other_rx.try_recv().is_err());
+    assert_eq!(
+        node.manager.peer_states().read().await[&other].known_header_height,
+        Some(2)
+    );
+    assert!(
+        node.manager
+            .peer_manager_mutex()
+            .lock()
+            .await
+            .get_peer(&TransportAddr::Tcp(other))
+            .unwrap()
+            .last_block_announcement()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn cmpctblock_admission_covers_the_tip_and_sixteen_above() {
+    let (mut node, tip) = wired_at_height_one().await;
+    let blocks = node.storage.blocks();
+    let genesis = blocks.get_header(&tip.prev_block_hash).unwrap().unwrap();
+    blocks
+        .store_block(&blvm_protocol::Block {
+            header: genesis.clone(),
+            transactions: Vec::new().into_boxed_slice(),
+        })
+        .unwrap();
+
+    // A sibling of the tip is rebuilt and leaves the active height alone.
+    let sibling = compact_child(&genesis, 1);
+    let sibling_hash = block_hash_from_header(&sibling.header);
+    offer(&node, node.peer, &sibling, true).await;
+    assert_eq!(node.manager.pending_block_queue_len(), 1);
+    assert_eq!(
+        blocks.get_hash_by_height(1).unwrap(),
+        Some(block_hash_from_header(&tip))
+    );
+    assert_eq!(blocks.get_height_by_hash(&sibling_hash).unwrap(), Some(1));
+
+    // Its child follows while the sibling waits in the queue.
+    offer(&node, node.peer, &compact_child(&sibling.header, 2), true).await;
+    assert_eq!(node.manager.pending_block_queue_len(), 2);
+
+    // A child of a header-only sibling waits for that sibling's body.
+    let bare = compact_child(&genesis, 4);
+    let bare_hash = block_hash_from_header(&bare.header);
+    blocks
+        .store_headers_batch(&[(bare_hash, bare.header.clone(), 1)])
+        .unwrap();
+    let child = compact_child(&bare.header, 5);
+    offer(&node, node.peer, &child, true).await;
+    assert_eq!(node.manager.pending_block_queue_len(), 2);
+    blocks.store_block(&bare).unwrap();
+    offer(&node, node.peer, &child, true).await;
+    assert_eq!(node.manager.pending_block_queue_len(), 3);
+
+    let mut parent = tip.clone();
+    for step in 1..=17u8 {
+        let next = compact_child(&parent, 10 + step);
+        let hash = block_hash_from_header(&next.header);
+        offer(&node, node.peer, &next, false).await;
+        if step <= 16 {
+            assert!(next_reply(&mut node).is_some(), "step {step}");
+            assert!(in_flight(&node, &hash));
+        } else {
+            assert!(next_reply(&mut node).is_none());
+            assert!(blocks.get_header(&hash).unwrap().is_none());
+        }
+        parent = next.header.clone();
+    }
+
+    // Below the tip nothing is rebuilt.
+    let above = compact_child(&tip, 11);
+    let above_hash = block_hash_from_header(&above.header);
+    node.storage
+        .chain()
+        .update_tip(&above_hash, &above.header, 2)
+        .unwrap();
+    let before = node.manager.pending_block_queue_len();
+    offer(&node, node.peer, &compact_child(&genesis, 3), true).await;
+    assert_eq!(node.manager.pending_block_queue_len(), before);
+}
+
+#[tokio::test]
+async fn invalid_or_unproven_cmpctblock_headers_are_refused() {
+    let (mut node, tip) = wired_at_height_one().await;
+    let invalid = compact_child(&tip, 1);
+    node.storage
+        .chain()
+        .mark_invalid(&block_hash_from_header(&invalid.header))
+        .unwrap();
+    let mut unproven = compact_child(&tip, 2);
+    while blvm_protocol::pow::check_proof_of_work(&unproven.header).unwrap_or(false) {
+        unproven.header.nonce += 1;
+    }
+    let mut undated = compact_child(&tip, 3);
+    undated.header.timestamp = 0;
+    let undated = remine(undated);
+    for block in [&invalid, &unproven, &undated] {
+        offer(&node, node.peer, block, false).await;
+        assert!(next_reply(&mut node).is_none());
+        assert!(
+            node.storage
+                .blocks()
+                .get_header(&block_hash_from_header(&block.header))
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(
+        node.manager.peer_states().read().await[&node.peer].known_header_height,
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_cmpctblock_refused_for_missing_coins_leaves_its_header() {
+    let (node, tip) = wired_at_height_one().await;
+    node.storage
+        .utxos()
+        .remove_utxo(&COMPACT_FIXTURE_COIN)
+        .unwrap();
+    let block = compact_child(&tip, 1);
+    let hash = block_hash_from_header(&block.header);
+    offer(&node, node.peer, &block, true).await;
+    assert_eq!(node.manager.pending_block_queue_len(), 0);
+    assert!(!in_flight(&node, &hash));
+    assert_eq!(
+        node.storage.blocks().get_hash_by_height(2).unwrap(),
+        Some(hash)
+    );
+}
+
+#[tokio::test]
+async fn a_bad_cmpctblock_body_falls_back_to_the_full_block() {
+    let (mut node, tip) = wired_at_height_one().await;
+
+    let mut wrong_root = compact_child(&tip, 1);
+    wrong_root.transactions[1] = fixture_spend(50);
+    let hash = block_hash_from_header(&wrong_root.header);
+    assert!(
+        node.manager
+            .handle_cmpctblock(node.peer, &compact_of(&wrong_root, true))
+            .await
+            .is_err()
+    );
+    assert_eq!(requested_block(&mut node.incoming), Some(hash));
+    assert!(in_flight(&node, &hash));
+    assert!(!node.manager.compact_recently_completed(&hash));
+
+    assert!(
+        node.manager
+            .handle_cmpctblock(node.peer, &compact_of(&wrong_root, false))
+            .await
+            .is_ok()
+    );
+    assert!(next_reply(&mut node).is_some());
+    assert!(
+        node.manager
+            .handle_blocktxn_fill(node.peer, &fill_of(&wrong_root))
+            .await
+            .is_err()
+    );
+    assert_eq!(requested_block(&mut node.incoming), Some(hash));
+
+    let mut empty_fill = fill_of(&wrong_root);
+    empty_fill.transactions.clear();
+    offer(&node, node.peer, &wrong_root, false).await;
+    assert!(next_reply(&mut node).is_some());
+    assert!(
+        node.manager
+            .handle_blocktxn_fill(node.peer, &empty_fill)
+            .await
+            .is_err()
+    );
+    assert_eq!(requested_block(&mut node.incoming), Some(hash));
+    assert!(in_flight(&node, &hash));
+    assert_eq!(node.manager.pending_block_queue_len(), 0);
+}
+
+#[tokio::test]
+async fn cmpctblocks_over_budget_are_fetched_whole_or_released() {
+    use crate::network::compact_blocks::{MAX_COMPACT_MISSING, MAX_PENDING_COMPACT};
+    let (mut node, tip) = wired_at_height_one().await;
+
+    let mut large = compact_child(&tip, 1);
+    large.transactions = (0..=MAX_COMPACT_MISSING as u32 + 1)
+        .map(|index| {
+            spend(
+                OutPoint {
+                    hash: [0x33; 32],
+                    index,
+                },
+                1000,
+            )
+        })
+        .collect();
+    large.header.merkle_root =
+        blvm_protocol::mining::calculate_merkle_root(&large.transactions).unwrap();
+    let large = remine(large);
+    let large_hash = block_hash_from_header(&large.header);
+    offer(&node, node.peer, &large, false).await;
+    assert_eq!(requested_block(&mut node.incoming), Some(large_hash));
+    assert!(in_flight(&node, &large_hash));
+
+    for tag in 0..MAX_PENDING_COMPACT as u8 {
+        offer(&node, node.peer, &compact_child(&tip, 10 + tag), false).await;
+        assert!(matches!(
+            next_reply(&mut node),
+            Some(ProtocolMessage::GetBlockTxn(_))
+        ));
+    }
+    let extra = compact_child(&tip, 30);
+    offer(&node, node.peer, &extra, false).await;
+    assert_eq!(
+        requested_block(&mut node.incoming),
+        Some(block_hash_from_header(&extra.header))
+    );
+
+    // A full queue drops the rebuilt block and leaves it fetchable.
+    for _ in 0..UNSOLICITED_BLOCK_QUEUE_CAP {
+        node.manager.queue_block(vec![0; 80]);
+    }
+    let held = compact_child(&tip, 10);
+    let held_hash = block_hash_from_header(&held.header);
+    node.manager
+        .enqueue_unsolicited_block_payload(node.peer, held_hash, vec![0; 80])
+        .await
+        .unwrap();
+    assert_eq!(pending_count(&node), MAX_PENDING_COMPACT);
+    node.manager
+        .handle_blocktxn_fill(node.peer, &fill_of(&held))
+        .await
+        .unwrap();
+    assert!(!in_flight(&node, &held_hash));
+    assert!(!node.manager.compact_recently_completed(&held_hash));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cmpctblock_timer_only_ends_its_own_assembly() {
+    use crate::network::compact_relay::COMPACT_FILL_TIMEOUT;
+    let (mut node, tip) = wired_at_height_one().await;
+    let block = compact_child(&tip, 1);
+    let hash = block_hash_from_header(&block.header);
+    offer(&node, node.peer, &block, false).await;
+    assert!(next_reply(&mut node).is_some());
+    tokio::time::sleep(COMPACT_FILL_TIMEOUT / 2).await;
+
+    // The same block starts over under a later deadline.
+    node.manager.finish_compact(&hash, true).await;
+    offer(&node, node.peer, &block, false).await;
+    assert!(next_reply(&mut node).is_some());
+    tokio::time::sleep(COMPACT_FILL_TIMEOUT * 3 / 4).await;
+    assert!(next_reply(&mut node).is_none());
+    assert_eq!(pending_count(&node), 1);
+    tokio::time::sleep(COMPACT_FILL_TIMEOUT / 2).await;
+    assert_eq!(requested_block(&mut node.incoming), Some(hash));
+
+    // A body stored meanwhile needs no fallback.
+    let stored = compact_child(&tip, 2);
+    let stored_hash = block_hash_from_header(&stored.header);
+    offer(&node, node.peer, &stored, false).await;
+    assert!(next_reply(&mut node).is_some());
+    node.storage.blocks().store_block(&stored).unwrap();
+    tokio::time::sleep(COMPACT_FILL_TIMEOUT * 2).await;
+    assert!(next_reply(&mut node).is_none());
+    assert!(!in_flight(&node, &stored_hash));
+    assert_eq!(pending_count(&node), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cmpctblock_fallback_skips_unusable_alternates() {
+    use crate::network::compact_relay::COMPACT_FILL_TIMEOUT;
+    let (mut node, tip) = wired_at_height_one().await;
+    let (other, mut other_rx) = extra_peer(&node, 1).await;
+    let (third, mut third_rx) = extra_peer(&node, 2).await;
+    let block = compact_child(&tip, 1);
+    let hash = block_hash_from_header(&block.header);
+    for peer in [node.peer, other, third, node.peer] {
+        offer(&node, peer, &block, false).await;
+    }
+    assert!(next_reply(&mut node).is_some());
+    assert!(next_reply(&mut node).is_some());
+    // The first alternate is kept, also when the owner repeats itself.
+    assert_eq!(
+        node.manager.pending_compact.lock().unwrap()[&hash].alternate,
+        Some(other)
+    );
+
+    // The alternate's connection closes without notice.
+    node.manager
+        .peer_manager_mutex()
+        .lock()
+        .await
+        .get_peer_mut(&TransportAddr::Tcp(other))
+        .unwrap()
+        .shutdown_connection();
+    tokio::time::sleep(COMPACT_FILL_TIMEOUT * 2).await;
+    assert_eq!(requested_block(&mut node.incoming), Some(hash));
+    assert!(other_rx.try_recv().is_err());
+    assert!(third_rx.try_recv().is_err());
+
+    // A departed alternate is forgotten; a departed owner with none releases.
+    node.manager.finish_compact(&hash, true).await;
+    offer(&node, node.peer, &block, false).await;
+    offer(&node, third, &block, false).await;
+    assert!(next_reply(&mut node).is_some());
+    node.manager.abandon_compact_from(third).await;
+    assert_eq!(
+        node.manager.pending_compact.lock().unwrap()[&hash].alternate,
+        None
+    );
+    node.manager.abandon_compact_from(node.peer).await;
+    assert_eq!(pending_count(&node), 0);
+    assert!(!in_flight(&node, &hash));
+    assert!(next_reply(&mut node).is_none());
+}
+
+#[tokio::test]
+async fn cmpctblock_cleanup_spares_other_downloads() {
+    use crate::network::inventory::MSG_WITNESS_BLOCK;
+    let (mut node, tip) = wired_at_height_one().await;
+    let (other, mut other_rx) = extra_peer(&node, 1).await;
+    let inventory = std::sync::Arc::clone(node.manager.inventory());
+    let charge = |hash: [u8; 32]| {
+        inventory
+            .lock()
+            .unwrap()
+            .request_data(hash, MSG_WITNESS_BLOCK, &other.to_string())
+            .unwrap();
+    };
+
+    // Catch-up moved this download to another peer.
+    let block = compact_child(&tip, 1);
+    let hash = block_hash_from_header(&block.header);
+    offer(&node, node.peer, &block, false).await;
+    assert!(next_reply(&mut node).is_some());
+    charge(hash);
+    node.manager.finish_compact(&hash, false).await;
+    assert!(in_flight(&node, &hash), "not a rebuilt block");
+    node.manager.abandon_compact_from(node.peer).await;
+    assert!(in_flight(&node, &hash));
+    assert!(other_rx.try_recv().is_err());
+
+    // An assembly found overdue by the next arrival is handed over.
+    let late = compact_child(&tip, 2);
+    let late_hash = block_hash_from_header(&late.header);
+    offer(&node, node.peer, &late, false).await;
+    offer(&node, other, &late, false).await;
+    assert!(next_reply(&mut node).is_some());
+    {
+        let mut pending = node.manager.pending_compact.lock().unwrap();
+        let assembly = &mut pending.get_mut(&late_hash).unwrap().assembly;
+        let Some(earlier) = assembly
+            .started
+            .checked_sub(crate::network::compact_relay::COMPACT_FILL_TIMEOUT)
+        else {
+            return;
+        };
+        assembly.started = earlier;
+    }
+    offer(&node, node.peer, &compact_child(&tip, 3), true).await;
+    assert_eq!(requested_block(&mut other_rx), Some(late_hash));
+    assert!(in_flight(&node, &late_hash));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnecting_a_cmpctblock_owner_on_request_hands_off() {
+    let (node, tip) = wired_at_height_one().await;
+    let (other, mut other_rx) = extra_peer(&node, 1).await;
+    let block = compact_child(&tip, 1);
+    offer(&node, node.peer, &block, false).await;
+    offer(&node, other, &block, false).await;
+    let manager = Arc::new(node.manager);
+    assert!(manager.disconnect_peer(node.peer).await);
+    assert_eq!(
+        requested_block(&mut other_rx),
+        Some(block_hash_from_header(&block.header))
+    );
+}
+
+#[tokio::test]
+async fn a_refused_rebuilt_cmpctblock_is_fetched_from_another_announcer() {
+    let (mut node, tip) = wired_at_height_one().await;
+    let (other, mut other_rx) = extra_peer(&node, 1).await;
+
+    // The other peer announced after the block was rebuilt.
+    let block = compact_child(&tip, 1);
+    let hash = block_hash_from_header(&block.header);
+    offer(&node, node.peer, &block, true).await;
+    offer(&node, node.peer, &block, true).await;
+    offer(&node, other, &block, true).await;
+    node.manager.finish_compact(&hash, false).await;
+    assert_eq!(requested_block(&mut other_rx), Some(hash));
+    assert!(next_reply(&mut node).is_none());
+    assert!(in_flight(&node, &hash));
+    // Another refused copy leaves that retry alone.
+    node.manager.finish_compact(&hash, false).await;
+    assert!(in_flight(&node, &hash));
+    assert!(other_rx.try_recv().is_err());
+    node.manager.finish_compact(&hash, true).await;
+    assert!(!in_flight(&node, &hash));
+
+    // The other peer announced while the fill was outstanding.
+    let filled = compact_child(&tip, 2);
+    let filled_hash = block_hash_from_header(&filled.header);
+    offer(&node, node.peer, &filled, false).await;
+    offer(&node, other, &filled, false).await;
+    assert!(next_reply(&mut node).is_some());
+    node.manager
+        .handle_blocktxn_fill(node.peer, &fill_of(&filled))
+        .await
+        .unwrap();
+    node.manager.finish_compact(&filled_hash, false).await;
+    assert_eq!(requested_block(&mut other_rx), Some(filled_hash));
+
+    // A peer that announced this height some other way is asked next.
+    let lone = compact_child(&tip, 3);
+    let lone_hash = block_hash_from_header(&lone.header);
+    node.storage.blocks().clear_height_index(2).unwrap();
+    offer(&node, node.peer, &lone, true).await;
+    node.manager.finish_compact(&lone_hash, false).await;
+    assert_eq!(requested_block(&mut other_rx), Some(lone_hash));
+
+    // With nobody else, the block is left to catch-up.
+    node.manager
+        .peer_states()
+        .write()
+        .await
+        .get_mut(&other)
+        .unwrap()
+        .known_header_height = Some(1);
+    let alone = compact_child(&tip, 5);
+    let alone_hash = block_hash_from_header(&alone.header);
+    node.storage.blocks().clear_height_index(2).unwrap();
+    offer(&node, node.peer, &alone, true).await;
+    assert!(in_flight(&node, &alone_hash));
+    node.manager.finish_compact(&alone_hash, false).await;
+    assert!(!in_flight(&node, &alone_hash));
+    assert!(next_reply(&mut node).is_none());
+    assert!(other_rx.try_recv().is_err());
+
+    // A body that was stored anyway is not fetched again.
+    let kept = compact_child(&tip, 4);
+    let kept_hash = block_hash_from_header(&kept.header);
+    offer(&node, node.peer, &kept, true).await;
+    offer(&node, other, &kept, true).await;
+    node.storage.blocks().store_block(&kept).unwrap();
+    node.manager.finish_compact(&kept_hash, false).await;
+    assert!(other_rx.try_recv().is_err());
+    assert!(!in_flight(&node, &kept_hash));
+}
+
+#[tokio::test]
+async fn a_bad_cmpctblock_fill_is_fetched_from_another_announcer() {
+    let (mut node, tip) = wired_at_height_one().await;
+    let (other, mut other_rx) = extra_peer(&node, 1).await;
+    let block = compact_child(&tip, 1);
+    let hash = block_hash_from_header(&block.header);
+    offer(&node, node.peer, &block, false).await;
+    offer(&node, other, &block, false).await;
+    assert!(next_reply(&mut node).is_some());
+    let mut empty = fill_of(&block);
+    empty.transactions.clear();
+    assert!(
+        node.manager
+            .handle_blocktxn_fill(node.peer, &empty)
+            .await
+            .is_err()
+    );
+    assert_eq!(requested_block(&mut other_rx), Some(hash));
+    assert!(next_reply(&mut node).is_none());
+}
+
+#[test]
+fn conflicting_compact_matches_are_requested() {
+    let coin = |index| OutPoint {
+        hash: [0x44; 32],
+        index,
+    };
+    let two = |a, b, value| {
+        let mut tx = spend(coin(a), value);
+        tx.inputs.push(spend(coin(b), value).inputs[0].clone());
+        tx
+    };
+    let transactions = vec![
+        spend(coin(0), 1),
+        two(1, 2, 1),
+        two(3, 2, 1),      // conflicts with an earlier match
+        two(4, 0, 1),      // conflicts with the prefilled transaction
+        spend(coin(3), 2), // the refused match above claimed nothing
+    ];
+    let block = blvm_protocol::Block {
+        header: header(),
+        transactions: transactions.clone().into(),
+    };
+    let compact = compact_of(&block, false);
+    let pool: std::collections::HashMap<_, _> = transactions[1..]
+        .iter()
+        .map(|tx| (blvm_protocol::block::calculate_tx_id(tx), tx.clone()))
+        .collect();
+    assert_eq!(
+        crate::network::compact_blocks::reconstruct_block(&compact, &pool).unwrap(),
+        [2, 3]
+    );
 }

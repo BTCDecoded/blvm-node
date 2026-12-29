@@ -436,7 +436,7 @@ pub(crate) async fn start_iroh_listener(
     let dos_protection = Arc::clone(nm.dos_protection());
     let address_database = Arc::clone(nm.address_database());
     let socket_to_transport = Arc::clone(nm.socket_to_transport());
-    let inbound_slots = Arc::clone(nm.connections_per_ip());
+    let inbound_slots = IrohSlotCounts::default();
     #[cfg(feature = "iroh")]
     let iroh_bans = Arc::clone(nm.iroh_bans());
 
@@ -498,14 +498,15 @@ pub(crate) async fn start_iroh_listener(
                         drop(conn);
                         continue;
                     }
-                    if !reserve_inbound_ip(&inbound_slots, iroh_synthetic_ip).await {
+                    let Some(slot) = IrohInboundSlot::reserve(&inbound_slots, iroh_synthetic_ip)
+                    else {
                         warn!(
                             "Per-identity inbound cap reached for {:?}, rejecting Iroh connection",
                             iroh_addr
                         );
                         drop(conn);
                         continue;
-                    }
+                    };
 
                     let _ = peer_tx.send(NetworkMessage::PeerConnected(iroh_addr.clone()));
 
@@ -540,7 +541,7 @@ pub(crate) async fn start_iroh_listener(
                         );
 
                         let mut pm = peer_manager_clone.lock().await;
-                        if let Err(e) = pm.add_peer(iroh_addr_clone.clone(), peer) {
+                        if let Err(e) = pm.add_iroh_inbound(iroh_addr_clone.clone(), peer, slot) {
                             warn!("Failed to add Iroh peer: {}", e);
                             let _ = peer_tx_clone
                                 .send(NetworkMessage::PeerDisconnected(iroh_addr_clone.clone()));
@@ -598,4 +599,96 @@ async fn reserve_inbound_ip(
     }
     *per_ip.entry(ip).or_insert(0) += 1;
     true
+}
+
+#[cfg(feature = "iroh")]
+type IrohSlotCounts = Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>;
+
+/// One inbound Iroh connection's share of its identity's cap, returned on drop.
+#[cfg(feature = "iroh")]
+pub(crate) struct IrohInboundSlot {
+    counts: IrohSlotCounts,
+    key: std::net::IpAddr,
+}
+
+#[cfg(feature = "iroh")]
+impl IrohInboundSlot {
+    fn reserve(counts: &IrohSlotCounts, key: std::net::IpAddr) -> Option<Self> {
+        let mut held = counts.lock().unwrap_or_else(|e| e.into_inner());
+        let count = held.entry(key).or_insert(0);
+        if *count >= INBOUND_CONNECTIONS_PER_IP {
+            return None;
+        }
+        *count += 1;
+        Some(Self {
+            counts: Arc::clone(counts),
+            key,
+        })
+    }
+}
+
+#[cfg(feature = "iroh")]
+impl Drop for IrohInboundSlot {
+    fn drop(&mut self) {
+        let mut held = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = held.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.key);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "iroh"))]
+mod tests {
+    use super::*;
+    use crate::network::peer_manager::PeerManager;
+
+    fn iroh(tag: u8) -> TransportAddr {
+        TransportAddr::Iroh(vec![tag; 32])
+    }
+
+    fn conn() -> peer::Peer {
+        peer::Peer::new_for_testing("0.0.0.0:0".parse().unwrap())
+    }
+
+    #[tokio::test]
+    async fn an_iroh_slot_is_returned_with_its_connection() {
+        let counts = IrohSlotCounts::default();
+        let key = std::net::IpAddr::from([1, 2, 3, 4]);
+        let mut pm = PeerManager::new(10);
+        for _ in 0..10 {
+            let slot = IrohInboundSlot::reserve(&counts, key).unwrap();
+            pm.add_iroh_inbound(iroh(1), conn(), slot).unwrap();
+            pm.remove_peer(&iroh(1));
+            assert!(counts.lock().unwrap().is_empty());
+        }
+
+        // A replaced connection returns its slot.
+        for _ in 0..5 {
+            let slot = IrohInboundSlot::reserve(&counts, key).unwrap();
+            pm.add_iroh_inbound(iroh(1), conn(), slot).unwrap();
+        }
+        let slot = IrohInboundSlot::reserve(&counts, key).unwrap();
+        pm.add_iroh_inbound(iroh(2), conn(), slot).unwrap();
+        pm.add_peer(iroh(1), conn()).unwrap();
+        // Removing an outbound peer or a second removal frees nothing else.
+        pm.remove_peer(&iroh(1));
+        pm.remove_peer(&iroh(2));
+        pm.remove_peer(&iroh(2));
+        assert!(counts.lock().unwrap().is_empty());
+
+        let held: Vec<_> = (0..INBOUND_CONNECTIONS_PER_IP)
+            .map(|_| IrohInboundSlot::reserve(&counts, key).unwrap())
+            .collect();
+        assert!(IrohInboundSlot::reserve(&counts, key).is_none());
+        assert!(IrohInboundSlot::reserve(&counts, [5, 6, 7, 8].into()).is_some());
+        drop(held);
+
+        let mut full = PeerManager::new(0);
+        let slot = IrohInboundSlot::reserve(&counts, key).unwrap();
+        assert!(full.add_iroh_inbound(iroh(1), conn(), slot).is_err());
+        assert!(counts.lock().unwrap().is_empty());
+    }
 }

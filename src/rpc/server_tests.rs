@@ -760,3 +760,171 @@ async fn test_dispatch_verifychain_full_scan_forbidden_for_read_only_token() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_bad_token_counts_as_one_failure_when_auth_is_optional() {
+    use crate::rpc::auth::RpcAuthManager;
+
+    let token = "goodtoken1234567890";
+    let addr: SocketAddr = "127.0.0.1:18332".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "Bearer bad".parse().unwrap());
+    let reference = RpcAuthManager::new(false);
+    reference.add_token(token.into()).await.unwrap();
+    let mut allowed = 0;
+    while reference
+        .authenticate_request(&headers, addr)
+        .await
+        .error
+        .as_deref()
+        == Some("Invalid authentication token")
+    {
+        allowed += 1;
+        assert!(allowed < 100, "failures never lock out");
+    }
+    assert!(allowed > 0);
+
+    let auth = Arc::new(RpcAuthManager::new(false));
+    auth.add_token(token.into()).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let server = Arc::new(RpcServer::with_auth(server_addr, auth));
+    let server_handle = tokio::spawn(async move {
+        while let Ok((stream, addr)) = listener.accept().await {
+            let server = server.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |req| {
+                    RpcServer::handle_http_request_with_server(server.clone(), req, addr)
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let post = |bearer: &'static str| async move {
+        let mut client = TokioTcpStream::connect(server_addr).await.unwrap();
+        let body = r#"{"jsonrpc":"2.0","method":"uptime","params":[],"id":1}"#;
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nAuthorization: Bearer {bearer}\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        response
+    };
+
+    let accepted = post(token).await;
+    assert!(accepted.contains("200 OK"), "{accepted}");
+    for attempt in 0..allowed {
+        let rejected = post("bad").await;
+        assert!(rejected.contains("401"), "{rejected}");
+        assert!(
+            rejected.contains("Invalid authentication token"),
+            "attempt {attempt}: {rejected}"
+        );
+    }
+    let locked = post("bad").await;
+    assert!(
+        locked.contains("Too many authentication failures"),
+        "{locked}"
+    );
+    server_handle.abort();
+}
+
+/// Serve `server` over HTTP/1 on a free port.
+async fn serve_http(server: Arc<RpcServer>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, addr)) = listener.accept().await {
+            let server = server.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |req| {
+                    RpcServer::handle_http_request_with_server(server.clone(), req, addr)
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (server_addr, handle)
+}
+
+async fn http_status(addr: SocketAddr, authorization: Option<&str>, body: &str) -> u16 {
+    let mut client = TokioTcpStream::connect(addr).await.unwrap();
+    let authorization = authorization
+        .map(|value| format!("Authorization: {value}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+         Content-Type: application/json\r\n{authorization}\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).await.unwrap();
+    response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("no status in {response:?}"))
+}
+
+#[tokio::test]
+async fn http_dispatch_keeps_the_callers_privileges() {
+    use crate::rpc::auth::RpcAuthManager;
+
+    let read = r#"{"jsonrpc":"2.0","method":"uptime","params":[],"id":1}"#;
+    let admin = r#"{"jsonrpc":"2.0","method":"getblocktemplate","params":[],"id":1}"#;
+    let batch = format!("[{read},{admin}]");
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+    for required in [true, false] {
+        let auth = Arc::new(RpcAuthManager::new(required));
+        auth.add_token("reader".into()).await.unwrap();
+        auth.add_admin_token("s3cret".into()).await.unwrap();
+        auth.set_basic_auth(Some("ckpool".into()), "s3cret".into())
+            .await
+            .unwrap();
+        let (addr, handle) = serve_http(Arc::new(RpcServer::with_auth(bind, auth))).await;
+
+        let malformed = http_status(addr, Some("Bearer reader"), "{").await;
+        assert!(malformed != 401 && malformed != 403, "{malformed}");
+
+        let anonymous = if required { (401, 401) } else { (200, 403) };
+        for (credentials, (read_status, admin_status)) in [
+            (Some("Bearer s3cret"), (200, 200)),
+            (Some("Basic Y2twb29sOnMzY3JldA=="), (200, 200)),
+            (Some("Bearer reader"), (200, 403)),
+            (None, anonymous),
+            (Some("Bearer wrong"), (401, 401)),
+        ] {
+            assert_eq!(
+                http_status(addr, credentials, read).await,
+                read_status,
+                "{credentials:?} required={required}"
+            );
+            for body in [admin, batch.as_str()] {
+                assert_eq!(
+                    http_status(addr, credentials, body).await,
+                    admin_status,
+                    "{credentials:?} required={required} {body}"
+                );
+            }
+        }
+        // Credentials are judged before the body is parsed.
+        assert_eq!(http_status(addr, Some("Bearer wrong"), "{").await, 401);
+        handle.abort();
+    }
+
+    let (addr, handle) = serve_http(Arc::new(RpcServer::new(bind))).await;
+    assert_eq!(http_status(addr, None, read).await, 200);
+    handle.abort();
+}

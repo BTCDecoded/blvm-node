@@ -192,20 +192,20 @@ impl QuinnRpcServer {
         }
 
         let headers = req.headers().clone();
-        if let Some(auth_manager) = rpc_server.auth_manager() {
-            let auth_result = auth_manager
-                .authenticate_request(&headers, remote_addr)
-                .await;
-            if auth_result.user_id.is_none() && auth_manager.is_authentication_required() {
-                let msg = auth_result
-                    .error
-                    .as_deref()
-                    .unwrap_or("Authentication required");
-                Self::send_h3_http_error(&mut stream, StatusCode::UNAUTHORIZED, msg).await?;
-                stream.finish().await?;
-                return Ok(());
+        let auth_result = match rpc_server.auth_manager() {
+            Some(auth_manager) => {
+                let auth_result = auth_manager
+                    .authenticate_request(&headers, remote_addr)
+                    .await;
+                if let Some(error) = auth_result.error.as_deref() {
+                    Self::send_h3_http_error(&mut stream, StatusCode::UNAUTHORIZED, error).await?;
+                    stream.finish().await?;
+                    return Ok(());
+                }
+                Some(auth_result)
             }
-        }
+            None => None,
+        };
 
         if let Some(ct) = headers.get("content-type") {
             if ct.as_bytes() != b"application/json" {
@@ -259,11 +259,12 @@ impl QuinnRpcServer {
         let json_body = String::from_utf8(body_acc)
             .map_err(|e| format!("invalid UTF-8 in request body: {e}"))?;
 
-        match RpcServer::dispatch_json_rpc_post_body(
+        match RpcServer::dispatch_authenticated_post_body(
             Arc::clone(&rpc_server),
             &headers,
             remote_addr,
             &json_body,
+            auth_result,
         )
         .await
         {

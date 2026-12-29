@@ -2077,7 +2077,7 @@ impl RawTxRpc {
             .and_then(|p| p.as_array())
             .ok_or_else(|| RpcError::missing_parameter("inputs", Some("array")))?;
 
-        // Parse outputs - can be object (address->amount) or array (with "address" or "data" keys)
+        // Parse outputs - can be object (address->amount) or array of one-pair objects
         let outputs = params
             .get(1)
             .ok_or_else(|| RpcError::missing_parameter("outputs", Some("object or array")))?;
@@ -2186,25 +2186,7 @@ impl RawTxRpc {
                     });
                 } else {
                     // Address output
-                    let address_str = key;
-                    let amount = value
-                        .as_f64()
-                        .or_else(|| value.as_str().and_then(|s| s.parse::<f64>().ok()))
-                        .ok_or_else(|| {
-                            RpcError::invalid_params(format!(
-                                "Invalid amount for address '{address_str}'"
-                            ))
-                        })?;
-
-                    let satoshis = Self::btc_amount_to_sats(amount)?;
-
-                    // Convert address to script_pubkey
-                    let script_pubkey = self.address_to_script_pubkey(address_str)?;
-
-                    tx_outputs.push(TransactionOutput {
-                        value: satoshis as i64,
-                        script_pubkey,
-                    });
+                    tx_outputs.push(self.address_output(key, value)?);
                 }
             }
         } else if let Some(outputs_arr) = outputs.as_array() {
@@ -2252,9 +2234,13 @@ impl RawTxRpc {
                         value: satoshis as i64,
                         script_pubkey,
                     });
+                } else if output_obj.len() == 1
+                    && let Some((key, value)) = output_obj.iter().next()
+                {
+                    tx_outputs.push(self.address_output(key, value)?);
                 } else {
                     return Err(RpcError::invalid_params(format!(
-                        "Output {idx} must have either 'address' or 'data' key"
+                        "Output {idx} must be one {{address: amount}} or {{\"data\": hex}} pair"
                     )));
                 }
             }
@@ -2305,6 +2291,25 @@ macro_rules! createrawtransaction_tx {
 }
 
 impl RawTxRpc {
+    /// One `address: amount` output of createrawtransaction.
+    fn address_output(
+        &self,
+        address: &str,
+        value: &Value,
+    ) -> RpcResult<blvm_protocol::TransactionOutput> {
+        let amount = value
+            .as_f64()
+            .or_else(|| value.as_str().and_then(|s| s.parse::<f64>().ok()))
+            .ok_or_else(|| {
+                RpcError::invalid_params(format!("Invalid amount for address '{address}'"))
+            })?;
+        let satoshis = Self::btc_amount_to_sats(amount)?;
+        Ok(blvm_protocol::TransactionOutput {
+            value: satoshis as i64,
+            script_pubkey: self.address_to_script_pubkey(address)?,
+        })
+    }
+
     /// Build Transaction (SmallVec vs Vec by feature) and return serialized bytes.
     /// Single place for serialize; production/non-production differ only in container type (macro).
     fn serialize_createrawtransaction_bytes(

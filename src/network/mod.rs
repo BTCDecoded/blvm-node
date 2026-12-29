@@ -48,6 +48,7 @@ pub mod compact_blocks;
 mod background_tasks;
 pub mod bip157_handler;
 pub(crate) mod block_announced_sync;
+mod compact_relay;
 pub mod filter_service;
 mod getdata_serve;
 mod handlers;

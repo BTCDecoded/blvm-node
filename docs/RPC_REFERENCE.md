@@ -402,7 +402,7 @@ Adds a node to the connection list.
 
 ### disconnectnode
 
-Disconnects from a peer.
+Disconnects from a peer. The connection is closed and its state is cleared before the call returns. A peer added with `addnode` is queued for reconnection, as after any other disconnect.
 
 **Parameters**:
 1. `address` (string, optional) - Peer address
@@ -760,6 +760,21 @@ Returns mempool entry for a transaction.
 ---
 
 ## Raw Transaction Methods
+
+### createrawtransaction
+
+Creates an unsigned raw transaction.
+
+**Parameters**:
+1. `inputs` (array, required) - Objects with `txid`, `vout`, and an optional `sequence`
+2. `outputs` (object or array, required) - An object mapping each address to an amount in BTC, or an array whose entries each hold one such pair. The key `data` adds an OP_RETURN output from a hex string. Array entries in the older `{"address": "<address>", "amount": n}` form are also accepted.
+3. `locktime` (numeric, optional) - Lock time (default: 0)
+4. `replaceable` (boolean, optional) - Signal replaceability (default: true)
+5. `version` (numeric, optional) - Transaction version (default: 2)
+
+**Returns**: Serialized transaction (hex string)
+
+---
 
 ### sendrawtransaction
 

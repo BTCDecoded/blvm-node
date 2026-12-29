@@ -465,6 +465,12 @@ jobs:
           cargo test --features module-http --lib module::http
           cargo test --features module-http --test module_http_broker_tests
 
+      # `quinn` is not in default features; run the QUIC unit and RPC integration tests.
+      - name: Run tests (quinn feature)
+        run: |
+          cargo test --features quinn --lib -- quic quinn
+          cargo test --features quinn --test quic_rpc_smoke_tests
+
       # `redb` is optional. `sled` is an empty feature and compiles nothing.
       # These three binaries hold every test that is `cfg(feature = "redb")`.
       # `storage_tests` stays unfiltered so `test_module_tree_backend_compatibility` runs.
