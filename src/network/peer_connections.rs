@@ -90,6 +90,52 @@ impl FeelerSchedule {
     }
 }
 
+/// Roles shared by concurrent dials. The first connection to succeed takes the first role.
+struct OpenRoles {
+    open: std::sync::Mutex<std::collections::VecDeque<peer::OutboundRole>>,
+    /// Dials that took a role and have not queued `PeerConnected` yet.
+    settling: std::sync::atomic::AtomicUsize,
+}
+
+impl OpenRoles {
+    fn new(roles: Vec<peer::OutboundRole>) -> Self {
+        Self {
+            open: std::sync::Mutex::new(roles.into()),
+            settling: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Every role is taken and each of those dials has finished.
+    fn filled(&self) -> bool {
+        self.len() == 0 && self.settling.load(std::sync::atomic::Ordering::SeqCst) == 0
+    }
+
+    fn settled(&self) {
+        self.settling
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn queue(&self) -> std::sync::MutexGuard<'_, std::collections::VecDeque<peer::OutboundRole>> {
+        self.open.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn len(&self) -> usize {
+        self.queue().len()
+    }
+
+    fn take(&self) -> Option<peer::OutboundRole> {
+        let role = self.queue().pop_front()?;
+        self.settling
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(role)
+    }
+
+    fn give_back(&self, role: peer::OutboundRole) {
+        self.queue().push_front(role);
+        self.settled();
+    }
+}
+
 /// Next outbound dial. Feelers are not counted as full-relay or block-relay-only.
 pub(crate) fn next_outbound_role(
     roles: &[peer::OutboundRole],
@@ -628,8 +674,7 @@ impl NetworkManager {
         Ok(connected)
     }
 
-    /// Dial candidate sockets concurrently and stamp outbound roles only after the
-    /// `FuturesUnordered` stream is dropped.
+    /// Dial candidate sockets concurrently. Each dial takes its role as it inserts the peer.
     ///
     /// CRITICAL: do NOT `.await` any `tokio::sync::Mutex` / `RwLock` (such as `peer_manager`
     /// or `address_database`) inside the `stream.next().await` loop body, and drop `stream`
@@ -644,34 +689,26 @@ impl NetworkManager {
         concurrency: usize,
     ) -> (usize, bool) {
         use futures::StreamExt as _;
-        let mut remaining_roles = std::collections::VecDeque::from(open_roles);
-        let mut connected_roles: Vec<(SocketAddr, peer::OutboundRole)> = Vec::new();
+        let total = open_roles.len();
+        let roles = OpenRoles::new(open_roles);
         let mut failed_sockets: Vec<SocketAddr> = Vec::new();
         {
+            let roles = &roles;
             let mut stream = futures::stream::iter(sockets)
-                .map(|socket| async move { (socket, self.connect_to_peer(socket).await) })
+                .map(|socket| async move {
+                    (socket, self.connect_with_roles(socket, Some(roles)).await)
+                })
                 .buffer_unordered(concurrency.max(1));
 
-            while let Some((socket, result)) = stream.next().await {
-                match result {
-                    Ok(()) => {
-                        if let Some(role) = remaining_roles.pop_front() {
-                            connected_roles.push((socket, role));
-                        }
-                        if remaining_roles.is_empty() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        failed_sockets.push(socket);
-                        debug!("Failed to connect to {}: {}", socket, e);
-                    }
+            while !roles.filled()
+                && let Some((socket, result)) = stream.next().await
+            {
+                if let Err(e) = result {
+                    failed_sockets.push(socket);
+                    debug!("Failed to connect to {}: {}", socket, e);
                 }
             }
-            // Drop `stream` here so every incomplete `connect_to_peer` future releases any
-            // `peer_manager` / `address_database` FIFO waiter permit before we lock below.
-            // Any TCP SYN packets already in flight are harmless: if they connect,
-            // `PeerConnected` handles them normally; if they fail, no resources are held.
+            // Dropping `stream` releases any lock permit an unfinished dial holds.
         }
 
         if !failed_sockets.is_empty() {
@@ -681,71 +718,13 @@ impl NetworkManager {
             }
         }
 
-        let mut connected = 0;
-        let mut block_only_sockets: Vec<SocketAddr> = Vec::new();
-        if !connected_roles.is_empty() {
-            let mut pm = self.peer_manager_mutex().lock().await;
-            for (socket, role) in connected_roles {
-                let transport = pm
-                    .find_transport_addr_by_socket(socket)
-                    .unwrap_or(TransportAddr::Tcp(socket));
-                if let Some(peer) = pm.get_peer_mut(&transport) {
-                    peer.set_outbound_role(Some(role));
-                }
-                if role == peer::OutboundRole::BlockRelayOnly {
-                    block_only_sockets.push(socket);
-                }
-                connected += 1;
-            }
-        }
-        if !block_only_sockets.is_empty() {
-            // If `handle_version` ran before this batch finished stamping roles, ensure
-            // `PeerState::relay_tx` matches `BlockRelayOnly` (no transaction relay).
-            let mut states = self.peer_states().write().await;
-            for socket in block_only_sockets {
-                if let Some(state) = states.get_mut(&socket) {
-                    state.relay_tx = false;
-                }
-            }
-        }
-
-        (connected, remaining_roles.is_empty())
+        let remaining = roles.len();
+        (total - remaining, remaining == 0)
     }
 
-    async fn stamp_outbound_role(&self, addr: SocketAddr, role: peer::OutboundRole) {
-        let transport = {
-            let mut pm = self.peer_manager_mutex().lock().await;
-            let transport = pm
-                .find_transport_addr_by_socket(addr)
-                .unwrap_or(TransportAddr::Tcp(addr));
-            if let Some(peer) = pm.get_peer_mut(&transport) {
-                peer.set_outbound_role(Some(role));
-            }
-            transport
-        };
-        if role == peer::OutboundRole::BlockRelayOnly {
-            let mut states = self.peer_states().write().await;
-            if let Some(state) = states.get_mut(&addr) {
-                state.relay_tx = false;
-            }
-        } else if role == peer::OutboundRole::Feeler {
-            // If Verack already arrived on a fast peer before stamping completed, close now.
-            let already_handshaked = {
-                let states = self.peer_states().read().await;
-                states.get(&addr).is_some_and(|s| s.handshake_complete)
-            };
-            if already_handshaked {
-                {
-                    let mut pm = self.peer_manager_mutex().lock().await;
-                    if let Some(peer) = pm.get_peer_mut(&transport) {
-                        peer.shutdown_connection();
-                    }
-                }
-                let _ = self
-                    .peer_tx()
-                    .send(NetworkMessage::PeerDisconnected(transport));
-            }
-        }
+    async fn connect_with_role(&self, addr: SocketAddr, role: peer::OutboundRole) -> Result<()> {
+        self.connect_with_roles(addr, Some(&OpenRoles::new(vec![role])))
+            .await
     }
 
     pub(crate) async fn outbound_role_is_block_only(&self, addr: SocketAddr) -> bool {
@@ -795,18 +774,44 @@ impl NetworkManager {
                 .into_iter()
                 .find(|addr| !dial_is_cooled(*addr))
         };
+        Ok(self.connect_feeler(addr).await)
+    }
+
+    async fn connect_feeler(&self, addr: Option<SocketAddr>) -> usize {
         let Some(addr) = addr else {
-            return Ok(0);
+            return 0;
         };
-        match self.connect_to_peer(addr).await {
-            Ok(()) => {
-                self.stamp_outbound_role(addr, peer::OutboundRole::Feeler)
-                    .await;
-                Ok(1)
-            }
+        match self
+            .connect_with_role(addr, peer::OutboundRole::Feeler)
+            .await
+        {
+            Ok(()) => 1,
             Err(e) => {
                 debug!("feeler dial {} failed: {e}", addr);
-                Ok(0)
+                0
+            }
+        }
+    }
+
+    /// Reconnect saved block-relay-only anchor peers (up to 2) for restart eclipse resistance.
+    async fn connect_startup_anchors(&self) {
+        let anchor_addrs = self.address_database().write().await.anchor_sockets();
+        for anchor in anchor_addrs.into_iter().take(BLOCK_RELAY_ONLY_OUTBOUND) {
+            let already_connected = {
+                let pm = self.peer_manager_mutex().lock().await;
+                pm.peer_socket_addresses().contains(&anchor)
+            };
+            if already_connected {
+                continue;
+            }
+            match self
+                .connect_with_role(anchor, peer::OutboundRole::BlockRelayOnly)
+                .await
+            {
+                Ok(()) => {}
+                Err(e) => {
+                    debug!("Startup anchor peer {} dial failed: {}", anchor, e);
+                }
             }
         }
     }
@@ -917,27 +922,8 @@ impl NetworkManager {
         let delay_seconds = timing_config.peer_connection_delay_seconds;
         tokio::time::sleep(tokio::time::Duration::from_secs(delay_seconds)).await;
 
-        // Reconnect saved block-relay-only anchor peers first (up to 2) for restart eclipse resistance.
         if !crate::network::ibd_peers_pinned() && config.persistent_peers.is_empty() {
-            let anchor_addrs = self.address_database().write().await.anchor_sockets();
-            for anchor in anchor_addrs.into_iter().take(BLOCK_RELAY_ONLY_OUTBOUND) {
-                let already_connected = {
-                    let pm = self.peer_manager_mutex().lock().await;
-                    pm.peer_socket_addresses().contains(&anchor)
-                };
-                if already_connected {
-                    continue;
-                }
-                match self.connect_to_peer(anchor).await {
-                    Ok(()) => {
-                        self.stamp_outbound_role(anchor, peer::OutboundRole::BlockRelayOnly)
-                            .await;
-                    }
-                    Err(e) => {
-                        debug!("Startup anchor peer {} dial failed: {}", anchor, e);
-                    }
-                }
-            }
+            self.connect_startup_anchors().await;
         }
 
         if let Err(e) = self.connect_peers_from_database(target_peer_count).await {
@@ -949,6 +935,11 @@ impl NetworkManager {
 
     /// Connect to a peer at the given address
     pub async fn connect_to_peer(&self, addr: SocketAddr) -> Result<()> {
+        self.connect_with_roles(addr, None).await
+    }
+
+    /// Connect and give the peer the next open role before its handshake starts.
+    async fn connect_with_roles(&self, addr: SocketAddr, roles: Option<&OpenRoles>) -> Result<()> {
         let ban_decision = {
             let ban_list = self.ban_list().read().await;
             let unban = ban_list.get(&SocketAddr::new(addr.ip(), 0)).copied();
@@ -1011,15 +1002,28 @@ impl NetworkManager {
                     if crate::network::ibd_pin_contains(addr) {
                         peer.set_is_manual(true);
                     }
-                    {
+                    let taken = {
                         let mut pm = self.peer_manager_mutex().lock().await;
-                        pm.add_peer(transport_addr.clone(), peer)?;
-                    }
+                        let role = roles.and_then(OpenRoles::take);
+                        if role.is_some() {
+                            peer.set_outbound_role(role);
+                        }
+                        if let Err(error) = pm.add_peer(transport_addr.clone(), peer) {
+                            if let (Some(roles), Some(role)) = (roles, role) {
+                                roles.give_back(role);
+                            }
+                            return Err(error);
+                        }
+                        role.and(roles)
+                    };
                     // Record this IP in the eclipse-prevention diversity map.
                     self.add_peer_diversity(ip).await;
                     let _ = self
                         .peer_tx()
                         .send(NetworkMessage::PeerConnected(transport_addr.clone()));
+                    if let Some(roles) = taken {
+                        roles.settled();
+                    }
                     info!(
                         "Successfully connected to {} via {:?} (transport: {:?})",
                         addr, transport_type, transport_addr
@@ -1637,24 +1641,174 @@ mod tests {
         accept2.abort();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn stamp_outbound_role_block_relay_only_clears_existing_relay_tx() {
-        let nm = NetworkManager::new("127.0.0.1:0".parse().unwrap());
-        let addr: SocketAddr = "198.51.100.10:8333".parse().unwrap();
-        {
-            let mut states = nm.peer_states().write().await;
-            let mut state = blvm_protocol::network::PeerState::new();
-            state.version = 70016;
-            state.relay_tx = true;
-            states.insert(addr, state);
-        }
-        nm.stamp_outbound_role(addr, peer::OutboundRole::BlockRelayOnly)
-            .await;
-        let states = nm.peer_states().read().await;
-        assert!(
-            !states.get(&addr).unwrap().relay_tx,
-            "stamping BlockRelayOnly after Version must clear PeerState::relay_tx"
+    #[tokio::test]
+    async fn a_dialed_peer_has_its_role_before_peer_connected() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let nm = Arc::new(NetworkManager::new("127.0.0.1:0".parse().unwrap()));
+
+        // Hold the dial between inserting the peer and queueing `PeerConnected`.
+        let held = nm.peer_diversity_for_test().lock().await;
+        let dialer = Arc::clone(&nm);
+        let dial = tokio::spawn(async move {
+            dialer
+                .dial_outbound_candidates(vec![addr], vec![peer::OutboundRole::BlockRelayOnly], 1)
+                .await
+        });
+        let role = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let inserted = nm
+                    .peer_manager_mutex()
+                    .lock()
+                    .await
+                    .get_peer(&TransportAddr::Tcp(addr))
+                    .map(|p| p.outbound_role());
+                if let Some(role) = inserted {
+                    break role;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(role, Some(peer::OutboundRole::BlockRelayOnly));
+        assert!(nm.drain_peer_messages_for_test().await.is_empty());
+        drop(held);
+
+        assert_eq!(dial.await.unwrap(), (1, true));
+        assert!(matches!(
+            nm.drain_peer_messages_for_test().await.as_slice(),
+            [NetworkMessage::PeerConnected(TransportAddr::Tcp(a))] if *a == addr
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_refused_peer_gives_its_role_back() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let nm = NetworkManager::with_config(
+            "127.0.0.1:0".parse().unwrap(),
+            0,
+            crate::network::transport::TransportPreference::TCP_ONLY,
+            None,
         );
+        let roles = OpenRoles::new(vec![peer::OutboundRole::Feeler]);
+        assert!(nm.connect_with_roles(addr, Some(&roles)).await.is_err());
+        assert_eq!(roles.take(), Some(peer::OutboundRole::Feeler));
+    }
+
+    async fn role_of(nm: &NetworkManager, addr: SocketAddr) -> Option<peer::OutboundRole> {
+        nm.peer_manager_mutex()
+            .lock()
+            .await
+            .get_peer(&TransportAddr::Tcp(addr))
+            .and_then(|p| p.outbound_role())
+    }
+
+    #[test]
+    fn roles_are_filled_only_once_their_dials_settle() {
+        use peer::OutboundRole::{BlockRelayOnly, FullRelay};
+        let roles = OpenRoles::new(vec![FullRelay, BlockRelayOnly]);
+        assert_eq!(roles.take(), Some(FullRelay));
+        roles.settled();
+        assert!(!roles.filled());
+        assert_eq!(roles.take(), Some(BlockRelayOnly));
+        assert_eq!(roles.take(), None);
+        assert!(!roles.filled());
+        roles.give_back(BlockRelayOnly);
+        assert!(!roles.filled());
+        assert_eq!(roles.take(), Some(BlockRelayOnly));
+        roles.settled();
+        assert!(roles.filled());
+    }
+
+    #[tokio::test]
+    async fn batch_dials_fill_roles_in_order_and_skip_failures() {
+        use peer::OutboundRole::{BlockRelayOnly, FullRelay};
+        let mut listeners = Vec::new();
+        let mut addrs = Vec::new();
+        for _ in 0..3 {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(l.local_addr().unwrap());
+            listeners.push(l);
+        }
+        let dead: SocketAddr = "198.51.100.201:8333".parse().unwrap();
+        note_dial_failure(dead);
+        let nm = NetworkManager::new("127.0.0.1:0".parse().unwrap());
+        let result = nm
+            .dial_outbound_candidates(
+                vec![dead, addrs[0], addrs[1], addrs[2]],
+                vec![FullRelay, BlockRelayOnly],
+                1,
+            )
+            .await;
+        assert_eq!(result, (2, true));
+        assert_eq!(role_of(&nm, addrs[0]).await, Some(FullRelay));
+        assert_eq!(role_of(&nm, addrs[1]).await, Some(BlockRelayOnly));
+        assert_eq!(nm.peer_manager_mutex().lock().await.peer_count(), 2);
+
+        let nm = NetworkManager::new("127.0.0.1:0".parse().unwrap());
+        let result = nm
+            .dial_outbound_candidates(vec![addrs[2], dead], vec![FullRelay, BlockRelayOnly], 1)
+            .await;
+        assert_eq!(result, (1, false));
+        assert_eq!(role_of(&nm, addrs[2]).await, Some(FullRelay));
+    }
+
+    #[tokio::test]
+    async fn single_dials_carry_the_requested_role() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        for role in [
+            peer::OutboundRole::Feeler,
+            peer::OutboundRole::BlockRelayOnly,
+        ] {
+            let nm = NetworkManager::new("127.0.0.1:0".parse().unwrap());
+            nm.connect_with_role(addr, role).await.unwrap();
+            assert_eq!(role_of(&nm, addr).await, Some(role));
+        }
+        let nm = NetworkManager::new("127.0.0.1:0".parse().unwrap());
+        nm.connect_to_peer(addr).await.unwrap();
+        assert_eq!(role_of(&nm, addr).await, None);
+    }
+
+    #[tokio::test]
+    async fn startup_anchors_connect_as_block_relay_only() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dead: SocketAddr = "198.51.100.202:8333".parse().unwrap();
+        note_dial_failure(dead);
+        let nm = NetworkManager::new("127.0.0.1:0".parse().unwrap());
+        {
+            let mut db = nm.address_database().write().await;
+            db.remember_anchor(addr);
+            db.remember_anchor(dead);
+        }
+        nm.connect_startup_anchors().await;
+        assert_eq!(
+            role_of(&nm, addr).await,
+            Some(peer::OutboundRole::BlockRelayOnly)
+        );
+        assert_eq!(nm.drain_peer_messages_for_test().await.len(), 1);
+        // An anchor that is already connected is left alone.
+        nm.connect_startup_anchors().await;
+        assert!(nm.drain_peer_messages_for_test().await.is_empty());
+        assert_eq!(nm.peer_manager_mutex().lock().await.peer_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_feeler_dial_connects_with_the_feeler_role() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dead: SocketAddr = "198.51.100.203:8333".parse().unwrap();
+        note_dial_failure(dead);
+        let nm = NetworkManager::new("127.0.0.1:0".parse().unwrap());
+        // Slots are open, so no feeler is due.
+        assert_eq!(nm.dial_one_feeler().await.unwrap(), 0);
+        assert_eq!(nm.connect_feeler(None).await, 0);
+        assert_eq!(nm.connect_feeler(Some(dead)).await, 0);
+        assert_eq!(nm.connect_feeler(Some(addr)).await, 1);
+        assert_eq!(role_of(&nm, addr).await, Some(peer::OutboundRole::Feeler));
     }
 
     async fn make_role_peer(

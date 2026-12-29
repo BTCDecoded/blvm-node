@@ -104,7 +104,8 @@ fn clear_gate() {
 /// Open the window. A second enter while it is already open does not move the generation.
 pub fn enter() {
     #[cfg(test)]
-    test_view_isolation::begin_shared_window();
+    test_view_isolation::open_window(enter_gate);
+    #[cfg(not(test))]
     enter_gate();
 }
 
@@ -115,14 +116,9 @@ pub fn clear() {
     // tests. `enter` already waits out that isolation; `clear` must too, or a
     // finishing reorg can even the generation under `is_odd()`.
     #[cfg(test)]
-    test_view_isolation::wait_while_exclusive();
-    #[cfg(test)]
-    let closed = GATE.generation.load(Ordering::SeqCst) % 2 == 1;
+    test_view_isolation::close_window(clear_gate);
+    #[cfg(not(test))]
     clear_gate();
-    #[cfg(test)]
-    if closed {
-        test_view_isolation::end_shared_window();
-    }
 }
 
 /// Generation observed for this read. Waits at most [`CHAIN_VIEW_WAIT`] for an open window.
@@ -168,58 +164,76 @@ pub fn refused(seen: u64) -> bool {
     seen % 2 == 1 || now != seen
 }
 
-/// Parallel lib tests share one chain-view gate. A gettxout that is not the
+/// Parallel lib tests share one chain-view gate. A reorg test that is not the
 /// open-view test waits while that test holds the gate odd.
 #[cfg(test)]
 mod test_view_isolation {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Condvar, Mutex};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex, MutexGuard};
 
-    static STATE: Mutex<usize> = Mutex::new(0);
-    static WRITER: AtomicBool = AtomicBool::new(false);
+    struct State {
+        readers: usize,
+        exclusive: bool,
+        window_open: bool,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State {
+        readers: 0,
+        exclusive: false,
+        window_open: false,
+    });
     static MARKED: AtomicUsize = AtomicUsize::new(0);
-    static GATE_WINDOW_HELD: AtomicBool = AtomicBool::new(false);
     static CV: Condvar = Condvar::new();
 
-    /// Reorg tests call `enter`/`clear` on the process-global gate. Wait while
-    /// an open-view test holds exclusive isolation. The exclusive holder must
+    fn lock() -> MutexGuard<'static, State> {
+        STATE.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn wait(state: MutexGuard<'static, State>) -> MutexGuard<'static, State> {
+        CV.wait(state).unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn lock_shared() -> MutexGuard<'static, State> {
+        let mut state = lock();
+        while state.exclusive {
+            state = wait(state);
+        }
+        state
+    }
+
+    /// Change the gate outside exclusive isolation. The exclusive holder must
     /// not call this: tokio can resume that test on another thread.
-    pub fn wait_while_exclusive() {
-        let mut readers = STATE.lock().unwrap_or_else(|err| err.into_inner());
-        while WRITER.load(Ordering::SeqCst) {
-            readers = CV.wait(readers).unwrap_or_else(|err| err.into_inner());
+    pub fn shared(change: impl FnOnce()) {
+        let _state = lock_shared();
+        change();
+    }
+
+    /// Open the gate and count as a user until it closes, so exclusive reset
+    /// cannot land in the middle of the disconnect window.
+    pub fn open_window(open: impl FnOnce()) {
+        let mut state = lock_shared();
+        open();
+        if !state.window_open {
+            state.window_open = true;
+            state.readers += 1;
         }
     }
 
-    /// Reorg `enter` waits out exclusive isolation, then counts as a gate user
-    /// so exclusive reset cannot land in the middle of the disconnect window.
-    pub fn begin_shared_window() {
-        let mut readers = STATE.lock().unwrap_or_else(|err| err.into_inner());
-        while WRITER.load(Ordering::SeqCst) {
-            readers = CV.wait(readers).unwrap_or_else(|err| err.into_inner());
+    pub fn close_window(close: impl FnOnce()) {
+        let mut state = lock_shared();
+        close();
+        if state.window_open {
+            state.window_open = false;
+            state.readers -= 1;
+            CV.notify_all();
         }
-        if GATE_WINDOW_HELD.load(Ordering::SeqCst) {
-            return;
-        }
-        GATE_WINDOW_HELD.store(true, Ordering::SeqCst);
-        *readers += 1;
-    }
-
-    pub fn end_shared_window() {
-        if !GATE_WINDOW_HELD.swap(false, Ordering::SeqCst) {
-            return;
-        }
-        let mut readers = STATE.lock().unwrap_or_else(|err| err.into_inner());
-        *readers = readers.saturating_sub(1);
-        CV.notify_all();
     }
 
     pub struct ShareGuard;
 
     impl Drop for ShareGuard {
         fn drop(&mut self) {
-            let mut readers = STATE.lock().unwrap_or_else(|err| err.into_inner());
-            *readers = readers.saturating_sub(1);
+            lock().readers -= 1;
             CV.notify_all();
         }
     }
@@ -228,8 +242,9 @@ mod test_view_isolation {
 
     impl Drop for ExclusiveGuard {
         fn drop(&mut self) {
+            let mut state = lock();
             MARKED.store(0, Ordering::SeqCst);
-            WRITER.store(false, Ordering::SeqCst);
+            state.exclusive = false;
             CV.notify_all();
         }
     }
@@ -245,28 +260,18 @@ mod test_view_isolation {
         // Unmarked gettxout ignores the process-global gate, so it must not
         // wait on exclusive isolation. The open-view test itself reads another
         // storage while holding exclusive.
-        let mut readers = STATE.lock().unwrap_or_else(|err| err.into_inner());
-        *readers += 1;
+        lock().readers += 1;
         Some(ShareGuard)
     }
 
+    /// Isolation starts only once no user is left. Claiming it earlier would
+    /// stop the reorg test that opened the window from closing it.
     pub fn exclusive(storage_ptr: usize) -> ExclusiveGuard {
-        let mut readers = STATE.lock().unwrap_or_else(|err| err.into_inner());
-        loop {
-            while WRITER.load(Ordering::SeqCst) {
-                readers = CV.wait(readers).unwrap_or_else(|err| err.into_inner());
-            }
-            if WRITER
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                break;
-            }
+        let mut state = lock();
+        while state.exclusive || state.readers > 0 {
+            state = wait(state);
         }
-        while *readers > 0 {
-            readers = CV.wait(readers).unwrap_or_else(|err| err.into_inner());
-        }
-        drop(readers);
+        state.exclusive = true;
         MARKED.store(storage_ptr, Ordering::SeqCst);
         ExclusiveGuard
     }
@@ -307,14 +312,12 @@ fn reset_gate() {
 
 #[cfg(test)]
 pub(crate) fn set_wait_for_test(wait: Duration) {
-    test_view_isolation::wait_while_exclusive();
-    set_wait_gate(wait);
+    test_view_isolation::shared(|| set_wait_gate(wait));
 }
 
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
-    test_view_isolation::wait_while_exclusive();
-    reset_gate();
+    test_view_isolation::shared(reset_gate);
 }
 
 /// The exclusive open-view test already holds isolation. Tokio may resume it
@@ -387,6 +390,24 @@ mod tests {
         );
         assert_eq!(first, second);
         assert!(refused(second));
+    }
+
+    #[test]
+    fn a_waiting_exclusive_test_lets_an_open_window_close() {
+        // Another test's `clear` can close a shared window, so pin this one.
+        let pinned = share_view_for_test(0);
+        enter();
+        let waiter = std::thread::spawn(|| {
+            let _exclusive = exclusive_view_for_test(0);
+            let _reset = Reset;
+            assert!(!is_odd());
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!waiter.is_finished());
+        enter();
+        clear();
+        drop(pinned);
+        waiter.join().unwrap();
     }
 
     #[test]

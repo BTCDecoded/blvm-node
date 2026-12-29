@@ -807,6 +807,7 @@ fn finish_invalidation(
         }
         chain.mark_invalid(hash)?;
     }
+    unindex_disconnected_blocks(storage, blockstore, &journal.disconnected)?;
     if journal.snapshot {
         rewind_snapshot_height(storage, journal.new_height)?;
         // Rewinding to genesis drops the running MuHash.
@@ -1243,6 +1244,84 @@ fn block_height_in_index(storage: &Storage, blockstore: &BlockStore, block: &Blo
         .unwrap_or(0)
 }
 
+/// Remove the transaction index rows of blocks that left the active chain.
+fn unindex_disconnected_blocks(
+    storage: &Storage,
+    blockstore: &BlockStore,
+    disconnected: &[Hash],
+) -> Result<usize> {
+    let txindex = storage.transactions();
+    let address_index = txindex.address_index_enabled();
+    let mut group = Vec::new();
+    for hash in disconnected {
+        if txindex.has_block_rows(hash)? {
+            group.push(*hash);
+        }
+    }
+    if group.is_empty() {
+        return Ok(0);
+    }
+    txindex.remove_disconnected_blocks_with(&group, |hash| {
+        let witnesses = blockstore.get_witness(hash).unwrap_or_else(|error| {
+            warn!(
+                "no witnesses for disconnected block {}: {error}",
+                hex::encode(hash)
+            );
+            None
+        });
+        let mut spent_scripts = HashMap::new();
+        if address_index {
+            match blockstore.get_undo_log(hash) {
+                Ok(Some(undo)) => {
+                    for entry in &undo.entries {
+                        if let Some(prev) = &entry.previous_utxo {
+                            spent_scripts
+                                .entry(entry.outpoint)
+                                .or_insert_with(|| prev.script_pubkey.to_vec());
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(
+                        "no undo log for disconnected block {}: {error}",
+                        hex::encode(hash)
+                    );
+                }
+            }
+        }
+        crate::storage::txindex::DisconnectedBlockIndex {
+            block_hash: *hash,
+            witnesses,
+            spent_scripts,
+        }
+    })
+}
+
+/// Clear index rows that older versions left behind after `invalidateblock`.
+///
+/// A marked block can still be on the active chain: invalidating genesis keeps
+/// the tip there, and early versions only set the mark.
+pub(crate) fn unindex_invalid_blocks(storage: &Storage) -> Result<usize> {
+    let blockstore = storage.blocks();
+    let mut stale = Vec::new();
+    for hash in storage.chain().get_invalid_blocks()? {
+        if !storage.transactions().has_block_rows(&hash)? {
+            continue;
+        }
+        let Some(height) = blockstore.get_height_by_hash(&hash)? else {
+            continue;
+        };
+        if blockstore.get_hash_by_height(height)? == Some(hash)
+            || crate::node::sync::mined_block_is_active(storage, &hash)?
+        {
+            continue;
+        }
+        stale.push(hash);
+    }
+    unindex_disconnected_blocks(storage, &blockstore, &stale)
+}
+
 /// Drop disconnected-chain txindex rows, then index the newly connected blocks.
 fn reindex_transactions_after_reorg(
     storage: &Storage,
@@ -1253,16 +1332,12 @@ fn reindex_transactions_after_reorg(
     protocol: &BitcoinProtocolEngine,
 ) {
     let txindex = storage.transactions();
-    for block in disconnected {
-        let block_hash = blockstore.get_block_hash(block);
-        for tx in block.transactions.iter() {
-            let txid = blvm_protocol::block::calculate_tx_id(tx);
-            if let Ok(Some(metadata)) = txindex.get_metadata(&txid)
-                && metadata.block_hash == block_hash
-            {
-                let _ = txindex.remove_transaction(&txid);
-            }
-        }
+    let gone: Vec<Hash> = disconnected
+        .iter()
+        .map(|block| blockstore.get_block_hash(block))
+        .collect();
+    if let Err(error) = unindex_disconnected_blocks(storage, blockstore, &gone) {
+        warn!("Failed to unindex disconnected block transactions: {error}");
     }
     let connected_witnesses =
         witnesses_for_chain_best_effort(blockstore, storage, connected, protocol);
@@ -1280,23 +1355,10 @@ fn reindex_transactions_after_reorg(
             }
         }
         #[cfg(feature = "production")]
-        if let Ok(Some(undo)) = blockstore.get_undo_log(&block_hash) {
-            let mut undo_at = rustc_hash::FxHashMap::default();
-            for entry in &undo.entries {
-                undo_at.entry(entry.outpoint).or_insert(entry);
-            }
-            for tx in block.transactions.iter() {
-                let tx_hash = blvm_protocol::block::calculate_tx_id(tx);
-                for input in tx.inputs.iter() {
-                    let Some(entry) = undo_at.get(&input.prevout) else {
-                        continue;
-                    };
-                    let Some(prev) = &entry.previous_utxo else {
-                        continue;
-                    };
-                    let _ = txindex.note_spend(prev.script_pubkey.as_ref(), prev.value, &tx_hash);
-                }
-            }
+        if txindex.address_index_enabled()
+            && let Ok(Some(undo)) = blockstore.get_undo_log(&block_hash)
+        {
+            crate::node::block_processor::index_block_spends(&txindex, block, &undo);
         }
     }
 }
@@ -4309,6 +4371,286 @@ mod invalidation_tests {
                 .unwrap();
         }
         (s, hashes)
+    }
+
+    fn indexed_tx(n: u8) -> blvm_protocol::Transaction {
+        blvm_protocol::Transaction {
+            version: 1,
+            inputs: vec![blvm_protocol::TransactionInput {
+                prevout: coin(n).0,
+                script_sig: vec![],
+                sequence: 0xffffffff,
+            }]
+            .into(),
+            outputs: vec![blvm_protocol::TransactionOutput {
+                value: 5_000,
+                script_pubkey: vec![0x52],
+            }]
+            .into(),
+            lock_time: 0,
+        }
+    }
+
+    fn index_chain(s: &Storage, hashes: &[Hash]) -> Vec<Hash> {
+        hashes
+            .iter()
+            .enumerate()
+            .map(|(h, hash)| {
+                let tx = indexed_tx(h as u8);
+                s.transactions()
+                    .index_transaction(&tx, hash, h as u64, 0)
+                    .unwrap();
+                blvm_protocol::block::calculate_tx_id(&tx)
+            })
+            .collect()
+    }
+
+    fn indexed(s: &Storage, ids: &[Hash]) -> Vec<bool> {
+        ids.iter()
+            .map(|id| s.transactions().has_transaction(id).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn recovery_unindexes_invalidated_blocks() {
+        for snapshot in [true, false] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (s, hashes) = chain(dir.path(), snapshot);
+            let ids = index_chain(&s, &hashes);
+            commit_invalidation_coins(&s, &[hashes[3], hashes[2]], 1, hashes[1]).unwrap();
+            // Stop after the first block's rows are gone.
+            unindex_disconnected_blocks(&s, &s.blocks(), &[hashes[3]]).unwrap();
+            recover_snapshot_commit(&s, &s.blocks()).unwrap();
+            assert_eq!(indexed(&s, &ids), [true, true, false, false]);
+        }
+    }
+
+    #[test]
+    fn startup_cleanup_spares_active_blocks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (s, hashes) = chain(dir.path(), false);
+        let ids = index_chain(&s, &hashes);
+        commit_invalidation(&s, &[hashes[3]], 2, hashes[2]).unwrap();
+        // Rows an older version left behind, and a mark on an active block.
+        index_chain(&s, &hashes);
+        s.chain().mark_invalid(&hashes[1]).unwrap();
+        assert_eq!(unindex_invalid_blocks(&s).unwrap(), 1);
+        assert_eq!(indexed(&s, &ids), [true, true, true, false]);
+        assert_eq!(unindex_invalid_blocks(&s).unwrap(), 0);
+    }
+
+    #[test]
+    fn invalidation_drops_the_spend_of_an_unindexed_parent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = address_indexed(dir.path());
+        let (s, hashes) = chain_on(s, false);
+        let (_, utxo) = coin(9);
+        s.blocks()
+            .store_undo_log(&hashes[3], &undo(vec![spend(9), create(3)]))
+            .unwrap();
+        let tx = indexed_tx(9);
+        let txid = blvm_protocol::block::calculate_tx_id(&tx);
+        let witnesses = vec![vec![vec![0x01]]];
+        s.blocks()
+            .store_witness(&hashes[3], std::slice::from_ref(&witnesses))
+            .unwrap();
+        let index = s.transactions();
+        index.index_transaction(&tx, &hashes[3], 3, 0).unwrap();
+        index.index_wtxid(&tx, Some(&witnesses)).unwrap();
+        index.note_spend(&[0x51], utxo.value, &txid).unwrap();
+        assert_eq!(index.spent_value_for_script(&[0x51]).unwrap(), utxo.value);
+
+        commit_invalidation(&s, &[hashes[3]], 2, hashes[2]).unwrap();
+        let wtxid = crate::network::txhash::calculate_wtxid(&tx, Some(&witnesses));
+        assert!(!index.has_transaction_or_wtxid(&wtxid).unwrap());
+        assert_eq!(index.spent_value_for_script(&[0x51]).unwrap(), 0);
+        assert!(
+            index
+                .get_transactions_by_address(&[0x52])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    fn address_indexed(dir: &std::path::Path) -> Storage {
+        Storage::with_backend_pruning_and_indexing(
+            dir,
+            crate::storage::database::default_backend(),
+            None,
+            Some(crate::config::IndexingConfig {
+                enable_address_index: true,
+                strategy: crate::config::IndexingStrategy::Eager,
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn unindexing_survives_missing_or_unreadable_undo_and_witnesses() {
+        use blvm_protocol::block::calculate_tx_id;
+        for corrupt in [false, true] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let s = address_indexed(dir.path());
+            let index = s.transactions();
+            let parent = indexed_tx(1);
+            let mut child = indexed_tx(2);
+            child.inputs[0].prevout.hash = calculate_tx_id(&parent);
+            child.outputs[0].script_pubkey = vec![0x53];
+            let child_id = calculate_tx_id(&child);
+            let witnesses = vec![vec![vec![0x01]]];
+            let block = [0x22; 32];
+            index.index_transaction(&parent, &[0x11; 32], 1, 0).unwrap();
+            index.index_transaction(&child, &block, 2, 0).unwrap();
+            index.index_wtxid(&child, Some(&witnesses)).unwrap();
+            index.note_spend(&[0x52], 5_000, &child_id).unwrap();
+            if corrupt {
+                s.open_tree("block_undo")
+                    .unwrap()
+                    .insert(&block, &[0xff])
+                    .unwrap();
+                s.open_tree("witnesses")
+                    .unwrap()
+                    .insert(&block, &[0xff])
+                    .unwrap();
+                assert!(s.blocks().get_undo_log(&block).is_err());
+                assert!(s.blocks().get_witness(&block).is_err());
+            }
+            let removed = unindex_disconnected_blocks(&s, &s.blocks(), &[[0x33; 32], block]);
+            assert_eq!(removed.unwrap(), 1);
+            let wtxid = crate::network::txhash::calculate_wtxid(&child, Some(&witnesses));
+            assert!(!index.has_transaction_or_wtxid(&wtxid).unwrap());
+            assert_eq!(index.spent_value_for_script(&[0x52]).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn reorg_reindexing_moves_spend_records() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = address_indexed(dir.path());
+        let protocol = BitcoinProtocolEngine::new(blvm_protocol::ProtocolVersion::Regtest).unwrap();
+        let (outpoint, utxo) = coin(9);
+        let tx = indexed_tx(9);
+        let txid = blvm_protocol::block::calculate_tx_id(&tx);
+        let make = |n: u64| {
+            let block = Block {
+                header: header([0; 32], n),
+                transactions: vec![tx.clone()].into(),
+            };
+            let hash = s.blocks().get_block_hash(&block);
+            s.blocks()
+                .store_undo_log(&hash, &undo(vec![spend(9)]))
+                .unwrap();
+            s.blocks()
+                .store_witness(&hash, &[vec![Vec::new()]])
+                .unwrap();
+            (block, hash)
+        };
+        let (old, old_hash) = make(1);
+        let (new, new_hash) = make(2);
+        assert_eq!(tx.inputs[0].prevout, outpoint);
+        let index = s.transactions();
+        index.index_block(&old, &old_hash, 1).unwrap();
+        index.note_spend(&[0x51], utxo.value, &txid).unwrap();
+
+        reindex_transactions_after_reorg(&s, &s.blocks(), &[old], &[new.clone()], 0, &protocol);
+        assert!(!index.has_block_rows(&old_hash).unwrap());
+        assert_eq!(
+            index.get_metadata(&txid).unwrap().unwrap().block_hash,
+            new_hash
+        );
+        assert_eq!(index.spent_value_for_script(&[0x51]).unwrap(), utxo.value);
+
+        // A repeated pass must not count the spend twice.
+        reindex_transactions_after_reorg(
+            &s,
+            &s.blocks(),
+            &[],
+            std::slice::from_ref(&new),
+            0,
+            &protocol,
+        );
+        assert_eq!(index.spent_value_for_script(&[0x51]).unwrap(), utxo.value);
+
+        reindex_transactions_after_reorg(&s, &s.blocks(), &[new], &[], 0, &protocol);
+        assert_eq!(index.spent_value_for_script(&[0x51]).unwrap(), 0);
+        assert!(!index.has_transaction(&txid).unwrap());
+    }
+
+    #[test]
+    fn block_spends_sum_per_script_and_include_same_block_parents() {
+        use crate::node::block_processor::index_block_spends;
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = address_indexed(dir.path());
+        let index = s.transactions();
+        let mut parent = indexed_tx(8);
+        parent.inputs.push(indexed_tx(9).inputs[0].clone());
+        let mut child = indexed_tx(7);
+        child.inputs[0].prevout.hash = blvm_protocol::block::calculate_tx_id(&parent);
+        let block = Block {
+            header: header([0; 32], 1),
+            transactions: vec![parent, child.clone()].into(),
+        };
+        let mut created = create(7);
+        created.outpoint = child.inputs[0].prevout;
+        let mut consumed = spend(7);
+        consumed.outpoint = child.inputs[0].prevout;
+        let mut coin_in_block = coin(7).1;
+        coin_in_block.value = 5_000;
+        coin_in_block.script_pubkey = vec![0x52].into();
+        consumed.previous_utxo = Some(Arc::new(coin_in_block));
+
+        // With and without undo entries for the same-block spend.
+        for log in [
+            undo(vec![spend(8), spend(9), created, consumed]),
+            undo(vec![spend(8), spend(9)]),
+        ] {
+            index.clear().unwrap();
+            for _ in 0..2 {
+                index_block_spends(&index, &block, &log);
+                assert_eq!(index.spent_value_for_script(&[0x51]).unwrap(), 20_017);
+                assert_eq!(index.spent_value_for_script(&[0x52]).unwrap(), 5_000);
+            }
+        }
+    }
+
+    #[test]
+    fn startup_cleanup_needs_proof_that_a_block_is_inactive() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (s, hashes) = chain(dir.path(), false);
+        let ids = index_chain(&s, &hashes);
+        // Active by ancestry, though the height index no longer lists it.
+        s.blocks().clear_height_index(1).unwrap();
+        // Listed above the tip, so only the height index vouches for it.
+        let above = [0x44; 32];
+        let above_tx = indexed_tx(4);
+        s.transactions()
+            .index_transaction(&above_tx, &above, 4, 0)
+            .unwrap();
+        // No recorded height.
+        let unknown = [0x55; 32];
+        let unknown_tx = indexed_tx(5);
+        s.transactions()
+            .index_transaction(&unknown_tx, &unknown, 5, 0)
+            .unwrap();
+        // Replaced at its height by another block.
+        let replaced = [0x66; 32];
+        let replaced_tx = indexed_tx(6);
+        s.blocks().store_hash_height(2, &replaced).unwrap();
+        s.transactions()
+            .index_transaction(&replaced_tx, &replaced, 2, 0)
+            .unwrap();
+        for hash in [hashes[1], above, unknown, replaced, [0x77; 32]] {
+            s.chain().mark_invalid(&hash).unwrap();
+        }
+        assert_eq!(unindex_invalid_blocks(&s).unwrap(), 1);
+        assert_eq!(indexed(&s, &ids), [true; 4]);
+        let others =
+            [above_tx, unknown_tx, replaced_tx].map(|t| blvm_protocol::block::calculate_tx_id(&t));
+        assert_eq!(indexed(&s, &others), [true, true, false]);
     }
 
     #[test]

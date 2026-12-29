@@ -155,27 +155,10 @@ pub fn store_block_with_context_and_index(
                 let _ = txindex.index_wtxid(tx, Some(wits.as_slice()));
             }
             #[cfg(feature = "production")]
-            if let Ok(Some(undo)) = blockstore.get_undo_log(&block_hash) {
-                let mut undo_at = rustc_hash::FxHashMap::default();
-                for entry in &undo.entries {
-                    undo_at.entry(entry.outpoint).or_insert(entry);
-                }
-                for tx in block.transactions.iter() {
-                    let tx_hash = blvm_protocol::block::calculate_tx_id(tx);
-                    for input in tx.inputs.iter() {
-                        let Some(entry) = undo_at.get(&input.prevout) else {
-                            continue;
-                        };
-                        let Some(prev) = &entry.previous_utxo else {
-                            continue;
-                        };
-                        let _ = storage.transactions().note_spend(
-                            prev.script_pubkey.as_ref(),
-                            prev.value,
-                            &tx_hash,
-                        );
-                    }
-                }
+            if txindex.address_index_enabled()
+                && let Ok(Some(undo)) = blockstore.get_undo_log(&block_hash)
+            {
+                index_block_spends(&txindex, block, &undo);
             }
         }
         storage
@@ -187,6 +170,64 @@ pub fn store_block_with_context_and_index(
     }
 
     Ok(())
+}
+
+/// Record what each transaction of a connected block spends in the address index.
+///
+/// Recording the same block again leaves the totals unchanged.
+#[cfg(feature = "production")]
+pub(crate) fn index_block_spends(
+    txindex: &crate::storage::txindex::TxIndex,
+    block: &Block,
+    undo: &blvm_consensus::reorganization::BlockUndoLog,
+) {
+    if !txindex.address_index_enabled() {
+        return;
+    }
+    // An output created and spent in this block has its creation entry first.
+    let mut spent = rustc_hash::FxHashMap::default();
+    for entry in &undo.entries {
+        if let Some(prev) = &entry.previous_utxo {
+            spent.entry(entry.outpoint).or_insert(prev);
+        }
+    }
+    let ids: Vec<blvm_protocol::Hash> = block
+        .transactions
+        .iter()
+        .map(blvm_protocol::block::calculate_tx_id)
+        .collect();
+    let position: rustc_hash::FxHashMap<_, _> =
+        ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+    for (at, (tx, tx_hash)) in block.transactions.iter().zip(&ids).enumerate() {
+        let mut totals: rustc_hash::FxHashMap<&[u8], i64> = Default::default();
+        for input in tx.inputs.iter() {
+            let (script, value): (&[u8], i64) = if let Some(prev) = spent.get(&input.prevout) {
+                (prev.script_pubkey.as_ref(), prev.value)
+            } else if let Some(prev) = position
+                .get(&input.prevout.hash)
+                .filter(|parent| **parent < at)
+                .and_then(|parent| {
+                    block.transactions[*parent]
+                        .outputs
+                        .get(input.prevout.index as usize)
+                })
+            {
+                (prev.script_pubkey.as_slice(), prev.value)
+            } else {
+                continue;
+            };
+            if !(0..=blvm_protocol::constants::MAX_MONEY).contains(&value) {
+                continue;
+            }
+            let total = totals.entry(script).or_default();
+            *total = total.saturating_add(value);
+        }
+        for (script, total) in totals {
+            if let Err(e) = txindex.set_spend(script, total, tx_hash) {
+                tracing::warn!("Failed to index a spend: {e}");
+            }
+        }
+    }
 }
 
 /// Headers whose median is the time bound for a block at `height`.

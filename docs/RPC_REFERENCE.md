@@ -441,7 +441,7 @@ Clears all banned IPs.
 
 ### setban
 
-Bans or unbans an IP address.
+Bans or unbans an IP address. A ban also closes open connections from that IP.
 
 **Parameters**:
 1. `subnet` (string, required) - IP address or subnet
@@ -726,7 +726,7 @@ Saves mempool to disk.
 
 ### getmempoolancestors
 
-Returns mempool ancestors of a transaction.
+Returns mempool ancestors of a transaction. A txid that is not in the mempool returns error -5.
 
 **Parameters**:
 1. `txid` (string, required) - Transaction ID
@@ -738,7 +738,7 @@ Returns mempool ancestors of a transaction.
 
 ### getmempooldescendants
 
-Returns mempool descendants of a transaction.
+Returns mempool descendants of a transaction. A txid that is not in the mempool returns error -5.
 
 **Parameters**:
 1. `txid` (string, required) - Transaction ID

@@ -63,7 +63,7 @@ Mempool transaction expiry in hours. Transactions older than this are removed fr
 ### Persistence
 
 #### `persist_mempool`
-Enable mempool persistence (survives restarts). Default: false
+Enable mempool persistence (survives restarts). Restored transactions keep their original acceptance time, and those past `mempool_expiry_hours` are dropped with their descendants. Default: false
 
 #### `mempool_persistence_path`
 Mempool persistence file path. Default: `data/mempool.dat`

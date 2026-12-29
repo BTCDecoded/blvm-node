@@ -228,6 +228,7 @@ async fn offload_block(
 ) -> Result<()> {
     nm.track_bytes_received(data.len() as u64).await;
     if nm.is_banned(peer_addr) {
+        nm.disconnect_banned_peer(peer_addr).await;
         return Ok(());
     }
     if let Some(hash) =
@@ -436,6 +437,29 @@ mod tests {
         assert_eq!(
             active_peer_rx_byte_cap_for(true, PressureLevel::Emergency),
             PEER_RX_BYTE_CAP
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_offloaded_block_from_a_banned_peer_closes_the_connection() {
+        use crate::network::transport::TransportAddr;
+        let nm = Arc::new(NetworkManager::new("127.0.0.1:0".parse().unwrap()));
+        let addr: std::net::SocketAddr = "203.0.113.9:8333".parse().unwrap();
+        nm.ban_peer(addr, 0);
+        let (peer, _rx) = crate::network::peer::Peer::pair_for_testing(addr);
+        nm.peer_manager_mutex()
+            .lock()
+            .await
+            .add_peer(TransportAddr::Tcp(addr), peer)
+            .unwrap();
+        offload_block(Arc::clone(&nm), addr, vec![0; 24])
+            .await
+            .unwrap();
+        let pm = nm.peer_manager_mutex().lock().await;
+        assert!(
+            !pm.get_peer(&TransportAddr::Tcp(addr))
+                .unwrap()
+                .is_connected()
         );
     }
 }

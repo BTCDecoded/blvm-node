@@ -231,11 +231,22 @@ fn regtest_mining() -> (
     Arc<MempoolManager>,
     MiningRpc,
 ) {
+    regtest_mining_on(|dir| Storage::new(dir).unwrap())
+}
+
+fn regtest_mining_on(
+    open: impl FnOnce(&std::path::Path) -> Storage,
+) -> (
+    tempfile::TempDir,
+    Arc<Storage>,
+    Arc<MempoolManager>,
+    MiningRpc,
+) {
     use blvm_protocol::{BitcoinProtocolEngine, ProtocolVersion};
     let protocol = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap());
     let genesis = protocol.get_network_params().genesis_block.header.clone();
     let dir = tempfile::TempDir::new().unwrap();
-    let storage = Arc::new(Storage::new(dir.path()).unwrap());
+    let storage = Arc::new(open(dir.path()));
     storage.chain().initialize(&genesis).unwrap();
     let mempool = Arc::new(MempoolManager::new());
     let mut fees = crate::config::FeeEstimatorConfig::default();
@@ -1518,7 +1529,23 @@ mod side_blocks {
         MiningRpc,
         Arc<BitcoinProtocolEngine>,
     ) {
-        let (dir, storage, pool, mining) = regtest_mining();
+        setup_on(regtest_mining())
+    }
+
+    fn setup_on(
+        (dir, storage, pool, mining): (
+            tempfile::TempDir,
+            Arc<Storage>,
+            Arc<MempoolManager>,
+            MiningRpc,
+        ),
+    ) -> (
+        tempfile::TempDir,
+        Arc<Storage>,
+        Arc<MempoolManager>,
+        MiningRpc,
+        Arc<BitcoinProtocolEngine>,
+    ) {
         let protocol = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap());
         let genesis = &protocol.get_network_params().genesis_block.header;
         let hash = storage.chain().get_tip_hash().unwrap().unwrap();
@@ -1759,6 +1786,135 @@ mod side_blocks {
         }
         assert_eq!(tip_of(storage), *active.last().unwrap());
         (active, side)
+    }
+
+    #[tokio::test]
+    async fn invalidateblock_unindexes_and_reconsiderblock_reindexes() {
+        let (_dir, storage, pool, mining, protocol) = setup();
+        let parent = mine(&storage, &mining).await;
+        let funding = OutPoint {
+            hash: [4u8; 32],
+            index: 0,
+        };
+        let utxo = UTXO {
+            value: 60_000,
+            script_pubkey: vec![OP_1].into(),
+            height: 0,
+            is_coinbase: false,
+        };
+        storage.utxos().add_utxo(&funding, &utxo).unwrap();
+        let mut set = UtxoSet::default();
+        set.insert(funding, Arc::new(utxo));
+        pool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(set)));
+        let mut policy = crate::config::mempool::MempoolPolicyConfig::default();
+        policy.require_standard = false;
+        pool.set_policy_config(Some(policy));
+        let mut tx = spend(funding, 50_000);
+        tx.inputs[0].script_sig = vec![OP_1];
+        let tip = extend(&storage, &mining, &parent, &parent, 2, Some(tx.clone())).await;
+        assert_eq!(tip_of(&storage), tip);
+
+        let block = storage.blocks().get_block(&tip).unwrap().unwrap();
+        let ids: Vec<Hash> = block.transactions.iter().map(calculate_tx_id).collect();
+        let index = storage.transactions();
+        let owners = || -> Vec<Option<Hash>> {
+            ids.iter()
+                .map(|id| index.get_metadata(id).unwrap().map(|m| m.block_hash))
+                .collect()
+        };
+        assert_eq!(owners(), [Some(tip), Some(tip)]);
+
+        let rpc = chain_rpc(&storage, protocol).with_mempool(Some(Arc::clone(&pool)));
+        rpc.invalidate_block(&param(&tip)).await.unwrap();
+        assert_eq!(tip_of(&storage), parent);
+        assert_eq!(owners(), [None, None]);
+        assert!(!index.has_block_rows(&tip).unwrap());
+        assert!(index.has_block_rows(&parent).unwrap());
+        pool.remove_transaction(&ids[1]);
+        let raw = crate::rpc::rawtx::RawTxRpc::with_dependencies(
+            Arc::clone(&storage),
+            Arc::clone(&pool),
+            None,
+            None,
+        );
+        for id in &ids {
+            assert!(!index.has_transaction(id).unwrap());
+            assert!(raw.getrawtransaction(&param(id)).await.is_err());
+        }
+
+        rpc.reconsider_block(&param(&tip)).await.unwrap();
+        assert_eq!(tip_of(&storage), tip);
+        assert_eq!(owners(), [Some(tip), Some(tip)]);
+    }
+
+    #[tokio::test]
+    async fn a_connected_block_records_its_spends_in_the_address_index() {
+        let (_dir, storage, _pool, mining, protocol) = setup_on(regtest_mining_on(|dir| {
+            Storage::with_backend_pruning_and_indexing(
+                dir,
+                crate::storage::database::default_backend(),
+                None,
+                Some(crate::config::IndexingConfig {
+                    enable_address_index: true,
+                    ..Default::default()
+                }),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        }));
+        let parent = mine(&storage, &mining).await;
+        let funding = OutPoint {
+            hash: [4u8; 32],
+            index: 0,
+        };
+        let utxo = UTXO {
+            value: 60_000,
+            script_pubkey: vec![OP_1].into(),
+            height: 0,
+            is_coinbase: false,
+        };
+        storage.utxos().add_utxo(&funding, &utxo).unwrap();
+        let mut tx = spend(funding, 50_000);
+        tx.inputs[0].script_sig = vec![OP_1];
+        let tip = extend(&storage, &mining, &parent, &parent, 2, Some(tx)).await;
+        assert_eq!(tip_of(&storage), tip);
+
+        let index = storage.transactions();
+        let sent = || index.spent_value_for_script(&[OP_1]).unwrap();
+        assert_eq!(sent(), 60_000);
+        assert_eq!(index.get_transactions_by_address(&[OP_1]).unwrap().len(), 1);
+
+        let rpc = chain_rpc(&storage, protocol);
+        rpc.invalidate_block(&param(&tip)).await.unwrap();
+        assert_eq!(sent(), 0);
+        rpc.reconsider_block(&param(&tip)).await.unwrap();
+        assert_eq!(tip_of(&storage), tip);
+        assert_eq!(sent(), 60_000);
+    }
+
+    #[tokio::test]
+    async fn a_reorg_unindexes_the_replaced_branch() {
+        let (_dir, storage, _pool, mining, _protocol) = setup();
+        let (active, side) = two_branches(&storage, &mining, 3).await;
+        let index = storage.transactions();
+        assert!(index.has_block_rows(&active[2]).unwrap());
+        let new_tip = extend(&storage, &mining, &side[2], &active[0], 4, None).await;
+        assert_eq!(tip_of(&storage), new_tip);
+        for hash in &active {
+            assert!(!index.has_block_rows(hash).unwrap());
+        }
+        for hash in &side {
+            assert!(index.has_block_rows(hash).unwrap());
+        }
+        // The side branch shares the first coinbase with the replaced one.
+        let block = storage.blocks().get_block(&side[0]).unwrap().unwrap();
+        let shared = calculate_tx_id(&block.transactions[0]);
+        assert_eq!(
+            index.get_metadata(&shared).unwrap().unwrap().block_hash,
+            side[0]
+        );
     }
 
     #[tokio::test]

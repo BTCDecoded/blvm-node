@@ -127,6 +127,26 @@ impl PeerManager {
             .collect()
     }
 
+    /// Peers that take part in address gossip.
+    pub(crate) fn addr_relay_socket_addresses(&self) -> Vec<SocketAddr> {
+        self.peers
+            .iter()
+            .filter(|(_, peer)| {
+                !matches!(
+                    peer.outbound_role(),
+                    Some(peer::OutboundRole::BlockRelayOnly | peer::OutboundRole::Feeler)
+                )
+            })
+            .filter_map(|(addr, _)| match addr {
+                TransportAddr::Tcp(sock) => Some(*sock),
+                #[cfg(feature = "quinn")]
+                TransportAddr::Quinn(sock) => Some(*sock),
+                #[cfg(feature = "iroh")]
+                TransportAddr::Iroh(_) => None,
+            })
+            .collect()
+    }
+
     /// Get peer addresses suitable for IBD full-history block download.
     ///
     /// Bitcoin Core 25+ sets NODE_NETWORK_LIMITED (0x400) alongside NODE_NETWORK (0x1) even

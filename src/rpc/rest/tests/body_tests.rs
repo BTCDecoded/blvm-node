@@ -12,6 +12,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 async fn start_rest() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    start_rest_with(MempoolRpc::new()).await
+}
+
+async fn start_rest_with(
+    mempool: MempoolRpc,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let hold = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = hold.local_addr().unwrap();
     drop(hold);
@@ -19,7 +25,7 @@ async fn start_rest() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         addr,
         Arc::new(BlockchainRpc::new()),
         Arc::new(NetworkRpc::new()),
-        Arc::new(MempoolRpc::new()),
+        Arc::new(mempool),
         Arc::new(MiningRpc::new()),
         Arc::new(RawTxRpc::new()),
     );
@@ -53,6 +59,38 @@ async fn read_http_response(stream: &mut TcpStream) -> (u16, String) {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     (status, text.into_owned())
+}
+
+#[tokio::test]
+async fn relatives_of_an_unknown_mempool_transaction_return_404() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let rpc = MempoolRpc::with_dependencies(
+        Arc::new(crate::node::mempool::MempoolManager::new()),
+        Arc::new(crate::storage::Storage::new(dir.path()).unwrap()),
+    );
+    let (addr, handle) = start_rest_with(rpc).await;
+    for relatives in ["ancestors", "descendants"] {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /api/v1/mempool/transactions/{}/{relatives} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "00".repeat(32)
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(12),
+            stream.read_to_string(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+        assert!(
+            response.contains("Transaction not in mempool"),
+            "{response}"
+        );
+    }
+    handle.abort();
 }
 
 #[tokio::test]

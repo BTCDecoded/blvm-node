@@ -11,7 +11,7 @@ use crate::rpc::params::{param_bool_default, param_str, param_str_required};
 use crate::storage::Storage;
 use blvm_protocol::Hash;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::debug;
 
@@ -22,7 +22,49 @@ fn wire_len(mempool: &MempoolManager, hash: &Hash, tx: &blvm_protocol::Transacti
         .len()
 }
 
+/// What one pooled transaction contributes to an entry.
+#[derive(Clone)]
+struct EntryFacts {
+    size: usize,
+    wtxid: String,
+    fee: u64,
+    modified_fee: u64,
+    replaceable: bool,
+}
+
+/// Facts already computed while answering one request.
+#[derive(Default)]
+struct EntryCache {
+    facts: HashMap<Hash, EntryFacts>,
+    prevouts: blvm_protocol::UtxoSet,
+}
+
+fn btc(sats: u64) -> f64 {
+    sats as f64 / 100_000_000.0
+}
+
+fn sorted_rpc_hashes(hashes: Vec<Hash>) -> Vec<String> {
+    let mut out: Vec<String> = hashes
+        .iter()
+        .map(crate::storage::hashing::hash_to_rpc_hex)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+fn require_pooled(mempool: &MempoolManager, hash: &Hash) -> RpcResult<()> {
+    if mempool.contains_transaction(hash) {
+        Ok(())
+    } else {
+        Err(crate::rpc::errors::RpcError::new(
+            crate::rpc::errors::RpcErrorCode::TxNotFound,
+            "Transaction not in mempool",
+        ))
+    }
+}
+
 /// A transaction is BIP125-replaceable when it or an in-pool ancestor signals RBF.
+#[cfg(test)]
 fn reports_bip125_replaceable(
     tx: &blvm_protocol::Transaction,
     ancestors: impl IntoIterator<Item = blvm_protocol::Transaction>,
@@ -142,100 +184,12 @@ impl MempoolRpc {
 
             if verbose {
                 let mut result = serde_json::Map::new();
-
-                let utxo_set = if let Some(storage) = self.storage.as_ref() {
-                    let mut set = blvm_protocol::UtxoSet::default();
-                    for tx in &transactions {
-                        for input in &tx.inputs {
-                            if set.contains_key(&input.prevout) {
-                                continue;
-                            }
-                            if let Ok(Some(utxo)) = storage.read_chain_prevout(&input.prevout) {
-                                set.insert(input.prevout, std::sync::Arc::new(utxo));
-                            }
-                        }
-                    }
-                    Some(set)
-                } else {
-                    None
-                };
-
+                let mut cache = EntryCache::default();
                 for tx in transactions {
                     let txid = calculate_tx_id(&tx);
-                    let txid_hex = crate::storage::hashing::hash_to_rpc_hex(&txid);
-                    let witnesses = mempool.get_transaction_witnesses(&txid);
-                    let wtxid = crate::rpc::txwire::tx_wire(&tx, witnesses.as_deref()).hash_hex;
-                    let size = wire_len(mempool, &txid, &tx);
-
-                    let fee_btc = if let (Some(mempool), Some(utxo_set)) =
-                        (self.mempool.as_ref(), utxo_set.as_ref())
-                    {
-                        mempool.calculate_transaction_fee(&tx, utxo_set) as f64 / 100_000_000.0
-                    } else {
-                        0.0
-                    };
-                    let ancestors =
-                        follow_pool_edges(mempool, mempool.dependency_hashes(&txid), false);
-                    let descendants =
-                        follow_pool_edges(mempool, mempool.descendant_hashes(&txid), true);
-                    let fee_sats = |hash: &blvm_protocol::Hash| -> f64 {
-                        let Some(ref set) = utxo_set else {
-                            return 0.0;
-                        };
-                        mempool
-                            .get_transaction(hash)
-                            .map(|tx| {
-                                mempool.calculate_transaction_fee(&tx, set) as f64 / 100_000_000.0
-                            })
-                            .unwrap_or(0.0)
-                    };
-                    let size_of = |hash: &blvm_protocol::Hash| -> usize {
-                        mempool
-                            .get_transaction(hash)
-                            .map(|tx| wire_len(mempool, hash, &tx))
-                            .unwrap_or(0)
-                    };
-                    let modified_fee_btc = self.mempool_modified_fee_btc(mempool, &txid, &tx);
-                    let ancestor_fees = fee_btc + ancestors.iter().map(fee_sats).sum::<f64>();
-                    let descendant_fees = fee_btc + descendants.iter().map(fee_sats).sum::<f64>();
-                    let ancestor_size = size + ancestors.iter().map(size_of).sum::<usize>();
-                    let descendant_size = size + descendants.iter().map(size_of).sum::<usize>();
-                    let depends: Vec<String> = ancestors
-                        .iter()
-                        .map(crate::storage::hashing::hash_to_rpc_hex)
-                        .collect();
-                    let spentby: Vec<String> = descendants
-                        .iter()
-                        .map(crate::storage::hashing::hash_to_rpc_hex)
-                        .collect();
                     result.insert(
-                        txid_hex,
-                        json!({
-                            "size": size,
-                            "fee": fee_btc,
-                            "modifiedfee": modified_fee_btc,
-                            "time": mempool.accepted_at(&txid),
-                            "height": mempool.admission_height(&txid),
-                            "descendantcount": 1 + descendants.len(),
-                            "descendantsize": descendant_size,
-                            "descendantfees": descendant_fees,
-                            "ancestorcount": 1 + ancestors.len(),
-                            "ancestorsize": ancestor_size,
-                            "ancestorfees": ancestor_fees,
-                            "wtxid": wtxid,
-                            "fees": {
-                                "base": fee_btc,
-                                "modified": modified_fee_btc,
-                                "ancestor": ancestor_fees,
-                                "descendant": descendant_fees
-                            },
-                            "depends": depends,
-                            "spentby": spentby,
-                            "bip125-replaceable": reports_bip125_replaceable(
-                                &tx,
-                                ancestors.iter().filter_map(|hash| mempool.get_transaction(hash))
-                            )
-                        }),
+                        crate::storage::hashing::hash_to_rpc_hex(&txid),
+                        self.build_mempool_entry_json(mempool, &txid, &tx, &mut cache),
                     );
                 }
                 Ok(json!(result))
@@ -333,18 +287,25 @@ impl MempoolRpc {
 
         if let Some(ref mempool) = self.mempool {
             // Find ancestors: transactions that this transaction depends on (spends their outputs)
+            require_pooled(mempool, &hash)?;
             let ancestors = self.get_ancestors(mempool, &hash);
 
             if verbose {
                 // Return detailed ancestor information
                 let mut result = serde_json::Map::new();
+                let mut cache = EntryCache::default();
                 for ancestor_hash in ancestors {
                     if let Some(ancestor_tx) = mempool.get_transaction(&ancestor_hash) {
                         let ancestor_txid =
                             crate::storage::hashing::hash_to_rpc_hex(&ancestor_hash);
                         result.insert(
                             ancestor_txid,
-                            self.build_mempool_entry_json(mempool, &ancestor_hash, &ancestor_tx),
+                            self.build_mempool_entry_json(
+                                mempool,
+                                &ancestor_hash,
+                                &ancestor_tx,
+                                &mut cache,
+                            ),
                         );
                     }
                 }
@@ -379,11 +340,13 @@ impl MempoolRpc {
         })?;
 
         if let Some(ref mempool) = self.mempool {
+            require_pooled(mempool, &hash)?;
             let descendants = self.get_descendants(mempool, &hash);
 
             if verbose {
                 // Return detailed descendant information
                 let mut result = serde_json::Map::new();
+                let mut cache = EntryCache::default();
                 for descendant_hash in descendants {
                     if let Some(descendant_tx) = mempool.get_transaction(&descendant_hash) {
                         let descendant_txid =
@@ -394,6 +357,7 @@ impl MempoolRpc {
                                 mempool,
                                 &descendant_hash,
                                 &descendant_tx,
+                                &mut cache,
                             ),
                         );
                     }
@@ -428,7 +392,7 @@ impl MempoolRpc {
 
         if let Some(ref mempool) = self.mempool {
             if let Some(tx) = mempool.get_transaction(&hash) {
-                Ok(self.build_mempool_entry_json(mempool, &hash, &tx))
+                Ok(self.build_mempool_entry_json(mempool, &hash, &tx, &mut EntryCache::default()))
             } else {
                 Err(crate::rpc::errors::RpcError::invalid_params(format!(
                     "Transaction {txid} not found in mempool"
@@ -441,124 +405,123 @@ impl MempoolRpc {
         }
     }
 
+    fn entry_facts(
+        &self,
+        mempool: &MempoolManager,
+        hash: &Hash,
+        tx: &blvm_protocol::Transaction,
+        cache: &mut EntryCache,
+    ) -> EntryFacts {
+        if let Some(facts) = cache.facts.get(hash) {
+            return facts.clone();
+        }
+        let fee = self.mempool_tx_fee_sat(tx, mempool, &mut cache.prevouts);
+        let modified_fee = (fee as i64)
+            .saturating_add(mempool.get_fee_delta(hash))
+            .max(0) as u64;
+        let witnesses = mempool.get_transaction_witnesses(hash);
+        let wire = crate::rpc::txwire::tx_wire(tx, witnesses.as_deref());
+        let facts = EntryFacts {
+            size: wire.bytes.len(),
+            wtxid: wire.hash_hex,
+            fee,
+            modified_fee,
+            replaceable: blvm_protocol::mempool::signals_rbf(tx),
+        };
+        cache.facts.insert(*hash, facts.clone());
+        facts
+    }
+
+    /// Size, modified fee, and replaceability of `own` plus `relatives`.
+    fn package_totals(
+        &self,
+        mempool: &MempoolManager,
+        own: &EntryFacts,
+        relatives: &[Hash],
+        cache: &mut EntryCache,
+    ) -> (usize, u64, bool) {
+        let (mut size, mut fee, mut replaceable) = (own.size, own.modified_fee, own.replaceable);
+        for hash in relatives {
+            let facts = match cache.facts.get(hash) {
+                Some(facts) => facts.clone(),
+                None => match mempool.get_transaction(hash) {
+                    Some(tx) => self.entry_facts(mempool, hash, &tx, cache),
+                    None => continue,
+                },
+            };
+            size += facts.size;
+            fee = fee.saturating_add(facts.modified_fee);
+            replaceable |= facts.replaceable;
+        }
+        (size, fee, replaceable)
+    }
+
     /// Build a Core-shaped mempool entry with package fee totals.
     fn build_mempool_entry_json(
         &self,
         mempool: &MempoolManager,
         hash: &Hash,
         tx: &blvm_protocol::Transaction,
+        cache: &mut EntryCache,
     ) -> Value {
-        let size = wire_len(mempool, hash, tx);
-        let ancestors = self.get_ancestors(mempool, hash);
-        let descendants = self.get_descendants(mempool, hash);
+        let own = self.entry_facts(mempool, hash, tx, cache);
+        let parents = mempool.dependency_hashes(hash);
+        let children = mempool.descendant_hashes(hash);
+        let ancestors = follow_pool_edges(mempool, parents.clone(), false);
+        let descendants = follow_pool_edges(mempool, children.clone(), true);
+        let (ancestor_size, ancestor_fees, replaceable) =
+            self.package_totals(mempool, &own, &ancestors, cache);
+        let (descendant_size, descendant_fees, _) =
+            self.package_totals(mempool, &own, &descendants, cache);
 
-        let ancestor_size: usize = ancestors
-            .iter()
-            .filter_map(|h| {
-                mempool
-                    .get_transaction(h)
-                    .map(|tx| wire_len(mempool, h, &tx))
-            })
-            .sum();
-        let descendant_size: usize = descendants
-            .iter()
-            .filter_map(|h| {
-                mempool
-                    .get_transaction(h)
-                    .map(|tx| wire_len(mempool, h, &tx))
-            })
-            .sum();
-
-        let base_fee_btc = self.mempool_tx_fee_btc(mempool, tx);
-        let modified_fee_btc = self.mempool_modified_fee_btc(mempool, hash, tx);
-        let ancestor_fees_btc =
-            self.sum_mempool_modified_fees_btc(mempool, &ancestors) + modified_fee_btc;
-        let descendant_fees_btc =
-            self.sum_mempool_modified_fees_btc(mempool, &descendants) + modified_fee_btc;
-
-        let witnesses = mempool.get_transaction_witnesses(hash);
-        let wtxid = crate::rpc::txwire::tx_wire(tx, witnesses.as_deref()).hash_hex;
+        let base_fee_btc = btc(own.fee);
+        let modified_fee_btc = btc(own.modified_fee);
+        let ancestor_fees_btc = btc(ancestor_fees);
+        let descendant_fees_btc = btc(descendant_fees);
 
         json!({
-            "size": size,
+            "size": own.size,
             "fee": base_fee_btc,
             "modifiedfee": modified_fee_btc,
             "time": mempool.accepted_at(hash),
             "height": mempool.admission_height(hash),
             "descendantcount": descendants.len() + 1,
-            "descendantsize": descendant_size + size,
+            "descendantsize": descendant_size,
             "descendantfees": descendant_fees_btc,
             "ancestorcount": ancestors.len() + 1,
-            "ancestorsize": ancestor_size + size,
+            "ancestorsize": ancestor_size,
             "ancestorfees": ancestor_fees_btc,
-            "wtxid": wtxid,
+            "wtxid": own.wtxid,
             "fees": {
                 "base": base_fee_btc,
                 "modified": modified_fee_btc,
                 "ancestor": ancestor_fees_btc,
                 "descendant": descendant_fees_btc
             },
-            "depends": ancestors
-                .iter()
-                .map(crate::storage::hashing::hash_to_rpc_hex)
-                .collect::<Vec<_>>(),
-            "spentby": descendants
-                .iter()
-                .map(crate::storage::hashing::hash_to_rpc_hex)
-                .collect::<Vec<_>>(),
-            "bip125-replaceable": reports_bip125_replaceable(
-                tx,
-                ancestors.iter().filter_map(|hash| mempool.get_transaction(hash))
-            )
+            "depends": sorted_rpc_hashes(parents),
+            "spentby": sorted_rpc_hashes(children),
+            "bip125-replaceable": replaceable
         })
     }
 
-    fn mempool_tx_fee_sat(&self, mempool: &MempoolManager, tx: &blvm_protocol::Transaction) -> u64 {
-        if let Some(ref storage) = self.storage {
-            let mut utxo_set = blvm_protocol::UtxoSet::default();
-            for input in &tx.inputs {
-                if let Ok(Some(utxo)) = storage.read_chain_prevout(&input.prevout) {
-                    utxo_set.insert(input.prevout, std::sync::Arc::new(utxo));
-                }
-            }
-            mempool.calculate_transaction_fee(tx, &utxo_set)
-        } else {
-            0
-        }
-    }
-
-    fn mempool_tx_fee_btc(&self, mempool: &MempoolManager, tx: &blvm_protocol::Transaction) -> f64 {
-        self.mempool_tx_fee_sat(mempool, tx) as f64 / 100_000_000.0
-    }
-
-    fn mempool_modified_fee_sat(
+    fn mempool_tx_fee_sat(
         &self,
-        mempool: &MempoolManager,
-        hash: &Hash,
         tx: &blvm_protocol::Transaction,
+        mempool: &MempoolManager,
+        prevouts: &mut blvm_protocol::UtxoSet,
     ) -> u64 {
-        let base = self.mempool_tx_fee_sat(mempool, tx) as i64;
-        base.saturating_add(mempool.get_fee_delta(hash)).max(0) as u64
-    }
-
-    fn mempool_modified_fee_btc(
-        &self,
-        mempool: &MempoolManager,
-        hash: &Hash,
-        tx: &blvm_protocol::Transaction,
-    ) -> f64 {
-        self.mempool_modified_fee_sat(mempool, hash, tx) as f64 / 100_000_000.0
-    }
-
-    fn sum_mempool_modified_fees_btc(&self, mempool: &MempoolManager, hashes: &[Hash]) -> f64 {
-        hashes
-            .iter()
-            .filter_map(|h| {
-                mempool
-                    .get_transaction(h)
-                    .map(|tx| self.mempool_modified_fee_btc(mempool, h, &tx))
-            })
-            .sum()
+        let Some(ref storage) = self.storage else {
+            return 0;
+        };
+        for input in &tx.inputs {
+            if prevouts.contains_key(&input.prevout) {
+                continue;
+            }
+            if let Ok(Some(utxo)) = storage.read_chain_prevout(&input.prevout) {
+                prevouts.insert(input.prevout, Arc::new(utxo));
+            }
+        }
+        mempool.calculate_transaction_fee(tx, prevouts)
     }
 
     /// Ancestors of `tx_hash`, following every in-pool parent edge.
@@ -624,6 +587,92 @@ mod verbose_pool_tests {
     use std::sync::Arc;
 
     #[tokio::test]
+    async fn entry_views_agree_and_list_direct_relatives() {
+        use crate::storage::hashing::hash_to_rpc_hex as hx;
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(Storage::new(temp.path()).unwrap());
+        let mempool = Arc::new(MempoolManager::new());
+        let mut policy = crate::config::mempool::MempoolPolicyConfig::default();
+        policy.require_standard = false;
+        policy.min_tx_fee = 0;
+        policy.min_relay_fee_rate = 0;
+        mempool.set_policy_config(Some(policy));
+        let mut prevout = OutPoint {
+            hash: [3u8; 32],
+            index: 0,
+        };
+        let utxo = UTXO {
+            value: 50_000,
+            script_pubkey: vec![OP_1].into(),
+            height: 1,
+            is_coinbase: false,
+        };
+        storage.utxos().add_utxo(&prevout, &utxo).unwrap();
+        let mut set = UtxoSet::default();
+        set.insert(prevout, Arc::new(utxo));
+        mempool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(set)));
+
+        let mut ids = Vec::new();
+        for value in [40_000, 30_000, 20_000] {
+            let tx = Transaction {
+                version: 1,
+                inputs: vec![TransactionInput {
+                    prevout,
+                    script_sig: Vec::new(),
+                    // Only the root signals replaceability.
+                    sequence: if ids.is_empty() { 0 } else { 0xffff_ffff },
+                }]
+                .into(),
+                outputs: vec![TransactionOutput {
+                    value,
+                    script_pubkey: vec![OP_1],
+                }]
+                .into(),
+                lock_time: 0,
+            };
+            assert!(mempool.add_transaction(tx.clone()).unwrap());
+            let id = blvm_protocol::block::calculate_tx_id(&tx);
+            ids.push(id);
+            prevout = OutPoint { hash: id, index: 0 };
+        }
+        assert!(mempool.prioritise_transaction(&ids[0], 5_000));
+        let rpc = MempoolRpc::with_dependencies(mempool, storage);
+
+        let all = rpc.getrawmempool(&json!([true])).await.unwrap();
+        for id in &ids {
+            let entry = rpc.getmempoolentry(&json!([hx(id)])).await.unwrap();
+            assert_eq!(entry, all[hx(id)]);
+            assert_eq!(entry["bip125-replaceable"], true);
+        }
+        let (root, middle, leaf) = (&all[hx(&ids[0])], &all[hx(&ids[1])], &all[hx(&ids[2])]);
+        assert_eq!(root["descendantfees"], json!(0.00035));
+        assert_eq!(leaf["ancestorfees"], json!(0.00035));
+        assert_eq!(root["descendantcount"], 3);
+        assert_eq!(leaf["ancestorcount"], 3);
+        assert_eq!(root["spentby"], json!([hx(&ids[1])]));
+        assert_eq!(root["depends"], json!([]));
+        assert_eq!(middle["depends"], json!([hx(&ids[0])]));
+        assert_eq!(middle["spentby"], json!([hx(&ids[2])]));
+        assert_eq!(leaf["depends"], json!([hx(&ids[1])]));
+
+        let missing = json!(["00".repeat(32)]);
+        for result in [
+            rpc.getmempoolancestors(&missing).await,
+            rpc.getmempooldescendants(&missing).await,
+        ] {
+            assert_eq!(
+                result.unwrap_err().code,
+                crate::rpc::errors::RpcErrorCode::TxNotFound
+            );
+        }
+        let none = rpc
+            .getmempoolancestors(&json!([hx(&ids[0])]))
+            .await
+            .unwrap();
+        assert_eq!(none, json!([]));
+    }
+
+    #[tokio::test]
     async fn verbose_mempool_prices_the_spent_prevout() {
         use blvm_protocol::block::calculate_tx_id;
 
@@ -679,5 +728,138 @@ mod verbose_pool_tests {
         let txid = crate::storage::hashing::hash_to_rpc_hex(&calculate_tx_id(&tx));
         let fee = info[&txid]["fee"].as_f64().unwrap();
         assert!((fee - 0.0001).abs() < 1e-12, "{fee}");
+    }
+
+    fn fan_out_pool(
+        dir: &std::path::Path,
+    ) -> (Arc<MempoolManager>, MempoolRpc, [blvm_protocol::Hash; 3]) {
+        let storage = Arc::new(Storage::new(dir).unwrap());
+        let mempool = Arc::new(MempoolManager::new());
+        mempool.set_policy_config(Some(crate::config::mempool::MempoolPolicyConfig {
+            require_standard: false,
+            min_tx_fee: 0,
+            min_relay_fee_rate: 0,
+            ..Default::default()
+        }));
+        let funding = OutPoint {
+            hash: [3u8; 32],
+            index: 0,
+        };
+        let utxo = UTXO {
+            value: 100_000,
+            script_pubkey: vec![OP_1].into(),
+            height: 1,
+            is_coinbase: false,
+        };
+        storage.utxos().add_utxo(&funding, &utxo).unwrap();
+        let mut set = UtxoSet::default();
+        set.insert(funding, Arc::new(utxo));
+        mempool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(set)));
+        let add = |inputs: &[OutPoint], outputs: &[i64], sequence: u64| {
+            let tx = Transaction {
+                version: 1,
+                inputs: inputs
+                    .iter()
+                    .map(|prevout| TransactionInput {
+                        prevout: *prevout,
+                        script_sig: Vec::new(),
+                        sequence,
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+                outputs: outputs
+                    .iter()
+                    .map(|value| TransactionOutput {
+                        value: *value,
+                        script_pubkey: vec![OP_1],
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+                lock_time: 0,
+            };
+            assert!(mempool.add_transaction(tx.clone()).unwrap());
+            blvm_protocol::block::calculate_tx_id(&tx)
+        };
+        let root = add(&[funding], &[30_000, 30_000, 30_000], 0xffff_ffff);
+        let out = |hash, index| OutPoint { hash, index };
+        let left = add(&[out(root, 0)], &[25_000], 0);
+        let right = add(&[out(root, 1), out(root, 2)], &[55_000], 0xffff_ffff);
+        let rpc = MempoolRpc::with_dependencies(Arc::clone(&mempool), storage);
+        (mempool, rpc, [root, left, right])
+    }
+
+    #[tokio::test]
+    async fn entries_sort_relatives_and_clamp_negative_fees() {
+        use crate::storage::hashing::hash_to_rpc_hex as hx;
+        let temp = tempfile::TempDir::new().unwrap();
+        let (mempool, rpc, [root, left, right]) = fan_out_pool(temp.path());
+        assert!(mempool.prioritise_transaction(&left, -50_000));
+        let all = rpc.getrawmempool(&json!([true])).await.unwrap();
+        let entry = &all[hx(&root)];
+        let mut children = vec![hx(&left), hx(&right)];
+        children.sort();
+        assert_eq!(entry["spentby"], json!(children));
+        assert_eq!(all[hx(&right)]["depends"], json!([hx(&root)]));
+        assert_eq!(all[hx(&left)]["modifiedfee"], json!(0.0));
+        assert_eq!(entry["descendantfees"], json!(0.00015));
+        // Replaceability flows down from parents only.
+        assert_eq!(entry["bip125-replaceable"], false);
+        assert_eq!(all[hx(&left)]["bip125-replaceable"], true);
+        assert_eq!(all[hx(&right)]["bip125-replaceable"], false);
+        let total: u64 = [root, left, right]
+            .iter()
+            .map(|id| all[hx(id)]["size"].as_u64().unwrap())
+            .sum();
+        assert_eq!(entry["descendantsize"], total);
+
+        let below = rpc
+            .getmempooldescendants(&json!([hx(&root), true]))
+            .await
+            .unwrap();
+        assert_eq!(below[hx(&left)], all[hx(&left)]);
+        assert_eq!(below[hx(&right)], all[hx(&right)]);
+        let above = rpc
+            .getmempoolancestors(&json!([hx(&left), true]))
+            .await
+            .unwrap();
+        assert_eq!(above[hx(&root)], *entry);
+    }
+
+    #[tokio::test]
+    async fn unknown_relatives_error_in_verbose_mode_only_with_a_mempool() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let (_, rpc, _) = fan_out_pool(temp.path());
+        let missing = json!(["00".repeat(32), true]);
+        assert!(rpc.getmempoolancestors(&missing).await.is_err());
+        assert!(rpc.getmempooldescendants(&missing).await.is_err());
+        let bare = MempoolRpc::new();
+        assert_eq!(bare.getmempoolancestors(&missing).await.unwrap(), json!({}));
+        assert_eq!(
+            bare.getmempooldescendants(&missing).await.unwrap(),
+            json!({})
+        );
+    }
+
+    #[tokio::test]
+    async fn importmempool_uses_the_current_time() {
+        use crate::node::core_mempool_dat::{decode, encode};
+        let temp = tempfile::TempDir::new().unwrap();
+        let (mempool, rpc, [root, ..]) = fan_out_pool(temp.path());
+        let now = mempool.accepted_at(&root);
+        let path = temp.path().join("mempool.dat");
+        mempool.save_to_disk(&path).unwrap();
+        let mut dump = decode(&std::fs::read(&path).unwrap()).unwrap();
+        for entry in &mut dump.txs {
+            assert!(entry.time >= now as i64);
+            entry.time = 1;
+        }
+        std::fs::write(&path, encode(&dump).unwrap()).unwrap();
+        mempool.clear();
+        assert_eq!(mempool.size(), 0);
+        rpc.importmempool(&json!([path.to_str().unwrap()]))
+            .await
+            .unwrap();
+        assert_eq!(mempool.size(), 3);
+        assert!(mempool.accepted_at(&root) >= now);
     }
 }

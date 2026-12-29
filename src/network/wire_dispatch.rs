@@ -901,6 +901,12 @@ impl NetworkManager {
                 }
                 return Ok(());
             }
+            ProtocolMessage::GetAddr | ProtocolMessage::Addr(_) | ProtocolMessage::AddrV2(_)
+                if self.outbound_role_is_block_only(peer_addr).await =>
+            {
+                debug!("Ignoring address gossip from block-relay-only peer {peer_addr}");
+                return Ok(());
+            }
             ProtocolMessage::GetAddr => {
                 self.handle_get_addr(peer_addr).await?;
                 return Ok(());

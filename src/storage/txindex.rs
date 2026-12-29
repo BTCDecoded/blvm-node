@@ -34,6 +34,16 @@ struct BackgroundBlockJob {
     block_height: u64,
 }
 
+/// One disconnected block whose transactions leave the index.
+#[cfg(any(test, feature = "production"))]
+pub(crate) struct DisconnectedBlockIndex {
+    pub(crate) block_hash: Hash,
+    /// Witnesses by transaction position. `None` when they are unknown.
+    pub(crate) witnesses: Option<Vec<Vec<blvm_protocol::segwit::Witness>>>,
+    /// Spent scripts from the undo log.
+    pub(crate) spent_scripts: std::collections::HashMap<blvm_protocol::OutPoint, Vec<u8>>,
+}
+
 /// Indexing statistics for monitoring
 #[derive(Debug, Clone)]
 pub struct IndexStats {
@@ -74,6 +84,8 @@ pub struct TxIndex {
     enable_compression: bool,
     background_indexing: bool,
     indexed_addresses: Arc<std::sync::Mutex<HashSet<[u8; 32]>>>,
+    /// Keeps deferred indexers and spend records apart from removal.
+    removal_lock: Arc<std::sync::Mutex<()>>,
     background_tx: Option<crossbeam_channel::Sender<BackgroundBlockJob>>,
     _background_worker: Option<JoinHandle<()>>,
 }
@@ -111,6 +123,7 @@ impl TxIndex {
         let address_input_index = Arc::from(db.open_tree("address_input_index")?);
         let value_index = Arc::from(db.open_tree("value_index")?);
 
+        let removal_lock = Arc::new(std::sync::Mutex::new(()));
         let mut background_tx = None;
         let mut background_worker = None;
 
@@ -137,6 +150,7 @@ impl TxIndex {
                 enable_compression: config.enable_compression,
                 background_indexing: false,
                 indexed_addresses: Arc::new(std::sync::Mutex::new(HashSet::new())),
+                removal_lock: Arc::clone(&removal_lock),
                 background_tx: None,
                 _background_worker: None,
             };
@@ -177,6 +191,7 @@ impl TxIndex {
             enable_compression: config.enable_compression,
             background_indexing: config.background_indexing,
             indexed_addresses: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            removal_lock,
             background_tx,
             _background_worker: background_worker,
         })
@@ -215,6 +230,15 @@ impl TxIndex {
         block_height: u64,
     ) -> Result<()> {
         for (tx_index, tx) in block.transactions.iter().enumerate() {
+            let tx_hash = blvm_protocol::block::calculate_tx_id(tx);
+            let _guard = self.removal_lock.lock().unwrap_or_else(|e| e.into_inner());
+            // The block may have been disconnected while this job waited.
+            if self
+                .get_metadata(&tx_hash)?
+                .is_none_or(|metadata| metadata.block_hash != *block_hash)
+            {
+                continue;
+            }
             self.index_transaction_advanced(tx, block_hash, block_height, tx_index as u32)?;
         }
         Ok(())
@@ -557,7 +581,9 @@ impl TxIndex {
         }
 
         let address_hash = sha256(script_pubkey);
-        if !self.get_address_transactions(&address_hash)?.is_empty() {
+        // Spend records add transaction links before any lookup, so only
+        // indexed outputs show that this address was filled.
+        if !self.get_address_outputs(&address_hash)?.is_empty() {
             self.mark_address_indexed(address_hash);
             return Ok(());
         }
@@ -572,7 +598,11 @@ impl TxIndex {
             let raw = data;
             let tx: Transaction = bincode::deserialize(&raw)?;
             if tx.outputs.iter().any(|o| o.script_pubkey == script_pubkey) {
-                self.index_addresses(&tx, &tx_hash)?;
+                let _guard = self.removal_lock.lock().unwrap_or_else(|e| e.into_inner());
+                // The scan may still show a transaction removed since it began.
+                if self.has_transaction(&tx_hash)? {
+                    self.index_addresses(&tx, &tx_hash)?;
+                }
             }
         }
 
@@ -598,7 +628,10 @@ impl TxIndex {
                 indexed_output_sats(o.value)
                     .is_some_and(|sats| sats >= min_value && sats <= max_value)
             }) {
-                self.index_values(&tx, &tx_hash)?;
+                let _guard = self.removal_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if self.has_transaction(&tx_hash)? {
+                    self.index_values(&tx, &tx_hash)?;
+                }
             }
         }
         Ok(())
@@ -806,6 +839,23 @@ impl TxIndex {
 
     /// Record that `tx_hash` spends `value` sats from `script_pubkey`.
     pub fn note_spend(&self, script_pubkey: &[u8], value: i64, tx_hash: &Hash) -> Result<()> {
+        self.record_spend(script_pubkey, value, tx_hash, true)
+    }
+
+    /// Replace the total that `tx_hash` spends from `script_pubkey`.
+    /// Recording the same total again changes nothing.
+    #[cfg(any(test, feature = "production"))]
+    pub(crate) fn set_spend(&self, script_pubkey: &[u8], value: i64, tx_hash: &Hash) -> Result<()> {
+        self.record_spend(script_pubkey, value, tx_hash, false)
+    }
+
+    fn record_spend(
+        &self,
+        script_pubkey: &[u8],
+        value: i64,
+        tx_hash: &Hash,
+        add: bool,
+    ) -> Result<()> {
         if !self.enable_address_index {
             return Ok(());
         }
@@ -813,17 +863,27 @@ impl TxIndex {
             return Ok(());
         }
         let address_hash = sha256(script_pubkey);
+        let _guard = self.removal_lock.lock().unwrap_or_else(|e| e.into_inner());
         if !self.can_add_address_key(&address_hash)? {
             return Ok(());
         }
         let mut spends = self.spend_entries(&address_hash)?;
+        let mut changed = true;
         if let Some((_, recorded)) = spends.iter_mut().find(|(hash, _)| hash == tx_hash) {
-            *recorded = recorded.saturating_add(value);
+            let total = if add {
+                recorded.saturating_add(value)
+            } else {
+                value
+            };
+            changed = *recorded != total;
+            *recorded = total;
         } else {
             spends.push((*tx_hash, value));
         }
-        let data = bincode::serialize(&spends)?;
-        self.tree_insert_encoded(&self.address_input_index, &address_hash, &data)?;
+        if changed {
+            let data = bincode::serialize(&spends)?;
+            self.tree_insert_encoded(&self.address_input_index, &address_hash, &data)?;
+        }
         let mut txs = self.get_address_transactions(&address_hash)?;
         if !txs.contains(tx_hash) {
             txs.push(*tx_hash);
@@ -900,6 +960,7 @@ impl TxIndex {
 
     /// Remove transaction from index
     pub fn remove_transaction(&self, tx_hash: &Hash) -> Result<()> {
+        let _guard = self.removal_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(metadata) = self.get_metadata(tx_hash)? {
             let block_key = self.block_tx_key(&metadata.block_hash, metadata.tx_index);
             self.tx_by_block.remove(&block_key)?;
@@ -924,6 +985,211 @@ impl TxIndex {
         self.tx_by_hash.remove(tx_hash.as_slice())?;
         self.tx_metadata.remove(tx_hash.as_slice())?;
         let _ = self.tx_by_wtxid.remove(tx_hash.as_slice());
+        Ok(())
+    }
+
+    #[cfg(feature = "production")]
+    pub(crate) fn address_index_enabled(&self) -> bool {
+        self.enable_address_index
+    }
+
+    /// Whether any transaction row is stored for `block_hash`.
+    #[cfg(any(test, feature = "production"))]
+    pub(crate) fn has_block_rows(&self, block_hash: &Hash) -> Result<bool> {
+        let first = self.block_tx_key(block_hash, 0);
+        let last = self.block_tx_key(block_hash, u32::MAX);
+        Ok(!self
+            .tx_by_block
+            .range_keys_limit(&first, &last, 1)?
+            .is_empty())
+    }
+
+    /// Remove the transactions of disconnected blocks and return how many went.
+    #[cfg(test)]
+    pub(crate) fn remove_disconnected_blocks(
+        &self,
+        blocks: &[DisconnectedBlockIndex],
+    ) -> Result<usize> {
+        let hashes: Vec<Hash> = blocks.iter().map(|b| b.block_hash).collect();
+        let mut next = blocks.iter();
+        self.remove_disconnected_blocks_with(&hashes, |_| {
+            let block = next.next().expect("one context per block");
+            DisconnectedBlockIndex {
+                block_hash: block.block_hash,
+                witnesses: block.witnesses.clone(),
+                spent_scripts: block.spent_scripts.clone(),
+            }
+        })
+    }
+
+    /// Remove the transactions of disconnected blocks and return how many went.
+    ///
+    /// `context` is asked for one block at a time, so memory stays near the
+    /// size of a single block however long the range is.
+    ///
+    /// Safe to run again after an interruption. A row that cannot be decoded
+    /// is logged and left in place, so it cannot block recovery.
+    #[cfg(any(test, feature = "production"))]
+    pub(crate) fn remove_disconnected_blocks_with(
+        &self,
+        blocks: &[Hash],
+        mut context: impl FnMut(&Hash) -> DisconnectedBlockIndex,
+    ) -> Result<usize> {
+        let _guard = self.removal_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut unknown_wtxids: HashSet<Hash> = HashSet::new();
+        let mut unreadable: HashSet<Vec<u8>> = HashSet::new();
+        // Secondary rows go before any body, so a parent in this group can
+        // still supply its spent script.
+        for hash in blocks {
+            let block = context(hash);
+            for (key, value) in self.block_rows(&block.block_hash)? {
+                let (Ok(txid), Ok(index)) = (
+                    <Hash>::try_from(value.as_slice()),
+                    <[u8; 4]>::try_from(&key[32..]),
+                ) else {
+                    tracing::warn!("skipping malformed tx_by_block row");
+                    unreadable.insert(key);
+                    continue;
+                };
+                if let Some(data) = self.tx_metadata.get(txid.as_slice())? {
+                    match bincode::deserialize::<TxMetadata>(&data) {
+                        Ok(metadata) if metadata.block_hash != block.block_hash => {
+                            // Another block owns this txid now.
+                            self.tx_by_block.remove(&key)?;
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::warn!("skipping unreadable tx metadata: {error}");
+                            unreadable.insert(key);
+                            continue;
+                        }
+                    }
+                }
+                let Some(data) = self.tx_by_hash.get(txid.as_slice())? else {
+                    continue;
+                };
+                let tx = match bincode::deserialize::<Transaction>(&data) {
+                    Ok(tx) => tx,
+                    Err(error) => {
+                        tracing::warn!("skipping unreadable indexed transaction: {error}");
+                        unreadable.insert(key);
+                        continue;
+                    }
+                };
+                let witnesses = block
+                    .witnesses
+                    .as_ref()
+                    .and_then(|all| all.get(u32::from_be_bytes(index) as usize));
+                let mut found = false;
+                if let Some(witnesses) = witnesses {
+                    let converted: Vec<Vec<Vec<u8>>> = witnesses
+                        .iter()
+                        .map(|stack| stack.iter().map(|item| item.to_vec()).collect())
+                        .collect();
+                    let wtxid = crate::network::txhash::calculate_wtxid(&tx, Some(&converted));
+                    if self
+                        .tx_by_wtxid
+                        .get(wtxid.as_slice())?
+                        .is_some_and(|owner| owner.as_slice() == txid.as_slice())
+                    {
+                        self.tx_by_wtxid.remove(wtxid.as_slice())?;
+                        found = true;
+                    }
+                }
+                if !found {
+                    unknown_wtxids.insert(txid);
+                }
+
+                skip_undecodable(self.drop_output_indexes(&tx, &txid))?;
+                if self.enable_address_index {
+                    for input in tx.inputs.iter() {
+                        let address_hash = match block.spent_scripts.get(&input.prevout) {
+                            Some(script) => sha256(script),
+                            None => {
+                                let Ok(Some(parent)) = self.get_transaction(&input.prevout.hash)
+                                else {
+                                    continue;
+                                };
+                                let Some(prev) = parent.outputs.get(input.prevout.index as usize)
+                                else {
+                                    continue;
+                                };
+                                sha256(&prev.script_pubkey)
+                            }
+                        };
+                        skip_undecodable(self.drop_spend(&address_hash, &txid))?;
+                    }
+                }
+                self.tx_by_wtxid.remove(txid.as_slice())?;
+            }
+        }
+
+        if !unknown_wtxids.is_empty() {
+            let mut stale = Vec::new();
+            for row in self.tx_by_wtxid.iter() {
+                let (key, value) = row?;
+                if <Hash>::try_from(value.as_slice())
+                    .is_ok_and(|owner| unknown_wtxids.contains(&owner))
+                {
+                    stale.push(key);
+                }
+            }
+            for key in stale {
+                self.tx_by_wtxid.remove(&key)?;
+            }
+        }
+
+        // Without a shared transaction these apply in order. The block row
+        // goes last so a retry finds the transaction again.
+        let mut removed = 0;
+        for hash in blocks {
+            for (key, txid) in self.block_rows(hash)? {
+                if unreadable.contains(&key) {
+                    continue;
+                }
+                crate::storage::database::commit_keyed(&[
+                    (self.tx_by_hash.as_ref(), txid.as_slice(), None),
+                    (self.tx_metadata.as_ref(), txid.as_slice(), None),
+                    (self.tx_by_block.as_ref(), key.as_slice(), None),
+                ])?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    #[cfg(any(test, feature = "production"))]
+    fn block_rows(&self, block_hash: &Hash) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let first = self.block_tx_key(block_hash, 0);
+        let last = self.block_tx_key(block_hash, u32::MAX);
+        self.tx_by_block.range(&first, &last).collect()
+    }
+
+    #[cfg(any(test, feature = "production"))]
+    fn drop_spend(&self, address_hash: &[u8; 32], tx_hash: &Hash) -> Result<()> {
+        let mut spends = self.spend_entries(address_hash)?;
+        let before = spends.len();
+        spends.retain(|(hash, _)| hash != tx_hash);
+        if spends.len() != before {
+            if spends.is_empty() {
+                self.address_input_index.remove(address_hash)?;
+            } else {
+                let data = bincode::serialize(&spends)?;
+                self.tree_insert_encoded(&self.address_input_index, address_hash, &data)?;
+            }
+        }
+        let mut txs = self.get_address_transactions(address_hash)?;
+        let before = txs.len();
+        txs.retain(|hash| hash != tx_hash);
+        if txs.len() != before {
+            if txs.is_empty() {
+                self.address_tx_index.remove(address_hash)?;
+            } else {
+                let data = bincode::serialize(&txs)?;
+                self.tree_insert_encoded(&self.address_tx_index, address_hash, &data)?;
+            }
+        }
         Ok(())
     }
 
@@ -1063,6 +1329,18 @@ impl TxIndex {
         key.extend_from_slice(block_hash.as_slice());
         key.extend_from_slice(&tx_index.to_be_bytes());
         key
+    }
+}
+
+/// A corrupt secondary index row must not block recovery.
+#[cfg(any(test, feature = "production"))]
+fn skip_undecodable(result: Result<()>) -> Result<()> {
+    match result {
+        Err(error) if error.downcast_ref::<bincode::Error>().is_some() => {
+            tracing::warn!("skipping unreadable secondary index row: {error}");
+            Ok(())
+        }
+        other => other,
     }
 }
 
@@ -1363,5 +1641,462 @@ mod tests {
         assert_eq!(index.spent_value_for_script(&script).unwrap(), 0);
         assert!(index.get_transaction(&spend_txid).unwrap().is_none());
         assert!(index.get_transaction(&parent_txid).unwrap().is_some());
+    }
+
+    fn gone(block_hash: Hash) -> DisconnectedBlockIndex {
+        DisconnectedBlockIndex {
+            block_hash,
+            witnesses: None,
+            spent_scripts: Default::default(),
+        }
+    }
+
+    fn full_index() -> (TempDir, TxIndex) {
+        open_index(IndexingConfig {
+            enable_address_index: true,
+            enable_value_index: true,
+            strategy: IndexingStrategy::Eager,
+            ..Default::default()
+        })
+    }
+
+    fn rows_left(index: &TxIndex) -> usize {
+        [
+            &index.tx_by_hash,
+            &index.tx_by_wtxid,
+            &index.tx_by_block,
+            &index.tx_metadata,
+            &index.address_tx_index,
+            &index.address_output_index,
+            &index.address_input_index,
+            &index.value_index,
+        ]
+        .iter()
+        .map(|tree| tree.iter().count())
+        .sum()
+    }
+
+    #[test]
+    fn removing_a_block_clears_every_table() {
+        use blvm_protocol::block::calculate_tx_id;
+        for known_witnesses in [true, false] {
+            let (_dir, index) = full_index();
+            let block = [2u8; 32];
+            let parent = sample_tx(&[0x51], 50_000);
+            let mut child = sample_tx(&[0x52], 40_000);
+            child.inputs[0].prevout.hash = calculate_tx_id(&parent);
+            let witnesses = vec![vec![vec![0x01, 0x02]]];
+            for (i, tx) in [&parent, &child].into_iter().enumerate() {
+                index.index_transaction(tx, &block, 1, i as u32).unwrap();
+                index.index_wtxid(tx, Some(&witnesses)).unwrap();
+            }
+            // The parent's own input comes from a transaction that was never indexed.
+            index
+                .note_spend(&[0x53], 60_000, &calculate_tx_id(&parent))
+                .unwrap();
+            index
+                .note_spend(&[0x51], 50_000, &calculate_tx_id(&child))
+                .unwrap();
+
+            let mut removal = gone(block);
+            removal
+                .spent_scripts
+                .insert(parent.inputs[0].prevout, vec![0x53]);
+            if known_witnesses {
+                removal.witnesses = Some(vec![witnesses.clone(), witnesses.clone()]);
+            }
+            assert!(index.has_block_rows(&block).unwrap());
+            assert_eq!(index.remove_disconnected_blocks(&[removal]).unwrap(), 2);
+            assert_eq!(rows_left(&index), 0);
+            assert!(!index.has_block_rows(&block).unwrap());
+            assert_eq!(index.remove_disconnected_blocks(&[gone(block)]).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn removal_finishes_after_an_interruption_and_spares_other_owners() {
+        let backends = [
+            DatabaseBackend::Heed3,
+            #[cfg(feature = "rocksdb")]
+            DatabaseBackend::RocksDB,
+            #[cfg(feature = "redb")]
+            DatabaseBackend::Redb,
+        ];
+        for backend in backends {
+            let dir = TempDir::new().unwrap();
+            let db = Arc::from(create_database(dir.path(), backend, None).unwrap());
+            check_interrupted_removal(&TxIndex::new(db).unwrap());
+        }
+    }
+
+    fn check_interrupted_removal(index: &TxIndex) {
+        use blvm_protocol::block::calculate_tx_id;
+        let (old, new) = ([2u8; 32], [3u8; 32]);
+        let txs: Vec<Transaction> = (0..4).map(|i| sample_tx(&[0x51], 1_000 + i)).collect();
+        let ids: Vec<Hash> = txs.iter().map(calculate_tx_id).collect();
+        for (i, tx) in txs.iter().enumerate() {
+            index.index_transaction(tx, &old, 1, i as u32).unwrap();
+        }
+        index.index_transaction(&txs[0], &new, 1, 0).unwrap();
+        index.tx_by_hash.remove(&ids[1]).unwrap();
+        index.tx_by_hash.remove(&ids[2]).unwrap();
+        index.tx_metadata.remove(&ids[2]).unwrap();
+
+        assert_eq!(index.remove_disconnected_blocks(&[gone(old)]).unwrap(), 3);
+        assert!(!index.has_block_rows(&old).unwrap());
+        assert_eq!(
+            index.get_metadata(&ids[0]).unwrap().unwrap().block_hash,
+            new
+        );
+        assert_eq!(rows_left(&index), 3);
+    }
+
+    #[test]
+    fn removal_skips_unreadable_rows() {
+        use blvm_protocol::block::calculate_tx_id;
+        let (_dir, index) = full_index();
+        let block = [2u8; 32];
+        let bad = sample_tx(&[0x51], 1_000);
+        let good = sample_tx(&[0x52], 2_000);
+        index.index_transaction(&bad, &block, 1, 0).unwrap();
+        index.index_transaction(&good, &block, 1, 1).unwrap();
+        index
+            .insert_undecodable_transaction(&calculate_tx_id(&bad))
+            .unwrap();
+        index
+            .tx_by_block
+            .insert(&index.block_tx_key(&block, 2), &[0xff])
+            .unwrap();
+        index
+            .address_tx_index
+            .insert(&sha256(&[0x52]), &[0xff])
+            .unwrap();
+        assert_eq!(index.remove_disconnected_blocks(&[gone(block)]).unwrap(), 1);
+        assert!(!index.has_transaction(&calculate_tx_id(&good)).unwrap());
+    }
+
+    #[test]
+    fn a_late_background_job_does_not_restore_removed_rows() {
+        let (_dir, index) = open_index(IndexingConfig {
+            enable_address_index: true,
+            strategy: IndexingStrategy::Lazy,
+            ..Default::default()
+        });
+        let hash = [2u8; 32];
+        let block = blvm_protocol::Block {
+            header: blvm_protocol::BlockHeader {
+                version: 1,
+                prev_block_hash: [0; 32],
+                merkle_root: [0; 32],
+                timestamp: 0,
+                bits: 0,
+                nonce: 0,
+            },
+            transactions: vec![sample_tx(&[0x51], 1_000)].into(),
+        };
+        index
+            .index_transaction_basic(&block.transactions[0], &hash, 1, 0)
+            .unwrap();
+        index.remove_disconnected_blocks(&[gone(hash)]).unwrap();
+        index.index_block_advanced(&block, &hash, 1).unwrap();
+        assert_eq!(rows_left(&index), 0);
+
+        index
+            .index_transaction_basic(&block.transactions[0], &hash, 1, 0)
+            .unwrap();
+        index.index_block_advanced(&block, &hash, 1).unwrap();
+        assert_eq!(
+            index
+                .get_address_transactions(&sha256(&[0x51]))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    fn child_of(parent: &Transaction, script: &[u8], value: u64) -> Transaction {
+        let mut child = sample_tx(script, value);
+        child.inputs[0].prevout.hash = blvm_protocol::block::calculate_tx_id(parent);
+        child
+    }
+
+    fn block_of(txs: Vec<Transaction>) -> blvm_protocol::Block {
+        blvm_protocol::Block {
+            header: blvm_protocol::BlockHeader {
+                version: 1,
+                prev_block_hash: [0; 32],
+                merkle_root: [0; 32],
+                timestamp: 0,
+                bits: 0,
+                nonce: 0,
+            },
+            transactions: txs.into(),
+        }
+    }
+
+    #[test]
+    fn removal_keeps_other_entries_in_shared_secondary_rows() {
+        use blvm_protocol::block::calculate_tx_id;
+        let (_dir, index) = full_index();
+        let (kept_block, block) = ([1u8; 32], [2u8; 32]);
+        let parent = sample_tx(&[0x51], 50_000);
+        let kept = child_of(&parent, &[0x52], 20_000);
+        let mut dropped = child_of(&parent, &[0x52], 30_000);
+        dropped.lock_time = 1;
+        let (kept_id, dropped_id) = (calculate_tx_id(&kept), calculate_tx_id(&dropped));
+        index.index_transaction(&parent, &kept_block, 1, 0).unwrap();
+        index.index_transaction(&kept, &kept_block, 1, 1).unwrap();
+        index.index_transaction(&dropped, &block, 2, 0).unwrap();
+        index.note_spend(&[0x51], 10_000, &kept_id).unwrap();
+        index.note_spend(&[0x51], 15_000, &dropped_id).unwrap();
+
+        assert_eq!(index.remove_disconnected_blocks(&[gone(block)]).unwrap(), 1);
+        assert_eq!(index.spent_value_for_script(&[0x51]).unwrap(), 10_000);
+        assert_eq!(
+            index.get_address_transactions(&sha256(&[0x51])).unwrap(),
+            [calculate_tx_id(&parent), kept_id]
+        );
+        assert_eq!(
+            index.get_address_transactions(&sha256(&[0x52])).unwrap(),
+            [kept_id]
+        );
+        assert_eq!(
+            index.get_address_outputs(&sha256(&[0x52])).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            index
+                .get_transactions_by_value_range(1, 100_000)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn removal_drops_a_spend_across_blocks_of_one_group() {
+        use blvm_protocol::block::calculate_tx_id;
+        let (_dir, index) = full_index();
+        let parent = sample_tx(&[0x51], 50_000);
+        let child = child_of(&parent, &[0x52], 40_000);
+        index.index_transaction(&parent, &[1; 32], 1, 0).unwrap();
+        index.index_transaction(&child, &[2; 32], 2, 0).unwrap();
+        index
+            .note_spend(&[0x51], 50_000, &calculate_tx_id(&child))
+            .unwrap();
+        // Parent first, so the child's lookup depends on bodies outliving spends.
+        let group = [gone([1; 32]), gone([2; 32])];
+        assert_eq!(index.remove_disconnected_blocks(&group).unwrap(), 2);
+        assert_eq!(rows_left(&index), 0);
+    }
+
+    #[test]
+    fn removal_finds_the_wtxid_when_stored_witnesses_disagree() {
+        let recorded = vec![vec![vec![0x01]]];
+        for stored in [vec![vec![vec![vec![0x02]]]], vec![vec![Vec::new()]], vec![]] {
+            let (_dir, index) = open_index(IndexingConfig::default());
+            let tx = sample_tx(&[0x51], 1_000);
+            let other = sample_tx(&[0x52], 1_000);
+            index.index_transaction(&tx, &[2; 32], 1, 0).unwrap();
+            index.index_wtxid(&tx, Some(&recorded)).unwrap();
+            index.index_transaction(&other, &[3; 32], 1, 0).unwrap();
+            index.index_wtxid(&other, Some(&recorded)).unwrap();
+            let mut removal = gone([2; 32]);
+            removal.witnesses = Some(stored);
+            assert_eq!(index.remove_disconnected_blocks(&[removal]).unwrap(), 1);
+            assert_eq!(rows_left(&index), 4);
+            assert_eq!(index.tx_by_wtxid.iter().count(), 1);
+        }
+    }
+
+    #[test]
+    fn removal_leaves_a_wtxid_key_owned_by_another_transaction() {
+        let (_dir, index) = open_index(IndexingConfig::default());
+        let tx = sample_tx(&[0x51], 1_000);
+        let witnesses = vec![vec![vec![0x01]]];
+        let wtxid = crate::network::txhash::calculate_wtxid(&tx, Some(&witnesses));
+        index.index_transaction(&tx, &[2; 32], 1, 0).unwrap();
+        index.tx_by_wtxid.insert(&wtxid, &[9; 32]).unwrap();
+        let mut removal = gone([2; 32]);
+        removal.witnesses = Some(vec![witnesses]);
+        index.remove_disconnected_blocks(&[removal]).unwrap();
+        assert!(index.tx_by_wtxid.contains_key(&wtxid).unwrap());
+    }
+
+    #[test]
+    fn removal_tolerates_unreadable_metadata_parents_and_spend_links() {
+        use blvm_protocol::block::calculate_tx_id;
+        let (_dir, index) = full_index();
+        let block = [2u8; 32];
+        let bad = sample_tx(&[0x51], 1_000);
+        let orphan = sample_tx(&[0x52], 2_000);
+        let mut out_of_range = child_of(&orphan, &[0x53], 3_000);
+        out_of_range.inputs[0].prevout.index = 7;
+        let mut linked = sample_tx(&[0x54], 4_000);
+        linked.inputs[0].prevout.hash = [0x77; 32];
+        for (i, tx) in [&bad, &orphan, &out_of_range, &linked]
+            .into_iter()
+            .enumerate()
+        {
+            index.index_transaction(tx, &block, 1, i as u32).unwrap();
+        }
+        index
+            .tx_metadata
+            .insert(&calculate_tx_id(&bad), &[0xff])
+            .unwrap();
+        index.insert_undecodable_transaction(&[1; 32]).unwrap();
+        index
+            .note_spend(&[0x55], 10, &calculate_tx_id(&linked))
+            .unwrap();
+        index
+            .address_tx_index
+            .insert(&sha256(&[0x55]), &[0xff])
+            .unwrap();
+        let mut removal = gone(block);
+        removal
+            .spent_scripts
+            .insert(linked.inputs[0].prevout, vec![0x55]);
+
+        assert_eq!(index.remove_disconnected_blocks(&[removal]).unwrap(), 3);
+        assert!(index.has_transaction(&calculate_tx_id(&bad)).unwrap());
+        assert_eq!(index.spent_value_for_script(&[0x55]).unwrap(), 0);
+        assert!(skip_undecodable(Err(anyhow::anyhow!("disk full"))).is_err());
+    }
+
+    #[test]
+    fn a_background_job_skips_a_transaction_another_block_owns() {
+        let (_dir, index) = open_index(IndexingConfig {
+            enable_address_index: true,
+            strategy: IndexingStrategy::Lazy,
+            background_indexing: false,
+            ..Default::default()
+        });
+        let block = block_of(vec![sample_tx(&[0x51], 1_000)]);
+        index
+            .index_transaction_basic(&block.transactions[0], &[3; 32], 1, 0)
+            .unwrap();
+        index.index_block_advanced(&block, &[2; 32], 1).unwrap();
+        assert_eq!(rows_left(&index), 3);
+    }
+
+    #[test]
+    fn removal_racing_the_background_worker_leaves_nothing() {
+        let (_dir, index) = open_index(IndexingConfig {
+            enable_address_index: true,
+            strategy: IndexingStrategy::Lazy,
+            background_indexing: true,
+            ..Default::default()
+        });
+        assert!(index.background_tx.is_some());
+        for b in 0..10u8 {
+            let block = block_of((0..50u8).map(|i| sample_tx(&[b, i], 1_000)).collect());
+            index.index_block(&block, &[b; 32], 1).unwrap();
+            index.remove_disconnected_blocks(&[gone([b; 32])]).unwrap();
+        }
+        // The worker is first in, first out, so this job marks the end.
+        let last = block_of(vec![sample_tx(&[0xff], 1_000)]);
+        index.index_block(&last, &[0xff; 32], 1).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while index
+            .get_address_outputs(&sha256(&[0xff]))
+            .unwrap()
+            .is_empty()
+        {
+            assert!(std::time::Instant::now() < deadline, "worker stalled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        index
+            .remove_disconnected_blocks(&[gone([0xff; 32])])
+            .unwrap();
+        assert_eq!(rows_left(&index), 0);
+    }
+
+    fn lazy_index() -> (TempDir, TxIndex) {
+        open_index(IndexingConfig {
+            enable_address_index: true,
+            enable_value_index: true,
+            strategy: IndexingStrategy::Lazy,
+            background_indexing: false,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn set_spend_replaces_the_recorded_total() {
+        let (_dir, index) = full_index();
+        let tx_hash = [0x44u8; 32];
+        index.set_spend(&[0x51], 50_000, &tx_hash).unwrap();
+        index.set_spend(&[0x51], 50_000, &tx_hash).unwrap();
+        assert_eq!(index.spent_value_for_script(&[0x51]).unwrap(), 50_000);
+        index.set_spend(&[0x51], 70_000, &tx_hash).unwrap();
+        assert_eq!(index.spent_value_for_script(&[0x51]).unwrap(), 70_000);
+        assert_eq!(
+            index.get_address_transactions(&sha256(&[0x51])).unwrap(),
+            [tx_hash]
+        );
+    }
+
+    #[test]
+    fn a_spend_recorded_first_does_not_hide_the_funding_in_lazy_mode() {
+        let (_dir, index) = lazy_index();
+        let parent = sample_tx(&[0x51], 50_000);
+        let child = child_of(&parent, &[0x52], 40_000);
+        index.index_transaction(&parent, &[1; 32], 1, 0).unwrap();
+        index.index_transaction(&child, &[2; 32], 2, 0).unwrap();
+        let child_id = blvm_protocol::block::calculate_tx_id(&child);
+        index.set_spend(&[0x51], 50_000, &child_id).unwrap();
+        for _ in 0..2 {
+            assert_eq!(index.get_transactions_by_address(&[0x51]).unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_lazy_lookup_waits_for_removal_and_skips_what_it_removed() {
+        for by_value in [false, true] {
+            let (_dir, index) = lazy_index();
+            let tx = sample_tx(&[0x51], 50_000);
+            let txid = blvm_protocol::block::calculate_tx_id(&tx);
+            index.index_transaction(&tx, &[1; 32], 1, 0).unwrap();
+            std::thread::scope(|scope| {
+                let guard = index.removal_lock.lock().unwrap();
+                let lookup = scope.spawn(|| {
+                    if by_value {
+                        index.get_transactions_by_value_range(1, 100_000).unwrap()
+                    } else {
+                        index.get_transactions_by_address(&[0x51]).unwrap()
+                    }
+                });
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                assert!(!lookup.is_finished());
+                index.tx_by_hash.remove(&txid).unwrap();
+                drop(guard);
+                assert!(lookup.join().unwrap().is_empty());
+            });
+            // Only the metadata and block rows remain.
+            assert_eq!(rows_left(&index), 2);
+        }
+    }
+
+    #[test]
+    fn removal_loads_each_block_once_before_deleting_bodies() {
+        let (_dir, index) = full_index();
+        let hashes = [[1u8; 32], [2; 32], [3; 32]];
+        let mut tx = sample_tx(&[0x51], 50_000);
+        for (i, hash) in hashes.iter().enumerate() {
+            index.index_transaction(&tx, hash, i as u64, 0).unwrap();
+            index.index_wtxid(&tx, None).unwrap();
+            tx = child_of(&tx, &[0x60 + i as u8], 40_000);
+        }
+        let mut loaded = Vec::new();
+        let removed = index
+            .remove_disconnected_blocks_with(&hashes, |hash| {
+                assert_eq!(index.transaction_count().unwrap(), 3);
+                loaded.push(*hash);
+                gone(*hash)
+            })
+            .unwrap();
+        assert_eq!(removed, 3);
+        assert_eq!(loaded, hashes);
+        assert_eq!(rows_left(&index), 0);
     }
 }

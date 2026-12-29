@@ -277,8 +277,203 @@ fn child_before_parent_dump_is_admitted() {
         ],
         ..Default::default()
     };
-    mempool.admit_core_dump(dump).unwrap();
+    mempool.admit_core_dump_with(dump, false).unwrap();
     assert_eq!(mempool.size(), 2);
+}
+
+/// A pool funded by two coins, and a spend of each.
+fn restore_fixture() -> (MempoolManager, Transaction, Transaction) {
+    let mempool = MempoolManager::new();
+    let policy = MempoolPolicyConfig {
+        require_standard: false,
+        min_tx_fee: 0,
+        min_relay_fee_rate: 0,
+        ..Default::default()
+    };
+    mempool.set_policy_config(Some(policy));
+    let mut utxo = blvm_protocol::UtxoSet::default();
+    let [a, b] = [9u8, 10].map(|n| {
+        let mut tx = legacy_empty_script();
+        tx.inputs[0].prevout.hash = [n; 32];
+        tx.outputs[0].value = 50_000;
+        tx.outputs[0].script_pubkey = vec![0x51, 0x61, 0x61, 0x61, 0x61];
+        utxo.insert(
+            tx.inputs[0].prevout,
+            std::sync::Arc::new(blvm_protocol::UTXO {
+                value: 60_000,
+                script_pubkey: vec![blvm_protocol::opcodes::OP_1].into(),
+                height: 1,
+                is_coinbase: false,
+            }),
+        );
+        tx
+    });
+    mempool.set_utxo_set_arc(std::sync::Arc::new(tokio::sync::Mutex::new(utxo)));
+    (mempool, a, b)
+}
+
+fn write_dump(path: &std::path::Path, entries: &[(&Transaction, i64)]) {
+    use crate::node::core_mempool_dat::{CoreMempoolDat, CoreMempoolTx, encode};
+    let dump = CoreMempoolDat {
+        txs: entries
+            .iter()
+            .map(|(tx, time)| CoreMempoolTx {
+                tx: (*tx).clone(),
+                witnesses: None,
+                time: *time,
+                fee_delta: 0,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    std::fs::write(path, encode(&dump).unwrap()).unwrap();
+}
+
+#[test]
+fn startup_restore_keeps_saved_acceptance_times() {
+    use blvm_protocol::block::calculate_tx_id;
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("mempool.dat");
+    let (pool, a, b) = restore_fixture();
+    let (a_id, b_id) = (calculate_tx_id(&a), calculate_tx_id(&b));
+    assert!(pool.add_transaction(a.clone()).unwrap());
+    let now = pool.accepted_at(&a_id);
+    pool.set_entry_time(&a_id, now - 600);
+    pool.save_to_disk(&path).unwrap();
+
+    let (restored, ..) = restore_fixture();
+    restored.restore_from_disk(&path).unwrap();
+    assert_eq!(restored.accepted_at(&a_id), now - 600);
+
+    let (imported, ..) = restore_fixture();
+    imported.load_from_disk(&path).unwrap();
+    assert!(imported.accepted_at(&a_id) >= now);
+
+    for (first, second) in [(0, -5), (i64::MAX, now as i64 + 86_400)] {
+        write_dump(&path, &[(&a, first), (&b, second)]);
+        let (restored, ..) = restore_fixture();
+        restored.restore_from_disk(&path).unwrap();
+        let after = MempoolManager::current_timestamp();
+        for id in [a_id, b_id] {
+            assert!((now..=after).contains(&restored.accepted_at(&id)));
+        }
+    }
+}
+
+#[test]
+fn startup_restore_drops_expired_entries_and_their_descendants() {
+    use blvm_protocol::block::calculate_tx_id;
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("mempool.dat");
+    let (pool, parent, other) = restore_fixture();
+    let mut child = parent.clone();
+    child.inputs[0].prevout.hash = calculate_tx_id(&parent);
+    child.outputs[0].value = 40_000;
+    let mut grandchild = child.clone();
+    grandchild.inputs[0].prevout.hash = calculate_tx_id(&child);
+    grandchild.outputs[0].value = 30_000;
+
+    let now = MempoolManager::current_timestamp() as i64;
+    let expired = now - 337 * 3600;
+    write_dump(
+        &path,
+        &[
+            (&grandchild, now),
+            (&child, now),
+            (&parent, expired),
+            (&other, now - 60),
+        ],
+    );
+    pool.restore_from_disk(&path).unwrap();
+    assert_eq!(pool.size(), 1);
+    assert_eq!(pool.accepted_at(&calculate_tx_id(&other)), now as u64 - 60);
+
+    let (imported, ..) = restore_fixture();
+    imported.load_from_disk(&path).unwrap();
+    assert_eq!(imported.size(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_startup_restores_mempool_acceptance_times() {
+    use blvm_protocol::block::calculate_tx_id;
+    let dir = tempfile::TempDir::new().unwrap();
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let node = crate::node::Node::new(
+        dir.path().to_str().unwrap(),
+        listen,
+        listen,
+        Some(blvm_protocol::ProtocolVersion::Regtest),
+    )
+    .unwrap();
+    let (_, live, expired) = restore_fixture();
+    for tx in [&live, &expired] {
+        let coin = blvm_protocol::UTXO {
+            value: 60_000,
+            script_pubkey: vec![blvm_protocol::opcodes::OP_1].into(),
+            height: 0,
+            is_coinbase: false,
+        };
+        node.storage()
+            .utxos()
+            .add_utxo(&tx.inputs[0].prevout, &coin)
+            .unwrap();
+    }
+    let now = MempoolManager::current_timestamp();
+    let path = dir.path().join("mempool.dat");
+    write_dump(&path, &[(&live, now as i64 - 600), (&expired, 1)]);
+    let config = crate::config::NodeConfig {
+        mempool: Some(MempoolPolicyConfig {
+            require_standard: false,
+            persist_mempool: true,
+            mempool_persistence_path: path.to_str().unwrap().to_owned(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let node = node.with_config(config).unwrap();
+    let pool = node.network().mempool_manager().unwrap();
+    assert_eq!(pool.accepted_at(&calculate_tx_id(&live)), now - 600);
+    assert!(!pool.contains_transaction(&calculate_tx_id(&expired)));
+}
+
+#[test]
+fn dump_expiry_matches_the_running_limit() {
+    use crate::node::core_mempool_dat::CoreMempoolTx;
+    let (pool, a, b) = restore_fixture();
+    let expiry = 336 * 3600u64;
+    let now = 1_800_000_000u64;
+    let entries = || {
+        [(&a, now - expiry), (&b, now - expiry - 1)]
+            .map(|(tx, time)| CoreMempoolTx {
+                tx: tx.clone(),
+                witnesses: None,
+                time: time as i64,
+                fee_delta: 0,
+            })
+            .to_vec()
+    };
+    let mut txs = entries();
+    pool.drop_expired_dump_entries(&mut txs, now);
+    assert_eq!(txs.len(), 1);
+    assert_eq!(txs[0].tx, a);
+
+    pool.set_policy_config(Some(MempoolPolicyConfig {
+        mempool_expiry_hours: u64::MAX,
+        ..Default::default()
+    }));
+    let mut txs = entries();
+    pool.drop_expired_dump_entries(&mut txs, now);
+    assert_eq!(txs.len(), 2);
+}
+
+#[test]
+fn setting_a_time_for_an_absent_entry_leaves_nothing() {
+    let (pool, a, _) = restore_fixture();
+    let id = blvm_protocol::block::calculate_tx_id(&a);
+    assert!(pool.add_transaction(a).unwrap());
+    pool.remove_transaction(&id);
+    pool.set_entry_time(&id, 100);
+    assert_eq!(pool.accepted_at(&id), 0);
 }
 
 /// P2SH of `OP_1`, spent by a direct push of that redeem. Standard under default policy.

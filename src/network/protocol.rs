@@ -32,8 +32,36 @@ pub const BITCOIN_MAGIC_SIGNET: [u8; 4] = [0x0a, 0x03, 0xcf, 0x40];
 
 /// Active network magic (LE u32). Set once at node startup via `ProtocolParser::set_network_magic`.
 /// Defaults to mainnet magic so that unit tests that do not call `set_network_magic` still work.
+#[cfg(not(test))]
 pub(crate) static ACTIVE_MAGIC: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(u32::from_le_bytes(BITCOIN_MAGIC_MAINNET));
+
+/// Lib tests run in parallel and build nodes for different networks. They all
+/// keep the mainnet magic, except on a thread that asks for another one.
+#[cfg(test)]
+pub(crate) static ACTIVE_MAGIC: TestMagic = TestMagic;
+
+#[cfg(test)]
+pub(crate) struct TestMagic;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MAGIC: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(u32::from_le_bytes(BITCOIN_MAGIC_MAINNET)) };
+}
+
+#[cfg(test)]
+impl TestMagic {
+    pub(crate) fn load(&self, _: std::sync::atomic::Ordering) -> u32 {
+        TEST_MAGIC.with(std::cell::Cell::get)
+    }
+
+    fn store(&self, _: u32, _: std::sync::atomic::Ordering) {}
+
+    fn set_for_this_thread(&self, magic: [u8; 4]) {
+        TEST_MAGIC.with(|cell| cell.set(u32::from_le_bytes(magic)));
+    }
+}
 
 pub use blvm_protocol::p2p_framing::{MAX_PROTOCOL_MESSAGE_LENGTH, MAX_PROTOCOL_PAYLOAD};
 
@@ -2314,10 +2342,10 @@ mod tests {
             "1c163f2876657273696f6e00000000006c000000c7f7a7a181110100090c0000000000009defe26a00000000000000000000000000000000000000000000ffff6c040dbf9096090c000000000000000000000000000000000000000000000000a6960f924d5ce593162f5361746f7368693a33322e312e30284077697a292f3f69020001",
         );
         let verack = hex_frame("1c163f2876657261636b000000000000000000005df6e0e2");
-        ProtocolParser::set_network_magic(super::BITCOIN_MAGIC_TESTNET4);
+        super::ACTIVE_MAGIC.set_for_this_thread(super::BITCOIN_MAGIC_TESTNET4);
         ProtocolParser::parse_message(&version).expect("seed version");
         ProtocolParser::parse_message(&verack).expect("seed verack");
-        ProtocolParser::set_network_magic(super::BITCOIN_MAGIC_MAINNET);
+        super::ACTIVE_MAGIC.set_for_this_thread(super::BITCOIN_MAGIC_MAINNET);
     }
 
     fn hex_frame(s: &str) -> Vec<u8> {
