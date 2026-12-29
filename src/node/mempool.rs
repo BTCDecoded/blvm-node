@@ -79,6 +79,8 @@ struct MempoolPool {
     transactions: HashMap<Hash, Transaction>,
     /// Witness transaction id recorded at admission, keyed by txid.
     wtxids: HashMap<Hash, Hash>,
+    /// Reverse of [`Self::wtxids`]: witness txid → txid.
+    by_wtxid: HashMap<Hash, Hash>,
     /// SegWit witness stacks per txid (one stack per input), when known at accept time.
     tx_witnesses: HashMap<Hash, Vec<Witness>>,
     /// Sigop-adjusted virtual size recorded at accept time.
@@ -171,6 +173,9 @@ pub struct MempoolManager {
     admitting_package: AtomicBool,
     /// Held while a package or dry-run owns the waiver maps.
     waiver_session: Mutex<()>,
+    /// Test-only count of [`Self::has_txid_or_wtxid`] probes.
+    #[cfg(test)]
+    membership_probes: std::sync::atomic::AtomicU64,
 }
 
 /// Sets `flag` for the guard's lifetime, including a panic unwind.
@@ -1095,6 +1100,7 @@ impl MempoolManager {
             pool: Mutex::new(MempoolPool {
                 transactions: HashMap::new(),
                 wtxids: HashMap::new(),
+                by_wtxid: HashMap::new(),
                 tx_witnesses: HashMap::new(),
                 adjusted_vsize: HashMap::new(),
                 spent_outputs: HashSet::new(),
@@ -1131,6 +1137,8 @@ impl MempoolManager {
             loading_from_disk: AtomicBool::new(false),
             admitting_package: AtomicBool::new(false),
             waiver_session: Mutex::new(()),
+            #[cfg(test)]
+            membership_probes: std::sync::atomic::AtomicU64::new(0),
         };
         #[cfg(test)]
         {
@@ -1150,6 +1158,7 @@ impl MempoolManager {
             pool: Mutex::new(MempoolPool {
                 transactions: HashMap::new(),
                 wtxids: HashMap::new(),
+                by_wtxid: HashMap::new(),
                 tx_witnesses: HashMap::new(),
                 adjusted_vsize: HashMap::new(),
                 spent_outputs: HashSet::new(),
@@ -1186,6 +1195,8 @@ impl MempoolManager {
             loading_from_disk: AtomicBool::new(false),
             admitting_package: AtomicBool::new(false),
             waiver_session: Mutex::new(()),
+            #[cfg(test)]
+            membership_probes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -3980,6 +3991,7 @@ impl MempoolManager {
             }
             pool.transactions.insert(tx_hash, tx.clone());
             pool.wtxids.insert(tx_hash, wtxid);
+            pool.by_wtxid.insert(wtxid, tx_hash);
             pool.adjusted_vsize.insert(tx_hash, candidate_vsize);
             if let Some(wits) = witnesses {
                 pool.tx_witnesses.insert(tx_hash, wits);
@@ -4286,6 +4298,7 @@ impl MempoolManager {
             }
             pool.transactions.insert(victim.hash, victim.tx.clone());
             pool.wtxids.insert(victim.hash, wtxid);
+            pool.by_wtxid.insert(wtxid, victim.hash);
             if let Some(wits) = &victim.witnesses {
                 pool.tx_witnesses.insert(victim.hash, wits.clone());
             }
@@ -4375,14 +4388,41 @@ impl MempoolManager {
         wtxid: &Hash,
     ) -> Option<(Hash, Transaction, Option<Vec<Witness>>)> {
         let pool = self.pool_lock();
-        for (txid, stored) in &pool.wtxids {
-            if stored == wtxid {
-                let tx = pool.transactions.get(txid)?.clone();
-                let witnesses = pool.tx_witnesses.get(txid).cloned();
-                return Some((*txid, tx, witnesses));
-            }
+        let txid = *pool.by_wtxid.get(wtxid)?;
+        let tx = pool.transactions.get(&txid)?.clone();
+        let witnesses = pool.tx_witnesses.get(&txid).cloned();
+        Some((txid, tx, witnesses))
+    }
+
+    /// True when the pool holds this txid or witness txid. Does not clone the body.
+    pub fn has_txid_or_wtxid(&self, hash: &Hash) -> bool {
+        #[cfg(test)]
+        {
+            self.membership_probes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        None
+        let pool = self.pool_lock();
+        // `clear` leaves the wtxid maps behind, so confirm the body is pooled.
+        pool.transactions.contains_key(hash)
+            || pool
+                .by_wtxid
+                .get(hash)
+                .is_some_and(|txid| pool.transactions.contains_key(txid))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn membership_probe_count(&self) -> u64 {
+        self.membership_probes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Remove `hash` and put it back through the RBF restore path.
+    #[cfg(test)]
+    pub(crate) fn rbf_restore_roundtrip_for_test(&self, hash: &Hash) {
+        let tx = self.get_transaction(hash).expect("pooled tx");
+        let victim = self.snapshot_rbf_victim(*hash, tx);
+        assert!(self.remove_transaction(hash));
+        self.restore_rbf_victims(&[victim]);
     }
 
     /// Get all transactions
@@ -4397,6 +4437,29 @@ impl MempoolManager {
         hashes
             .into_iter()
             .map(|hash| (hash, basis.get(&hash).copied()))
+            .collect()
+    }
+
+    /// One pool walk for a `mempool` reply. Fee filter stays keyed by txid.
+    /// When `wtxid_relay` is set, `announce` is the stored wtxid.
+    pub fn pooled_inventory(&self, wtxid_relay: bool) -> Vec<(Hash, Hash, Option<(u64, u64)>)> {
+        let rows: Vec<(Hash, Hash)> = {
+            let pool = self.pool_lock();
+            pool.transactions
+                .keys()
+                .map(|txid| {
+                    let announce = if wtxid_relay {
+                        pool.wtxids.get(txid).copied().unwrap_or(*txid)
+                    } else {
+                        *txid
+                    };
+                    (*txid, announce)
+                })
+                .collect()
+        };
+        let basis = self.fee_basis.read().unwrap_or_else(|e| e.into_inner());
+        rows.into_iter()
+            .map(|(txid, announce)| (txid, announce, basis.get(&txid).copied()))
             .collect()
     }
 
@@ -5019,7 +5082,9 @@ impl MempoolManager {
             let Some(tx) = pool.transactions.remove(hash) else {
                 return false;
             };
-            pool.wtxids.remove(hash);
+            if let Some(wtxid) = pool.wtxids.remove(hash) {
+                pool.by_wtxid.remove(&wtxid);
+            }
             pool.tx_witnesses.remove(hash);
             pool.adjusted_vsize.remove(hash);
             for input in &tx.inputs {

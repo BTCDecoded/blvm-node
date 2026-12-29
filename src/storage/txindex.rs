@@ -733,6 +733,14 @@ impl TxIndex {
         self.tx_by_hash.contains_key(tx_hash.as_slice())
     }
 
+    /// True when `hash` is a stored txid or wtxid. Does not deserialize the body.
+    pub fn has_transaction_or_wtxid(&self, hash: &Hash) -> Result<bool> {
+        if self.tx_by_hash.contains_key(hash.as_slice())? {
+            return Ok(true);
+        }
+        self.tx_by_wtxid.contains_key(hash.as_slice())
+    }
+
     /// Get transaction count
     pub fn transaction_count(&self) -> Result<usize> {
         self.tx_by_hash.len()
@@ -1285,6 +1293,37 @@ mod tests {
             metadata.weight,
             TxIndex::witness_tx_weight(&tx, Some(&witnesses))
         );
+    }
+
+    #[test]
+    fn has_transaction_or_wtxid_follows_index_and_remove() {
+        let (_dir, index) = open_index(IndexingConfig::default());
+        let tx = sample_tx(&[0x51], 50_000);
+        let witnesses = vec![vec![vec![0x01, 0x02]]];
+        let txid = blvm_protocol::block::calculate_tx_id(&tx);
+        let wtxid = crate::network::txhash::calculate_wtxid(&tx, Some(&witnesses));
+        assert_ne!(wtxid, txid);
+        assert!(!index.has_transaction_or_wtxid(&txid).unwrap());
+        assert!(!index.has_transaction_or_wtxid(&wtxid).unwrap());
+
+        index.index_transaction(&tx, &[7u8; 32], 1, 0).unwrap();
+        assert!(index.has_transaction_or_wtxid(&txid).unwrap());
+        assert!(!index.has_transaction_or_wtxid(&wtxid).unwrap());
+        index.index_wtxid(&tx, Some(&witnesses)).unwrap();
+        assert!(index.has_transaction_or_wtxid(&wtxid).unwrap());
+
+        index.remove_transaction(&txid).unwrap();
+        assert!(!index.has_transaction_or_wtxid(&txid).unwrap());
+        assert!(!index.has_transaction_or_wtxid(&wtxid).unwrap());
+    }
+
+    #[test]
+    fn has_transaction_or_wtxid_does_not_decode_the_body() {
+        let (_dir, index) = open_index(IndexingConfig::default());
+        let txid = [0x31u8; 32];
+        index.insert_undecodable_transaction(&txid).unwrap();
+        assert!(index.get_transaction(&txid).is_err());
+        assert!(index.has_transaction_or_wtxid(&txid).unwrap());
     }
 
     #[test]

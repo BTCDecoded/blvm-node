@@ -5825,3 +5825,77 @@ fn background_session_id_is_independent_of_the_live_ibd_session() {
     );
     PARALLEL_IBD_SESSION_ID.store(live_before, Ordering::Release);
 }
+
+#[serial_test::serial(ibd)]
+#[test]
+fn ibd_flush_records_the_witnessed_bit_for_every_chunk() {
+    use crate::storage::database::DatabaseBackend;
+    assert_ibd_flush_records_bits(DatabaseBackend::Heed3);
+    #[cfg(feature = "rocksdb")]
+    assert_ibd_flush_records_bits(DatabaseBackend::RocksDB);
+    #[cfg(feature = "redb")]
+    assert_ibd_flush_records_bits(DatabaseBackend::Redb);
+}
+
+fn assert_ibd_flush_records_bits(backend: crate::storage::database::DatabaseBackend) {
+    use crate::storage::database::{Database, create_database};
+    use blvm_protocol::{OutPoint, Transaction, TransactionInput, TransactionOutput};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db: Arc<dyn Database> = Arc::from(create_database(dir.path(), backend, None).unwrap());
+    let store = crate::storage::blockstore::BlockStore::new(Arc::clone(&db)).unwrap();
+    let mut pending = Vec::new();
+    let mut expected = Vec::new();
+    // 52 blocks cross the 50-block chunk boundary.
+    for height in 1..=52u64 {
+        let block = Block {
+            header: BlockHeader {
+                version: 1,
+                timestamp: 1_600_000_000 + height,
+                nonce: height,
+                ..Default::default()
+            },
+            transactions: vec![Transaction {
+                version: 1,
+                inputs: blvm_protocol::tx_inputs![TransactionInput {
+                    prevout: OutPoint {
+                        hash: [3; 32],
+                        index: 0,
+                    },
+                    sequence: 0xffff_ffff,
+                    script_sig: vec![1, 2, 3],
+                }],
+                outputs: blvm_protocol::tx_outputs![TransactionOutput {
+                    value: 50,
+                    script_pubkey: vec![0x51],
+                }],
+                lock_time: 0,
+            }]
+            .into(),
+        };
+        let filled = height % 2 == 0;
+        let witnesses = if filled {
+            vec![vec![vec![vec![0xab]]]]
+        } else {
+            Vec::new()
+        };
+        let flat = crate::node::parallel_ibd::types::shared_block_from_owned(&block, &witnesses)
+            .expect("flat");
+        expected.push((store.get_block_hash(&block), filled));
+        pending.push((
+            flat,
+            height,
+            blvm_consensus::reorganization::BlockUndoLog::new(),
+        ));
+    }
+    pending.reverse();
+    ParallelIBD::do_flush_to_storage(&store, None, pending, IbdBlockFlushOpts::default()).unwrap();
+    let bits = db.open_tree("block_witnessed").unwrap();
+    for (hash, filled) in expected {
+        assert!(store.has_block_body(&hash).unwrap());
+        assert_eq!(
+            bits.get(hash.as_slice()).unwrap(),
+            Some(vec![u8::from(filled)])
+        );
+    }
+}

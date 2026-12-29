@@ -384,6 +384,9 @@ impl NetworkManager {
             self.send_witness_block_getdata(peer_addr, block_hash).await;
             return Ok(());
         }
+        if !blvm_protocol::pow::check_proof_of_work(&compact.header).unwrap_or(false) {
+            return Ok(());
+        }
 
         let matches = self
             .mempool_manager()
@@ -612,12 +615,25 @@ impl NetworkManager {
         peer_addr: SocketAddr,
         msg: &crate::network::protocol::GetBlockTxnMessage,
     ) -> Result<()> {
+        if self.block_serve_maintenance_mode() || self.is_block_serve_denied(&msg.block_hash) {
+            return Ok(());
+        }
         let Some(storage) = self.storage() else {
             return Ok(());
         };
-        let Some(block) = storage.blocks().get_block(&msg.block_hash).ok().flatten() else {
+        let blockstore = storage.blocks();
+        let hash = msg.block_hash;
+        let loaded = tokio::task::spawn_blocking(move || {
+            let loaded = blockstore.get_block_and_witnesses(&hash)?;
+            let height = blockstore.get_height_by_hash(&hash)?;
+            Ok::<_, anyhow::Error>((loaded, height))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("getblocktxn join: {e}"))??;
+        let Some((block, witnesses)) = loaded.0 else {
             return Ok(());
         };
+        let height = loaded.1;
         if msg
             .indices
             .iter()
@@ -625,26 +641,51 @@ impl NetworkManager {
         {
             anyhow::bail!("getblocktxn index past end of block");
         }
+        for index in &msg.indices {
+            let txid = blvm_protocol::block::calculate_tx_id(&block.transactions[*index as usize]);
+            if self.is_tx_serve_denied(&txid) {
+                return Ok(());
+            }
+        }
+        let protocol_version = self
+            .protocol_engine()
+            .map(|e| e.get_protocol_version())
+            .unwrap_or(ProtocolVersion::BitcoinV1);
+        let registry =
+            crate::node::parallel_ibd::local_block::cached_feature_registry(protocol_version);
+        let segwit_on = match height {
+            Some(n) => registry.is_feature_active("segwit", n, block.header.timestamp),
+            None => crate::node::parallel_ibd::local_block::coinbase_has_witness_commitment(&block),
+        };
+        if crate::node::parallel_ibd::local_block::empty_witness_unacceptable(
+            &block, &witnesses, segwit_on,
+        ) {
+            return Ok(());
+        }
+        if !witnesses.is_empty() && witnesses.len() != block.transactions.len() {
+            return Ok(());
+        }
         let transactions: Vec<_> = msg
             .indices
             .iter()
             .map(|index| block.transactions[*index as usize].clone())
             .collect();
-        let witnesses = storage
-            .blocks()
-            .get_witness(&msg.block_hash)
-            .ok()
-            .flatten()
-            .map(|all| {
-                msg.indices
-                    .iter()
-                    .map(|index| all.get(*index as usize).cloned().unwrap_or_default())
-                    .collect::<Vec<_>>()
-            });
+        let reply_witnesses = if witnesses.is_empty() {
+            None
+        } else {
+            let mut rows = Vec::with_capacity(msg.indices.len());
+            for index in &msg.indices {
+                let Some(stack) = witnesses.get(*index as usize) else {
+                    return Ok(());
+                };
+                rows.push(stack.clone());
+            }
+            Some(rows)
+        };
         let reply = ProtocolMessage::BlockTxn(crate::network::protocol::BlockTxnMessage {
             block_hash: msg.block_hash,
             transactions,
-            witnesses,
+            witnesses: reply_witnesses,
         });
         if let Ok(wire) = ProtocolParser::serialize_message(&reply) {
             let _ = self.send_to_peer(peer_addr, wire).await;
@@ -1066,6 +1107,7 @@ impl NetworkManager {
                         .get(&peer_addr)
                         .is_some_and(|state| state.wtxid_relay);
                     let mut announced = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
                     for inv in &inv_msg.inventory {
                         let transaction = inv.inv_type == crate::network::inventory::MSG_TX
                             || inv.inv_type == crate::network::inventory::MSG_WITNESS_TX
@@ -1073,27 +1115,20 @@ impl NetworkManager {
                         if !transaction {
                             continue;
                         }
-                        let in_pool = self.mempool_manager().is_some_and(|pool| {
-                            pool.get_transaction(&inv.hash).is_some()
-                                || pool.get_transaction_by_wtxid(&inv.hash).is_some()
-                        });
+                        if !seen.insert(inv.hash) {
+                            continue;
+                        }
+                        let in_pool = self
+                            .mempool_manager()
+                            .is_some_and(|pool| pool.has_txid_or_wtxid(&inv.hash));
                         let in_chain = self
                             .storage()
                             .as_ref()
                             .and_then(|storage| {
                                 storage
                                     .transactions()
-                                    .has_transaction(&inv.hash)
+                                    .has_transaction_or_wtxid(&inv.hash)
                                     .ok()
-                                    .filter(|found| *found)
-                                    .or_else(|| {
-                                        storage
-                                            .transactions()
-                                            .get_transaction_by_wtxid(&inv.hash)
-                                            .ok()
-                                            .flatten()
-                                            .map(|_| true)
-                                    })
                             })
                             .unwrap_or(false);
                         if !in_pool && !in_chain {
@@ -1434,6 +1469,7 @@ impl NetworkManager {
                     ) {
                         Ok(headers) => {
                             let mut inventory = Vec::new();
+                            let mut missing_bits = Vec::new();
                             for header in headers {
                                 let hash = block_header_hash(&header);
                                 if !storage.blocks().has_block_body(&hash).unwrap_or(false) {
@@ -1441,13 +1477,8 @@ impl NetworkManager {
                                 }
                                 let witnessed = storage
                                     .blocks()
-                                    .get_witness(&hash)
-                                    .ok()
-                                    .flatten()
-                                    .is_some_and(|txs| {
-                                        txs.iter()
-                                            .any(|tx| tx.iter().any(|stack| !stack.is_empty()))
-                                    });
+                                    .nonempty_witness_deferred(&hash, &mut missing_bits)
+                                    .unwrap_or(false);
                                 inventory.push(crate::network::protocol::InventoryVector {
                                     inv_type: if witnessed {
                                         MSG_WITNESS_BLOCK
@@ -1457,6 +1488,7 @@ impl NetworkManager {
                                     hash,
                                 });
                             }
+                            storage.blocks().write_back_witnessed(&missing_bits);
                             let inv_msg =
                                 ProtocolMessage::Inv(crate::network::protocol::InvMessage {
                                     inventory,
@@ -1477,45 +1509,58 @@ impl NetworkManager {
                 if self.outbound_role_is_block_only(peer_addr).await {
                     return Ok(());
                 }
-                if let Some(mm) = self.mempool_manager() {
-                    let min_sat_per_kvb = {
-                        let states = self.peer_states().read().await;
-                        states.get(&peer_addr).and_then(|state| state.min_fee_rate)
-                    };
-                    let inv_type = {
-                        let states = self.peer_states().read().await;
-                        crate::network::inventory::tx_announce_inv_type(
-                            states
-                                .get(&peer_addr)
-                                .is_some_and(|state| state.wtxid_relay),
-                        )
-                    };
-                    let inventory: Vec<crate::network::protocol::InventoryVector> = mm
-                        .pooled_fee_basis()
-                        .into_iter()
-                        .filter_map(|(hash, basis)| {
-                            if !mempool_inv_includes(basis, min_sat_per_kvb) {
-                                return None;
-                            }
-                            let hash = if inv_type == crate::network::inventory::MSG_WTX {
-                                mm.get_wtxid(&hash).unwrap_or(hash)
-                            } else {
-                                hash
-                            };
-                            Some(crate::network::protocol::InventoryVector { inv_type, hash })
-                        })
-                        .collect();
-                    let max_inv = self.protocol_limits().max_inv_sz.max(1);
-                    for inventory in chunk_inventory(inventory, max_inv) {
-                        let inv_msg = ProtocolMessage::Inv(crate::network::protocol::InvMessage {
-                            inventory,
-                        });
-                        if let Ok(wire) = ProtocolParser::serialize_message(&inv_msg) {
-                            let _ = self.send_to_peer(peer_addr, wire).await;
-                        }
+                {
+                    let mut inflight = self
+                        .mempool_reply_inflight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !inflight.insert(peer_addr) {
+                        return Ok(());
                     }
                 }
-                return Ok(());
+                let reply = async {
+                    if let Some(mm) = self.mempool_manager() {
+                        let (min_sat_per_kvb, wtxid_relay) = {
+                            let states = self.peer_states().read().await;
+                            let state = states.get(&peer_addr);
+                            (
+                                state.and_then(|state| state.min_fee_rate),
+                                state.is_some_and(|state| state.wtxid_relay),
+                            )
+                        };
+                        let inv_type = crate::network::inventory::tx_announce_inv_type(wtxid_relay);
+                        let inventory: Vec<crate::network::protocol::InventoryVector> = mm
+                            .pooled_inventory(wtxid_relay)
+                            .into_iter()
+                            .filter_map(|(_txid, announce, basis)| {
+                                if !mempool_inv_includes(basis, min_sat_per_kvb) {
+                                    return None;
+                                }
+                                Some(crate::network::protocol::InventoryVector {
+                                    inv_type,
+                                    hash: announce,
+                                })
+                            })
+                            .collect();
+                        let max_inv = self.protocol_limits().max_inv_sz.max(1);
+                        for inventory in chunk_inventory(inventory, max_inv) {
+                            let inv_msg =
+                                ProtocolMessage::Inv(crate::network::protocol::InvMessage {
+                                    inventory,
+                                });
+                            if let Ok(wire) = ProtocolParser::serialize_message(&inv_msg) {
+                                let _ = self.send_to_peer(peer_addr, wire).await;
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                .await;
+                self.mempool_reply_inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&peer_addr);
+                return reply;
             }
             ProtocolMessage::Verack => {
                 // Mark handshake complete on the peer state.
@@ -1761,14 +1806,16 @@ mod compact_peer_locks {
     }
 
     fn header_with_merkle(merkle_root: [u8; 32]) -> BlockHeader {
-        BlockHeader {
+        let mut header = BlockHeader {
             version: 1,
             prev_block_hash: [0; 32],
             merkle_root,
             timestamp: 0,
-            bits: 0,
+            bits: 0x207f_ffff,
             nonce: 0,
-        }
+        };
+        blvm_protocol::pow::meet_regtest_proof_of_work(&mut header);
+        header
     }
 
     fn two_tx_block(merkle_root: [u8; 32]) -> Block {
@@ -1792,7 +1839,8 @@ mod compact_peer_locks {
         let nm = manager();
         let owner: SocketAddr = "127.0.0.1:8333".parse().unwrap();
         let other: SocketAddr = "127.0.0.1:8334".parse().unwrap();
-        let block = two_tx_block([0; 32]);
+        let mut block = two_tx_block([0; 32]);
+        blvm_protocol::pow::meet_regtest_proof_of_work(&mut block.header);
         let compact = create_compact_block(&block, 7, &HashSet::from([0]));
         let hash = block_hash_from_header(&compact.header);
 
@@ -1829,7 +1877,8 @@ mod compact_peer_locks {
         let nm = manager();
         let owner: SocketAddr = "127.0.0.1:8333".parse().unwrap();
         let other: SocketAddr = "127.0.0.1:8334".parse().unwrap();
-        let block = two_tx_block([0; 32]);
+        let mut block = two_tx_block([0; 32]);
+        blvm_protocol::pow::meet_regtest_proof_of_work(&mut block.header);
         let compact = create_compact_block(&block, 7, &HashSet::from([0]));
         let hash = block_hash_from_header(&compact.header);
 
@@ -1855,7 +1904,8 @@ mod compact_peer_locks {
     async fn owner_blocktxn_with_a_wrong_short_id_clears_pending() {
         let nm = manager();
         let owner: SocketAddr = "127.0.0.1:8333".parse().unwrap();
-        let block = two_tx_block([0; 32]);
+        let mut block = two_tx_block([0; 32]);
+        blvm_protocol::pow::meet_regtest_proof_of_work(&mut block.header);
         let compact = create_compact_block(&block, 7, &HashSet::from([0]));
         let hash = block_hash_from_header(&compact.header);
 
@@ -1879,7 +1929,8 @@ mod compact_peer_locks {
     async fn completed_compact_rejects_a_merkle_mismatch() {
         let nm = manager();
         let owner: SocketAddr = "127.0.0.1:8333".parse().unwrap();
-        let block = two_tx_block([0; 32]);
+        let mut block = two_tx_block([0; 32]);
+        blvm_protocol::pow::meet_regtest_proof_of_work(&mut block.header);
         let compact = create_compact_block(&block, 7, &HashSet::from([0, 1]));
 
         let err = nm.handle_cmpctblock(owner, &compact).await.unwrap_err();
@@ -1893,10 +1944,44 @@ mod compact_peer_locks {
         let owner: SocketAddr = "127.0.0.1:8333".parse().unwrap();
         let mut block = two_tx_block([0; 32]);
         block.header.merkle_root = merkle_of(&block);
+        blvm_protocol::pow::meet_regtest_proof_of_work(&mut block.header);
         let compact = create_compact_block(&block, 7, &HashSet::from([0, 1]));
 
         nm.handle_cmpctblock(owner, &compact).await.unwrap();
         assert_eq!(nm.pending_block_queue_len(), 1);
         assert!(nm.pending_compact.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn zero_pow_cmpctblock_does_not_stage_or_request_holes() {
+        let nm = manager();
+        let owner: SocketAddr = "127.0.0.1:8333".parse().unwrap();
+        let mut block = two_tx_block([0; 32]);
+        block.header.bits = 0;
+        block.header.nonce = 0;
+        let compact = create_compact_block(&block, 7, &HashSet::from([0]));
+        nm.handle_cmpctblock(owner, &compact).await.unwrap();
+        assert!(nm.pending_compact.lock().unwrap().is_empty());
+        assert_eq!(nm.pending_block_queue_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn four_zero_pow_cmpctblocks_leave_a_slot_for_an_honest_header() {
+        let nm = manager();
+        let owner: SocketAddr = "127.0.0.1:8333".parse().unwrap();
+        for tag in 1..=4u8 {
+            let mut block = two_tx_block([tag; 32]);
+            block.header.bits = 0;
+            let compact = create_compact_block(&block, 7, &HashSet::from([0]));
+            nm.handle_cmpctblock(owner, &compact).await.unwrap();
+        }
+        assert!(nm.pending_compact.lock().unwrap().is_empty());
+
+        let mut honest = two_tx_block([0; 32]);
+        blvm_protocol::pow::meet_regtest_proof_of_work(&mut honest.header);
+        let compact = create_compact_block(&honest, 7, &HashSet::from([0]));
+        let hash = block_hash_from_header(&compact.header);
+        nm.handle_cmpctblock(owner, &compact).await.unwrap();
+        assert!(nm.pending_compact.lock().unwrap().contains_key(&hash));
     }
 }

@@ -595,3 +595,433 @@ async fn getdata_full_outbound_queue_ends_serve() {
         .unwrap_err();
     assert!(err.to_string().contains("Failed to send message"), "{err}");
 }
+
+fn spend_tx(tag: u8, index: u32) -> Transaction {
+    use blvm_protocol::{OutPoint, TransactionInput, TransactionOutput};
+    Transaction {
+        version: 2,
+        inputs: vec![TransactionInput {
+            prevout: OutPoint {
+                hash: [tag; 32],
+                index,
+            },
+            script_sig: Vec::new(),
+            sequence: 0xffff_ffff,
+        }]
+        .into(),
+        outputs: vec![TransactionOutput {
+            value: 1000,
+            script_pubkey: vec![0x51],
+        }]
+        .into(),
+        lock_time: 0,
+    }
+}
+
+fn store_indexed_witness_block(
+    storage: &Storage,
+    height: u64,
+    txs: Vec<Transaction>,
+) -> ([u8; 32], Vec<[u8; 32]>) {
+    let block = Block {
+        header: BlockHeader {
+            version: 2,
+            prev_block_hash: [height as u8; 32],
+            merkle_root: [(height as u8).wrapping_add(3); 32],
+            timestamp: 1_700_000_000 + height,
+            bits: 0x207f_ffff,
+            nonce: height,
+        },
+        transactions: txs.clone().into(),
+    };
+    let hash = storage.blocks().get_block_hash(&block);
+    storage.blocks().store_block(&block).unwrap();
+    storage.blocks().store_height(height, &hash).unwrap();
+    let witnesses: Vec<Vec<Vec<Vec<u8>>>> = txs.iter().map(|_| vec![vec![vec![0xab]]]).collect();
+    storage.blocks().store_witness(&hash, &witnesses).unwrap();
+    let mut txids = Vec::new();
+    for (i, tx) in txs.iter().enumerate() {
+        storage
+            .transactions()
+            .index_transaction(tx, &hash, height, i as u32)
+            .unwrap();
+        txids.push(calculate_tx_id(tx));
+    }
+    (hash, txids)
+}
+
+fn count_cmd(frames: &[Vec<u8>], cmd: &[u8]) -> usize {
+    frames
+        .iter()
+        .filter(|frame| frame.len() >= 16 && frame[4..16].starts_with(cmd))
+        .count()
+}
+
+#[tokio::test]
+async fn indexed_witness_getdata_serves_sixty_four_blocks_and_notfounds_the_sixty_fifth() {
+    let (_t, storage, nm) = network_with_storage();
+    let mut inventory = Vec::new();
+    for height in 1..=65u64 {
+        let (_hash, txids) =
+            store_indexed_witness_block(&storage, height, vec![spend_tx(height as u8, 0)]);
+        inventory.push(InventoryVector {
+            inv_type: MSG_WITNESS_TX,
+            hash: txids[0],
+        });
+    }
+    let (peer, mut incoming) = wired_serve_peer(&nm).await;
+    let drain = tokio::spawn(async move {
+        let mut frames = Vec::new();
+        while let Some(frame) = incoming.recv().await {
+            frames.push(frame);
+            if count_cmd(&frames, b"tx") >= 64 && count_cmd(&frames, b"notfound") >= 1 {
+                break;
+            }
+        }
+        frames
+    });
+    nm.serve_getdata_request(
+        peer,
+        &GetDataMessage { inventory },
+        ProtocolVersion::Regtest,
+    )
+    .await
+    .unwrap();
+    let frames = tokio::time::timeout(std::time::Duration::from_secs(5), drain)
+        .await
+        .expect("indexed 64-block serve timed out")
+        .unwrap();
+    assert_eq!(count_cmd(&frames, b"tx"), 64);
+    assert_eq!(count_cmd(&frames, b"notfound"), 1);
+}
+
+#[tokio::test]
+async fn indexed_witness_getdata_reuses_one_block_load_for_sixty_five_txs() {
+    let (_t, storage, nm) = network_with_storage();
+    let txs: Vec<_> = (0..65u32).map(|i| spend_tx(9, i)).collect();
+    let (_hash, txids) = store_indexed_witness_block(&storage, 1, txs);
+    let inventory = txids
+        .iter()
+        .map(|hash| InventoryVector {
+            inv_type: MSG_WITNESS_TX,
+            hash: *hash,
+        })
+        .collect();
+    let before = storage.blocks().witness_load_count();
+    let (peer, mut incoming) = wired_serve_peer(&nm).await;
+    let drain = tokio::spawn(async move {
+        let mut frames = Vec::new();
+        while let Some(frame) = incoming.recv().await {
+            frames.push(frame);
+            if count_cmd(&frames, b"tx") >= 65 {
+                break;
+            }
+        }
+        frames
+    });
+    nm.serve_getdata_request(
+        peer,
+        &GetDataMessage { inventory },
+        ProtocolVersion::Regtest,
+    )
+    .await
+    .unwrap();
+    let frames = tokio::time::timeout(std::time::Duration::from_secs(5), drain)
+        .await
+        .expect("same-block indexed serve timed out")
+        .unwrap();
+    assert_eq!(count_cmd(&frames, b"tx"), 65);
+    assert_eq!(count_cmd(&frames, b"notfound"), 0);
+    assert_eq!(storage.blocks().witness_load_count() - before, 1);
+}
+
+#[tokio::test]
+async fn mempool_witness_getdata_serves_sixty_five_without_the_disk_budget() {
+    use blvm_protocol::opcodes::OP_1;
+    use std::sync::Arc;
+
+    let (_t, _storage, nm) = network_with_storage();
+    let mm = nm.mempool_manager().expect("mempool");
+    let mut set = blvm_protocol::UtxoSet::default();
+    let mut inventory = Vec::new();
+    for i in 1..=65u8 {
+        let tx = spend_tx(i, 0);
+        set.insert(
+            tx.inputs[0].prevout,
+            Arc::new(blvm_protocol::UTXO {
+                value: 50_000,
+                script_pubkey: vec![OP_1].into(),
+                height: 1,
+                is_coinbase: false,
+            }),
+        );
+        inventory.push((tx, i));
+    }
+    mm.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(set)));
+    let mut hashes = Vec::new();
+    for (mut tx, _) in inventory {
+        tx.inputs[0].script_sig = vec![OP_1];
+        assert!(mm.add_transaction(tx.clone()).unwrap());
+        hashes.push(calculate_tx_id(&tx));
+    }
+    let inventory = hashes
+        .into_iter()
+        .map(|hash| InventoryVector {
+            inv_type: MSG_WITNESS_TX,
+            hash,
+        })
+        .collect();
+    let (peer, mut incoming) = wired_serve_peer(&nm).await;
+    let drain = tokio::spawn(async move {
+        let mut frames = Vec::new();
+        while let Some(frame) = incoming.recv().await {
+            frames.push(frame);
+            if count_cmd(&frames, b"tx") >= 65 {
+                break;
+            }
+        }
+        frames
+    });
+    nm.serve_getdata_request(
+        peer,
+        &GetDataMessage { inventory },
+        ProtocolVersion::Regtest,
+    )
+    .await
+    .unwrap();
+    let frames = tokio::time::timeout(std::time::Duration::from_secs(5), drain)
+        .await
+        .expect("mempool serve timed out")
+        .unwrap();
+    assert_eq!(count_cmd(&frames, b"tx"), 65);
+    assert_eq!(count_cmd(&frames, b"notfound"), 0);
+}
+
+/// Serve one `getdata` while draining the outbound queue, then collect every frame.
+async fn serve_and_collect(
+    nm: &NetworkManager,
+    inventory: Vec<InventoryVector>,
+    pipelined: bool,
+) -> Vec<Vec<u8>> {
+    let (peer, mut incoming) = wired_serve_peer(nm).await;
+    let drain = tokio::spawn(async move {
+        let mut frames = Vec::new();
+        while let Some(frame) = incoming.recv().await {
+            frames.push(frame);
+        }
+        frames
+    });
+    let getdata = GetDataMessage { inventory };
+    if pipelined {
+        let storage = nm.storage().as_ref().expect("storage");
+        nm.serve_getdata_pipelined(
+            peer,
+            &getdata,
+            ProtocolVersion::Regtest,
+            storage.blocks(),
+            storage.transactions(),
+            nm.mempool_manager(),
+            false,
+            4,
+        )
+        .await
+        .unwrap();
+    } else {
+        nm.serve_getdata_request(peer, &getdata, ProtocolVersion::Regtest)
+            .await
+            .unwrap();
+    }
+    // Dropping the peer closes the queue, so the drain ends after the last frame.
+    nm.peer_manager_mutex()
+        .lock()
+        .await
+        .remove_peer(&crate::network::transport::TransportAddr::Tcp(peer));
+    tokio::time::timeout(std::time::Duration::from_secs(10), drain)
+        .await
+        .expect("outbound queue did not close")
+        .unwrap()
+}
+
+fn notfound_hashes(frames: &[Vec<u8>]) -> Vec<[u8; 32]> {
+    frames
+        .iter()
+        .filter_map(
+            |frame| match ProtocolParser::parse_message(frame).unwrap() {
+                ProtocolMessage::NotFound(msg) => Some(msg.inventory),
+                _ => None,
+            },
+        )
+        .flatten()
+        .map(|item| item.hash)
+        .collect()
+}
+
+fn tx_items(inv_type: u32, hashes: &[[u8; 32]]) -> Vec<InventoryVector> {
+    hashes
+        .iter()
+        .map(|hash| InventoryVector {
+            inv_type,
+            hash: *hash,
+        })
+        .collect()
+}
+
+/// 65 single-transaction blocks. Returns the txids in request order.
+fn store_sixty_five_indexed_blocks(storage: &Storage) -> Vec<[u8; 32]> {
+    (1..=65u64)
+        .map(|height| {
+            store_indexed_witness_block(storage, height, vec![spend_tx(height as u8, 0)]).1[0]
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn plain_tx_getdata_loads_no_witness_and_ignores_the_disk_budget() {
+    let (_t, storage, nm) = network_with_storage();
+    let txids = store_sixty_five_indexed_blocks(&storage);
+    let before = storage.blocks().witness_load_count();
+    let frames = serve_and_collect(&nm, tx_items(MSG_TX, &txids), false).await;
+    assert_eq!(count_cmd(&frames, b"tx"), 65);
+    assert!(notfound_hashes(&frames).is_empty());
+    assert_eq!(storage.blocks().witness_load_count() - before, 0);
+}
+
+#[tokio::test]
+async fn pipelined_getdata_applies_the_same_disk_budget() {
+    let (_t, storage, nm) = network_with_storage();
+    let txids = store_sixty_five_indexed_blocks(&storage);
+    let before = storage.blocks().witness_load_count();
+    let frames = serve_and_collect(&nm, tx_items(MSG_WITNESS_TX, &txids), true).await;
+    assert_eq!(count_cmd(&frames, b"tx"), 64);
+    assert_eq!(notfound_hashes(&frames), vec![txids[64]]);
+    assert_eq!(storage.blocks().witness_load_count() - before, 64);
+}
+
+#[tokio::test]
+async fn pipelined_getdata_reuses_one_block_load() {
+    let (_t, storage, nm) = network_with_storage();
+    let txs: Vec<_> = (0..20u32).map(|i| spend_tx(9, i)).collect();
+    let (_hash, txids) = store_indexed_witness_block(&storage, 1, txs);
+    let before = storage.blocks().witness_load_count();
+    let frames = serve_and_collect(&nm, tx_items(MSG_WITNESS_TX, &txids), true).await;
+    assert_eq!(count_cmd(&frames, b"tx"), 20);
+    assert_eq!(storage.blocks().witness_load_count() - before, 1);
+}
+
+#[tokio::test]
+async fn wtxid_getdata_shares_the_disk_budget() {
+    use crate::network::inventory::MSG_WTX;
+    let (_t, storage, nm) = network_with_storage();
+    let witness = vec![vec![vec![0xab]]];
+    let mut wtxids = Vec::new();
+    for height in 1..=65u64 {
+        let tx = spend_tx(height as u8, 0);
+        let (_hash, txids) = store_indexed_witness_block(&storage, height, vec![tx.clone()]);
+        storage
+            .transactions()
+            .index_wtxid(&tx, Some(&witness))
+            .unwrap();
+        let wtxid = crate::network::txhash::calculate_wtxid(&tx, Some(&witness));
+        assert_ne!(wtxid, txids[0]);
+        wtxids.push(wtxid);
+    }
+    let frames = serve_and_collect(&nm, tx_items(MSG_WTX, &wtxids), false).await;
+    assert_eq!(count_cmd(&frames, b"tx"), 64);
+    assert_eq!(notfound_hashes(&frames), vec![wtxids[64]]);
+}
+
+#[tokio::test]
+async fn spent_disk_budget_still_serves_cached_blocks_and_mempool_txs() {
+    let (_t, storage, nm) = network_with_storage();
+    let (_hash, first) =
+        store_indexed_witness_block(&storage, 100, vec![spend_tx(100, 0), spend_tx(100, 1)]);
+    let others = store_sixty_five_indexed_blocks(&storage);
+
+    let mm = nm.mempool_manager().expect("mempool");
+    let mut pooled = spend_tx(200, 0);
+    pooled.inputs[0].script_sig = vec![0x51];
+    let mut set = blvm_protocol::UtxoSet::default();
+    set.insert(
+        pooled.inputs[0].prevout,
+        Arc::new(blvm_protocol::UTXO {
+            value: 50_000,
+            script_pubkey: vec![0x51].into(),
+            height: 1,
+            is_coinbase: false,
+        }),
+    );
+    mm.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(set)));
+    assert!(mm.add_transaction(pooled.clone()).unwrap());
+
+    // 64 distinct blocks spend the budget. Then one new block, a second tx
+    // from an already loaded block, and a mempool tx.
+    let mut order = vec![first[0]];
+    order.extend_from_slice(&others[..64]);
+    order.push(first[1]);
+    order.push(calculate_tx_id(&pooled));
+    let frames = serve_and_collect(&nm, tx_items(MSG_WITNESS_TX, &order), false).await;
+    assert_eq!(count_cmd(&frames, b"tx"), 66);
+    assert_eq!(notfound_hashes(&frames), vec![others[63]]);
+}
+
+#[tokio::test]
+async fn disk_budget_starts_over_on_the_next_getdata() {
+    let (_t, storage, nm) = network_with_storage();
+    let txids = store_sixty_five_indexed_blocks(&storage);
+    let frames = serve_and_collect(&nm, tx_items(MSG_WITNESS_TX, &txids), false).await;
+    assert_eq!(notfound_hashes(&frames), vec![txids[64]]);
+    let frames = serve_and_collect(&nm, tx_items(MSG_WITNESS_TX, &txids[64..]), false).await;
+    assert_eq!(count_cmd(&frames, b"tx"), 1);
+    assert!(notfound_hashes(&frames).is_empty());
+}
+
+#[test]
+fn cached_witness_rows_follow_each_tx_index() {
+    let temp = TempDir::new().unwrap();
+    let storage = Storage::new(temp.path()).unwrap();
+    let (hash, txids) =
+        store_indexed_witness_block(&storage, 1, vec![spend_tx(9, 0), spend_tx(9, 1)]);
+    let rows = vec![vec![vec![vec![0x01]]], vec![vec![vec![0x02]]]];
+    storage.blocks().store_witness(&hash, &rows).unwrap();
+    let mut state = TxServeState::default();
+    for (txid, row) in txids.iter().zip(&rows) {
+        let bytes = build_tx_wire_bounded(
+            storage.transactions().as_ref(),
+            storage.blocks().as_ref(),
+            None,
+            txid,
+            true,
+            &mut state,
+        )
+        .unwrap()
+        .expect("tx wire");
+        match ProtocolParser::parse_message(&bytes).unwrap() {
+            ProtocolMessage::Tx(msg) => assert_eq!(&msg.witnesses, row),
+            other => panic!("expected tx, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn indexed_tx_without_a_witness_row_is_served_and_cached() {
+    let temp = TempDir::new().unwrap();
+    let storage = Storage::new(temp.path()).unwrap();
+    let (hash, txids) =
+        store_indexed_witness_block(&storage, 1, vec![spend_tx(9, 0), spend_tx(9, 1)]);
+    storage.blocks().remove_witness(&hash).unwrap();
+    let before = storage.blocks().witness_load_count();
+    let mut state = TxServeState::default();
+    for txid in &txids {
+        let served = build_tx_wire_bounded(
+            storage.transactions().as_ref(),
+            storage.blocks().as_ref(),
+            None,
+            txid,
+            true,
+            &mut state,
+        )
+        .unwrap();
+        assert!(served.is_some());
+    }
+    assert_eq!(storage.blocks().witness_load_count() - before, 1);
+}

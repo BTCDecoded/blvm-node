@@ -11172,6 +11172,10 @@ impl ParallelIBD {
 
             // Wire-format body blobs already carry the full SegWit witness data.
             let witness_blobs: Vec<Option<Vec<u8>>> = vec![None; chunk.len()];
+            let witnessed: Vec<bool> = chunk
+                .iter()
+                .map(|(flat, _, _)| local_block::flat_has_real_witnesses(flat))
+                .collect();
 
             let metadata_blobs: Vec<Vec<u8>> = (0..chunk.len())
                 .map(|i| {
@@ -11224,6 +11228,7 @@ impl ParallelIBD {
                     &header_data,
                     &witness_blobs,
                     &metadata_blobs,
+                    &witnessed,
                     &recent_entries,
                 )? {
                     storage_unified = true;
@@ -11240,6 +11245,7 @@ impl ParallelIBD {
                         &header_data,
                         &witness_blobs,
                         &metadata_blobs,
+                        &witnessed,
                         &recent_entries,
                     )?
                 {
@@ -11257,6 +11263,7 @@ impl ParallelIBD {
                         &header_data,
                         &witness_blobs,
                         &metadata_blobs,
+                        &witnessed,
                         &recent_entries,
                     )?
                 {
@@ -11321,6 +11328,7 @@ impl ParallelIBD {
                     }
                     batch.commit_no_wal()?;
                 }
+                blockstore.record_witnessed_batch(&block_hashes, &witnessed)?;
                 // Recent headers only needed for the last chunk (same rationale as above).
                 if is_last_chunk {
                     let recent_headers_owned: Vec<(u64, BlockHeader)> = chunk

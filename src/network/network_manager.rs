@@ -411,6 +411,8 @@ pub struct NetworkManager {
     /// Peers that have already received a GetAddr response this connection.
     /// We answer GetAddr at most once per connection (Core behaviour).
     pub(crate) getaddr_responded: Arc<std::sync::Mutex<HashSet<SocketAddr>>>,
+    /// Peers whose `mempool` reply is still being sent.
+    pub(crate) mempool_reply_inflight: Arc<std::sync::Mutex<HashSet<SocketAddr>>>,
     /// When false, P2P Stratum TLV demux is skipped (requires `stratum-v2` feature).
     #[cfg(feature = "stratum-v2")]
     p2p_stratum_demux_enabled: bool,
@@ -754,6 +756,7 @@ impl NetworkManager {
             ibd_evicted_ips: Arc::new(std::sync::RwLock::new(HashSet::new())),
             local_version_nonces: Arc::new(std::sync::Mutex::new(HashSet::new())),
             getaddr_responded: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            mempool_reply_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
             #[cfg(feature = "stratum-v2")]
             p2p_stratum_demux_enabled,
         }

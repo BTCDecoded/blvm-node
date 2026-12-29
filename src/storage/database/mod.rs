@@ -683,6 +683,8 @@ pub(crate) mod redb_impl {
     static CHAIN_TIPS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("chain_tips");
     static BLOCK_METADATA_TABLE: TableDefinition<&[u8], &[u8]> =
         TableDefinition::new("block_metadata");
+    static BLOCK_WITNESSED_TABLE: TableDefinition<&[u8], &[u8]> =
+        TableDefinition::new("block_witnessed");
     static BLOCK_UNDO_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("block_undo");
     static BLOCK_INDEX_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("block_index");
     static CHAINWORK_CACHE_TABLE: TableDefinition<&[u8], &[u8]> =
@@ -833,6 +835,7 @@ pub(crate) mod redb_impl {
                             let _ = write_txn.open_table(INVALID_BLOCKS_TABLE)?;
                             let _ = write_txn.open_table(CHAIN_TIPS_TABLE)?;
                             let _ = write_txn.open_table(BLOCK_METADATA_TABLE)?;
+                            let _ = write_txn.open_table(BLOCK_WITNESSED_TABLE)?;
                             let _ = write_txn.open_table(BLOCK_UNDO_TABLE)?;
                             let _ = write_txn.open_table(BLOCK_INDEX_TABLE)?;
                             let _ = write_txn.open_table(CHAINWORK_CACHE_TABLE)?;
@@ -895,6 +898,7 @@ pub(crate) mod redb_impl {
                 let _ = write_txn.open_table(INVALID_BLOCKS_TABLE)?;
                 let _ = write_txn.open_table(CHAIN_TIPS_TABLE)?;
                 let _ = write_txn.open_table(BLOCK_METADATA_TABLE)?;
+                let _ = write_txn.open_table(BLOCK_WITNESSED_TABLE)?;
                 let _ = write_txn.open_table(BLOCK_UNDO_TABLE)?;
                 let _ = write_txn.open_table(BLOCK_INDEX_TABLE)?;
                 let _ = write_txn.open_table(CHAINWORK_CACHE_TABLE)?;
@@ -945,6 +949,7 @@ pub(crate) mod redb_impl {
                 "invalid_blocks" => Some(&INVALID_BLOCKS_TABLE),
                 "chain_tips" => Some(&CHAIN_TIPS_TABLE),
                 "block_metadata" => Some(&BLOCK_METADATA_TABLE),
+                "block_witnessed" => Some(&BLOCK_WITNESSED_TABLE),
                 "block_undo" => Some(&BLOCK_UNDO_TABLE),
                 "block_index" => Some(&BLOCK_INDEX_TABLE),
                 "chainwork_cache" => Some(&CHAINWORK_CACHE_TABLE),
@@ -987,6 +992,7 @@ pub(crate) mod redb_impl {
             header_data: &[std::sync::Arc<Vec<u8>>],
             witness_blobs: &[Option<Vec<u8>>],
             metadata_blobs: &[Vec<u8>],
+            witnessed: &[bool],
             recent_entries: &[(u64, Vec<u8>)],
         ) -> Result<()> {
             use crate::storage::blockstore::block_height_row_key;
@@ -1063,6 +1069,15 @@ pub(crate) mod redb_impl {
                     let mut t = write_txn.open_table(BLOCK_METADATA_TABLE)?;
                     for (key, i) in meta_ops {
                         t.insert(key.as_slice(), metadata_blobs[i].as_slice())?;
+                    }
+                }
+                {
+                    let mut t = write_txn.open_table(BLOCK_WITNESSED_TABLE)?;
+                    for &i in flush_order {
+                        t.insert(
+                            block_hashes[i].as_slice(),
+                            [u8::from(witnessed[i])].as_slice(),
+                        )?;
                     }
                 }
                 {
@@ -2066,6 +2081,7 @@ pub mod rocksdb_impl {
             header_data: &[std::sync::Arc<Vec<u8>>],
             witness_blobs: &[Option<Vec<u8>>],
             metadata_blobs: &[Vec<u8>],
+            witnessed: &[bool],
             recent_entries: &[(u64, Vec<u8>)],
         ) -> Result<()> {
             use crate::storage::blockstore::block_height_row_key;
@@ -2091,6 +2107,9 @@ pub mod rocksdb_impl {
             let cf_meta = self.db.cf_handle("block_metadata").ok_or_else(|| {
                 anyhow::anyhow!("RocksDB column family \"block_metadata\" not found")
             })?;
+            let cf_witnessed = self.db.cf_handle("block_witnessed").ok_or_else(|| {
+                anyhow::anyhow!("RocksDB column family \"block_witnessed\" not found")
+            })?;
             let cf_recent = self.db.cf_handle("recent_headers").ok_or_else(|| {
                 anyhow::anyhow!("RocksDB column family \"recent_headers\" not found")
             })?;
@@ -2109,6 +2128,7 @@ pub mod rocksdb_impl {
                 batch.put_cf(cf_height, height_key, block_hashes[i]);
                 batch.put_cf(cf_h2h, block_hashes[i], height_key);
                 batch.put_cf(cf_meta, key, &metadata_blobs[i]);
+                batch.put_cf(cf_witnessed, block_hashes[i], [u8::from(witnessed[i])]);
             }
 
             for &(height, ref header_bytes) in recent_entries {
