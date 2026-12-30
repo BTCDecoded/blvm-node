@@ -1371,7 +1371,6 @@ impl Node {
         info!("[START_COMPONENTS] Component startup complete");
 
         // Initialize module registry before borrowing module_manager (avoids overlapping mutable borrows)
-        use crate::utils::env_or_default;
         let registry_cache_dir = self.data_dir.join("modules").join("registry_cache");
         let registry_cas_dir = self.data_dir.join("modules").join("registry_cas");
         let registry_mirrors = Vec::new();
@@ -1493,12 +1492,8 @@ impl Node {
             self.rpc.set_commons_gbt(
                 Arc::clone(&node_api) as Arc<dyn crate::rpc::mining::CommonsGbtCaller>
             );
-            let socket_path = self
-                .config_sub(|c| c.modules.as_ref())
-                .map(|mc| PathBuf::from(&mc.socket_dir).join("node.sock"))
-                .unwrap_or_else(|| {
-                    PathBuf::from(env_or_default("MODULE_SOCKET_DIR", "data/modules/socket"))
-                });
+            // `socket_dir/node.sock`, from the config or from `with_modules`.
+            let socket_path = module_manager.lock().await.ipc_socket_path();
 
             if let Some(ref module_registry_arc) = module_registry_arc {
                 module_manager

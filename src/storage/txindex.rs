@@ -271,13 +271,23 @@ impl TxIndex {
         let tx_hash = blvm_protocol::block::calculate_tx_id(tx);
         let tx_data = bincode::serialize(tx)?;
 
+        let mut size = self.calculate_tx_size(tx);
+        let mut weight = self.calculate_tx_weight(tx);
+        // `index_wtxid` stores the witness size. Reindexing the same transaction
+        // must not replace that with the stripped size.
+        if let Some(existing) = self.get_metadata(&tx_hash)?
+            && existing.size > size
+        {
+            size = existing.size;
+            weight = existing.weight;
+        }
         let metadata = TxMetadata {
             tx_hash,
             block_hash: *block_hash,
             block_height,
             tx_index,
-            size: self.calculate_tx_size(tx),
-            weight: self.calculate_tx_weight(tx),
+            size,
+            weight,
         };
         let metadata_data = bincode::serialize(&metadata)?;
         let block_key = self.block_tx_key(block_hash, tx_index);
@@ -666,6 +676,44 @@ impl TxIndex {
             }
         }
         Ok(self.get_transaction(wtxid)?.map(|tx| (*wtxid, tx)))
+    }
+
+    /// True when `index_wtxid` recorded a witness for this transaction. Entries
+    /// written before it stored the witness size report false.
+    pub(crate) fn recorded_witness(&self, txid: &Hash, tx: &Transaction) -> bool {
+        matches!(self.get_metadata(txid), Ok(Some(meta)) if meta.size > self_stripped_size(tx))
+    }
+
+    /// True when a witness request must not be answered with a stripped copy.
+    ///
+    /// `index_wtxid` keeps `txid -> txid` only when the transaction had no
+    /// witness. Once the wtxid map is in use, a missing identity key means the
+    /// witness is unknown or was pruned. An index that never stored wtxids still
+    /// relies on the recorded size alone.
+    pub(crate) fn witness_request_needs_witness(&self, txid: &Hash, tx: &Transaction) -> bool {
+        if self.recorded_witness(txid, tx) {
+            return true;
+        }
+        match self.tx_by_wtxid.contains_key(txid.as_slice()) {
+            Ok(true) => false,
+            Ok(false) => matches!(self.tx_by_wtxid.is_empty(), Ok(false)),
+            Err(_) => false,
+        }
+    }
+
+    /// Restore the stripped size an index wrote before it recorded witnesses.
+    #[cfg(test)]
+    pub(crate) fn store_stripped_size_for_test(&self, tx: &Transaction) -> Result<()> {
+        let txid = blvm_protocol::block::calculate_tx_id(tx);
+        let Some(mut metadata) = self.get_metadata(&txid)? else {
+            return Ok(());
+        };
+        metadata.size = self_stripped_size(tx);
+        metadata.weight = metadata.size.saturating_mul(4);
+        let metadata_data = bincode::serialize(&metadata)?;
+        self.tx_metadata
+            .insert(txid.as_slice(), metadata_data.as_slice())?;
+        Ok(())
     }
 
     /// Record wtxid → txid after witnesses are known.
@@ -1571,6 +1619,21 @@ mod tests {
             metadata.weight,
             TxIndex::witness_tx_weight(&tx, Some(&witnesses))
         );
+    }
+
+    #[test]
+    fn reindexing_keeps_a_recorded_witness_size() {
+        let (_dir, index) = open_index(IndexingConfig::default());
+        let tx = sample_tx(&[0x51], 50_000);
+        let block_hash = [7u8; 32];
+        let txid = blvm_protocol::block::calculate_tx_id(&tx);
+        index.index_transaction(&tx, &block_hash, 1, 0).unwrap();
+        index
+            .index_wtxid(&tx, Some(&[vec![vec![0x01, 0x02]]]))
+            .unwrap();
+        assert!(index.recorded_witness(&txid, &tx));
+        index.index_transaction(&tx, &block_hash, 1, 0).unwrap();
+        assert!(index.recorded_witness(&txid, &tx));
     }
 
     #[test]

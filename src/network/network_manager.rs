@@ -3450,24 +3450,37 @@ impl NetworkManager {
     /// Submit validated transactions to the mempool.
     /// Each witness is the stack list from the package bytes. `None` is a
     /// transaction that carried no witness.
+    /// Returns false when the mempool refused any transaction it did not
+    /// already hold.
     pub(crate) async fn submit_transactions_to_mempool(
         &self,
         txs: &[(
             blvm_protocol::Transaction,
             Option<Vec<blvm_protocol::segwit::Witness>>,
         )],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if let Some(ref mempool_manager) = self.mempool_manager {
-            let flags = mempool_manager.add_package_with_witnesses(txs.to_vec())?;
-            for ((tx, _), admitted) in txs.iter().zip(flags) {
-                if !admitted {
-                    continue;
+            let held = |txid: &[u8; 32]| mempool_manager.get_transaction(txid).is_some();
+            let ids: Vec<_> = txs
+                .iter()
+                .map(|(tx, _)| blvm_protocol::block::calculate_tx_id(tx))
+                .collect();
+            // As in `submitpackage`, leave out what is already pooled. The
+            // mempool would drop the children of a parent it refused twice.
+            let (fresh_ids, fresh): (Vec<_>, Vec<_>) = ids
+                .iter()
+                .zip(txs)
+                .filter(|(txid, _)| !held(txid))
+                .map(|(txid, pair)| (*txid, pair.clone()))
+                .unzip();
+            let flags = mempool_manager.add_package_with_witnesses(fresh)?;
+            for (txid, admitted) in fresh_ids.into_iter().zip(flags) {
+                if admitted {
+                    let fee = mempool_manager.cached_fee_basis(&txid);
+                    self.announce_accepted_transaction(txid, fee).await;
                 }
-                let txid = blvm_protocol::block::calculate_tx_id(tx);
-                let fee = mempool_manager.cached_fee_basis(&txid);
-                self.announce_accepted_transaction(txid, fee).await;
             }
-            return Ok(());
+            return Ok(ids.iter().all(held));
         }
         let utxo_lock = self.utxo_set.lock().await;
         let mempool_lock = self.mempool.lock().await;
@@ -3483,7 +3496,7 @@ impl NetworkManager {
                 Network::Mainnet,
             );
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Submit one transaction, keeping its witness stacks when they were on the wire.

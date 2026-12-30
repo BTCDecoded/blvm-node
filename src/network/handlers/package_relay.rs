@@ -93,7 +93,35 @@ impl NetworkManager {
                 txs.push(pair);
             }
         }
-        let _ = self.submit_transactions_to_mempool(&txs).await;
+        let accepted = self
+            .submit_transactions_to_mempool(&txs)
+            .await
+            .unwrap_or_else(|e| {
+                warn!("Package from {peer_addr} was not admitted: {e}");
+                false
+            });
+        if !accepted {
+            let reason = crate::network::package_relay::PackageRejectReason::InvalidStructure;
+            if let Some(id) = registered {
+                self.package_relay()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mark_rejected(&id, reason);
+            }
+            let reject = crate::network::protocol::PkgTxnRejectMessage {
+                package_id: request.package_id,
+                reason: reason as u8,
+                reason_text: Some("mempool rejected package".to_string()),
+            };
+            let response_wire =
+                ProtocolParser::serialize_message(&ProtocolMessage::PkgTxnReject(reject))?;
+            let response_bytes = response_wire.len() as u64;
+            self.send_to_peer(peer_addr, response_wire).await?;
+            self.bandwidth_protection()
+                .record_service_bandwidth(ServiceType::PackageRelay, peer_addr, response_bytes)
+                .await;
+            return Ok(());
+        }
         if let Some(id) = registered {
             let mut relay = self
                 .package_relay()

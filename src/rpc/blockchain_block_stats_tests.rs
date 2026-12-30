@@ -1391,3 +1391,244 @@ async fn blockchain_info_progress_is_chain_over_stored_headers() {
     assert_eq!(state["initialblockdownload"], true);
     assert_eq!(state["verificationprogress"].as_f64(), Some(3.0 / 5.0));
 }
+
+#[tokio::test]
+async fn reconsider_clears_marks_along_a_long_chain() {
+    use crate::storage::block_index::BlockIndexStatus;
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(Storage::new(temp.path()).unwrap());
+    let index = storage.chain().block_index();
+    // Descending hashes put children before parents in index order.
+    let chain: Vec<[u8; 32]> = (0..5_000u32)
+        .map(|i| {
+            let mut hash = [0u8; 32];
+            hash[..4].copy_from_slice(&(10_000 - i).to_be_bytes());
+            hash
+        })
+        .collect();
+    let unindexed_root = [0xddu8; 32];
+    let rows: Vec<_> = chain
+        .iter()
+        .enumerate()
+        .map(|(i, hash)| {
+            let prev = if i == 0 {
+                &unindexed_root
+            } else {
+                &chain[i - 1]
+            };
+            (hash, i as u64 + 1, prev)
+        })
+        .collect();
+    index.insert_ibd_batch(&rows).unwrap();
+    let side = [0xeeu8; 32];
+    index
+        .insert(&side, 5, &chain[3], BlockIndexStatus::Valid)
+        .unwrap();
+    for hash in [unindexed_root, chain[2], chain[4_999], side] {
+        storage.chain().mark_invalid(&hash).unwrap();
+    }
+    index.mark_invalid(&chain[4_000]).unwrap();
+
+    BlockchainRpc::with_dependencies(Arc::clone(&storage))
+        .reconsider_block(&json!([crate::storage::hashing::hash_to_rpc_hex(
+            &chain[2_500]
+        )]))
+        .await
+        .unwrap();
+
+    assert_eq!(storage.chain().get_invalid_blocks().unwrap(), vec![side]);
+    for i in [2, 4_000, 4_999] {
+        let entry = index.get(&chain[i]).unwrap().unwrap();
+        assert_eq!(entry.status, BlockIndexStatus::Valid);
+    }
+    let entry = index.get(&side).unwrap().unwrap();
+    assert_eq!(entry.status, BlockIndexStatus::Invalid);
+}
+
+#[tokio::test]
+async fn reconsider_stops_on_a_cycle_in_the_index() {
+    use crate::storage::block_index::BlockIndexStatus;
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(Storage::new(temp.path()).unwrap());
+    let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+    let index = storage.chain().block_index();
+    index.insert(&a, 1, &b, BlockIndexStatus::Invalid).unwrap();
+    index.insert(&b, 1, &a, BlockIndexStatus::Invalid).unwrap();
+    index.insert(&c, 2, &a, BlockIndexStatus::Invalid).unwrap();
+
+    BlockchainRpc::with_dependencies(Arc::clone(&storage))
+        .reconsider_block(&json!([crate::storage::hashing::hash_to_rpc_hex(&c)]))
+        .await
+        .unwrap();
+    for hash in [a, b, c] {
+        let entry = index.get(&hash).unwrap().unwrap();
+        assert_eq!(entry.status, BlockIndexStatus::Valid);
+    }
+}
+
+#[tokio::test]
+async fn reconsider_waits_for_an_earlier_chain_edit() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(Storage::new(temp.path()).unwrap());
+    let hash = [5u8; 32];
+    storage.chain().mark_invalid(&hash).unwrap();
+    let rpc = BlockchainRpc::with_dependencies(Arc::clone(&storage));
+    let params = json!([crate::storage::hashing::hash_to_rpc_hex(&hash)]);
+
+    let earlier = CHAIN_EDIT.lock().await;
+    let mut call = std::pin::pin!(rpc.reconsider_block(&params));
+    let wait = std::time::Duration::from_millis(50);
+    assert!(tokio::time::timeout(wait, &mut call).await.is_err());
+    assert_eq!(storage.chain().get_invalid_blocks().unwrap(), vec![hash]);
+    drop(earlier);
+    call.await.unwrap();
+    assert!(storage.chain().get_invalid_blocks().unwrap().is_empty());
+}
+
+fn marked_tree() -> (tempfile::TempDir, Arc<Storage>, BlockchainRpc) {
+    use crate::storage::block_index::BlockIndexStatus::Valid;
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(Storage::new(temp.path()).unwrap());
+    // 1 -> 2 -> 3 -> 5
+    //        -> 4
+    //   -> 6
+    for (hash, height, prev) in [
+        (1, 0, 0),
+        (2, 1, 1),
+        (3, 2, 2),
+        (4, 2, 2),
+        (5, 3, 3),
+        (6, 1, 1),
+    ] {
+        storage
+            .chain()
+            .block_index()
+            .insert(&[hash; 32], height, &[prev; 32], Valid)
+            .unwrap();
+    }
+    let rpc = BlockchainRpc::with_dependencies(Arc::clone(&storage));
+    (temp, storage, rpc)
+}
+
+async fn reconsider(rpc: &BlockchainRpc, tag: u8) -> Result<Value> {
+    rpc.reconsider_block(&json!([crate::storage::hashing::hash_to_rpc_hex(
+        &[tag; 32]
+    )]))
+    .await
+}
+
+#[tokio::test]
+async fn reconsider_clears_every_descendant_branch() {
+    let (_temp, storage, rpc) = marked_tree();
+    for tag in 1..=6 {
+        storage.chain().mark_invalid(&[tag; 32]).unwrap();
+    }
+    assert_eq!(reconsider(&rpc, 2).await.unwrap(), Value::Null);
+    assert_eq!(
+        storage.chain().get_invalid_blocks().unwrap(),
+        vec![[6u8; 32]]
+    );
+}
+
+#[tokio::test]
+async fn reconsider_without_related_marks_changes_nothing() {
+    let (_temp, storage, rpc) = marked_tree();
+    reconsider(&rpc, 3).await.unwrap();
+    storage.chain().mark_invalid(&[6u8; 32]).unwrap();
+    reconsider(&rpc, 3).await.unwrap();
+    reconsider(&rpc, 99).await.unwrap();
+    assert_eq!(
+        storage.chain().get_invalid_blocks().unwrap(),
+        vec![[6u8; 32]]
+    );
+}
+
+#[tokio::test]
+async fn reconsider_clears_a_lone_unindexed_mark() {
+    let (_temp, storage, rpc) = marked_tree();
+    storage.chain().mark_invalid(&[99u8; 32]).unwrap();
+    storage.chain().mark_invalid(&[2u8; 32]).unwrap();
+    reconsider(&rpc, 99).await.unwrap();
+    assert_eq!(
+        storage.chain().get_invalid_blocks().unwrap(),
+        vec![[2u8; 32]]
+    );
+}
+
+#[tokio::test]
+async fn reconsider_reports_storage_errors_and_releases_the_lock() {
+    let (_temp, storage, rpc) = marked_tree();
+    let tree = storage.chain().block_index().entries_tree();
+    tree.insert(&[50u8; 32], b"x").unwrap();
+    assert!(reconsider(&rpc, 3).await.is_err());
+    tree.remove(&[50u8; 32]).unwrap();
+    storage.chain().mark_invalid(&[3u8; 32]).unwrap();
+    reconsider(&rpc, 3).await.unwrap();
+    assert!(!storage.chain().is_invalid(&[3u8; 32]).unwrap());
+}
+
+#[tokio::test]
+async fn invalidate_waits_for_an_earlier_chain_edit() {
+    let (_temp, storage, rpc) = marked_tree();
+    let params = json!([crate::storage::hashing::hash_to_rpc_hex(&[3u8; 32])]);
+    let earlier = CHAIN_EDIT.lock().await;
+    let mut call = std::pin::pin!(rpc.invalidate_block(&params));
+    let wait = std::time::Duration::from_millis(50);
+    assert!(tokio::time::timeout(wait, &mut call).await.is_err());
+    assert!(!storage.chain().is_invalid(&[3u8; 32]).unwrap());
+    drop(earlier);
+    call.await.unwrap();
+    assert!(storage.chain().is_invalid(&[3u8; 32]).unwrap());
+}
+
+#[cfg(feature = "rest-api")]
+#[tokio::test]
+async fn rest_reconsider_clears_the_mark() {
+    let (_temp, storage, rpc) = marked_tree();
+    storage.chain().mark_invalid(&[3u8; 32]).unwrap();
+    let hash = crate::storage::hashing::hash_to_rpc_hex(&[3u8; 32]);
+    crate::rpc::rest::blocks::reconsider_block(&rpc, &hash)
+        .await
+        .unwrap();
+    assert!(!storage.chain().is_invalid(&[3u8; 32]).unwrap());
+}
+
+#[test]
+fn reconsider_many_clears_a_batch_on_each_backend() {
+    use crate::storage::block_index::BlockIndexStatus;
+    use crate::storage::database::DatabaseBackend;
+    let backends = [
+        crate::storage::database::default_backend(),
+        #[cfg(feature = "rocksdb")]
+        DatabaseBackend::RocksDB,
+        #[cfg(feature = "redb")]
+        DatabaseBackend::Redb,
+    ];
+    for backend in backends {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = Storage::with_backend(temp.path(), backend).unwrap();
+        let chain = storage.chain();
+        let index = chain.block_index();
+        index
+            .insert(&[1; 32], 0, &[0; 32], BlockIndexStatus::Valid)
+            .unwrap();
+        index
+            .insert(&[2; 32], 1, &[1; 32], BlockIndexStatus::Invalid)
+            .unwrap();
+        for tag in [1, 3, 4] {
+            chain.mark_invalid(&[tag; 32]).unwrap();
+        }
+        chain.reconsider_many(&[]).unwrap();
+        assert_eq!(chain.get_invalid_blocks().unwrap().len(), 3);
+        chain
+            .reconsider_many(&[[1; 32], [2; 32], [3; 32], [9; 32]])
+            .unwrap();
+        assert_eq!(chain.get_invalid_blocks().unwrap(), vec![[4u8; 32]]);
+        for tag in [1, 2] {
+            let entry = index.get(&[tag; 32]).unwrap().unwrap();
+            assert_eq!(entry.status, BlockIndexStatus::Valid);
+        }
+        chain.reconsider(&[4; 32]).unwrap();
+        assert!(chain.get_invalid_blocks().unwrap().is_empty());
+    }
+}

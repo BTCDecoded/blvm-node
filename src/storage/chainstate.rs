@@ -1432,16 +1432,29 @@ impl ChainState {
 
     /// Clear the invalid-block row and the index status in one write transaction.
     pub fn reconsider(&self, hash: &Hash) -> Result<()> {
-        let index_bytes =
-            self.block_index
-                .serialized_with_status(hash, BlockIndexStatus::Valid, true)?;
-        let mut ops = vec![(self.invalid_blocks.as_ref(), hash.as_slice(), None)];
-        if let Some(bytes) = index_bytes.as_ref() {
-            ops.push((
-                self.block_index.entries_tree().as_ref(),
-                hash.as_slice(),
-                Some(bytes.as_slice()),
-            ));
+        self.reconsider_many(std::slice::from_ref(hash))
+    }
+
+    /// `reconsider` for several blocks in one write transaction.
+    pub(crate) fn reconsider_many(&self, hashes: &[Hash]) -> Result<()> {
+        let mut rows = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            rows.push(self.block_index.serialized_with_status(
+                hash,
+                BlockIndexStatus::Valid,
+                true,
+            )?);
+        }
+        let mut ops = Vec::with_capacity(hashes.len() * 2);
+        for (hash, row) in hashes.iter().zip(&rows) {
+            ops.push((self.invalid_blocks.as_ref(), hash.as_slice(), None));
+            if let Some(bytes) = row.as_ref() {
+                ops.push((
+                    self.block_index.entries_tree().as_ref(),
+                    hash.as_slice(),
+                    Some(bytes.as_slice()),
+                ));
+            }
         }
         crate::storage::database::commit_keyed(&ops)
     }

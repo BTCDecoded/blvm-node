@@ -322,6 +322,8 @@ database_backend = "redb"
 
 Modules register CLI specs on connect via `RegisterCliSpec`. The node stores them in `cli_registry`. blvm fetches specs via `getmoduleclispecs` RPC and dispatches via `runmodulecli` when the user runs a module command (e.g. `blvm sync-policy list`). Node → module invocation uses `ModuleMessage::Invocation` over IPC.
 
+On the binary IPC encoding, RPC parameters and results travel as JSON text. A module built against an older node must be rebuilt before it can serve RPC.
+
 ## Data Flow
 
 ### Module Installation Flow

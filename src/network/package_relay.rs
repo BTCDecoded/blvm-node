@@ -404,43 +404,45 @@ fn package_combined_fee(
     let mut spent: std::collections::HashSet<blvm_protocol::OutPoint> =
         std::collections::HashSet::new();
     let mut total_fee = 0u64;
+    let mut unknown_input = false;
     for (i, tx) in transactions.iter().enumerate() {
-        if let Some(output_total) = output_sum_sats(tx) {
-            let mut input_total = 0u64;
-            let mut within_money = true;
-            for input in &tx.inputs {
-                if !spent.insert(input.prevout) {
-                    return Err(PackageError::Conflict);
-                }
-                let sats = if let Some(utxo) = utxo_set.get(&input.prevout) {
-                    money_sats(utxo.value)
-                } else if let Some(&parent_i) = created.get(&input.prevout.hash) {
-                    let output = transactions[parent_i]
-                        .outputs
-                        .get(input.prevout.index as usize)
-                        .ok_or(PackageError::Conflict)?;
-                    money_sats(output.value)
-                } else {
-                    return Ok(None);
-                };
-                let Some(sats) = sats else {
-                    continue;
-                };
-                match add_money(input_total, sats) {
-                    Some(sum) => input_total = sum,
-                    None => {
-                        within_money = false;
-                        break;
-                    }
-                }
+        // An unpriceable output still leaves its inputs to check.
+        let output_total = output_sum_sats(tx);
+        let mut input_total = 0u64;
+        let mut within_money = output_total.is_some();
+        for input in &tx.inputs {
+            if !spent.insert(input.prevout) {
+                return Err(PackageError::Conflict);
             }
-            if within_money {
-                total_fee = total_fee.saturating_add(input_total.saturating_sub(output_total));
+            let sats = if let Some(utxo) = utxo_set.get(&input.prevout) {
+                money_sats(utxo.value)
+            } else if let Some(&parent_i) = created.get(&input.prevout.hash) {
+                let output = transactions[parent_i]
+                    .outputs
+                    .get(input.prevout.index as usize)
+                    .ok_or(PackageError::Conflict)?;
+                money_sats(output.value)
+            } else if output_total.is_none() {
+                continue;
+            } else {
+                // Keep scanning so a later conflict is still caught.
+                unknown_input = true;
+                continue;
+            };
+            let Some(sats) = sats else {
+                continue;
+            };
+            match add_money(input_total, sats) {
+                Some(sum) => input_total = sum,
+                None => within_money = false,
             }
+        }
+        if let (true, Some(output_total)) = (within_money, output_total) {
+            total_fee = total_fee.saturating_add(input_total.saturating_sub(output_total));
         }
         created.insert(calculate_tx_id(tx), i);
     }
-    Ok(Some(total_fee))
+    Ok((!unknown_input).then_some(total_fee))
 }
 
 /// BIP141 transaction weight (WU) for package fee-rate checks.
@@ -540,6 +542,115 @@ mod tests {
         )
         .unwrap();
         assert_eq!(package.combined_fee, 25_000);
+    }
+
+    #[test]
+    fn a_conflict_after_an_unknown_input_is_rejected() {
+        let utxo_set = blvm_protocol::UtxoSet::default();
+        let absent = OutPoint {
+            hash: [2u8; 32],
+            index: 0,
+        };
+        let first = spend(absent, 40_000);
+        let double_spend = spend(absent, 39_000);
+        let missing_output = spend(
+            OutPoint {
+                hash: calculate_tx_id(&first),
+                index: 9,
+            },
+            100,
+        );
+        let unpriced = spend(absent, -1);
+        for second in [double_spend, missing_output, unpriced] {
+            let result =
+                TransactionPackage::new_with_utxo_set(vec![first.clone(), second], Some(&utxo_set));
+            assert!(matches!(result, Err(PackageError::Conflict)));
+        }
+    }
+
+    fn outpoint(tag: u8) -> OutPoint {
+        OutPoint {
+            hash: [tag; 32],
+            index: 0,
+        }
+    }
+
+    fn funded(tags: &[u8], value: i64) -> blvm_protocol::UtxoSet {
+        let mut set = blvm_protocol::UtxoSet::default();
+        for &tag in tags {
+            set.insert(
+                outpoint(tag),
+                Arc::new(UTXO {
+                    value,
+                    script_pubkey: vec![OP_1].into(),
+                    height: 1,
+                    is_coinbase: false,
+                }),
+            );
+        }
+        set
+    }
+
+    fn spend_all(prevouts: &[OutPoint], value: i64) -> Transaction {
+        let mut tx = spend(prevouts[0], value);
+        let template = tx.inputs[0].clone();
+        for &prevout in &prevouts[1..] {
+            tx.inputs.push(TransactionInput {
+                prevout,
+                ..template.clone()
+            });
+        }
+        tx
+    }
+
+    #[test]
+    fn conflicts_are_found_wherever_the_scan_used_to_stop() {
+        let max = blvm_protocol::constants::MAX_MONEY;
+        let set = funded(&[1, 2, 3], max);
+        let (a, b, c, unknown) = (outpoint(1), outpoint(2), outpoint(3), outpoint(9));
+        for tx in [
+            // Repeated inside one transaction after an unknown input.
+            spend_all(&[unknown, unknown], 100),
+            spend_all(&[unknown, a, a], 100),
+            // After the inputs overflow the money range.
+            spend_all(&[a, b, c, a], 100),
+            // Inside a transaction with an unpriceable output.
+            spend_all(&[a, a], -1),
+        ] {
+            assert!(matches!(
+                package_combined_fee(&[tx], &set),
+                Err(PackageError::Conflict)
+            ));
+        }
+        // The unpriceable transaction comes first.
+        assert!(matches!(
+            package_combined_fee(&[spend(a, -1), spend(a, 100)], &set),
+            Err(PackageError::Conflict)
+        ));
+    }
+
+    #[test]
+    fn valid_packages_keep_their_fee_pricing() {
+        let max = blvm_protocol::constants::MAX_MONEY;
+        let set = funded(&[1, 2], 50_000);
+        let (a, b, unknown) = (outpoint(1), outpoint(2), outpoint(9));
+        let fee = |txs: &[Transaction], set: &blvm_protocol::UtxoSet| {
+            package_combined_fee(txs, set).unwrap()
+        };
+        assert_eq!(
+            fee(&[spend(a, 40_000), spend(b, 45_000)], &set),
+            Some(15_000)
+        );
+        assert_eq!(fee(&[spend(a, 40_000), spend(unknown, 10)], &set), None);
+        assert_eq!(fee(&[spend(unknown, 10), spend(a, 40_000)], &set), None);
+        // Unpriceable transactions add nothing and leave the fee known.
+        assert_eq!(
+            fee(&[spend(unknown, -1), spend(a, 40_000)], &set),
+            Some(10_000)
+        );
+        assert_eq!(fee(&[spend(a, 60_000)], &set), Some(0));
+        let rich = funded(&[1, 2], max);
+        assert_eq!(fee(&[spend_all(&[a, b], 100)], &rich), Some(0));
     }
 
     #[test]

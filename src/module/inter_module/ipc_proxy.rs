@@ -5,8 +5,8 @@
 //! `handle_request` to the module subprocess via [`ModuleIpcHandle::invoke_module_api`].
 //!
 //! Uses [`ModuleIpcHandle`] (a lock-free struct of individually `Arc`-wrapped state)
-//! rather than `Arc<Mutex<ModuleIpcServer>>` to avoid deadlocking with the server's
-//! own message loop, which holds the Mutex for its entire lifetime.
+//! rather than `Arc<Mutex<ModuleIpcServer>>` so module API calls do not wait on
+//! the server mutex.
 
 use async_trait::async_trait;
 

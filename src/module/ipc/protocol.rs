@@ -19,6 +19,30 @@ use blvm_protocol::segwit::Witness;
 /// Correlation ID for matching requests with responses
 pub type CorrelationId = u64;
 
+/// Carries JSON as text on binary encodings. bincode cannot decode a bare
+/// `serde_json::Value`.
+mod json_text {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value;
+
+    pub fn serialize<S: Serializer>(value: &Value, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            value.serialize(serializer)
+        } else {
+            serializer.serialize_str(&value.to_string())
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+        if deserializer.is_human_readable() {
+            Value::deserialize(deserializer)
+        } else {
+            let text = String::deserialize(deserializer)?;
+            serde_json::from_str(&text).map_err(serde::de::Error::custom)
+        }
+    }
+}
+
 /// Main IPC message wrapper
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ModuleMessage {
@@ -614,6 +638,7 @@ pub enum InvocationType {
     /// RPC: call method with params
     Rpc {
         method: String,
+        #[serde(with = "json_text")]
         params: serde_json::Value,
     },
     /// Module API: forward inter-module call to subprocess handler
@@ -662,7 +687,7 @@ pub enum InvocationResultPayload {
         exit_code: i32,
     },
     /// RPC result: JSON value
-    Rpc(serde_json::Value),
+    Rpc(#[serde(with = "json_text")] serde_json::Value),
     /// Module API result: opaque bincode/bytes response
     ModuleApi(Vec<u8>),
     /// Acknowledgement of a timer fire. Appended so existing variant indices stay put.

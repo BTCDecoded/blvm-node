@@ -474,9 +474,14 @@ fn resolve_redirect(current: &str, location: &str) -> Result<String, String> {
     }
     let origin = parse_origin(current)?;
     if let Some(path) = location.strip_prefix('/') {
+        let host = if origin.host.contains(':') {
+            format!("[{}]", origin.host)
+        } else {
+            origin.host
+        };
         return Ok(format!(
             "{}://{}:{}/{}",
-            origin.scheme, origin.host, origin.port, path
+            origin.scheme, host, origin.port, path
         ));
     }
     Err("redirect Location is not an http url".to_string())
@@ -753,6 +758,54 @@ mod lookup_stub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ipv6_redirect_keeps_its_query_and_stays_allowed() {
+        let allow = vec!["http://[::1]:8080".to_string()];
+        let first = resolve_redirect("HTTP://[::1]:8080/a?old=1", "/b?x=1#f").unwrap();
+        assert_eq!(first, "http://[::1]:8080/b?x=1#f");
+        let second = resolve_redirect(&first, "/c").unwrap();
+        assert_eq!(second, "http://[::1]:8080/c");
+        assert_eq!(
+            check_url(&second, &allow).unwrap(),
+            check_url("http://[::1]:8080/a", &allow).unwrap()
+        );
+        let mapped = "http://[::ffff:127.0.0.1]/a";
+        assert_eq!(
+            resolve_redirect(mapped, "/").unwrap(),
+            "http://[::ffff:127.0.0.1]:80/"
+        );
+    }
+
+    #[test]
+    fn other_redirect_forms_are_unchanged() {
+        let current = "http://[::1]:8080/a";
+        assert_eq!(
+            resolve_redirect(current, "https://[::2]/z").unwrap(),
+            "https://[::2]/z"
+        );
+        assert_eq!(
+            resolve_redirect("http://127.0.0.1:81/a", "/z").unwrap(),
+            "http://127.0.0.1:81/z"
+        );
+        assert!(resolve_redirect(current, "relative").is_err());
+    }
+
+    #[test]
+    fn a_path_redirect_keeps_ipv6_brackets() {
+        for (current, expected) in [
+            ("http://[::1]:8080/a", "http://[::1]:8080/next"),
+            (
+                "https://[2606:4700::1111]/a",
+                "https://[2606:4700::1111]:443/next",
+            ),
+            ("https://example.com/a", "https://example.com:443/next"),
+        ] {
+            let next = resolve_redirect(current, "/next").unwrap();
+            assert_eq!(next, expected);
+            assert_eq!(parse_origin(&next).unwrap(), parse_origin(current).unwrap());
+        }
+    }
 
     #[test]
     fn exact_origin_fills_default_ports() {

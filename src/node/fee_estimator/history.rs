@@ -263,8 +263,10 @@ impl TxConfirmStats {
             if bins > 0 {
                 let mut age = conf_target;
                 let max_confirms = self.max_confirms();
-                while age < max_confirms {
-                    let slot = (height.wrapping_sub(age) % bins) as usize;
+                // Nothing entered before genesis, and a wrapped slot would
+                // count a recent transaction as an old one.
+                while age < max_confirms && age <= height {
+                    let slot = ((height - age) % bins) as usize;
                     extra_num += self.unconf_txs[slot][bucket];
                     age += 1;
                 }
@@ -745,6 +747,89 @@ impl HistoryTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_young_chain_does_not_age_recent_transactions() {
+        let mut stats = TxConfirmStats::new(1, LONG_BLOCK_PERIODS, LONG_DECAY, LONG_SCALE);
+        for _ in 0..2_000 {
+            stats.record(1, 5_000.0, 0);
+        }
+        // Wrapping below zero used to map age 100 at height 90 onto slot 6.
+        for _ in 0..5_000 {
+            stats.new_tx(6, 0);
+        }
+        assert_eq!(stats.estimate_median(100, 1.0, 0.85, 90), 5_000.0);
+        // Once those transactions really are that old they count.
+        assert_eq!(stats.estimate_median(100, 1.0, 0.85, 200), -1.0);
+        // Past one full turn of the ring the same slot is recent again.
+        assert_eq!(stats.estimate_median(100, 1.0, 0.85, 2_022), 5_000.0);
+    }
+
+    fn confirmed_stats(periods: usize, decay: f64, scale: u64) -> TxConfirmStats {
+        let mut stats = TxConfirmStats::new(1, periods, decay, scale);
+        for _ in 0..2_000 {
+            stats.record(1, 5_000.0, 0);
+        }
+        stats
+    }
+
+    #[test]
+    fn unconfirmed_transactions_count_from_exactly_the_target_age() {
+        for (periods, decay, scale) in [
+            (SHORT_BLOCK_PERIODS, SHORT_DECAY, SHORT_SCALE),
+            (MED_BLOCK_PERIODS, MED_DECAY, MED_SCALE),
+            (LONG_BLOCK_PERIODS, LONG_DECAY, LONG_SCALE),
+        ] {
+            let target = scale * 2;
+            for entered in [0, 3] {
+                let mut stats = confirmed_stats(periods, decay, scale);
+                stats.unconf_txs[entered as usize][0] = 5_000;
+                let estimate = |height| stats.estimate_median(target, 1.0, 0.85, height);
+                assert_eq!(estimate(entered), 5_000.0);
+                assert_eq!(estimate(entered + target - 1), 5_000.0);
+                assert_eq!(estimate(entered + target), -1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_young_chain_matches_the_same_ages_on_an_old_chain() {
+        let bins = LONG_SCALE * LONG_BLOCK_PERIODS as u64;
+        for height in [0, 1, 90, 500, bins - 1] {
+            for entered in [0, height / 2, height] {
+                let mut young = confirmed_stats(LONG_BLOCK_PERIODS, LONG_DECAY, LONG_SCALE);
+                let mut old = confirmed_stats(LONG_BLOCK_PERIODS, LONG_DECAY, LONG_SCALE);
+                young.unconf_txs[entered as usize][0] = 5_000;
+                old.unconf_txs[entered as usize][0] = 5_000;
+                for target in [1, 24, 100, 600] {
+                    assert_eq!(
+                        young.estimate_median(target, 1.0, 0.85, height),
+                        old.estimate_median(target, 1.0, 0.85, height + 10 * bins),
+                        "height {height}, entered {entered}, target {target}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_combined_estimate_ignores_fresh_transactions_on_a_young_chain() {
+        let mut tracker = HistoryTracker::new();
+        let bucket = bucket_index(&tracker.buckets, 5_000.0);
+        for stats in [&mut tracker.short, &mut tracker.medium, &mut tracker.long] {
+            for _ in 0..2_000 {
+                stats.record(1, 5_000.0, bucket);
+            }
+        }
+        let before = tracker.estimate_combined(100, 0.85, true, 90);
+        assert!(before > 0.0);
+        for i in 0..5_000u32 {
+            let mut txid = [0u8; 32];
+            txid[..4].copy_from_slice(&i.to_be_bytes());
+            tracker.admit(txid, 6, 5_000, Some(6));
+        }
+        assert_eq!(tracker.estimate_combined(100, 0.85, true, 90), before);
+    }
 
     #[test]
     fn bucket_edges_follow_the_core_loop() {

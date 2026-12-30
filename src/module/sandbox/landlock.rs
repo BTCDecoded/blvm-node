@@ -4,11 +4,11 @@
 //! `PR_SET_NO_NEW_PRIVS`, `landlock_restrict_self`, a seccomp filter, then
 //! `close_range`. The syscall drops inherited sockets, including a UDP socket
 //! the node already holds. The filesystem is an allow-list: the module data
-//! directory, the module binary, the IPC socket directory, and the system paths
-//! a dynamic loader needs. Path rules use `O_PATH`. `/dev/null`, `/dev/urandom`,
-//! `/dev/zero`, and `/opt/cuda` are optional: errno 77 on those fds is skipped
-//! so a container root can still spawn. Loader directories, the binary, the
-//! data directory, and the socket directory stay mandatory.
+//! directory, the module binary, and the system paths a dynamic loader needs.
+//! Path rules use `O_PATH`. `/dev/null`, `/dev/urandom`, `/dev/zero`, and
+//! `/opt/cuda` are optional: errno 77 on those fds is skipped so a container
+//! root can still spawn. Loader directories, the binary, and the data directory
+//! stay mandatory. The IPC socket directory must exist but gets no access.
 //!
 //! Two generations share that filesystem rule. [`SandboxGeneration::Compat`] is
 //! a manifest with no `ipc_protocol` (every published module binary). Stream
@@ -294,12 +294,9 @@ fn prepare_linux(
         }
     }
 
-    let socket_dir = socket_parent(socket_path)?;
-    add_path(
-        &ruleset,
-        &socket_dir,
-        FS_READ_FILE | FS_WRITE_FILE | FS_READ_DIR,
-    )?;
+    // `fs_mask` leaves connecting to a Unix socket alone, so the child needs no
+    // rule here. A grant would expose whatever else shares that directory.
+    socket_parent(socket_path)?;
 
     Ok(ruleset)
 }
@@ -880,6 +877,138 @@ mod tests {
         }
         drop(listener);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[serial_test::serial(landlock)]
+    fn a_shared_socket_dir_allows_connect_but_not_file_access() {
+        let root = PathBuf::from(format!("/tmp/blvm-ll-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let modules = root.join("modules");
+        let shared = root.join("data");
+        let (mine, sibling) = (shared.join("mine"), shared.join("sibling"));
+        for dir in [&modules, &mine, &sibling] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let secret = sibling.join("secret.txt");
+        std::fs::write(&secret, b"secret").unwrap();
+        let socket = shared.join("node.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        for generation in [SandboxGeneration::Compat, SandboxGeneration::Strict] {
+            let ruleset = ModuleLandlock::prepare(
+                Path::new("/bin/cat"),
+                &mine,
+                &socket,
+                &modules,
+                generation,
+            )
+            .expect("landlock ruleset");
+            let mut cat = Command::new("/bin/cat");
+            cat.arg(&secret);
+            ruleset.arm_std(&mut cat);
+            let out = cat.output().expect("spawn cat");
+            assert!(!out.status.success(), "read a sibling module's file");
+
+            let python = Path::new("/usr/bin/python3");
+            if python.exists() {
+                let mut unix = Command::new(python);
+                unix.args([
+                    "-c",
+                    "import socket,sys\n\
+                     s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n\
+                     s.connect(sys.argv[1])\n",
+                    &socket.to_string_lossy(),
+                ]);
+                ruleset.arm_std(&mut unix);
+                let out = unix.output().expect("spawn python unix");
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success(), "AF_UNIX connect failed: {err}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[serial_test::serial(landlock)]
+    fn no_socket_location_exposes_its_directory() {
+        let dir = tempfile::TempDir::new_in("/tmp").unwrap();
+        let root = dir.path();
+        let (modules, mine) = (root.join("modules"), root.join("data"));
+        let dedicated = root.join("sock");
+        for path in [&modules, &mine, &dedicated] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let own = mine.join("own.txt");
+        std::fs::write(&own, b"own").unwrap();
+        // Beside the database, in the modules directory, and in a dedicated one.
+        for socket_dir in [root, modules.as_path(), dedicated.as_path()] {
+            let secret = socket_dir.join("secret.txt");
+            std::fs::write(&secret, b"secret").unwrap();
+            let ruleset = ModuleLandlock::prepare(
+                Path::new("/bin/cat"),
+                &mine,
+                &socket_dir.join("node.sock"),
+                &modules,
+                SandboxGeneration::Compat,
+            )
+            .unwrap();
+            let run = |program: &str, arg: &Path| {
+                let mut command = Command::new(program);
+                command.arg(arg);
+                ruleset.arm_std(&mut command);
+                command.output().unwrap().status.success()
+            };
+            assert!(run("/bin/cat", &own));
+            assert!(!run("/bin/cat", &secret), "read {}", secret.display());
+            assert!(
+                !run("/bin/ls", socket_dir),
+                "listed {}",
+                socket_dir.display()
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(landlock)]
+    fn a_socket_inside_the_data_dir_keeps_data_access() {
+        let dir = tempfile::TempDir::new_in("/tmp").unwrap();
+        let (modules, mine) = (dir.path().join("modules"), dir.path().join("data"));
+        std::fs::create_dir_all(&modules).unwrap();
+        std::fs::create_dir_all(&mine).unwrap();
+        let own = mine.join("own.txt");
+        std::fs::write(&own, b"own").unwrap();
+        let ruleset = ModuleLandlock::prepare(
+            Path::new("/bin/cat"),
+            &mine,
+            &mine.join("node.sock"),
+            &modules,
+            SandboxGeneration::Compat,
+        )
+        .unwrap();
+        let mut cat = Command::new("/bin/cat");
+        cat.arg(&own);
+        ruleset.arm_std(&mut cat);
+        assert_eq!(cat.output().unwrap().stdout, b"own");
+    }
+
+    #[test]
+    fn a_missing_socket_dir_is_still_refused() {
+        let dir = tempfile::TempDir::new_in("/tmp").unwrap();
+        let (modules, mine) = (dir.path().join("modules"), dir.path().join("data"));
+        std::fs::create_dir_all(&modules).unwrap();
+        std::fs::create_dir_all(&mine).unwrap();
+        let err = ModuleLandlock::prepare(
+            Path::new("/bin/cat"),
+            &mine,
+            &dir.path().join("absent/node.sock"),
+            &modules,
+            SandboxGeneration::Compat,
+        )
+        .err()
+        .expect("missing socket directory");
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(err.to_string().contains("IPC socket directory"));
     }
 
     #[test]
