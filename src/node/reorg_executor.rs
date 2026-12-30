@@ -1841,33 +1841,48 @@ pub fn try_activate_heavier_fork(
     let bip34_hash_matches = crate::node::sync::bip34_activation_hash_matches(network, |height| {
         storage.blocks().get_hash_by_height(height).ok().flatten()
     });
-    let mut connect_context = move |_height: u64,
+    let mut connect_context = move |height: u64,
                                     recent_headers: Option<&[BlockHeader]>,
                                     network_time: u64,
                                     net: Network|
           -> blvm_consensus::block::BlockValidationContext {
-        let mut ctx = blvm_consensus::block::block_validation_context_for_connect_ibd(
-            recent_headers,
-            network_time,
-            net,
+        let mtp_store = mtp_store.clone();
+        let mtp_headers = mtp_headers.clone();
+        let difficulty_store = difficulty_store.clone();
+        let difficulty_headers = difficulty_headers.clone();
+        crate::node::block_processor::strict_or_legacy_context(
+            blvm_consensus::block::StrictConnectInputs {
+                height,
+                network: net,
+                network_time,
+                median_time_past: recent_headers
+                    .map_or(0, blvm_protocol::bip113::get_median_time_past),
+                difficulty_ancestor: Arc::new(move |height| {
+                    header_at(&difficulty_store, &difficulty_headers, height)
+                        .map(|header| (header.bits, header.timestamp))
+                }),
+                sequence_prev_mtp: Arc::new(move |height| {
+                    median_with_overlay(&mtp_store, &mtp_headers, height)
+                }),
+                bip34_hash_matches,
+                signet_challenge: signet_challenge.clone(),
+                bip54_activation_override: None,
+                bip54_boundary: None,
+            },
+            |inputs| blvm_consensus::block::BlockValidationContext::strict(inputs).ok(),
+            || {
+                let mut ctx = blvm_consensus::block::block_validation_context_for_connect_ibd(
+                    recent_headers,
+                    network_time,
+                    net,
+                );
+                ctx.signet_challenge = signet_challenge.clone();
+                ctx
+            },
         )
         .with_hashcover_activation(hashcover_activation)
         .with_hashstone_activation(hashstone_activation)
-        .with_panic_activation(panic_activation);
-        ctx.signet_challenge = signet_challenge.clone();
-        ctx.bip34_hash_matches = bip34_hash_matches;
-        let mtp_store = mtp_store.clone();
-        let mtp_headers = mtp_headers.clone();
-        ctx.sequence_prev_mtp = Some(Arc::new(move |height| {
-            median_with_overlay(&mtp_store, &mtp_headers, height)
-        }));
-        let difficulty_store = difficulty_store.clone();
-        let difficulty_headers = difficulty_headers.clone();
-        ctx.difficulty_ancestor = Some(Arc::new(move |height| {
-            header_at(&difficulty_store, &difficulty_headers, height)
-                .map(|header| (header.bits, header.timestamp))
-        }));
-        ctx
+        .with_panic_activation(panic_activation)
     };
 
     let reorg_result = reorganize_chain_with_witnesses(

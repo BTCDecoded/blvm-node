@@ -689,26 +689,43 @@ impl PruningManager {
                     } else {
                         self.blockstore.headers_back_from(height - 1, 11)?
                     };
-                    let mut ctx = blvm_protocol::block::block_validation_context_for_connect_ibd(
-                        if recent.is_empty() {
-                            None
-                        } else {
-                            Some(recent.as_slice())
+                    let network_time = crate::utils::current_timestamp();
+                    let ctx = crate::node::block_processor::strict_or_legacy_context(
+                        blvm_protocol::block::StrictConnectInputs {
+                            height,
+                            network: self.network,
+                            network_time,
+                            median_time_past: blvm_protocol::bip113::get_median_time_past(&recent),
+                            difficulty_ancestor: self.blockstore.difficulty_ancestor_lookup(),
+                            sequence_prev_mtp: self.blockstore.sequence_prev_mtp_lookup(),
+                            bip34_hash_matches:
+                                crate::node::sync::bip34_activation_hash_matches_blockstore(
+                                    self.blockstore.as_ref(),
+                                    self.network,
+                                ),
+                            signet_challenge: self.signet_challenge(),
+                            bip54_activation_override: None,
+                            bip54_boundary: None,
                         },
-                        crate::utils::current_timestamp(),
-                        self.network,
+                        |inputs| blvm_protocol::block::BlockValidationContext::strict(inputs).ok(),
+                        || {
+                            let mut ctx =
+                                blvm_protocol::block::block_validation_context_for_connect_ibd(
+                                    if recent.is_empty() {
+                                        None
+                                    } else {
+                                        Some(recent.as_slice())
+                                    },
+                                    network_time,
+                                    self.network,
+                                );
+                            ctx.signet_challenge = self.signet_challenge();
+                            ctx
+                        },
                     )
                     .with_hashcover_activation(self.hashcover_activation_height())
                     .with_hashstone_activation(self.hashstone_activation_height())
                     .with_panic_activation(self.panic_activation_height());
-                    ctx.sequence_prev_mtp = Some(self.blockstore.sequence_prev_mtp_lookup());
-                    ctx.difficulty_ancestor = Some(self.blockstore.difficulty_ancestor_lookup());
-                    ctx.signet_challenge = self.signet_challenge();
-                    ctx.bip34_hash_matches =
-                        crate::node::sync::bip34_activation_hash_matches_blockstore(
-                            self.blockstore.as_ref(),
-                            self.network,
-                        );
                     let (validation_result, new_utxo_set, _undo_log) =
                         connect_block(&block, &witnesses, utxo_set, height, &ctx)?;
 
