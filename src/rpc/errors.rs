@@ -551,6 +551,9 @@ impl From<anyhow::Error> for RpcError {
 /// Convert consensus error to RPC error
 impl From<blvm_protocol::ConsensusError> for RpcError {
     fn from(err: blvm_protocol::ConsensusError) -> Self {
+        if matches!(err, blvm_protocol::ConsensusError::ContextUnavailable(_)) {
+            return RpcError::internal_error(err.to_string());
+        }
         RpcError::tx_rejected(format!("Consensus error: {err}"))
     }
 }

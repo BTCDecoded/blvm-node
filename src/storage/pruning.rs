@@ -707,7 +707,7 @@ impl PruningManager {
                             bip54_activation_override: None,
                             bip54_boundary: None,
                         },
-                        |inputs| blvm_protocol::block::BlockValidationContext::strict(inputs).ok(),
+                        blvm_protocol::block::BlockValidationContext::strict,
                         || {
                             let mut ctx =
                                 blvm_protocol::block::block_validation_context_for_connect_ibd(
@@ -722,7 +722,7 @@ impl PruningManager {
                             ctx.signet_challenge = self.signet_challenge();
                             ctx
                         },
-                    )
+                    )?
                     .with_hashcover_activation(self.hashcover_activation_height())
                     .with_hashstone_activation(self.hashstone_activation_height())
                     .with_panic_activation(self.panic_activation_height());
