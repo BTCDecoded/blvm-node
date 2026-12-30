@@ -1391,3 +1391,77 @@ async fn blockchain_info_progress_is_chain_over_stored_headers() {
     assert_eq!(state["initialblockdownload"], true);
     assert_eq!(state["verificationprogress"].as_f64(), Some(3.0 / 5.0));
 }
+
+#[tokio::test]
+async fn reconsider_clears_marks_along_a_long_chain() {
+    use crate::storage::block_index::BlockIndexStatus;
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(Storage::new(temp.path()).unwrap());
+    let index = storage.chain().block_index();
+    // Descending hashes put children before parents in index order.
+    let chain: Vec<[u8; 32]> = (0..5_000u32)
+        .map(|i| {
+            let mut hash = [0u8; 32];
+            hash[..4].copy_from_slice(&(10_000 - i).to_be_bytes());
+            hash
+        })
+        .collect();
+    let unindexed_root = [0xddu8; 32];
+    let rows: Vec<_> = chain
+        .iter()
+        .enumerate()
+        .map(|(i, hash)| {
+            let prev = if i == 0 {
+                &unindexed_root
+            } else {
+                &chain[i - 1]
+            };
+            (hash, i as u64 + 1, prev)
+        })
+        .collect();
+    index.insert_ibd_batch(&rows).unwrap();
+    let side = [0xeeu8; 32];
+    index
+        .insert(&side, 5, &chain[3], BlockIndexStatus::Valid)
+        .unwrap();
+    for hash in [unindexed_root, chain[2], chain[4_999], side] {
+        storage.chain().mark_invalid(&hash).unwrap();
+    }
+    index.mark_invalid(&chain[4_000]).unwrap();
+
+    BlockchainRpc::with_dependencies(Arc::clone(&storage))
+        .reconsider_block(&json!([crate::storage::hashing::hash_to_rpc_hex(
+            &chain[2_500]
+        )]))
+        .await
+        .unwrap();
+
+    assert_eq!(storage.chain().get_invalid_blocks().unwrap(), vec![side]);
+    for i in [2, 4_000, 4_999] {
+        let entry = index.get(&chain[i]).unwrap().unwrap();
+        assert_eq!(entry.status, BlockIndexStatus::Valid);
+    }
+    let entry = index.get(&side).unwrap().unwrap();
+    assert_eq!(entry.status, BlockIndexStatus::Invalid);
+}
+
+#[tokio::test]
+async fn reconsider_stops_on_a_cycle_in_the_index() {
+    use crate::storage::block_index::BlockIndexStatus;
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(Storage::new(temp.path()).unwrap());
+    let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+    let index = storage.chain().block_index();
+    index.insert(&a, 1, &b, BlockIndexStatus::Invalid).unwrap();
+    index.insert(&b, 1, &a, BlockIndexStatus::Invalid).unwrap();
+    index.insert(&c, 2, &a, BlockIndexStatus::Invalid).unwrap();
+
+    BlockchainRpc::with_dependencies(Arc::clone(&storage))
+        .reconsider_block(&json!([crate::storage::hashing::hash_to_rpc_hex(&c)]))
+        .await
+        .unwrap();
+    for hash in [a, b, c] {
+        let entry = index.get(&hash).unwrap().unwrap();
+        assert_eq!(entry.status, BlockIndexStatus::Valid);
+    }
+}

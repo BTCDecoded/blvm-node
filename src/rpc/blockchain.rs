@@ -2225,8 +2225,14 @@ impl BlockchainRpc {
             decode_hash32(blockhash).map_err(|e| anyhow::anyhow!("Invalid block hash: {e}"))?;
 
         if let Some(ref storage) = self.storage {
-            self.reset_block_failure_flags(storage, &hash)?;
-            self.activate_best_valid_tip(storage)?;
+            let rpc = self.clone();
+            let storage = Arc::clone(storage);
+            tokio::task::spawn_blocking(move || {
+                rpc.reset_block_failure_flags(&storage, &hash)?;
+                rpc.activate_best_valid_tip(&storage)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("reconsiderblock task failed: {e}"))??;
             Ok(Value::Null)
         } else {
             // Graceful degradation: return informative error instead of failing silently
@@ -2283,38 +2289,50 @@ impl BlockchainRpc {
         storage: &Storage,
         hash: &blvm_protocol::Hash,
     ) -> Result<()> {
+        use crate::storage::block_index::BlockIndexStatus;
+        use std::collections::HashMap;
+
+        let mut marked: HashSet<_> = storage.chain().get_invalid_blocks()?.into_iter().collect();
         let entries = storage.chain().block_index().all_entries()?;
-        let mut related = HashSet::new();
-        related.insert(*hash);
+        marked.extend(
+            entries
+                .iter()
+                .filter(|(_, entry)| entry.status == BlockIndexStatus::Invalid)
+                .map(|(candidate, _)| *candidate),
+        );
+        if marked.is_empty() {
+            return Ok(());
+        }
+
+        let mut parents = HashMap::with_capacity(entries.len());
+        let mut children: HashMap<_, Vec<_>> = HashMap::with_capacity(entries.len());
+        for (candidate, entry) in entries {
+            parents.insert(candidate, entry.prev_hash);
+            children.entry(entry.prev_hash).or_default().push(candidate);
+        }
 
         // Collect descendants before adding ancestors, or every block below
         // genesis would count as related.
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (candidate, entry) in &entries {
-                if related.contains(&entry.prev_hash) && related.insert(*candidate) {
-                    changed = true;
+        let mut related = HashSet::from([*hash]);
+        let mut stack = vec![*hash];
+        while let Some(parent) = stack.pop() {
+            for child in children.get(&parent).into_iter().flatten() {
+                if related.insert(*child) {
+                    stack.push(*child);
                 }
             }
         }
 
         let mut cursor = *hash;
-        loop {
-            related.insert(cursor);
-            let Some((_, entry)) = entries.iter().find(|(h, _)| *h == cursor) else {
-                break;
-            };
-            if entry.prev_hash == [0u8; 32] || entry.prev_hash == cursor {
+        while let Some(&prev) = parents.get(&cursor) {
+            if prev == [0u8; 32] || !related.insert(prev) {
                 break;
             }
-            cursor = entry.prev_hash;
+            cursor = prev;
         }
 
-        for candidate in related {
-            storage.chain().reconsider(&candidate)?;
-        }
-        Ok(())
+        let clear: Vec<_> = marked.intersection(&related).copied().collect();
+        storage.chain().reconsider_many(&clear)
     }
 
     fn activate_best_valid_tip(&self, storage: &Storage) -> Result<()> {

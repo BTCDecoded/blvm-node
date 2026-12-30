@@ -1025,3 +1025,44 @@ fn indexed_tx_without_a_witness_row_is_served_and_cached() {
     }
     assert_eq!(storage.blocks().witness_load_count() - before, 1);
 }
+
+#[test]
+fn a_pruned_witness_is_not_served_stripped() {
+    let temp = TempDir::new().unwrap();
+    let storage = Storage::new(temp.path()).unwrap();
+    let txs: Vec<_> = (0..4).map(|i| spend_tx(9, i)).collect();
+    let (block_hash, txids) = store_indexed_witness_block(&storage, 1, txs.clone());
+    let witness = vec![vec![vec![0xab]]];
+    let index = storage.transactions();
+    for i in [0, 1, 3] {
+        index.index_wtxid(&txs[i], Some(&witness)).unwrap();
+    }
+    index.index_wtxid(&txs[2], Some(&[Vec::new()])).unwrap();
+    // Reindexing restores the stripped size older entries carry.
+    index.index_transaction(&txs[3], &block_hash, 1, 3).unwrap();
+    let wtxid = |i: usize| crate::network::txhash::calculate_wtxid(&txs[i], Some(&witness));
+    let served = |hash: &[u8; 32], with_witness: bool, state: &mut TxServeState| {
+        build_tx_wire_bounded(
+            index.as_ref(),
+            storage.blocks().as_ref(),
+            None,
+            hash,
+            with_witness,
+            state,
+        )
+        .unwrap()
+        .is_some()
+    };
+
+    assert!(served(&txids[0], true, &mut TxServeState::default()));
+    storage.blocks().remove_witness(&block_hash).unwrap();
+
+    let mut state = TxServeState::default();
+    assert!(!served(&txids[0], true, &mut state));
+    // Answered from the cached block.
+    assert!(!served(&txids[1], true, &mut state));
+    assert!(!served(&wtxid(0), true, &mut state));
+    assert!(!served(&wtxid(3), true, &mut state));
+    assert!(served(&txids[2], true, &mut state));
+    assert!(served(&txids[0], false, &mut state));
+}

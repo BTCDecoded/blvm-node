@@ -1362,6 +1362,52 @@ impl RawTxRpc {
         }
     }
 
+    /// `getrawtransaction` limited to one stored block. Needs no transaction index.
+    async fn getrawtransaction_in_block(
+        &self,
+        txid: blvm_protocol::Hash,
+        blockhash: &Value,
+        verbose: bool,
+    ) -> RpcResult<Value> {
+        let blockhash = blockhash
+            .as_str()
+            .ok_or_else(|| RpcError::invalid_params("Invalid blockhash: expected a string"))?;
+        let block_hash = crate::storage::hashing::hash_from_rpc_hex(blockhash)
+            .map_err(|e| RpcError::invalid_params(format!("Invalid blockhash: {e}")))?;
+        let Some(storage) = self.storage.clone() else {
+            return Err(RpcError::block_not_found(""));
+        };
+
+        let lookup = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let Some((block, witnesses)) = storage.blocks().get_block_and_witnesses(&block_hash)?
+            else {
+                return Ok(None);
+            };
+            let found = block
+                .transactions
+                .iter()
+                .position(|tx| blvm_protocol::block::calculate_tx_id(tx) == txid)
+                .map(|i| (block.transactions[i].clone(), witnesses.get(i).cloned()));
+            Ok(Some(found))
+        });
+        match with_custom_timeout(lookup, self.storage_timeout()).await {
+            Ok(Ok(Ok(Some(Some((tx, witnesses)))))) => {
+                Self::format_getrawtransaction_response(&tx, witnesses.as_deref(), verbose)
+            }
+            Ok(Ok(Ok(Some(None)))) => Err(RpcError::tx_not_found("")),
+            Ok(Ok(Ok(None))) => Err(RpcError::block_not_found("")),
+            Ok(Ok(Err(err))) => Err(RpcError::internal_error(format!(
+                "getrawtransaction: storage read failed: {err}"
+            ))),
+            Ok(Err(err)) => Err(RpcError::internal_error(format!(
+                "getrawtransaction: lookup task failed: {err}"
+            ))),
+            Err(_) => Err(RpcError::internal_error(
+                "Timeout getting block from storage".to_string(),
+            )),
+        }
+    }
+
     /// Get raw transaction by txid
     ///
     /// Params: ["txid", verbose (optional, default: false), blockhash (optional)]
@@ -1376,6 +1422,12 @@ impl RawTxRpc {
         let verbose = param_bool_default(params, 1, false);
 
         let txid_array = Self::parse_rpc_txid(txid)?;
+
+        if let Some(blockhash) = params.get(2).filter(|p| !p.is_null()) {
+            return self
+                .getrawtransaction_in_block(txid_array, blockhash, verbose)
+                .await;
+        }
 
         if let Some(ref mempool) = self.mempool
             && let Some(tx) = mempool.get_transaction(&txid_array)
@@ -2900,6 +2952,10 @@ mod gettxout_tip_tests;
 #[cfg(test)]
 #[path = "rawtx_burn_witness.rs"]
 mod burn_witness;
+
+#[cfg(test)]
+#[path = "rawtx_blockhash_tests.rs"]
+mod blockhash_tests;
 
 #[cfg(test)]
 mod raw_tx_read_tests {

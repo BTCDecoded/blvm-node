@@ -6,7 +6,6 @@ use crate::module::rpc::handler::ModuleRpcHandler;
 use crate::rpc::errors::RpcError;
 use async_trait::async_trait;
 use serde_json::Value;
-use std::sync::Arc;
 use tokio::sync::mpsc;
 
 /// IPC-based RPC handler that forwards requests to modules
@@ -15,15 +14,14 @@ pub struct IpcRpcHandler {
     module_id: String,
     /// Method name
     method: String,
-    /// Channel to send requests to module (correlation_id, method, params, response_tx)
+    /// Channel to send requests to module (unused, method, params, response_tx).
+    /// The IPC server assigns the correlation ID.
     request_tx: mpsc::UnboundedSender<(
         u64,
         String,
         Value,
         mpsc::UnboundedSender<Result<Value, RpcError>>,
     )>,
-    /// Next correlation ID
-    next_correlation_id: Arc<tokio::sync::Mutex<u64>>,
 }
 
 impl IpcRpcHandler {
@@ -42,7 +40,6 @@ impl IpcRpcHandler {
             module_id,
             method,
             request_tx,
-            next_correlation_id: Arc::new(tokio::sync::Mutex::new(1)),
         }
     }
 }
@@ -50,20 +47,12 @@ impl IpcRpcHandler {
 #[async_trait]
 impl ModuleRpcHandler for IpcRpcHandler {
     async fn handle(&self, params: Value) -> Result<Value, RpcError> {
-        // Get next correlation ID
-        let correlation_id = {
-            let mut id = self.next_correlation_id.lock().await;
-            let current = *id;
-            *id = current.wrapping_add(1);
-            current
-        };
-
         // Create response channel
         let (response_tx, mut response_rx) = mpsc::unbounded_channel();
 
         // Send request to module
         self.request_tx
-            .send((correlation_id, self.method.clone(), params, response_tx))
+            .send((0, self.method.clone(), params, response_tx))
             .map_err(|_| {
                 RpcError::internal_error("Failed to send RPC request to module".to_string())
             })?;

@@ -1150,6 +1150,78 @@ async fn rejected_child_before_parent_does_not_enter_the_mempool() {
 }
 
 #[tokio::test]
+async fn a_package_the_mempool_refuses_is_rejected() {
+    use crate::network::package_relay::TransactionPackage;
+    use crate::network::protocol::PkgTxnMessage;
+    use blvm_protocol::block::calculate_tx_id;
+
+    let mut node = wired().await;
+    let mut policy = crate::config::MempoolPolicyConfig::default();
+    policy.require_standard = false;
+    policy.min_relay_fee_rate = 0;
+    policy.min_tx_fee = 0;
+    node.mempool.set_policy_config(Some(policy));
+    let prev = OutPoint {
+        hash: [7u8; 32],
+        index: 0,
+    };
+    let mut set = UtxoSet::default();
+    set.insert(
+        prev,
+        Arc::new(UTXO {
+            value: 50_000,
+            script_pubkey: vec![OP_1].into(),
+            height: 1,
+            is_coinbase: false,
+        }),
+    );
+    node.mempool.set_utxo_set_arc(node.manager.utxo_set_arc());
+    node.manager.replace_utxo_snapshot(set).await;
+
+    let make = |prevout| {
+        let mut tx = spend(prevout, 40_000);
+        tx.inputs[0].script_sig = vec![OP_1];
+        tx
+    };
+    let orphan = make(OutPoint {
+        hash: [8u8; 32],
+        index: 0,
+    });
+    let funded = make(prev);
+    // The second copy of the funded package is already pooled, so it stands.
+    for (tx, expect_reject) in [
+        (orphan, true),
+        (funded.clone(), false),
+        (funded.clone(), false),
+    ] {
+        let id = TransactionPackage::new(vec![tx.clone()])
+            .unwrap()
+            .package_id;
+        let msg = PkgTxnMessage {
+            package_id: id.0.to_vec(),
+            transactions: vec![blvm_protocol::serialization::serialize_transaction(&tx)],
+        };
+        let wire = ProtocolParser::serialize_message(&ProtocolMessage::PkgTxn(msg)).unwrap();
+        node.manager
+            .handle_pkgtxn_request(wire, node.peer)
+            .await
+            .unwrap();
+        let mut rejected = false;
+        while let Some(reply) = next_reply(&mut node) {
+            rejected |= matches!(reply, ProtocolMessage::PkgTxnReject(_));
+        }
+        assert_eq!(rejected, expect_reject);
+        let relay = node.manager.package_relay().lock().unwrap();
+        assert!(relay.get_package(&id).is_none());
+    }
+    assert!(
+        node.mempool
+            .get_transaction(&calculate_tx_id(&funded))
+            .is_some()
+    );
+}
+
+#[tokio::test]
 async fn empty_locator_getheaders_does_not_take_an_ibd_slot() {
     use crate::network::protocol::{GetHeadersMessage, HeadersMessage};
 

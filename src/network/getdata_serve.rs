@@ -530,7 +530,7 @@ fn build_tx_wire_bounded(
     include_witness: bool,
     state: &mut TxServeState,
 ) -> Result<Option<Vec<u8>>> {
-    if let Ok(Some((_txid, tx))) = txindex.get_transaction_by_wtxid(hash) {
+    if let Ok(Some((indexed_txid, tx))) = txindex.get_transaction_by_wtxid(hash) {
         let txid = blvm_protocol::block::calculate_tx_id(&tx);
         let mut witnesses = if include_witness {
             match witnesses_for_indexed_tx(txindex, blockstore, &txid, state)? {
@@ -546,6 +546,12 @@ fn build_tx_wire_bounded(
             && from_pool.iter().any(|stack| !stack.is_empty())
         {
             witnesses = from_pool;
+        } else if include_witness
+            && witnesses.iter().all(|stack| stack.is_empty())
+            && (indexed_txid != *hash || txindex.recorded_witness(&txid, &tx))
+        {
+            // The witness was pruned. A stripped copy would be invalid.
+            return Ok(None);
         }
         let msg = ProtocolMessage::Tx(TxMessage {
             transaction: tx,
@@ -568,6 +574,12 @@ fn build_tx_wire_bounded(
             && from_pool.iter().any(|stack| !stack.is_empty())
         {
             witnesses = from_pool;
+        } else if include_witness
+            && witnesses.iter().all(|stack| stack.is_empty())
+            && txindex.recorded_witness(hash, &tx)
+        {
+            // The witness was pruned. A stripped copy would be invalid.
+            return Ok(None);
         }
         let msg = ProtocolMessage::Tx(TxMessage {
             transaction: tx,

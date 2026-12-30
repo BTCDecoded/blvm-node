@@ -60,7 +60,7 @@ pub struct ModuleIpcServer {
     /// API hub for request routing
     api_hub: Option<Arc<tokio::sync::Mutex<ModuleApiHub>>>,
     /// RPC request channels (module_id -> channel) for RPC endpoint registration
-    /// Channel: (correlation_id, method, params, response_tx)
+    /// Channel: (unused, method, params, response_tx)
     rpc_channels: Arc<
         tokio::sync::RwLock<
             HashMap<
@@ -83,16 +83,6 @@ pub struct ModuleIpcServer {
     pending_invocations:
         Arc<tokio::sync::Mutex<HashMap<u64, oneshot::Sender<InvocationResultMessage>>>>,
     pending_invocation_modules: Arc<tokio::sync::Mutex<HashMap<u64, String>>>,
-    /// Pending RPC responses from IpcRpcHandler (correlation_id -> response sender)
-    rpc_pending: Arc<
-        tokio::sync::Mutex<
-            HashMap<
-                u64,
-                mpsc::UnboundedSender<Result<serde_json::Value, crate::rpc::errors::RpcError>>,
-            >,
-        >,
-    >,
-    rpc_pending_modules: Arc<tokio::sync::Mutex<HashMap<u64, String>>>,
     /// Next correlation ID for invocations
     next_invocation_id: Arc<AtomicU64>,
     /// In-process WASM invoker (when module has no IPC connection)
@@ -111,6 +101,93 @@ pub struct ModuleIpcServer {
     ipc_sessions_claimed: Arc<tokio::sync::Mutex<HashSet<String>>>,
 }
 
+type RpcResponseSender =
+    mpsc::UnboundedSender<std::result::Result<serde_json::Value, crate::rpc::errors::RpcError>>;
+
+/// RPC calls sent on one connection and still waiting for a reply.
+#[derive(Default)]
+struct PendingRpc {
+    waiting: HashMap<u64, RpcResponseSender>,
+    closed: bool,
+}
+
+type SharedPendingRpc = Arc<std::sync::Mutex<PendingRpc>>;
+
+fn lock_pending_rpc(pending: &SharedPendingRpc) -> std::sync::MutexGuard<'_, PendingRpc> {
+    pending.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Owns the task that forwards RPC calls to one connection. Dropping it fails
+/// every waiting call, including when the connection task is cancelled.
+struct RpcForwarder {
+    task: tokio::task::JoinHandle<()>,
+    pending: SharedPendingRpc,
+}
+
+impl RpcForwarder {
+    fn spawn(
+        mut requests: mpsc::UnboundedReceiver<(u64, String, serde_json::Value, RpcResponseSender)>,
+        outgoing: mpsc::UnboundedSender<bytes::Bytes>,
+        next_id: Arc<AtomicU64>,
+    ) -> Self {
+        let pending = SharedPendingRpc::default();
+        let shared = Arc::clone(&pending);
+        let task = tokio::spawn(async move {
+            while let Some((_, method, params, response_tx)) = requests.recv().await {
+                // Shared with CLI, timer, and module API calls on the same connection.
+                let correlation_id = next_id.fetch_add(1, Ordering::SeqCst);
+                let invocation = InvocationMessage {
+                    correlation_id,
+                    invocation_type: InvocationType::Rpc { method, params },
+                };
+                let bytes = match bincode::serialize(&ModuleMessage::Invocation(invocation)) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        let _ =
+                            response_tx.send(Err(crate::rpc::errors::RpcError::internal_error(
+                                format!("Failed to encode RPC request: {e}"),
+                            )));
+                        continue;
+                    }
+                };
+                {
+                    let mut pending = lock_pending_rpc(&shared);
+                    if pending.closed {
+                        break;
+                    }
+                    // Callers that timed out or went away.
+                    pending.waiting.retain(|_, tx| !tx.is_closed());
+                    pending.waiting.insert(correlation_id, response_tx);
+                }
+                if outgoing.send(bytes::Bytes::from(bytes)).is_err() {
+                    lock_pending_rpc(&shared).waiting.remove(&correlation_id);
+                    break; // Connection closed
+                }
+            }
+        });
+        Self { task, pending }
+    }
+
+    fn take(&self, correlation_id: u64) -> Option<RpcResponseSender> {
+        lock_pending_rpc(&self.pending)
+            .waiting
+            .remove(&correlation_id)
+    }
+
+    fn close(&self) {
+        self.task.abort();
+        let mut pending = lock_pending_rpc(&self.pending);
+        pending.closed = true;
+        pending.waiting.clear();
+    }
+}
+
+impl Drop for RpcForwarder {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// Active connection to a module (generic over stream read half)
 struct ModuleConnection<R: tokio::io::AsyncRead> {
     /// Module ID
@@ -125,8 +202,10 @@ struct ModuleConnection<R: tokio::io::AsyncRead> {
     event_tx: Option<mpsc::Sender<ModuleMessage>>,
     /// Handle to the unified writer task
     writer_task_handle: Option<tokio::task::JoinHandle<()>>,
+    /// Forwards RPC calls and holds those awaiting a reply
+    rpc: RpcForwarder,
     /// Channel for RPC requests to this module (for module RPC endpoints)
-    /// (correlation_id, method, params, response_tx)
+    /// (unused, method, params, response_tx)
     rpc_request_tx: Option<
         mpsc::UnboundedSender<(
             u64,
@@ -272,6 +351,7 @@ impl ModuleIpcHandle {
     }
 
     /// RPC request channel for a connected module. Safe while `start` holds the server mutex.
+    /// The server ignores the leading `u64` and assigns its own correlation ID.
     pub async fn get_rpc_channel(
         &self,
         module_id: &str,
@@ -560,8 +640,6 @@ impl ModuleIpcServer {
             outgoing_tx_by_module: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             pending_invocations: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             pending_invocation_modules: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            rpc_pending: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            rpc_pending_modules: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             next_invocation_id: Arc::new(AtomicU64::new(1)),
             #[cfg(feature = "wasm-modules")]
             wasm_invoker: None,
@@ -1003,15 +1081,7 @@ struct ConnectionCtx {
     pending_invocations:
         Arc<tokio::sync::Mutex<HashMap<u64, oneshot::Sender<InvocationResultMessage>>>>,
     pending_invocation_modules: Arc<tokio::sync::Mutex<HashMap<u64, String>>>,
-    rpc_pending: Arc<
-        tokio::sync::Mutex<
-            HashMap<
-                u64,
-                mpsc::UnboundedSender<Result<serde_json::Value, crate::rpc::errors::RpcError>>,
-            >,
-        >,
-    >,
-    rpc_pending_modules: Arc<tokio::sync::Mutex<HashMap<u64, String>>>,
+    next_invocation_id: Arc<AtomicU64>,
     timer_service: Option<crate::module::timers::TimerService>,
     issued_module_ids: Arc<std::sync::RwLock<HashMap<String, u32>>>,
     issued_module_names: Arc<std::sync::RwLock<HashMap<String, String>>>,
@@ -1029,8 +1099,7 @@ impl ModuleIpcServer {
             outgoing_tx_by_module: Arc::clone(&self.outgoing_tx_by_module),
             pending_invocations: Arc::clone(&self.pending_invocations),
             pending_invocation_modules: Arc::clone(&self.pending_invocation_modules),
-            rpc_pending: Arc::clone(&self.rpc_pending),
-            rpc_pending_modules: Arc::clone(&self.rpc_pending_modules),
+            next_invocation_id: Arc::clone(&self.next_invocation_id),
             timer_service: self.timer_service.clone(),
             issued_module_ids: Arc::clone(&self.issued_module_ids),
             issued_module_names: Arc::clone(&self.issued_module_names),
@@ -1389,11 +1458,8 @@ impl ConnectionCtx {
         let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<bytes::Bytes>();
 
         // Create RPC request channel (for sending RPC requests from node to module)
-        // (correlation_id, method, params, response_tx)
-        type RpcResponseSender = mpsc::UnboundedSender<
-            std::result::Result<serde_json::Value, crate::rpc::errors::RpcError>,
-        >;
-        let (rpc_request_tx, mut rpc_request_rx) =
+        // (unused, method, params, response_tx)
+        let (rpc_request_tx, rpc_request_rx) =
             mpsc::unbounded_channel::<(u64, String, serde_json::Value, RpcResponseSender)>();
 
         // Create event channel for this module (events from EventManager go here)
@@ -1489,31 +1555,11 @@ impl ConnectionCtx {
         }
 
         // Spawn task to forward RPC requests from IpcRpcHandler to module via Invocation
-        let outgoing_tx_for_rpc = outgoing_tx.clone();
-        let rpc_pending = Arc::clone(&self.rpc_pending);
-        let rpc_pending_modules = Arc::clone(&self.rpc_pending_modules);
-        let rpc_module_id = module_id.clone();
-        tokio::spawn(async move {
-            while let Some((correlation_id, method, params, response_tx)) =
-                rpc_request_rx.recv().await
-            {
-                rpc_pending.lock().await.insert(correlation_id, response_tx);
-                rpc_pending_modules
-                    .lock()
-                    .await
-                    .insert(correlation_id, rpc_module_id.clone());
-
-                let invocation = InvocationMessage {
-                    correlation_id,
-                    invocation_type: InvocationType::Rpc { method, params },
-                };
-                if let Ok(bytes) = bincode::serialize(&ModuleMessage::Invocation(invocation))
-                    && outgoing_tx_for_rpc.send(bytes::Bytes::from(bytes)).is_err()
-                {
-                    break; // Connection closed
-                }
-            }
-        });
+        let rpc = RpcForwarder::spawn(
+            rpc_request_rx,
+            outgoing_tx.clone(),
+            Arc::clone(&self.next_invocation_id),
+        );
 
         let mut connection = ModuleConnection {
             module_id: module_id.clone(),
@@ -1522,6 +1568,7 @@ impl ConnectionCtx {
             subscriptions: Vec::new(),
             event_tx: Some(event_tx),
             writer_task_handle: Some(writer_task_handle),
+            rpc,
             rpc_request_tx: Some(rpc_request_tx),
         };
 
@@ -1549,6 +1596,7 @@ impl ConnectionCtx {
         }
 
         info!("Module {} disconnected", module_id);
+        connection.rpc.close();
 
         if let Some(service) = &self.timer_service {
             service.detach_module(&module_name, Some(&module_id)).await;
@@ -1739,47 +1787,32 @@ impl ConnectionCtx {
                 warn!("Received event from module (unexpected)");
             }
             ModuleMessage::InvocationResult(result) => {
-                // Check rpc_pending first (IpcRpcHandler path)
-                {
-                    let expected = self
-                        .rpc_pending_modules
-                        .lock()
-                        .await
-                        .get(&result.correlation_id)
-                        .cloned();
-                    if expected.as_deref() == Some(connection.module_id.as_str()) {
-                        self.rpc_pending_modules
-                            .lock()
-                            .await
-                            .remove(&result.correlation_id);
-                        let mut rpc_pending = self.rpc_pending.lock().await;
-                        if let Some(response_tx) = rpc_pending.remove(&result.correlation_id) {
-                            let response = if result.success {
-                                result
-                                    .payload
-                                    .map(|p| {
-                                        if let InvocationResultPayload::Rpc(v) = p {
-                                            Ok(v)
-                                        } else {
-                                            Err(crate::rpc::errors::RpcError::internal_error(
-                                                "Wrong payload type".to_string(),
-                                            ))
-                                        }
-                                    })
-                                    .unwrap_or_else(|| {
-                                        Err(crate::rpc::errors::RpcError::internal_error(
-                                            "No RPC payload".to_string(),
-                                        ))
-                                    })
-                            } else {
+                // RPC calls forwarded on this connection come first.
+                if let Some(response_tx) = connection.rpc.take(result.correlation_id) {
+                    let response = if result.success {
+                        result
+                            .payload
+                            .map(|p| {
+                                if let InvocationResultPayload::Rpc(v) = p {
+                                    Ok(v)
+                                } else {
+                                    Err(crate::rpc::errors::RpcError::internal_error(
+                                        "Wrong payload type".to_string(),
+                                    ))
+                                }
+                            })
+                            .unwrap_or_else(|| {
                                 Err(crate::rpc::errors::RpcError::internal_error(
-                                    result.error.unwrap_or_else(|| "Unknown error".to_string()),
+                                    "No RPC payload".to_string(),
                                 ))
-                            };
-                            let _ = response_tx.send(response);
-                            return Ok(());
-                        }
-                    }
+                            })
+                    } else {
+                        Err(crate::rpc::errors::RpcError::internal_error(
+                            result.error.unwrap_or_else(|| "Unknown error".to_string()),
+                        ))
+                    };
+                    let _ = response_tx.send(response);
+                    return Ok(());
                 }
                 // Fallback: pending_invocations (invoke_cli/invoke_rpc/invoke_timer).
                 // A late result whose correlation was already dropped is ignored.
@@ -2835,3 +2868,7 @@ mod timer_invoke_tests {
         assert!(handle.pending_invocation_modules.lock().await.is_empty());
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "rpc_forward_tests.rs"]
+mod rpc_forward_tests;

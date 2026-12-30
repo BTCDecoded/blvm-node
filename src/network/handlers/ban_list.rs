@@ -140,7 +140,7 @@ impl NetworkManager {
         );
 
         if let Err(e) = crate::network::replay_protection::ReplayProtection::validate_timestamp(
-            msg.timestamp as i64,
+            i64::try_from(msg.timestamp).unwrap_or(i64::MAX),
             86400,
         ) {
             warn!(
@@ -343,6 +343,18 @@ mod tests {
             },
             unban_timestamp: current_timestamp() + 3600,
             reason: Some("test".into()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn handle_ban_list_rejects_extreme_timestamps() {
+        let nm = NetworkManager::new("127.0.0.1:18420".parse().unwrap());
+        let peer: SocketAddr = "127.0.0.1:18422".parse().unwrap();
+        for timestamp in [1u64 << 63, u64::MAX] {
+            let mut list = full_list(vec![]);
+            list.timestamp = timestamp;
+            let err = nm.handle_ban_list(peer, list).await.unwrap_err();
+            assert!(err.to_string().contains("future"), "{err}");
         }
     }
 

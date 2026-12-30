@@ -404,6 +404,7 @@ fn package_combined_fee(
     let mut spent: std::collections::HashSet<blvm_protocol::OutPoint> =
         std::collections::HashSet::new();
     let mut total_fee = 0u64;
+    let mut unknown_input = false;
     for (i, tx) in transactions.iter().enumerate() {
         if let Some(output_total) = output_sum_sats(tx) {
             let mut input_total = 0u64;
@@ -421,7 +422,9 @@ fn package_combined_fee(
                         .ok_or(PackageError::Conflict)?;
                     money_sats(output.value)
                 } else {
-                    return Ok(None);
+                    // Keep scanning so a later conflict is still caught.
+                    unknown_input = true;
+                    continue;
                 };
                 let Some(sats) = sats else {
                     continue;
@@ -440,7 +443,7 @@ fn package_combined_fee(
         }
         created.insert(calculate_tx_id(tx), i);
     }
-    Ok(Some(total_fee))
+    Ok((!unknown_input).then_some(total_fee))
 }
 
 /// BIP141 transaction weight (WU) for package fee-rate checks.
@@ -540,6 +543,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(package.combined_fee, 25_000);
+    }
+
+    #[test]
+    fn a_conflict_after_an_unknown_input_is_rejected() {
+        let utxo_set = blvm_protocol::UtxoSet::default();
+        let absent = OutPoint {
+            hash: [2u8; 32],
+            index: 0,
+        };
+        let first = spend(absent, 40_000);
+        let double_spend = spend(absent, 39_000);
+        let missing_output = spend(
+            OutPoint {
+                hash: calculate_tx_id(&first),
+                index: 9,
+            },
+            100,
+        );
+        for second in [double_spend, missing_output] {
+            let result =
+                TransactionPackage::new_with_utxo_set(vec![first.clone(), second], Some(&utxo_set));
+            assert!(matches!(result, Err(PackageError::Conflict)));
+        }
     }
 
     #[test]

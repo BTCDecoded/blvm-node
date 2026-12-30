@@ -3450,24 +3450,28 @@ impl NetworkManager {
     /// Submit validated transactions to the mempool.
     /// Each witness is the stack list from the package bytes. `None` is a
     /// transaction that carried no witness.
+    /// Returns false when the mempool refused any transaction it did not
+    /// already hold.
     pub(crate) async fn submit_transactions_to_mempool(
         &self,
         txs: &[(
             blvm_protocol::Transaction,
             Option<Vec<blvm_protocol::segwit::Witness>>,
         )],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if let Some(ref mempool_manager) = self.mempool_manager {
             let flags = mempool_manager.add_package_with_witnesses(txs.to_vec())?;
+            let mut all_held = true;
             for ((tx, _), admitted) in txs.iter().zip(flags) {
+                let txid = blvm_protocol::block::calculate_tx_id(tx);
                 if !admitted {
+                    all_held &= mempool_manager.get_transaction(&txid).is_some();
                     continue;
                 }
-                let txid = blvm_protocol::block::calculate_tx_id(tx);
                 let fee = mempool_manager.cached_fee_basis(&txid);
                 self.announce_accepted_transaction(txid, fee).await;
             }
-            return Ok(());
+            return Ok(all_held);
         }
         let utxo_lock = self.utxo_set.lock().await;
         let mempool_lock = self.mempool.lock().await;
@@ -3483,7 +3487,7 @@ impl NetworkManager {
                 Network::Mainnet,
             );
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Submit one transaction, keeping its witness stacks when they were on the wire.

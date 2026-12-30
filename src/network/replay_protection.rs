@@ -142,20 +142,8 @@ impl ReplayProtection {
     ///
     /// Returns Ok(()) if valid, or Err(ReplayError) if invalid.
     pub fn validate_timestamp(timestamp: i64, max_age_seconds: u64) -> Result<()> {
-        let now = current_timestamp() as i64;
         let future_tolerance = 300; // 5 minutes default
-
-        // Check future tolerance
-        if timestamp > (now + future_tolerance as i64) {
-            return Err(ReplayError::TimestampTooFuture(timestamp - now, future_tolerance).into());
-        }
-
-        // Check max age
-        if timestamp < (now - max_age_seconds as i64) {
-            return Err(ReplayError::TimestampTooOld(now - timestamp, max_age_seconds).into());
-        }
-
-        Ok(())
+        Self::validate_timestamp_with_tolerance(timestamp, max_age_seconds, future_tolerance)
     }
 
     /// Validate timestamp with custom future tolerance
@@ -165,15 +153,24 @@ impl ReplayProtection {
         future_tolerance: u64,
     ) -> Result<()> {
         let now = current_timestamp() as i64;
+        let limit = |seconds: u64| i64::try_from(seconds).unwrap_or(i64::MAX);
 
         // Check future tolerance
-        if timestamp > (now + future_tolerance as i64) {
-            return Err(ReplayError::TimestampTooFuture(timestamp - now, future_tolerance).into());
+        if timestamp > now.saturating_add(limit(future_tolerance)) {
+            return Err(ReplayError::TimestampTooFuture(
+                timestamp.saturating_sub(now),
+                future_tolerance,
+            )
+            .into());
         }
 
         // Check max age
-        if timestamp < (now - max_age_seconds as i64) {
-            return Err(ReplayError::TimestampTooOld(now - timestamp, max_age_seconds).into());
+        if timestamp < now.saturating_sub(limit(max_age_seconds)) {
+            return Err(ReplayError::TimestampTooOld(
+                now.saturating_sub(timestamp),
+                max_age_seconds,
+            )
+            .into());
         }
 
         Ok(())
@@ -279,6 +276,17 @@ mod tests {
 
         // Second check should fail (duplicate)
         assert!(protection.check_request_id(request_id).await.is_err());
+    }
+
+    #[test]
+    fn extreme_timestamps_and_limits_do_not_overflow() {
+        assert!(ReplayProtection::validate_timestamp(i64::MIN, 86_400).is_err());
+        assert!(ReplayProtection::validate_timestamp(i64::MAX, 86_400).is_err());
+        assert!(ReplayProtection::validate_timestamp(0, u64::MAX).is_ok());
+        assert!(ReplayProtection::validate_timestamp_with_tolerance(i64::MIN, 60, 60).is_err());
+        assert!(
+            ReplayProtection::validate_timestamp_with_tolerance(i64::MAX, 60, u64::MAX).is_ok()
+        );
     }
 
     #[test]

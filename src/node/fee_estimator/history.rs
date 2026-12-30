@@ -263,8 +263,10 @@ impl TxConfirmStats {
             if bins > 0 {
                 let mut age = conf_target;
                 let max_confirms = self.max_confirms();
-                while age < max_confirms {
-                    let slot = (height.wrapping_sub(age) % bins) as usize;
+                // Nothing entered before genesis, and a wrapped slot would
+                // count a recent transaction as an old one.
+                while age < max_confirms && age <= height {
+                    let slot = ((height - age) % bins) as usize;
                     extra_num += self.unconf_txs[slot][bucket];
                     age += 1;
                 }
@@ -745,6 +747,23 @@ impl HistoryTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_young_chain_does_not_age_recent_transactions() {
+        let mut stats = TxConfirmStats::new(1, LONG_BLOCK_PERIODS, LONG_DECAY, LONG_SCALE);
+        for _ in 0..2_000 {
+            stats.record(1, 5_000.0, 0);
+        }
+        // Wrapping below zero used to map age 100 at height 90 onto slot 6.
+        for _ in 0..5_000 {
+            stats.new_tx(6, 0);
+        }
+        assert_eq!(stats.estimate_median(100, 1.0, 0.85, 90), 5_000.0);
+        // Once those transactions really are that old they count.
+        assert_eq!(stats.estimate_median(100, 1.0, 0.85, 200), -1.0);
+        // Past one full turn of the ring the same slot is recent again.
+        assert_eq!(stats.estimate_median(100, 1.0, 0.85, 2_022), 5_000.0);
+    }
 
     #[test]
     fn bucket_edges_follow_the_core_loop() {

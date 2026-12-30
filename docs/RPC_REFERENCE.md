@@ -819,7 +819,7 @@ Returns raw transaction data.
 **Parameters**:
 1. `txid` (string, required) - Transaction ID
 2. `verbose` (boolean, optional, default=false) - Return verbose information
-3. `blockhash` (string, optional) - Block hash to search in
+3. `blockhash` (string, optional) - Block hash to search in. Only that block is searched, and no transaction index is needed
 
 **Returns**: Transaction data (hex string or JSON object)
 

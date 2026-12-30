@@ -668,6 +668,12 @@ impl TxIndex {
         Ok(self.get_transaction(wtxid)?.map(|tx| (*wtxid, tx)))
     }
 
+    /// True when `index_wtxid` recorded a witness for this transaction. Entries
+    /// written before it stored the witness size report false.
+    pub(crate) fn recorded_witness(&self, txid: &Hash, tx: &Transaction) -> bool {
+        matches!(self.get_metadata(txid), Ok(Some(meta)) if meta.size > self_stripped_size(tx))
+    }
+
     /// Record wtxid → txid after witnesses are known.
     pub fn index_wtxid(
         &self,
