@@ -2087,4 +2087,104 @@ mod module_dispatch_tests {
         );
         assert!(server.call_method("analyzepsbt", json!([])).await.is_err());
     }
+
+    /// Registration, dispatch, and replies through the same module manager and
+    /// session driver a real module uses.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_reaches_a_registered_module_over_ipc() {
+        use crate::module::api::node_api::NodeApiImpl;
+        use crate::module::integration::ModuleIntegration;
+        use crate::module::ipc::protocol::{
+            InvocationResultMessage, InvocationResultPayload, InvocationType,
+        };
+        use crate::module::manager::ModuleManager;
+        use crate::module::security::permissions::{Permission, PermissionSet};
+        use std::time::Duration;
+
+        let dir = tempfile::TempDir::new_in("/tmp").unwrap();
+        let root = dir.path();
+        let storage = Arc::new(crate::storage::Storage::new(root.join("db")).unwrap());
+        let server = Arc::new(RpcServer::new("127.0.0.1:0".parse().unwrap()));
+        let manager = Arc::new(tokio::sync::Mutex::new(ModuleManager::new(
+            root.join("modules"),
+            root.join("data"),
+            root.join("sockets"),
+        )));
+        let mut api = NodeApiImpl::new(storage);
+        api.set_rpc_server(Arc::clone(&server));
+        api.set_module_manager(Arc::clone(&manager));
+
+        let id = format!("e2e_{}", "cd".repeat(16));
+        let socket = manager.lock().await.ipc_socket_path();
+        {
+            let mut manager = manager.lock().await;
+            manager.with_rpc_server(Arc::clone(&server));
+            manager.start(&socket, Arc::new(api)).await.unwrap();
+            while !manager.ipc_ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let ipc = manager.ipc_handle().unwrap();
+            ipc.issue_module_id_with_protocol_and_name(&id, 0, "e2e");
+            ipc.record_module_pid(&id, std::process::id());
+            let hub = manager.api_hub_arc().unwrap();
+            let mut hub = hub.lock().await;
+            let mut permissions = PermissionSet::new();
+            permissions.add(Permission::RegisterRpcEndpoint);
+            hub.register_module_permissions(id.clone(), permissions);
+            hub.register_rpc_overrides(&id, vec!["analyzepsbt".into()]);
+        }
+
+        let mut module = ModuleIntegration::connect(socket, id, "e2e".into(), "1.0.0".into(), None)
+            .await
+            .unwrap();
+        let node = module.node_api();
+        for method in ["e2e_one", "e2e_two"] {
+            node.register_rpc_endpoint(method.into(), "test".into())
+                .await
+                .unwrap();
+        }
+        node.register_core_rpc_override("analyzepsbt".into(), "test".into())
+            .await
+            .unwrap();
+
+        let methods = ["e2e_one", "e2e_two", "analyzepsbt"];
+        let serve = async {
+            let invocations = module.invocation_receiver().unwrap();
+            let mut held = Vec::new();
+            for _ in methods {
+                held.push(invocations.recv().await.unwrap());
+            }
+            for (invocation, reply) in held.into_iter().rev() {
+                let InvocationType::Rpc { method, params } = invocation.invocation_type else {
+                    panic!("expected an RPC invocation");
+                };
+                reply
+                    .send(InvocationResultMessage {
+                        correlation_id: invocation.correlation_id,
+                        success: true,
+                        payload: Some(InvocationResultPayload::Rpc(json!([method, params]))),
+                        error: None,
+                    })
+                    .unwrap();
+            }
+        };
+        let batch: Vec<Value> = methods
+            .iter()
+            .enumerate()
+            .map(|(i, m)| json!({"jsonrpc": "2.0", "method": m, "params": [i], "id": i}))
+            .collect();
+        let batch = Value::from(batch).to_string();
+        let call = RpcServer::process_request_with_server(Arc::clone(&server), &batch);
+        let ((), response) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, call) })
+                .await
+                .unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
+        for (i, method) in methods.iter().enumerate() {
+            assert_eq!(response[i]["result"], json!([method, [i]]), "{response}");
+        }
+        drop(module);
+        manager.lock().await.shutdown().await.unwrap();
+    }
 }

@@ -207,3 +207,47 @@ http_wants = ["https://mempool.space"]
     let metadata = manifest.to_metadata();
     assert!(metadata.capabilities.is_empty());
 }
+
+#[tokio::test]
+async fn a_path_redirect_on_an_ipv6_origin_is_followed() {
+    let Ok(listener) = TcpListener::bind("[::1]:0") else {
+        return; // No IPv6 loopback on this host.
+    };
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let handle = thread::spawn(move || {
+        let responses: [&[u8]; 2] = [
+            b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        ];
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut requests = Vec::new();
+        while requests.len() < 2 && std::time::Instant::now() < deadline {
+            let Ok((mut sock, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            sock.set_nonblocking(false).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).unwrap_or(0);
+            sock.write_all(responses[requests.len()]).unwrap();
+            requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+        }
+        requests
+    });
+
+    let origin = format!("http://[::1]:{port}");
+    let mut hub = hub_for("fees-mod", vec![origin.clone()]);
+    let response = hub
+        .handle_request("fees-mod", http_request(&format!("{origin}/start")))
+        .await
+        .unwrap();
+    assert!(response.success, "{:?}", response.error);
+    assert!(matches!(
+        response.payload,
+        Some(ResponsePayload::HttpResponse { status: 200, ref body, .. }) if body == b"ok"
+    ));
+    let requests = handle.join().unwrap();
+    assert!(requests[1].starts_with("GET /next "), "{}", requests[1]);
+}
