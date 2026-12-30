@@ -1125,3 +1125,138 @@ fn a_mempool_witness_stands_in_for_a_pruned_one() {
         other => panic!("expected tx, got {other:?}"),
     }
 }
+
+fn served_witness(
+    storage: &Storage,
+    hash: &[u8; 32],
+    with_witness: bool,
+) -> Option<Vec<Vec<Vec<u8>>>> {
+    let bytes = build_tx_wire(
+        storage.transactions().as_ref(),
+        storage.blocks().as_ref(),
+        None,
+        hash,
+        with_witness,
+    )
+    .unwrap()?;
+    match ProtocolParser::parse_message(&bytes).unwrap() {
+        ProtocolMessage::Tx(msg) => Some(msg.witnesses),
+        other => panic!("expected tx, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_fully_pruned_block_withholds_only_witness_requests() {
+    let temp = TempDir::new().unwrap();
+    let storage = Storage::new(temp.path()).unwrap();
+    let tx = spend_tx(9, 0);
+    let witness = vec![vec![vec![0xab]]];
+    let (block_hash, txids) = store_indexed_witness_block(&storage, 1, vec![tx.clone()]);
+    storage
+        .transactions()
+        .index_wtxid(&tx, Some(&witness))
+        .unwrap();
+    let wtxid = crate::network::txhash::calculate_wtxid(&tx, Some(&witness));
+    assert_eq!(served_witness(&storage, &wtxid, true), Some(witness));
+
+    storage.blocks().remove_witness(&block_hash).unwrap();
+    storage.blocks().remove_block(&block_hash).unwrap();
+    assert!(served_witness(&storage, &txids[0], true).is_none());
+    assert!(served_witness(&storage, &wtxid, true).is_none());
+    assert!(served_witness(&storage, &txids[0], false).is_some());
+}
+
+#[test]
+fn an_emptied_witness_stack_counts_as_pruned() {
+    let temp = TempDir::new().unwrap();
+    let storage = Storage::new(temp.path()).unwrap();
+    let txs = vec![spend_tx(9, 0), spend_tx(9, 1)];
+    let witness = vec![vec![vec![0xab]]];
+    let (block_hash, txids) = store_indexed_witness_block(&storage, 1, txs.clone());
+    for tx in &txs {
+        storage
+            .transactions()
+            .index_wtxid(tx, Some(&witness))
+            .unwrap();
+    }
+    storage
+        .blocks()
+        .store_witness(&block_hash, &[vec![vec![]], witness.clone()])
+        .unwrap();
+    assert!(served_witness(&storage, &txids[0], true).is_none());
+    assert_eq!(served_witness(&storage, &txids[1], true), Some(witness));
+}
+
+#[test]
+fn witnesses_inside_a_wire_body_are_still_served() {
+    let temp = TempDir::new().unwrap();
+    let storage = Storage::new(temp.path()).unwrap();
+    let tx = spend_tx(9, 0);
+    let block = Block {
+        header: BlockHeader {
+            version: 2,
+            prev_block_hash: [1; 32],
+            merkle_root: [2; 32],
+            timestamp: 1_700_000_000,
+            bits: 0x207f_ffff,
+            nonce: 1,
+        },
+        transactions: vec![tx.clone()].into(),
+    };
+    let witness = vec![vec![vec![0xab]]];
+    let wire = blvm_protocol::serialization::block::serialize_block_with_witnesses(
+        &block,
+        std::slice::from_ref(&witness),
+        true,
+    );
+    let hash = storage.blocks().get_block_hash(&block);
+    storage
+        .blocks()
+        .store_block_wire_bytes(&block, 1, &wire)
+        .unwrap();
+    let index = storage.transactions();
+    index.index_transaction(&tx, &hash, 1, 0).unwrap();
+    index.index_wtxid(&tx, Some(&witness)).unwrap();
+    assert_eq!(
+        served_witness(&storage, &calculate_tx_id(&tx), true),
+        Some(witness)
+    );
+}
+
+#[test]
+fn only_a_real_witness_is_recorded_as_one() {
+    let temp = TempDir::new().unwrap();
+    let storage = Storage::new(temp.path()).unwrap();
+    let index = storage.transactions();
+    let tx = spend_tx(9, 0);
+    let txid = calculate_tx_id(&tx);
+    assert!(!index.recorded_witness(&txid, &tx));
+    index.index_transaction(&tx, &[1; 32], 1, 0).unwrap();
+    assert!(!index.recorded_witness(&txid, &tx));
+    index.index_wtxid(&tx, None).unwrap();
+    assert!(!index.recorded_witness(&txid, &tx));
+    index.index_wtxid(&tx, Some(&[vec![]])).unwrap();
+    assert!(!index.recorded_witness(&txid, &tx));
+    index.index_wtxid(&tx, Some(&[vec![vec![]]])).unwrap();
+    assert!(index.recorded_witness(&txid, &tx));
+}
+
+#[tokio::test]
+async fn wtxid_getdata_answers_notfound_for_a_pruned_witness() {
+    let (_t, storage, nm) = network_with_storage();
+    let tx = spend_tx(9, 0);
+    let witness = vec![vec![vec![0xab]]];
+    let (block_hash, _) = store_indexed_witness_block(&storage, 1, vec![tx.clone()]);
+    storage
+        .transactions()
+        .index_wtxid(&tx, Some(&witness))
+        .unwrap();
+    storage.blocks().remove_witness(&block_hash).unwrap();
+    let wtxid = crate::network::txhash::calculate_wtxid(&tx, Some(&witness));
+    for pipelined in [false, true] {
+        let items = tx_items(crate::network::inventory::MSG_WTX, &[wtxid]);
+        let frames = serve_and_collect(&nm, items, pipelined).await;
+        assert_eq!(count_cmd(&frames, b"tx"), 0);
+        assert_eq!(notfound_hashes(&frames), vec![wtxid]);
+    }
+}

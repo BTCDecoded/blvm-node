@@ -168,3 +168,116 @@ async fn blockhash_does_not_fall_back_to_the_mempool() {
         .unwrap_err();
     assert_eq!(err.code, RpcErrorCode::TxNotFound);
 }
+
+fn stored(storage: &Storage, block: &Block) -> ([u8; 32], String) {
+    let hash = storage.blocks().get_block_hash(block);
+    storage.blocks().store_block(block).unwrap();
+    (hash, hash_to_rpc_hex(&hash))
+}
+
+fn id_of(tx: &Transaction) -> String {
+    hash_to_rpc_hex(&calculate_tx_id(tx))
+}
+
+#[tokio::test]
+async fn blockhash_uses_the_witness_of_the_named_block() {
+    let (_temp, storage, rpc) = setup();
+    let tx = spend(3);
+    let (first, first_hex) = stored(&storage, &block(1, vec![tx.clone()]));
+    let (second, second_hex) = stored(&storage, &block(2, vec![spend(4), tx.clone()]));
+    storage
+        .blocks()
+        .store_witness(&first, &[vec![vec![vec![0x01]]]])
+        .unwrap();
+    storage
+        .blocks()
+        .store_witness(&second, &[vec![vec![]], vec![vec![vec![0x02]]]])
+        .unwrap();
+    storage
+        .transactions()
+        .index_transaction(&tx, &first, 1, 0)
+        .unwrap();
+
+    for (hash, witness) in [(first_hex, "01"), (second_hex, "02")] {
+        let reply = rpc
+            .getrawtransaction(&json!([id_of(&tx), true, hash]))
+            .await
+            .unwrap();
+        assert_eq!(reply["vin"][0]["txinwitness"], json!([witness]));
+    }
+}
+
+#[tokio::test]
+async fn blockhash_without_stored_witnesses_serves_the_plain_transaction() {
+    let (_temp, storage, rpc) = setup();
+    let tx = spend(3);
+    let (hash, hash_hex) = stored(&storage, &block(1, vec![spend(4), tx.clone()]));
+    let plain = json!(RawTxRpc::serialize_transaction_with_witness(&tx, None));
+    let params = json!([id_of(&tx), false, hash_hex]);
+    assert_eq!(rpc.getrawtransaction(&params).await.unwrap(), plain);
+    // A witness row too short for this position.
+    storage
+        .blocks()
+        .store_witness(&hash, &[vec![vec![vec![0x01]]]])
+        .unwrap();
+    assert_eq!(rpc.getrawtransaction(&params).await.unwrap(), plain);
+}
+
+#[tokio::test]
+async fn blockhash_errors_use_the_core_code() {
+    let (_temp, storage, rpc) = setup();
+    let (_, hash_hex) = stored(&storage, &block(1, vec![spend(3)]));
+    let txid = id_of(&spend(4));
+    for hash in [hash_hex.clone(), hash_to_rpc_hex(&[7u8; 32])] {
+        let err = rpc
+            .getrawtransaction(&json!([txid, false, hash]))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code.code(), -5);
+    }
+    let err = RawTxRpc::new()
+        .getrawtransaction(&json!([txid, false, hash_hex]))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, RpcErrorCode::BlockNotFound);
+    for bad in [json!(""), json!("abcd"), json!([]), json!({}), json!(true)] {
+        let err = rpc
+            .getrawtransaction(&json!([txid, false, bad]))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::InvalidParams, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn blockhash_lookup_reports_a_corrupt_block() {
+    let (_temp, storage, rpc) = setup();
+    let hash = [8u8; 32];
+    storage
+        .open_tree("blocks")
+        .unwrap()
+        .insert(&hash, b"corrupt")
+        .unwrap();
+    let err = rpc
+        .getrawtransaction(&json!([id_of(&spend(3)), false, hash_to_rpc_hex(&hash)]))
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("storage read failed"),
+        "{}",
+        err.message
+    );
+}
+
+#[tokio::test]
+async fn blockhash_lookup_after_the_body_is_pruned_is_not_found() {
+    let (_temp, storage, rpc) = setup();
+    let tx = spend(3);
+    let (hash, hash_hex) = stored(&storage, &block(1, vec![tx.clone()]));
+    storage.blocks().remove_block(&hash).unwrap();
+    let err = rpc
+        .getrawtransaction(&json!([id_of(&tx), false, hash_hex]))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, RpcErrorCode::BlockNotFound);
+}

@@ -64,7 +64,7 @@ async fn wired() -> Wired {
     let mempool = Arc::new(MempoolManager::new());
     let protocol = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap());
     let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let manager = NetworkManager::new(listen).with_dependencies(
+    let manager = crate::network::NetworkManager::new(listen).with_dependencies(
         protocol,
         Arc::clone(&storage),
         Arc::clone(&mempool),
@@ -1228,6 +1228,178 @@ async fn a_package_the_mempool_refuses_is_rejected() {
                 .is_some()
         );
     }
+}
+
+async fn package_node(coins: u8) -> Wired {
+    let node = wired().await;
+    let mut policy = crate::config::MempoolPolicyConfig::default();
+    policy.require_standard = false;
+    policy.min_relay_fee_rate = 0;
+    policy.min_tx_fee = 0;
+    node.mempool.set_policy_config(Some(policy));
+    let mut set = UtxoSet::default();
+    for tag in 1..=coins {
+        set.insert(
+            package_coin(tag),
+            Arc::new(UTXO {
+                value: 50_000,
+                script_pubkey: vec![OP_1].into(),
+                height: 1,
+                is_coinbase: false,
+            }),
+        );
+    }
+    node.mempool.set_utxo_set_arc(node.manager.utxo_set_arc());
+    node.manager.replace_utxo_snapshot(set).await;
+    node
+}
+
+fn package_coin(tag: u8) -> OutPoint {
+    OutPoint {
+        hash: [tag; 32],
+        index: 0,
+    }
+}
+
+fn package_spend(prevout: OutPoint, value: i64) -> Transaction {
+    let mut tx = spend(prevout, value);
+    tx.inputs[0].script_sig = vec![OP_1];
+    tx
+}
+
+fn package_child(parent: &Transaction) -> Transaction {
+    package_spend(
+        OutPoint {
+            hash: blvm_protocol::block::calculate_tx_id(parent),
+            index: 0,
+        },
+        parent.outputs[0].value - 10_000,
+    )
+}
+
+fn package_wire(txs: &[Transaction]) -> (Vec<u8>, Vec<u8>) {
+    use crate::network::package_relay::TransactionPackage;
+    let id = TransactionPackage::new(txs.to_vec())
+        .unwrap()
+        .package_id
+        .0
+        .to_vec();
+    let msg = crate::network::protocol::PkgTxnMessage {
+        package_id: id.clone(),
+        transactions: txs
+            .iter()
+            .map(blvm_protocol::serialization::serialize_transaction)
+            .collect(),
+    };
+    let wire = ProtocolParser::serialize_message(&ProtocolMessage::PkgTxn(msg)).unwrap();
+    (id, wire)
+}
+
+async fn send_package(
+    node: &mut Wired,
+    txs: &[Transaction],
+) -> Option<crate::network::protocol::PkgTxnRejectMessage> {
+    let (_, wire) = package_wire(txs);
+    node.manager
+        .handle_pkgtxn_request(wire, node.peer)
+        .await
+        .unwrap();
+    let mut reject = None;
+    while let Some(reply) = next_reply(node) {
+        if let ProtocolMessage::PkgTxnReject(msg) = reply {
+            reject = Some(msg);
+        }
+    }
+    reject
+}
+
+fn in_pool(node: &Wired, tx: &Transaction) -> bool {
+    node.mempool
+        .get_transaction(&blvm_protocol::block::calculate_tx_id(tx))
+        .is_some()
+}
+
+#[tokio::test]
+async fn a_fresh_parent_and_child_package_is_accepted() {
+    let mut node = package_node(1).await;
+    let parent = package_spend(package_coin(1), 40_000);
+    let child = package_child(&parent);
+    let txs = [parent, child];
+    assert!(send_package(&mut node, &txs).await.is_none());
+    assert!(txs.iter().all(|tx| in_pool(&node, tx)));
+    // Resending the whole package is accepted too.
+    assert!(send_package(&mut node, &txs).await.is_none());
+}
+
+#[tokio::test]
+async fn several_new_descendants_extend_a_pooled_parent() {
+    let mut node = package_node(1).await;
+    let parent = package_spend(package_coin(1), 40_000);
+    let child = package_child(&parent);
+    let grandchild = package_child(&child);
+    assert!(node.mempool.add_transaction(parent.clone()).unwrap());
+    let txs = [parent, child, grandchild];
+    assert!(send_package(&mut node, &txs).await.is_none());
+    assert!(txs.iter().all(|tx| in_pool(&node, tx)));
+}
+
+#[tokio::test]
+async fn a_partly_refused_package_is_rejected_with_its_id() {
+    let mut node = package_node(1).await;
+    let good = package_spend(package_coin(1), 40_000);
+    let orphan = package_spend(package_coin(9), 40_000);
+    let txs = [good, orphan];
+    let reject = send_package(&mut node, &txs).await.expect("rejection");
+    assert_eq!(reject.package_id, package_wire(&txs).0);
+    assert_eq!(
+        reject.reason,
+        crate::network::package_relay::PackageRejectReason::InvalidStructure as u8
+    );
+    assert_eq!(
+        reject.reason_text.as_deref(),
+        Some("mempool rejected package")
+    );
+    assert!(in_pool(&node, &txs[0]));
+    assert!(!in_pool(&node, &txs[1]));
+}
+
+#[tokio::test]
+async fn a_refused_child_of_a_pooled_parent_is_rejected() {
+    let mut node = package_node(1).await;
+    let parent = package_spend(package_coin(1), 40_000);
+    let mut child = package_child(&parent);
+    child.outputs[0].value = 45_000;
+    assert!(node.mempool.add_transaction(parent.clone()).unwrap());
+    let txs = [parent, child];
+    assert!(send_package(&mut node, &txs).await.is_some());
+    assert!(in_pool(&node, &txs[0]));
+    assert!(!in_pool(&node, &txs[1]));
+}
+
+#[tokio::test]
+async fn a_conflict_after_an_unknown_input_is_refused_up_front() {
+    let mut node = package_node(1).await;
+    let txs = [
+        package_spend(package_coin(9), 40_000),
+        package_spend(package_coin(9), 30_000),
+    ];
+    let reject = send_package(&mut node, &txs).await.expect("rejection");
+    assert_eq!(
+        reject.reason_text.as_deref(),
+        Some("invalid package structure")
+    );
+}
+
+#[tokio::test]
+async fn package_submission_without_a_mempool_manager_reports_success() {
+    let manager = crate::network::NetworkManager::new("127.0.0.1:18499".parse().unwrap());
+    let tx = package_spend(package_coin(1), 40_000);
+    assert!(
+        manager
+            .submit_transactions_to_mempool(&[(tx, None)])
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -3351,11 +3523,8 @@ async fn getblocktxn_reads_segwit_activation_from_the_stored_height() {
     let storage = Arc::new(Storage::new(dir.path()).unwrap());
     let mempool = Arc::new(MempoolManager::new());
     let protocol = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::BitcoinV1).unwrap());
-    let manager = NetworkManager::new("127.0.0.1:0".parse().unwrap()).with_dependencies(
-        protocol,
-        Arc::clone(&storage),
-        Arc::clone(&mempool),
-    );
+    let manager = crate::network::NetworkManager::new("127.0.0.1:0".parse().unwrap())
+        .with_dependencies(protocol, Arc::clone(&storage), Arc::clone(&mempool));
     let peer: SocketAddr = "127.0.0.1:18445".parse().unwrap();
     let (peer_conn, incoming) = Peer::pair_for_testing(peer);
     manager

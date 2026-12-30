@@ -931,6 +931,88 @@ mod tests {
 
     #[test]
     #[serial_test::serial(landlock)]
+    fn no_socket_location_exposes_its_directory() {
+        let dir = tempfile::TempDir::new_in("/tmp").unwrap();
+        let root = dir.path();
+        let (modules, mine) = (root.join("modules"), root.join("data"));
+        let dedicated = root.join("sock");
+        for path in [&modules, &mine, &dedicated] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let own = mine.join("own.txt");
+        std::fs::write(&own, b"own").unwrap();
+        // Beside the database, in the modules directory, and in a dedicated one.
+        for socket_dir in [root, modules.as_path(), dedicated.as_path()] {
+            let secret = socket_dir.join("secret.txt");
+            std::fs::write(&secret, b"secret").unwrap();
+            let ruleset = ModuleLandlock::prepare(
+                Path::new("/bin/cat"),
+                &mine,
+                &socket_dir.join("node.sock"),
+                &modules,
+                SandboxGeneration::Compat,
+            )
+            .unwrap();
+            let run = |program: &str, arg: &Path| {
+                let mut command = Command::new(program);
+                command.arg(arg);
+                ruleset.arm_std(&mut command);
+                command.output().unwrap().status.success()
+            };
+            assert!(run("/bin/cat", &own));
+            assert!(!run("/bin/cat", &secret), "read {}", secret.display());
+            assert!(
+                !run("/bin/ls", socket_dir),
+                "listed {}",
+                socket_dir.display()
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(landlock)]
+    fn a_socket_inside_the_data_dir_keeps_data_access() {
+        let dir = tempfile::TempDir::new_in("/tmp").unwrap();
+        let (modules, mine) = (dir.path().join("modules"), dir.path().join("data"));
+        std::fs::create_dir_all(&modules).unwrap();
+        std::fs::create_dir_all(&mine).unwrap();
+        let own = mine.join("own.txt");
+        std::fs::write(&own, b"own").unwrap();
+        let ruleset = ModuleLandlock::prepare(
+            Path::new("/bin/cat"),
+            &mine,
+            &mine.join("node.sock"),
+            &modules,
+            SandboxGeneration::Compat,
+        )
+        .unwrap();
+        let mut cat = Command::new("/bin/cat");
+        cat.arg(&own);
+        ruleset.arm_std(&mut cat);
+        assert_eq!(cat.output().unwrap().stdout, b"own");
+    }
+
+    #[test]
+    fn a_missing_socket_dir_is_still_refused() {
+        let dir = tempfile::TempDir::new_in("/tmp").unwrap();
+        let (modules, mine) = (dir.path().join("modules"), dir.path().join("data"));
+        std::fs::create_dir_all(&modules).unwrap();
+        std::fs::create_dir_all(&mine).unwrap();
+        let err = ModuleLandlock::prepare(
+            Path::new("/bin/cat"),
+            &mine,
+            &dir.path().join("absent/node.sock"),
+            &modules,
+            SandboxGeneration::Compat,
+        )
+        .err()
+        .expect("missing socket directory");
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(err.to_string().contains("IPC socket directory"));
+    }
+
+    #[test]
+    #[serial_test::serial(landlock)]
     fn compat_generation_allows_tcp_stream_and_denies_udp() {
         let name = format!("blvm-ll-compat-{}", std::process::id());
         let root = PathBuf::from("/tmp").join(name);

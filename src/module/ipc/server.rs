@@ -963,7 +963,7 @@ impl ModuleIpcServer {
 
     /// Start listening for module connections
     pub async fn start<A: NodeAPI + Send + Sync + 'static>(
-        &mut self,
+        &self,
         node_api: Arc<A>,
     ) -> Result<(), ModuleError> {
         #[cfg(unix)]
@@ -974,7 +974,7 @@ impl ModuleIpcServer {
 
     #[cfg(unix)]
     async fn start_unix<A: NodeAPI + Send + Sync + 'static>(
-        &mut self,
+        &self,
         node_api: Arc<A>,
     ) -> Result<(), ModuleError> {
         use tokio::net::{UnixListener, UnixStream};
@@ -1023,7 +1023,7 @@ impl ModuleIpcServer {
 
     #[cfg(windows)]
     async fn start_windows<A: NodeAPI + Send + Sync + 'static>(
-        &mut self,
+        &self,
         node_api: Arc<A>,
     ) -> Result<(), ModuleError> {
         use tokio::net::windows::named_pipe::ServerOptions;

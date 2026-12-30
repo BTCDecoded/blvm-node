@@ -1965,6 +1965,99 @@ mod side_blocks {
         assert_eq!(tip_of(&storage), active[3]);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_reconsiders_activate_the_chain_once() {
+        let (_dir, storage, pool, mining, protocol) = setup();
+        let (mut active, _side) = two_branches(&storage, &mining, 3).await;
+        // Equal work would leave the already active sibling in place.
+        active.push(mine(&storage, &mining).await);
+        let rpc = chain_rpc(&storage, protocol).with_mempool(Some(pool));
+        rpc.invalidate_block(&param(&active[0])).await.unwrap();
+        assert_ne!(tip_of(&storage), *active.last().unwrap());
+
+        let calls: Vec<_> = active
+            .iter()
+            .chain(&active)
+            .map(|hash| {
+                let (rpc, params) = (rpc.clone(), param(hash));
+                tokio::spawn(async move { rpc.reconsider_block(&params).await })
+            })
+            .collect();
+        for call in calls {
+            call.await.unwrap().unwrap();
+        }
+        assert_eq!(tip_of(&storage), *active.last().unwrap());
+        assert!(storage.chain().get_invalid_blocks().unwrap().is_empty());
+        for hash in &active {
+            assert!(storage.transactions().has_block_rows(hash).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_reconsider_still_finishes() {
+        let (_dir, storage, _pool, mining, protocol) = setup();
+        mine(&storage, &mining).await;
+        let tip = mine(&storage, &mining).await;
+        let rpc = chain_rpc(&storage, protocol);
+        rpc.invalidate_block(&param(&tip)).await.unwrap();
+
+        let params = param(&tip);
+        let mut call = Box::pin(rpc.reconsider_block(&params));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // Keep polling until the blocking task has started. A single poll can
+        // return while this call is still waiting for another chain edit.
+        loop {
+            match futures::poll!(call.as_mut()) {
+                std::task::Poll::Ready(result) => {
+                    result.unwrap();
+                    break;
+                }
+                std::task::Poll::Pending => {
+                    if !storage.chain().is_invalid(&tip).unwrap() {
+                        drop(call);
+                        break;
+                    }
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reconsider did not start"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        while tip_of(&storage) != tip {
+            assert!(std::time::Instant::now() < deadline, "tip was not restored");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // The next edit waits for that task and sees its result.
+        rpc.invalidate_block(&params).await.unwrap();
+        assert_ne!(tip_of(&storage), tip);
+    }
+
+    #[tokio::test]
+    async fn blockhash_lookup_matches_the_index_on_a_mined_block() {
+        let (_dir, storage, pool, mining, protocol) = setup();
+        let tip = mine(&storage, &mining).await;
+        let block = storage.blocks().get_block(&tip).unwrap().unwrap();
+        let txid = calculate_tx_id(&block.transactions[0]);
+        let raw =
+            crate::rpc::rawtx::RawTxRpc::with_dependencies(Arc::clone(&storage), pool, None, None);
+        let hex = crate::storage::hashing::hash_to_rpc_hex;
+        let indexed = raw
+            .getrawtransaction(&serde_json::json!([hex(&txid), true]))
+            .await
+            .unwrap();
+        let scoped = serde_json::json!([hex(&txid), true, hex(&tip)]);
+        assert_eq!(raw.getrawtransaction(&scoped).await.unwrap(), indexed);
+
+        chain_rpc(&storage, protocol)
+            .invalidate_block(&param(&tip))
+            .await
+            .unwrap();
+        assert!(raw.getrawtransaction(&param(&txid)).await.is_err());
+        assert_eq!(raw.getrawtransaction(&scoped).await.unwrap(), indexed);
+    }
+
     #[tokio::test]
     async fn equal_work_branches_resolve_the_same_way() {
         let (_dir, storage, _pool, mining, protocol) = setup();

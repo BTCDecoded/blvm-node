@@ -359,6 +359,22 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn handle_ban_list_still_reports_old_timestamps_as_old() {
+        let nm = NetworkManager::new("127.0.0.1:18420".parse().unwrap());
+        let peer: SocketAddr = "127.0.0.1:18422".parse().unwrap();
+        for is_full in [true, false] {
+            let mut list = full_list(vec![]);
+            list.is_full = is_full;
+            list.timestamp = 0;
+            let err = nm.handle_ban_list(peer, list.clone()).await.unwrap_err();
+            assert!(err.to_string().contains("old"), "{err}");
+            list.timestamp = i64::MAX as u64;
+            let err = nm.handle_ban_list(peer, list).await.unwrap_err();
+            assert!(err.to_string().contains("future"), "{err}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn handle_ban_list_hash_only_skips_merge() {
         let listen: SocketAddr = "127.0.0.1:18420".parse().unwrap();
         let peer: SocketAddr = "127.0.0.1:18422".parse().unwrap();

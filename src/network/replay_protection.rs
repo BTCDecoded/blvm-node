@@ -290,6 +290,42 @@ mod tests {
     }
 
     #[test]
+    fn both_validators_classify_extreme_values_alike() {
+        let check = |timestamp, max_age| {
+            let plain = ReplayProtection::validate_timestamp(timestamp, max_age);
+            let custom =
+                ReplayProtection::validate_timestamp_with_tolerance(timestamp, max_age, 300);
+            let kind = |r: Result<()>| match r {
+                Ok(()) => "ok",
+                Err(e) if e.to_string().contains("future") => "future",
+                Err(_) => "old",
+            };
+            assert_eq!(kind(plain), kind(custom));
+            kind(ReplayProtection::validate_timestamp(timestamp, max_age))
+        };
+        assert_eq!(check(i64::MIN, 0), "old");
+        assert_eq!(check(i64::MIN + 1, 60), "old");
+        assert_eq!(check(i64::MAX, u64::MAX), "future");
+        for limit in [i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+            assert_eq!(check(0, limit), "ok");
+        }
+        let err = ReplayProtection::validate_timestamp_with_tolerance(i64::MIN, 60, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&i64::MAX.to_string()), "{err}");
+        assert!(ReplayProtection::validate_timestamp_with_tolerance(i64::MAX, 60, 1 << 63).is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_extreme_timestamp_does_not_consume_a_message_id() {
+        let protection = ReplayProtection::new();
+        assert!(protection.check_message_id("id", i64::MIN).await.is_err());
+        assert!(protection.check_message_id("id", i64::MAX).await.is_err());
+        let now = current_timestamp() as i64;
+        assert!(protection.check_message_id("id", now).await.is_ok());
+    }
+
+    #[test]
     fn test_timestamp_validation() {
         let now = current_timestamp() as i64;
 
