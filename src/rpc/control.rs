@@ -628,10 +628,12 @@ impl ControlRpc {
             .module_manager
             .as_ref()
             .ok_or_else(|| RpcError::internal_error("Module system not available".to_string()))?;
-        let manager = mgr.lock().await;
-        let ipc_server = manager
-            .ipc_server()
-            .ok_or_else(|| RpcError::internal_error("IPC server not available".to_string()))?;
+        let ipc_server = {
+            let manager = mgr.lock().await;
+            manager
+                .ipc_server()
+                .ok_or_else(|| RpcError::internal_error("IPC server not available".to_string()))?
+        };
         let specs = ipc_server.lock().await.get_cli_specs().await;
         // Convert to JSON: use spec.name as key for blvm CLI building
         let mut result = serde_json::Map::new();
@@ -658,10 +660,12 @@ impl ControlRpc {
             .module_manager
             .as_ref()
             .ok_or_else(|| RpcError::internal_error("Module system not available".to_string()))?;
-        let manager = mgr.lock().await;
-        let ipc_server = manager
-            .ipc_server()
-            .ok_or_else(|| RpcError::internal_error("IPC server not available".to_string()))?;
+        let ipc_server = {
+            let manager = mgr.lock().await;
+            manager
+                .ipc_server()
+                .ok_or_else(|| RpcError::internal_error("IPC server not available".to_string()))?
+        };
         let module_name = params.get(0).and_then(|p| p.as_str()).ok_or_else(|| {
             RpcError::invalid_params("runmodulecli requires module_name".to_string())
         })?;
@@ -934,5 +938,58 @@ mod help_health_tests {
         assert!(memory["locked"].get("used").is_none());
         assert!(memory.get("chunks_used").is_none());
         assert_eq!(rpc.getmemoryinfo(&json!(["mallocinfo"])).await.unwrap(), "");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn module_cli_rpcs_answer_while_the_ipc_server_is_listening() {
+        use crate::module::api::node_api::NodeApiImpl;
+        use crate::module::manager::ModuleManager;
+        use crate::storage::Storage;
+
+        let temp = tempfile::tempdir().unwrap();
+        let manager = Arc::new(tokio::sync::Mutex::new(ModuleManager::new(
+            temp.path(),
+            temp.path(),
+            temp.path(),
+        )));
+        let socket = manager.lock().await.ipc_socket_path();
+        let node = NodeApiImpl::new(Arc::new(Storage::new(temp.path().join("db")).unwrap()));
+        manager
+            .lock()
+            .await
+            .start(&socket, Arc::new(node))
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !manager.lock().await.ipc_ready() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let rpc = ControlRpc::new().with_module_manager(Arc::clone(&manager));
+        let specs = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rpc.getmoduleclispecs(&json!([])),
+        )
+        .await
+        .expect("getmoduleclispecs blocked on the IPC server")
+        .unwrap();
+        assert_eq!(specs, json!({}));
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rpc.runmodulecli(&json!(["missing", "ping"])),
+        )
+        .await
+        .expect("runmodulecli blocked on the IPC server")
+        .unwrap_err();
+        assert!(
+            err.message.contains("No module with CLI name"),
+            "{}",
+            err.message
+        );
+        manager.lock().await.shutdown().await.unwrap();
     }
 }

@@ -1,4 +1,5 @@
 use super::RawTxRpc;
+use crate::config::RequestTimeoutConfig;
 use crate::node::mempool::MempoolManager;
 use crate::rpc::errors::RpcErrorCode;
 use crate::storage::Storage;
@@ -9,6 +10,7 @@ use blvm_protocol::{
 };
 use serde_json::json;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn spend(tag: u8) -> Transaction {
     Transaction {
@@ -280,4 +282,46 @@ async fn blockhash_lookup_after_the_body_is_pruned_is_not_found() {
         .await
         .unwrap_err();
     assert_eq!(err.code, RpcErrorCode::BlockNotFound);
+}
+
+#[test]
+fn blockhash_lookup_reports_a_storage_timeout() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (_temp, storage, rpc) = setup();
+        let tx = spend(3);
+        let (_, hash_hex) = stored(&storage, &block(1, vec![tx.clone()]));
+        let rpc = rpc.with_request_timeouts(Some(RequestTimeoutConfig {
+            storage_timeout_seconds: 1,
+            ..Default::default()
+        }));
+
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let started = Arc::new(AtomicBool::new(false));
+        let started_flag = Arc::clone(&started);
+        let blocker = tokio::task::spawn_blocking(move || {
+            started_flag.store(true, Ordering::SeqCst);
+            let _ = wait.recv();
+        });
+        while !started.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+
+        let err = rpc
+            .getrawtransaction(&json!([id_of(&tx), false, hash_hex]))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("Timeout getting block from storage"),
+            "{}",
+            err.message
+        );
+        let _ = release.send(());
+        blocker.await.unwrap();
+    });
 }

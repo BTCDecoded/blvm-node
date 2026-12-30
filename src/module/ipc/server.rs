@@ -52,6 +52,7 @@ pub trait WasmInvoker: Send + Sync {
 }
 
 /// IPC server that handles module connections
+#[derive(Clone)]
 pub struct ModuleIpcServer {
     /// Socket/pipe path where server listens
     socket_path: PathBuf,
@@ -240,11 +241,9 @@ impl Drop for AbortOnDrop {
 
 /// Lock-free handle to IPC server state needed for cross-task invocations.
 ///
-/// Holding the full `Arc<Mutex<ModuleIpcServer>>` across an await would deadlock
-/// because `start()` holds that Mutex for its entire lifetime.  This struct carries
-/// only the individually `Arc`-wrapped fields required by `invoke_module_api`, so
-/// callers (e.g. `IpcForwardingModuleAPI`) can operate concurrently without
-/// contending with the server loop.
+/// This struct carries only the individually `Arc`-wrapped fields required by
+/// `invoke_module_api`, so callers (e.g. `IpcForwardingModuleAPI`) can operate
+/// concurrently without locking the server.
 #[derive(Clone)]
 pub struct ModuleIpcHandle {
     pub(crate) outgoing_tx_by_module:
@@ -302,7 +301,7 @@ impl ModuleIpcHandle {
         self.cli_registry.write().await.remove(module_id);
     }
 
-    /// Register a CLI spec without locking the IPC server (the accept loop holds that mutex).
+    /// Register a CLI spec without locking the IPC server.
     pub async fn register_cli_spec(&self, module_id: String, spec: CliSpec) {
         self.cli_registry.write().await.insert(module_id, spec);
     }
@@ -315,7 +314,7 @@ impl ModuleIpcHandle {
 
     /// Record an id the node minted. Handshake rejects every other id.
     ///
-    /// Safe to call while `start` holds the server mutex: the set is its own lock.
+    /// The issued-id set has its own lock.
     pub fn issue_module_id(&self, module_id: &str) {
         self.issue_module_id_with_protocol(module_id, 0);
     }
@@ -350,7 +349,7 @@ impl ModuleIpcHandle {
             .contains_key(module_id)
     }
 
-    /// RPC request channel for a connected module. Safe while `start` holds the server mutex.
+    /// RPC request channel for a connected module.
     /// The server ignores the leading `u64` and assigns its own correlation ID.
     pub async fn get_rpc_channel(
         &self,

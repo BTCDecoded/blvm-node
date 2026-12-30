@@ -1038,8 +1038,10 @@ fn a_pruned_witness_is_not_served_stripped() {
         index.index_wtxid(&txs[i], Some(&witness)).unwrap();
     }
     index.index_wtxid(&txs[2], Some(&[Vec::new()])).unwrap();
-    // Reindexing restores the stripped size older entries carry.
-    index.index_transaction(&txs[3], &block_hash, 1, 3).unwrap();
+    // Reindexing keeps the recorded witness size.
+    index.index_transaction(&txs[0], &block_hash, 1, 0).unwrap();
+    // Older entries kept the stripped size after the witness hash was stored.
+    index.store_stripped_size_for_test(&txs[3]).unwrap();
     let wtxid = |i: usize| crate::network::txhash::calculate_wtxid(&txs[i], Some(&witness));
     let served = |hash: &[u8; 32], with_witness: bool, state: &mut TxServeState| {
         build_tx_wire_bounded(
@@ -1063,6 +1065,7 @@ fn a_pruned_witness_is_not_served_stripped() {
     assert!(!served(&txids[1], true, &mut state));
     assert!(!served(&wtxid(0), true, &mut state));
     assert!(!served(&wtxid(3), true, &mut state));
+    assert!(!served(&txids[3], true, &mut state));
     assert!(served(&txids[2], true, &mut state));
     assert!(served(&txids[0], false, &mut state));
 }
@@ -1239,6 +1242,25 @@ fn only_a_real_witness_is_recorded_as_one() {
     assert!(!index.recorded_witness(&txid, &tx));
     index.index_wtxid(&tx, Some(&[vec![vec![]]])).unwrap();
     assert!(index.recorded_witness(&txid, &tx));
+    assert!(index.witness_request_needs_witness(&txid, &tx));
+
+    // A stripped size still needs a witness once the wtxid map is in use and
+    // the identity key is gone.
+    index.store_stripped_size_for_test(&tx).unwrap();
+    assert!(!index.recorded_witness(&txid, &tx));
+    assert!(index.witness_request_needs_witness(&txid, &tx));
+}
+
+#[test]
+fn a_legacy_identity_key_still_allows_a_stripped_witness_request() {
+    let temp = TempDir::new().unwrap();
+    let storage = Storage::new(temp.path()).unwrap();
+    let index = storage.transactions();
+    let tx = spend_tx(9, 0);
+    let txid = calculate_tx_id(&tx);
+    index.index_transaction(&tx, &[1; 32], 1, 0).unwrap();
+    index.index_wtxid(&tx, None).unwrap();
+    assert!(!index.witness_request_needs_witness(&txid, &tx));
 }
 
 #[tokio::test]

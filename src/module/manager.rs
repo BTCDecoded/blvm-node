@@ -38,8 +38,7 @@ pub struct ModuleManager {
     /// IPC server reference (for getmoduleclispecs, etc.)
     #[cfg(unix)]
     ipc_server: Option<Arc<tokio::sync::Mutex<ModuleIpcServer>>>,
-    /// Lock-free handle to IPC server state — use this for cross-task calls to
-    /// avoid deadlocking with the server's own Mutex (held for its entire lifetime).
+    /// Lock-free handle to IPC server state for cross-task calls.
     #[cfg(unix)]
     ipc_handle: Option<crate::module::ipc::server::ModuleIpcHandle>,
     /// Crash notification receiver (mutable so it can be moved to handler)
@@ -803,14 +802,16 @@ impl ModuleManager {
                     ))
                     .await;
             }
+            // `start` runs on a clone that shares the server's tables, so the
+            // mutex stays free for `getmoduleclispecs` and `runmodulecli`.
+            let starter = ipc_server.clone();
             let ipc_server = Arc::new(tokio::sync::Mutex::new(ipc_server));
             self.ipc_server = Some(Arc::clone(&ipc_server));
             self.spawner.set_ipc_handle(ipc_handle.clone());
             self.ipc_handle = Some(ipc_handle);
             self.node_socket_path = Some(socket_path.as_ref().to_path_buf());
             let node_api_clone = Arc::clone(&node_api);
-            let server_handle =
-                tokio::spawn(async move { ipc_server.lock().await.start(node_api_clone).await });
+            let server_handle = tokio::spawn(async move { starter.start(node_api_clone).await });
             self.ipc_server_handle = Some(server_handle);
         } // end #[cfg(unix)]
 
@@ -2944,5 +2945,34 @@ entry_point = "{name}"
         let manager = ModuleManager::new(temp.path(), temp.path(), &sockets);
         assert!(!manager.ipc_ready());
         assert_eq!(manager.ipc_socket_path(), sockets.join("node.sock"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_specs_are_readable_while_the_ipc_server_is_listening() {
+        use crate::module::api::node_api::NodeApiImpl;
+        use crate::storage::Storage;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut manager = ModuleManager::new(temp.path(), temp.path(), temp.path());
+        let socket = manager.ipc_socket_path();
+        let node = NodeApiImpl::new(Arc::new(Storage::new(temp.path().join("db")).unwrap()));
+        manager.start(&socket, Arc::new(node)).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !manager.ipc_ready() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let server = manager.ipc_server().unwrap();
+        let specs = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            server.lock().await.get_cli_specs().await
+        })
+        .await
+        .expect("IPC server mutex stayed locked");
+        assert!(specs.is_empty());
+        manager.shutdown().await.unwrap();
     }
 }

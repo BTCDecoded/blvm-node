@@ -548,7 +548,7 @@ fn build_tx_wire_bounded(
             witnesses = from_pool;
         } else if include_witness
             && witnesses.iter().all(|stack| stack.is_empty())
-            && (indexed_txid != *hash || txindex.recorded_witness(&txid, &tx))
+            && (indexed_txid != *hash || txindex.witness_request_needs_witness(&txid, &tx))
         {
             // The witness was pruned. A stripped copy would be invalid.
             return Ok(None);
@@ -576,7 +576,7 @@ fn build_tx_wire_bounded(
             witnesses = from_pool;
         } else if include_witness
             && witnesses.iter().all(|stack| stack.is_empty())
-            && txindex.recorded_witness(hash, &tx)
+            && txindex.witness_request_needs_witness(hash, &tx)
         {
             // The witness was pruned. A stripped copy would be invalid.
             return Ok(None);
