@@ -1465,3 +1465,22 @@ async fn reconsider_stops_on_a_cycle_in_the_index() {
         assert_eq!(entry.status, BlockIndexStatus::Valid);
     }
 }
+
+#[tokio::test]
+async fn reconsider_waits_for_an_earlier_chain_edit() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(Storage::new(temp.path()).unwrap());
+    let hash = [5u8; 32];
+    storage.chain().mark_invalid(&hash).unwrap();
+    let rpc = BlockchainRpc::with_dependencies(Arc::clone(&storage));
+    let params = json!([crate::storage::hashing::hash_to_rpc_hex(&hash)]);
+
+    let earlier = CHAIN_EDIT.lock().await;
+    let mut call = std::pin::pin!(rpc.reconsider_block(&params));
+    let wait = std::time::Duration::from_millis(50);
+    assert!(tokio::time::timeout(wait, &mut call).await.is_err());
+    assert_eq!(storage.chain().get_invalid_blocks().unwrap(), vec![hash]);
+    drop(earlier);
+    call.await.unwrap();
+    assert!(storage.chain().get_invalid_blocks().unwrap().is_empty());
+}

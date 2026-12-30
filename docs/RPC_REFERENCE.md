@@ -263,7 +263,7 @@ Permanently marks a block as invalid.
 
 ### reconsiderblock
 
-Removes invalidation status of a block.
+Removes invalidation status of a block, its ancestors, and its descendants, then activates the best valid chain.
 
 **Parameters**:
 1. `blockhash` (string, required) - Block hash to reconsider

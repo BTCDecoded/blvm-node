@@ -215,6 +215,10 @@ fn in_money_range(value: i64) -> bool {
     (0..=MAX_MONEY).contains(&value)
 }
 
+/// One `invalidateblock` or `reconsiderblock` at a time. A reconsider keeps
+/// running after its caller times out, so a retry must wait for it.
+static CHAIN_EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Blockchain RPC methods
 #[derive(Clone)]
 pub struct BlockchainRpc {
@@ -2174,6 +2178,7 @@ impl BlockchainRpc {
             decode_hash32(blockhash).map_err(|e| anyhow::anyhow!("Invalid block hash: {e}"))?;
 
         if let Some(ref storage) = self.storage {
+            let _edit = CHAIN_EDIT.lock().await;
             let disconnected = self.disconnect_invalid_block(storage, &hash)?;
             storage.chain().mark_invalid(&hash)?;
             self.update_mempool_after_invalidate(storage, &disconnected);
@@ -2227,7 +2232,9 @@ impl BlockchainRpc {
         if let Some(ref storage) = self.storage {
             let rpc = self.clone();
             let storage = Arc::clone(storage);
+            let edit = CHAIN_EDIT.lock().await;
             tokio::task::spawn_blocking(move || {
+                let _edit = edit;
                 rpc.reset_block_failure_flags(&storage, &hash)?;
                 rpc.activate_best_valid_tip(&storage)
             })

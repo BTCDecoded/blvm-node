@@ -1066,3 +1066,62 @@ fn a_pruned_witness_is_not_served_stripped() {
     assert!(served(&txids[2], true, &mut state));
     assert!(served(&txids[0], false, &mut state));
 }
+
+#[tokio::test]
+async fn getdata_answers_notfound_for_a_pruned_witness() {
+    let (_t, storage, nm) = network_with_storage();
+    let tx = spend_tx(9, 0);
+    let (block_hash, txids) = store_indexed_witness_block(&storage, 1, vec![tx.clone()]);
+    storage
+        .transactions()
+        .index_wtxid(&tx, Some(&[vec![vec![0xab]]]))
+        .unwrap();
+    storage.blocks().remove_witness(&block_hash).unwrap();
+    for pipelined in [false, true] {
+        let frames = serve_and_collect(&nm, tx_items(MSG_WITNESS_TX, &txids), pipelined).await;
+        assert_eq!(count_cmd(&frames, b"tx"), 0);
+        assert_eq!(notfound_hashes(&frames), txids);
+    }
+}
+
+#[test]
+fn a_mempool_witness_stands_in_for_a_pruned_one() {
+    let temp = TempDir::new().unwrap();
+    let storage = Storage::new(temp.path()).unwrap();
+    let mut tx = spend_tx(9, 0);
+    let mut script_sig = vec![0x3c];
+    script_sig.extend([0x01; 60]);
+    tx.inputs[0].script_sig = script_sig;
+    let mut script = vec![0x76, 0xa9, 0x14];
+    script.extend([0u8; 20]);
+    script.extend([0x88, 0xac]);
+    tx.outputs[0].value = 100_000;
+    tx.outputs[0].script_pubkey = script;
+    let witness = vec![vec![vec![0x01u8]]];
+    let mempool = Arc::new(MempoolManager::new());
+    assert!(
+        mempool
+            .add_transaction_with_witness(tx.clone(), Some(witness.clone()))
+            .unwrap()
+    );
+    let (block_hash, txids) = store_indexed_witness_block(&storage, 1, vec![tx.clone()]);
+    storage
+        .transactions()
+        .index_wtxid(&tx, Some(&witness))
+        .unwrap();
+    storage.blocks().remove_witness(&block_hash).unwrap();
+
+    let bytes = build_tx_wire(
+        storage.transactions().as_ref(),
+        storage.blocks().as_ref(),
+        Some(&mempool),
+        &txids[0],
+        true,
+    )
+    .unwrap()
+    .expect("tx wire");
+    match ProtocolParser::parse_message(&bytes).unwrap() {
+        ProtocolMessage::Tx(msg) => assert_eq!(msg.witnesses, witness),
+        other => panic!("expected tx, got {other:?}"),
+    }
+}

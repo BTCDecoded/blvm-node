@@ -1757,8 +1757,8 @@ impl RpcServer {
             "getmoduleaudit" => self.control.getmoduleaudit(&params).await,
             "runmodulecli" => self.control.runmodulecli(&params).await,
             "getdescriptorinfo" | "analyzepsbt" => {
-                let overrides = self.rpc_core_overrides.read().await;
-                if let Some((_, handler)) = overrides.get(method) {
+                if let Some(handler) = Self::module_handler(&self.rpc_core_overrides, method).await
+                {
                     return handler.handle(params).await;
                 }
                 Err(errors::RpcError::new(
@@ -1772,20 +1772,27 @@ impl RpcServer {
 
             _ => {
                 // Check core overrides first, then extension endpoints.
+                if let Some(handler) = Self::module_handler(&self.rpc_core_overrides, method).await
                 {
-                    let overrides = self.rpc_core_overrides.read().await;
-                    if let Some((_, handler)) = overrides.get(method) {
-                        return handler.handle(params).await;
-                    }
+                    return handler.handle(params).await;
                 }
-                let endpoints = self.module_endpoints.read().await;
-                if let Some((_, handler)) = endpoints.get(method) {
+                if let Some(handler) = Self::module_handler(&self.module_endpoints, method).await {
                     handler.handle(params).await
                 } else {
                     Err(errors::RpcError::method_not_found(method))
                 }
             }
         }
+    }
+
+    /// Look up a module handler and release the registry lock, so a call in
+    /// flight does not hold up registration or cleanup.
+    async fn module_handler(
+        registry: &tokio::sync::RwLock<HashMap<String, (String, Arc<dyn ModuleRpcHandler>)>>,
+        method: &str,
+    ) -> Option<Arc<dyn ModuleRpcHandler>> {
+        let registry = registry.read().await;
+        registry.get(method).map(|(_, handler)| Arc::clone(handler))
     }
 
     /// Register a module extension RPC endpoint (non-core methods only).
@@ -2036,5 +2043,48 @@ mod batch_cap_tests {
                 panic!("second batch should be 429, got {response_json}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod module_dispatch_tests {
+    use super::*;
+
+    /// Unregisters its own module while the call is still running.
+    struct Unloading(Arc<RpcServer>);
+
+    #[async_trait::async_trait]
+    impl ModuleRpcHandler for Unloading {
+        async fn handle(&self, params: Value) -> Result<Value, errors::RpcError> {
+            self.0.unregister_all_for_module("m").await;
+            Ok(params)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_running_module_call_does_not_hold_the_registry() {
+        let server = Arc::new(RpcServer::new("127.0.0.1:0".parse().unwrap()));
+        let handler: Arc<dyn ModuleRpcHandler> = Arc::new(Unloading(Arc::clone(&server)));
+        server
+            .register_module_endpoint("m_ext".into(), "m".into(), Arc::clone(&handler))
+            .await
+            .unwrap();
+        let wait = std::time::Duration::from_secs(5);
+        let call = server.call_method("m_ext", json!([1]));
+        assert_eq!(
+            tokio::time::timeout(wait, call).await.unwrap().unwrap(),
+            json!([1])
+        );
+
+        server
+            .register_core_rpc_override("analyzepsbt".into(), "m".into(), handler)
+            .await
+            .unwrap();
+        let call = server.call_method("analyzepsbt", json!([2]));
+        assert_eq!(
+            tokio::time::timeout(wait, call).await.unwrap().unwrap(),
+            json!([2])
+        );
+        assert!(server.call_method("analyzepsbt", json!([])).await.is_err());
     }
 }

@@ -706,6 +706,7 @@ impl ModuleIpcServer {
     }
 
     /// Get RPC request channel for a module (for RPC endpoint registration)
+    /// The server ignores the leading `u64` and assigns its own correlation ID.
     pub async fn get_rpc_channel(
         &self,
         module_id: &str,
@@ -1610,15 +1611,16 @@ impl ConnectionCtx {
             by_module.remove(&module_id);
         }
         {
-            self.ipc_sessions_claimed.lock().await.remove(&module_id);
-        }
-        {
             let mut channels = self.rpc_channels.write().await;
             channels.remove(&module_id);
         }
         {
             let mut registry = self.cli_registry.write().await;
             registry.remove(&module_id);
+        }
+        // Only now, or a reconnect could register channels this cleanup removes.
+        {
+            self.ipc_sessions_claimed.lock().await.remove(&module_id);
         }
 
         // Close outgoing channel (will cause writer task to exit)

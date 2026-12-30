@@ -895,34 +895,36 @@ mod tests {
         let socket = shared.join("node.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
 
-        let ruleset = ModuleLandlock::prepare(
-            Path::new("/bin/cat"),
-            &mine,
-            &socket,
-            &modules,
-            SandboxGeneration::Compat,
-        )
-        .expect("landlock ruleset");
-        let mut cat = Command::new("/bin/cat");
-        cat.arg(&secret);
-        ruleset.arm_std(&mut cat);
-        let out = cat.output().expect("spawn cat");
-        assert!(!out.status.success(), "read a sibling module's file");
+        for generation in [SandboxGeneration::Compat, SandboxGeneration::Strict] {
+            let ruleset = ModuleLandlock::prepare(
+                Path::new("/bin/cat"),
+                &mine,
+                &socket,
+                &modules,
+                generation,
+            )
+            .expect("landlock ruleset");
+            let mut cat = Command::new("/bin/cat");
+            cat.arg(&secret);
+            ruleset.arm_std(&mut cat);
+            let out = cat.output().expect("spawn cat");
+            assert!(!out.status.success(), "read a sibling module's file");
 
-        let python = Path::new("/usr/bin/python3");
-        if python.exists() {
-            let mut unix = Command::new(python);
-            unix.args([
-                "-c",
-                "import socket,sys\n\
-                 s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n\
-                 s.connect(sys.argv[1])\n",
-                &socket.to_string_lossy(),
-            ]);
-            ruleset.arm_std(&mut unix);
-            let out = unix.output().expect("spawn python unix");
-            let err = String::from_utf8_lossy(&out.stderr);
-            assert!(out.status.success(), "AF_UNIX connect failed: {err}");
+            let python = Path::new("/usr/bin/python3");
+            if python.exists() {
+                let mut unix = Command::new(python);
+                unix.args([
+                    "-c",
+                    "import socket,sys\n\
+                     s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n\
+                     s.connect(sys.argv[1])\n",
+                    &socket.to_string_lossy(),
+                ]);
+                ruleset.arm_std(&mut unix);
+                let out = unix.output().expect("spawn python unix");
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success(), "AF_UNIX connect failed: {err}");
+            }
         }
         let _ = std::fs::remove_dir_all(&root);
     }

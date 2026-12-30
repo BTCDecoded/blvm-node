@@ -1188,18 +1188,25 @@ async fn a_package_the_mempool_refuses_is_rejected() {
         index: 0,
     });
     let funded = make(prev);
-    // The second copy of the funded package is already pooled, so it stands.
-    for (tx, expect_reject) in [
-        (orphan, true),
-        (funded.clone(), false),
-        (funded.clone(), false),
+    let mut child = make(OutPoint {
+        hash: calculate_tx_id(&funded),
+        index: 0,
+    });
+    child.outputs[0].value = 20_000;
+    // Already pooled members count as accepted, and their children still enter.
+    for (txs, expect_reject) in [
+        (vec![orphan], true),
+        (vec![funded.clone()], false),
+        (vec![funded.clone()], false),
+        (vec![funded.clone(), child.clone()], false),
     ] {
-        let id = TransactionPackage::new(vec![tx.clone()])
-            .unwrap()
-            .package_id;
+        let id = TransactionPackage::new(txs.clone()).unwrap().package_id;
         let msg = PkgTxnMessage {
             package_id: id.0.to_vec(),
-            transactions: vec![blvm_protocol::serialization::serialize_transaction(&tx)],
+            transactions: txs
+                .iter()
+                .map(blvm_protocol::serialization::serialize_transaction)
+                .collect(),
         };
         let wire = ProtocolParser::serialize_message(&ProtocolMessage::PkgTxn(msg)).unwrap();
         node.manager
@@ -1214,11 +1221,13 @@ async fn a_package_the_mempool_refuses_is_rejected() {
         let relay = node.manager.package_relay().lock().unwrap();
         assert!(relay.get_package(&id).is_none());
     }
-    assert!(
-        node.mempool
-            .get_transaction(&calculate_tx_id(&funded))
-            .is_some()
-    );
+    for tx in [funded, child] {
+        assert!(
+            node.mempool
+                .get_transaction(&calculate_tx_id(&tx))
+                .is_some()
+        );
+    }
 }
 
 #[tokio::test]

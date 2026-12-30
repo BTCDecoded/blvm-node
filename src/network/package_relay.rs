@@ -406,40 +406,39 @@ fn package_combined_fee(
     let mut total_fee = 0u64;
     let mut unknown_input = false;
     for (i, tx) in transactions.iter().enumerate() {
-        if let Some(output_total) = output_sum_sats(tx) {
-            let mut input_total = 0u64;
-            let mut within_money = true;
-            for input in &tx.inputs {
-                if !spent.insert(input.prevout) {
-                    return Err(PackageError::Conflict);
-                }
-                let sats = if let Some(utxo) = utxo_set.get(&input.prevout) {
-                    money_sats(utxo.value)
-                } else if let Some(&parent_i) = created.get(&input.prevout.hash) {
-                    let output = transactions[parent_i]
-                        .outputs
-                        .get(input.prevout.index as usize)
-                        .ok_or(PackageError::Conflict)?;
-                    money_sats(output.value)
-                } else {
-                    // Keep scanning so a later conflict is still caught.
-                    unknown_input = true;
-                    continue;
-                };
-                let Some(sats) = sats else {
-                    continue;
-                };
-                match add_money(input_total, sats) {
-                    Some(sum) => input_total = sum,
-                    None => {
-                        within_money = false;
-                        break;
-                    }
-                }
+        // An unpriceable output still leaves its inputs to check.
+        let output_total = output_sum_sats(tx);
+        let mut input_total = 0u64;
+        let mut within_money = output_total.is_some();
+        for input in &tx.inputs {
+            if !spent.insert(input.prevout) {
+                return Err(PackageError::Conflict);
             }
-            if within_money {
-                total_fee = total_fee.saturating_add(input_total.saturating_sub(output_total));
+            let sats = if let Some(utxo) = utxo_set.get(&input.prevout) {
+                money_sats(utxo.value)
+            } else if let Some(&parent_i) = created.get(&input.prevout.hash) {
+                let output = transactions[parent_i]
+                    .outputs
+                    .get(input.prevout.index as usize)
+                    .ok_or(PackageError::Conflict)?;
+                money_sats(output.value)
+            } else if output_total.is_none() {
+                continue;
+            } else {
+                // Keep scanning so a later conflict is still caught.
+                unknown_input = true;
+                continue;
+            };
+            let Some(sats) = sats else {
+                continue;
+            };
+            match add_money(input_total, sats) {
+                Some(sum) => input_total = sum,
+                None => within_money = false,
             }
+        }
+        if let (true, Some(output_total)) = (within_money, output_total) {
+            total_fee = total_fee.saturating_add(input_total.saturating_sub(output_total));
         }
         created.insert(calculate_tx_id(tx), i);
     }
@@ -561,7 +560,8 @@ mod tests {
             },
             100,
         );
-        for second in [double_spend, missing_output] {
+        let unpriced = spend(absent, -1);
+        for second in [double_spend, missing_output, unpriced] {
             let result =
                 TransactionPackage::new_with_utxo_set(vec![first.clone(), second], Some(&utxo_set));
             assert!(matches!(result, Err(PackageError::Conflict)));

@@ -136,3 +136,35 @@ async fn blockhash_limits_the_search_to_that_block() {
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn blockhash_does_not_fall_back_to_the_mempool() {
+    let (_temp, storage, rpc) = setup();
+    let block = block(1, vec![spend(3)]);
+    let hash = hash_to_rpc_hex(&storage.blocks().get_block_hash(&block));
+    storage.blocks().store_block(&block).unwrap();
+
+    let mut tx = spend(6);
+    let mut script_sig = vec![0x3c];
+    script_sig.extend([0x01; 60]);
+    tx.inputs[0].script_sig = script_sig;
+    let mut script = vec![0x76, 0xa9, 0x14];
+    script.extend([0u8; 20]);
+    script.extend([0x88, 0xac]);
+    tx.outputs[0].value = 100_000;
+    tx.outputs[0].script_pubkey = script;
+    assert!(
+        rpc.mempool
+            .as_ref()
+            .unwrap()
+            .add_transaction(tx.clone())
+            .unwrap()
+    );
+    let txid = hash_to_rpc_hex(&calculate_tx_id(&tx));
+    assert!(rpc.getrawtransaction(&json!([txid])).await.is_ok());
+    let err = rpc
+        .getrawtransaction(&json!([txid, false, hash]))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, RpcErrorCode::TxNotFound);
+}
