@@ -8561,6 +8561,9 @@ impl std::error::Error for ConsensusBlockInvalid {}
 /// Returns `true` only when `err` represents a consensus-invalid block that should
 /// be permanently marked invalid (not a local storage/I/O/engine/snapshot failure).
 pub(crate) fn should_mark_block_invalid(err: &anyhow::Error) -> bool {
+    if is_context_lookup_failure(err) {
+        return false;
+    }
     let chain = format!("{err:#}");
     if chain.contains(crate::storage::ibd_autorepair::ENGINE_STILL_HAS_COIN) {
         return false;
@@ -8575,12 +8578,58 @@ pub(crate) fn should_mark_block_invalid(err: &anyhow::Error) -> bool {
         return false;
     };
     if invalid.reason.contains("missing ancestor header")
+        || invalid.reason.contains("relative lock time unavailable")
         || invalid.reason.contains("prev_block_hash does not match")
     {
         return false;
     }
     true
 }
+
+/// Validation needed an ancestor header or median time that storage did not return.
+/// Strict contexts report a typed error. Older contexts report these two messages.
+pub(crate) fn is_context_lookup_failure(err: &anyhow::Error) -> bool {
+    crate::node::block_processor::is_context_unavailable(err)
+        || err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<ConsensusBlockInvalid>())
+            .is_some_and(|invalid| {
+                invalid.reason.contains("missing ancestor header")
+                    || invalid.reason.contains("relative lock time unavailable")
+            })
+}
+
+/// Lookup failures, with no successful session between them, after which this process stops retrying IBD.
+/// With the catch-up backoff (60, 120, 240, 480 s) that is about 15 minutes.
+const CONTEXT_LOOKUP_FAILURE_LIMIT: u32 = 5;
+
+/// Counts IBD failures caused by unavailable chain data since the last success.
+pub(crate) struct ContextLookupRetries(std::sync::atomic::AtomicU32);
+
+impl ContextLookupRetries {
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU32::new(0))
+    }
+
+    /// Record one failed IBD session. Returns true when the limit is reached.
+    pub(crate) fn record_failure(&self, err: &anyhow::Error) -> bool {
+        use std::sync::atomic::Ordering;
+        if is_context_lookup_failure(err) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+        self.exhausted()
+    }
+
+    pub(crate) fn reset(&self) {
+        self.0.store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) >= CONTEXT_LOOKUP_FAILURE_LIMIT
+    }
+}
+
+pub(crate) static CATCH_UP_CONTEXT_RETRIES: ContextLookupRetries = ContextLookupRetries::new();
 
 impl ParallelIBD {
     /// Create a new parallel IBD coordinator

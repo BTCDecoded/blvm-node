@@ -352,6 +352,53 @@ pub(crate) fn reject_if_bad_prev_hash_header(
     Ok(None)
 }
 
+/// Strict connect context for one block, or the earlier hand-filled context at height 0.
+///
+/// Height 0 has no ancestors, and the node has never applied a time context there.
+/// Above it, inputs the strict constructor refuses are missing chain data, so they
+/// come back as [`blvm_protocol::ConsensusError::ContextUnavailable`].
+pub(crate) fn strict_or_legacy_context(
+    inputs: blvm_protocol::block::StrictConnectInputs,
+    strict: impl FnOnce(
+        blvm_protocol::block::StrictConnectInputs,
+    ) -> std::result::Result<
+        blvm_protocol::block::BlockValidationContext,
+        blvm_protocol::ConsensusError,
+    >,
+    legacy: impl FnOnce() -> blvm_protocol::block::BlockValidationContext,
+) -> std::result::Result<blvm_protocol::block::BlockValidationContext, blvm_protocol::ConsensusError>
+{
+    use blvm_protocol::ConsensusError;
+    if inputs.height > 0 {
+        return strict(inputs).map_err(|err| match err {
+            ConsensusError::ContextUnavailable(_) => err,
+            other => ConsensusError::ContextUnavailable(other.to_string().into()),
+        });
+    }
+    let mut ctx = legacy();
+    ctx.sequence_prev_mtp = Some(inputs.sequence_prev_mtp);
+    ctx.difficulty_ancestor = Some(inputs.difficulty_ancestor);
+    ctx.bip34_hash_matches = inputs.bip34_hash_matches;
+    Ok(ctx)
+}
+
+/// True when validation stopped because chain data was missing or unreadable.
+/// The block was not judged, so it stays unmarked and can be tried again.
+pub(crate) fn is_context_unavailable(err: &anyhow::Error) -> bool {
+    use blvm_protocol::{ConsensusError, ProtocolError};
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ConsensusError>(),
+            Some(ConsensusError::ContextUnavailable(_))
+        ) || matches!(
+            cause.downcast_ref::<ProtocolError>(),
+            Some(ProtocolError::Consensus(
+                ConsensusError::ContextUnavailable(_)
+            ))
+        )
+    })
+}
+
 /// Validate a block using protocol validation with proper witness data and headers
 ///
 /// Protocol checks run first, then consensus `connect_block`. The connect
@@ -398,13 +445,34 @@ pub fn validate_block_with_context(
         return Ok(protocol_result);
     }
 
-    let mut consensus_ctx =
-        protocol.connect_block_validation_context(recent_headers.as_deref(), network_time);
-    consensus_ctx.difficulty_ancestor = Some(blockstore.difficulty_ancestor_lookup());
-    consensus_ctx.bip34_hash_matches = crate::node::sync::bip34_activation_hash_matches_blockstore(
-        blockstore,
-        protocol.get_protocol_version().consensus_network(),
-    );
+    let network = protocol.get_protocol_version().consensus_network();
+    let consensus_ctx = strict_or_legacy_context(
+        blvm_protocol::block::StrictConnectInputs {
+            height,
+            network,
+            network_time,
+            median_time_past,
+            difficulty_ancestor: blockstore.difficulty_ancestor_lookup(),
+            sequence_prev_mtp: blockstore.sequence_prev_mtp_lookup(),
+            bip34_hash_matches: crate::node::sync::bip34_activation_hash_matches_blockstore(
+                blockstore, network,
+            ),
+            signet_challenge: None,
+            bip54_activation_override: None,
+            bip54_boundary: None,
+        },
+        |inputs| {
+            protocol
+                .strict_connect_block_validation_context(inputs)
+                .map_err(|err| match err {
+                    blvm_protocol::ProtocolError::Consensus(err) => err,
+                    other => {
+                        blvm_protocol::ConsensusError::ContextUnavailable(other.to_string().into())
+                    }
+                })
+        },
+        || protocol.connect_block_validation_context(recent_headers.as_deref(), network_time),
+    )?;
     let owned_utxo = std::mem::take(utxo_set);
     let (result, new_utxo_set, _undo_log) =
         blvm_consensus::block::connect_block(block, witnesses, owned_utxo, height, &consensus_ctx)?;
@@ -497,17 +565,321 @@ pub fn validate_block_with_context_and_undo(
         ));
     }
 
-    let mut consensus_ctx =
-        protocol.connect_block_validation_context(recent_headers.as_deref(), network_time);
-    consensus_ctx.sequence_prev_mtp = Some(blockstore.sequence_prev_mtp_lookup());
-    consensus_ctx.difficulty_ancestor = Some(blockstore.difficulty_ancestor_lookup());
-    consensus_ctx.bip34_hash_matches = crate::node::sync::bip34_activation_hash_matches_blockstore(
-        blockstore,
-        protocol.get_protocol_version().consensus_network(),
-    );
+    let network = protocol.get_protocol_version().consensus_network();
+    let consensus_ctx = strict_or_legacy_context(
+        blvm_protocol::block::StrictConnectInputs {
+            height,
+            network,
+            network_time,
+            median_time_past,
+            difficulty_ancestor: blockstore.difficulty_ancestor_lookup(),
+            sequence_prev_mtp: blockstore.sequence_prev_mtp_lookup(),
+            bip34_hash_matches: crate::node::sync::bip34_activation_hash_matches_blockstore(
+                blockstore, network,
+            ),
+            signet_challenge: None,
+            bip54_activation_override: None,
+            bip54_boundary: None,
+        },
+        |inputs| {
+            protocol
+                .strict_connect_block_validation_context(inputs)
+                .map_err(|err| match err {
+                    blvm_protocol::ProtocolError::Consensus(err) => err,
+                    other => {
+                        blvm_protocol::ConsensusError::ContextUnavailable(other.to_string().into())
+                    }
+                })
+        },
+        || protocol.connect_block_validation_context(recent_headers.as_deref(), network_time),
+    )?;
     let owned_utxo = std::mem::take(utxo_set);
     let (result, new_utxo_set, undo_log) =
         blvm_consensus::block::connect_block(block, witnesses, owned_utxo, height, &consensus_ctx)?;
     *utxo_set = new_utxo_set;
     Ok((result, std::mem::take(utxo_set), undo_log))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::database::{create_database, default_backend};
+    use blvm_protocol::{OutPoint, Transaction, TransactionInput, TransactionOutput, UTXO};
+
+    fn tx(prevout: OutPoint, script_sig: Vec<u8>, sequence: u64, value: i64) -> Transaction {
+        Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout,
+                script_sig,
+                sequence,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        }
+    }
+
+    fn coinbase(height: u64) -> Transaction {
+        let null = OutPoint {
+            hash: [0; 32],
+            index: 0xffff_ffff,
+        };
+        tx(
+            null,
+            blvm_protocol::bip_validation::encode_bip34_coinbase_script(height),
+            0xffff_ffff,
+            5_000_000_000,
+        )
+    }
+
+    fn mine(prev: [u8; 32], timestamp: u64, txs: Vec<Transaction>) -> Block {
+        let mut header = BlockHeader {
+            version: 4,
+            prev_block_hash: prev,
+            merkle_root: blvm_protocol::mining::calculate_merkle_root(&txs).unwrap(),
+            timestamp,
+            bits: 0x207f_ffff,
+            nonce: 0,
+        };
+        while !blvm_protocol::pow::check_proof_of_work(&header).unwrap() {
+            header.nonce += 1;
+        }
+        Block {
+            header,
+            transactions: txs.into_boxed_slice(),
+        }
+    }
+
+    /// Validate a block at height 20 whose spend locks for `units` * 512 seconds.
+    fn validate_time_locked(units: u64) -> ValidationResult {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Arc::from(create_database(dir.path(), default_backend(), None).unwrap());
+        let store = BlockStore::new(db).unwrap();
+        let mut prev = [0u8; 32];
+        for height in 0..20 {
+            let block = mine(prev, 1_700_000_000 + height * 100, vec![coinbase(height)]);
+            store_block_with_context(&store, &block, &empty_witnesses_for_block(&block), height)
+                .unwrap();
+            prev = store.get_block_hash(&block);
+        }
+        let prevout = OutPoint {
+            hash: [0x42; 32],
+            index: 0,
+        };
+        let mut utxos = UtxoSet::default();
+        utxos.insert(
+            prevout,
+            Arc::new(UTXO {
+                value: 10_000,
+                script_pubkey: vec![0x51].into(),
+                height: 1,
+                is_coinbase: false,
+            }),
+        );
+        let spend = tx(prevout, Vec::new(), 0x0040_0000 | units, 9_000);
+        let block = mine(prev, 1_700_002_000, vec![coinbase(20), spend]);
+        let engine = BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap();
+        validate_block_with_context(
+            &store,
+            &engine,
+            &block,
+            &empty_witnesses_for_block(&block),
+            &mut utxos,
+            20,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn strict_context_is_used_when_inputs_are_present() {
+        use blvm_protocol::block::{BlockValidationContext, StrictConnectInputs};
+        use blvm_protocol::types::Network;
+        let build = |height: u64, have_parent: bool| {
+            let mut fell_back = false;
+            let ctx = strict_or_legacy_context(
+                StrictConnectInputs {
+                    height,
+                    network: Network::Mainnet,
+                    network_time: 1_700_000_600,
+                    median_time_past: 1_700_000_000,
+                    difficulty_ancestor: Arc::new(move |_| {
+                        have_parent.then_some((0x1d00_ffff, 1_700_000_000))
+                    }),
+                    sequence_prev_mtp: Arc::new(|_| Some(1_700_000_000)),
+                    bip34_hash_matches: true,
+                    signet_challenge: None,
+                    bip54_activation_override: None,
+                    bip54_boundary: None,
+                },
+                |inputs| BlockValidationContext::strict(inputs),
+                || {
+                    fell_back = true;
+                    BlockValidationContext::for_network(Network::Mainnet)
+                },
+            );
+            let Ok(ctx) = ctx else {
+                assert!(!fell_back);
+                return true;
+            };
+            assert!(ctx.difficulty_ancestor.is_some() && ctx.sequence_prev_mtp.is_some());
+            assert!(ctx.bip34_hash_matches);
+            fell_back
+        };
+        assert!(!build(20, true));
+        assert!(build(20, false));
+        assert!(build(0, true));
+    }
+
+    #[test]
+    fn validate_accepts_elapsed_time_relative_lock() {
+        assert_eq!(validate_time_locked(1), ValidationResult::Valid);
+    }
+
+    #[test]
+    fn validate_rejects_unelapsed_time_relative_lock() {
+        let result = validate_time_locked(10);
+        assert!(
+            matches!(&result, ValidationResult::Invalid(r) if r.contains("not satisfied")),
+            "{result:?}"
+        );
+    }
+
+    /// 150 stored regtest blocks, and a child whose spend has a time-based relative lock.
+    fn chain_with_time_locked_child() -> (tempfile::TempDir, BlockStore, Block, UtxoSet) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Arc::from(create_database(dir.path(), default_backend(), None).unwrap());
+        let store = BlockStore::new(db).unwrap();
+        let mut prev = [0u8; 32];
+        for height in 0..150 {
+            let block = mine(prev, 1_700_000_000 + height * 100, vec![coinbase(height)]);
+            store_block_with_context(&store, &block, &empty_witnesses_for_block(&block), height)
+                .unwrap();
+            prev = store.get_block_hash(&block);
+        }
+        let prevout = OutPoint {
+            hash: [0x42; 32],
+            index: 0,
+        };
+        let mut utxos = UtxoSet::default();
+        utxos.insert(
+            prevout,
+            Arc::new(UTXO {
+                value: 10_000,
+                script_pubkey: vec![0x51].into(),
+                height: 20,
+                is_coinbase: false,
+            }),
+        );
+        let spend = tx(prevout, Vec::new(), 0x0040_0000 | 1, 9_000);
+        let reward = tx(
+            OutPoint {
+                hash: [0; 32],
+                index: 0xffff_ffff,
+            },
+            blvm_protocol::bip_validation::encode_bip34_coinbase_script(150),
+            0xffff_ffff,
+            2_500_000_000,
+        );
+        let block = mine(prev, 1_700_020_000, vec![reward, spend]);
+        (dir, store, block, utxos)
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn ibd_does_not_mark_a_block_invalid_when_lock_time_is_unreadable() {
+        use crate::node::parallel_ibd::{
+            ParallelIBD, ParallelIBDConfig, should_mark_block_invalid,
+        };
+        let (_dir, store, block, utxos) = chain_with_time_locked_child();
+        let engine = BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap();
+        let ibd = ParallelIBD::new(ParallelIBDConfig {
+            network: blvm_protocol::types::Network::Regtest,
+            ..ParallelIBDConfig::default()
+        });
+        let wire = blvm_protocol::serialization::serialize_block_with_witnesses(
+            &block,
+            &empty_witnesses_for_block(&block),
+            true,
+        );
+        let flat = Arc::new(blvm_primitives::FlatBlock::parse(Arc::from(wire)).unwrap());
+        let parents: Vec<Arc<BlockHeader>> = store
+            .headers_back_from(149, 11)
+            .unwrap()
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let run = || {
+            ibd.validate_block_flat_only(
+                &store,
+                &engine,
+                &mut utxos.clone(),
+                None,
+                &flat,
+                150,
+                Some(parents.as_slice()),
+                1_700_021_000,
+                None,
+                None,
+                None,
+                false,
+            )
+            .map(|_| ())
+        };
+        run().unwrap();
+        store.clear_height_index(19).unwrap();
+        let err = run().unwrap_err();
+        assert!(
+            err.to_string().contains("relative lock time unavailable"),
+            "{err:#}"
+        );
+        assert!(!should_mark_block_invalid(&err), "{err:#}");
+    }
+
+    #[test]
+    fn failed_lookup_is_an_error_and_can_be_retried() {
+        let (_dir, store, block, mut utxos) = chain_with_time_locked_child();
+        let engine = BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap();
+        let witnesses = empty_witnesses_for_block(&block);
+        let before = utxos.clone();
+        for missing in [19, 149] {
+            let hash = store.get_hash_by_height(missing).unwrap().unwrap();
+            store.clear_height_index(missing).unwrap();
+            let err =
+                validate_block_with_context(&store, &engine, &block, &witnesses, &mut utxos, 150)
+                    .expect_err("a failed lookup is not a verdict");
+            assert!(
+                matches!(
+                    err.downcast_ref::<blvm_consensus::ConsensusError>(),
+                    Some(blvm_consensus::ConsensusError::ContextUnavailable(_))
+                ),
+                "{err:#}"
+            );
+            utxos = before.clone();
+            #[cfg(feature = "production")]
+            {
+                let err = validate_block_with_context_and_undo(
+                    &store, &engine, &block, &witnesses, &mut utxos, 150,
+                )
+                .expect_err("a failed lookup is not a verdict");
+                assert!(
+                    matches!(
+                        err.downcast_ref::<blvm_consensus::ConsensusError>(),
+                        Some(blvm_consensus::ConsensusError::ContextUnavailable(_))
+                    ),
+                    "{err:#}"
+                );
+                utxos = before.clone();
+            }
+            store.store_height(missing, &hash).unwrap();
+        }
+        let result =
+            validate_block_with_context(&store, &engine, &block, &witnesses, &mut utxos, 150)
+                .unwrap();
+        assert_eq!(result, ValidationResult::Valid);
+    }
 }

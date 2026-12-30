@@ -2356,7 +2356,12 @@ impl BlockStore {
         &self,
     ) -> std::sync::Arc<dyn Fn(u64) -> Option<u64> + Send + Sync> {
         let store = self.clone();
-        std::sync::Arc::new(move |height| store.median_time_at_height(height).ok().flatten())
+        std::sync::Arc::new(move |height| {
+            store.median_time_at_height(height).unwrap_or_else(|e| {
+                tracing::warn!("Failed to read median time at height {height}: {e:#}");
+                None
+            })
+        })
     }
 
     /// Compact bits and timestamp of the header at `height`, for required-work checks.
@@ -2365,8 +2370,10 @@ impl BlockStore {
         std::sync::Arc::new(move |height| {
             store
                 .get_header_at_height(height)
-                .ok()
-                .flatten()
+                .unwrap_or_else(|e| {
+                    tracing::warn!("Failed to read header at height {height}: {e:#}");
+                    None
+                })
                 .map(|header| (header.bits, header.timestamp))
         })
     }

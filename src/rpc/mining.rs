@@ -1406,7 +1406,13 @@ impl MiningRpc {
                 connect_height,
                 &mut utxo,
             )
-            .map_err(|e| RpcError::invalid_params(format!("submitblock: {e}")))?;
+            .map_err(|e| {
+                if crate::node::block_processor::is_context_unavailable(&e) {
+                    RpcError::internal_error(format!("submitblock: {e:#}"))
+                } else {
+                    RpcError::invalid_params(format!("submitblock: {e}"))
+                }
+            })?;
         if !accepted {
             return Err(RpcError::invalid_params(
                 "submitblock: block was not connected".to_string(),

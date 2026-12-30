@@ -19,6 +19,9 @@ use tracing::{error, info, warn};
 
 static BACKGROUND_VALIDATION_RUNNING: AtomicBool = AtomicBool::new(false);
 
+static BACKGROUND_CONTEXT_RETRIES: crate::node::parallel_ibd::ContextLookupRetries =
+    crate::node::parallel_ibd::ContextLookupRetries::new();
+
 const CHAINSTATE_BACKGROUND_DIR: &str = "chainstate_background";
 
 /// Live surfaces a historical connect must not notify.
@@ -77,6 +80,9 @@ pub fn ensure_assumeutxo_background_validation(
     if BACKGROUND_VALIDATION_RUNNING.load(Ordering::Acquire) {
         return;
     }
+    if BACKGROUND_CONTEXT_RETRIES.exhausted() {
+        return;
+    }
     let Ok(Some(base_blockhash)) = read_base_blockhash_marker(data_dir) else {
         return;
     };
@@ -127,6 +133,12 @@ pub fn ensure_assumeutxo_background_validation(
         .await
         {
             error!("AssumeUTXO background validation failed: {}", e);
+            if BACKGROUND_CONTEXT_RETRIES.record_failure(&e) {
+                error!(
+                    "AssumeUTXO background validation: stored headers stay unavailable; \
+                     no further retries until restart"
+                );
+            }
         }
         BACKGROUND_VALIDATION_RUNNING.store(false, Ordering::Release);
     });

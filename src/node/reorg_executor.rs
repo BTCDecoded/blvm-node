@@ -951,7 +951,10 @@ fn header_at(
     if let Some(header) = overlay.get(&height) {
         return Some(header.clone());
     }
-    store.get_header_at_height(height).ok().flatten()
+    store.get_header_at_height(height).unwrap_or_else(|e| {
+        tracing::warn!("Failed to read header at height {height} during reorg: {e:#}");
+        None
+    })
 }
 
 fn median_with_overlay(
@@ -1841,33 +1844,57 @@ pub fn try_activate_heavier_fork(
     let bip34_hash_matches = crate::node::sync::bip34_activation_hash_matches(network, |height| {
         storage.blocks().get_hash_by_height(height).ok().flatten()
     });
-    let mut connect_context = move |_height: u64,
+    let refused_context = std::cell::RefCell::new(None);
+    let refused_slot = &refused_context;
+    let mut connect_context = move |height: u64,
                                     recent_headers: Option<&[BlockHeader]>,
                                     network_time: u64,
                                     net: Network|
           -> blvm_consensus::block::BlockValidationContext {
-        let mut ctx = blvm_consensus::block::block_validation_context_for_connect_ibd(
-            recent_headers,
-            network_time,
-            net,
-        )
-        .with_hashcover_activation(hashcover_activation)
-        .with_hashstone_activation(hashstone_activation)
-        .with_panic_activation(panic_activation);
-        ctx.signet_challenge = signet_challenge.clone();
-        ctx.bip34_hash_matches = bip34_hash_matches;
         let mtp_store = mtp_store.clone();
         let mtp_headers = mtp_headers.clone();
-        ctx.sequence_prev_mtp = Some(Arc::new(move |height| {
-            median_with_overlay(&mtp_store, &mtp_headers, height)
-        }));
         let difficulty_store = difficulty_store.clone();
         let difficulty_headers = difficulty_headers.clone();
-        ctx.difficulty_ancestor = Some(Arc::new(move |height| {
-            header_at(&difficulty_store, &difficulty_headers, height)
-                .map(|header| (header.bits, header.timestamp))
-        }));
-        ctx
+        let built = crate::node::block_processor::strict_or_legacy_context(
+            blvm_consensus::block::StrictConnectInputs {
+                height,
+                network: net,
+                network_time,
+                median_time_past: recent_headers
+                    .map_or(0, blvm_protocol::bip113::get_median_time_past),
+                difficulty_ancestor: Arc::new(move |height| {
+                    header_at(&difficulty_store, &difficulty_headers, height)
+                        .map(|header| (header.bits, header.timestamp))
+                }),
+                sequence_prev_mtp: Arc::new(move |height| {
+                    median_with_overlay(&mtp_store, &mtp_headers, height)
+                }),
+                bip34_hash_matches,
+                signet_challenge: signet_challenge.clone(),
+                bip54_activation_override: None,
+                bip54_boundary: None,
+            },
+            blvm_consensus::block::BlockValidationContext::strict,
+            || {
+                let mut ctx = blvm_consensus::block::block_validation_context_for_connect_ibd(
+                    recent_headers,
+                    network_time,
+                    net,
+                );
+                ctx.signet_challenge = signet_challenge.clone();
+                ctx
+            },
+        );
+        let ctx = built.unwrap_or_else(|err| {
+            // The callback cannot fail. Stop connect here and report `err` below.
+            refused_slot.replace(Some(err));
+            let mut ctx = blvm_consensus::block::BlockValidationContext::for_network(net);
+            ctx.difficulty_ancestor = Some(Arc::new(|_| None));
+            ctx
+        });
+        ctx.with_hashcover_activation(hashcover_activation)
+            .with_hashstone_activation(hashstone_activation)
+            .with_panic_activation(panic_activation)
     };
 
     let reorg_result = reorganize_chain_with_witnesses(
@@ -1885,6 +1912,10 @@ pub fn try_activate_heavier_fork(
         network,
         Some(&mut connect_context),
     );
+    let reorg_result = match refused_context.take() {
+        Some(err) => Err(err),
+        None => reorg_result,
+    };
     let result = match reorg_result {
         Ok(result) => result,
         Err(error) => {
@@ -1911,6 +1942,13 @@ pub fn try_activate_heavier_fork(
                         .chain()
                         .persist_ibd_utxo_muhash_running_only(&mh.serialize_running_state())?;
                 }
+            }
+            if matches!(
+                error,
+                blvm_consensus::error::ConsensusError::ContextUnavailable(_)
+            ) {
+                return Err(anyhow::Error::new(error)
+                    .context("reorganize_chain_with_witnesses: local chain data unavailable"));
             }
             return Err(anyhow::anyhow!("reorganize_chain_with_witnesses: {error}"));
         }

@@ -4988,6 +4988,54 @@ mod invalid_block_marking_c2_tests {
     }
 
     #[test]
+    fn should_mark_block_invalid_ignores_unavailable_lock_time() {
+        use crate::node::parallel_ibd::{ConsensusBlockInvalid, should_mark_block_invalid};
+        let invalid = |reason: &str| {
+            anyhow::Error::new(ConsensusBlockInvalid {
+                height: 500_000,
+                reason: reason.to_string(),
+            })
+        };
+        assert!(!should_mark_block_invalid(&invalid(
+            "relative lock time unavailable for transaction 1"
+        )));
+        assert!(should_mark_block_invalid(&invalid(
+            "relative lock not satisfied for transaction 1"
+        )));
+        let local = anyhow::Error::new(blvm_consensus::ConsensusError::ContextUnavailable(
+            "no header".into(),
+        ));
+        assert!(!should_mark_block_invalid(&local));
+        assert!(!should_mark_block_invalid(&local.context("worker")));
+    }
+
+    #[test]
+    fn context_lookup_retries_stop_at_the_limit() {
+        use crate::node::parallel_ibd::{
+            CONTEXT_LOOKUP_FAILURE_LIMIT, ConsensusBlockInvalid, ContextLookupRetries,
+        };
+        let legacy = anyhow::Error::new(ConsensusBlockInvalid {
+            height: 500_000,
+            reason: "relative lock time unavailable for transaction 1".to_string(),
+        });
+        let strict = anyhow::Error::new(blvm_consensus::ConsensusError::ContextUnavailable(
+            "no header".into(),
+        ));
+        let retries = ContextLookupRetries::new();
+        assert!(!retries.record_failure(&legacy));
+        retries.reset();
+        assert!(!retries.record_failure(&anyhow::anyhow!("all IBD peers disconnected")));
+        for n in 1..CONTEXT_LOOKUP_FAILURE_LIMIT {
+            let err = if n % 2 == 0 { &legacy } else { &strict };
+            assert!(!retries.record_failure(err));
+        }
+        assert!(retries.record_failure(&strict));
+        assert!(retries.exhausted());
+        retries.reset();
+        assert!(!retries.exhausted());
+    }
+
+    #[test]
     fn handle_consensus_invalid_block_picks_heaviest_valid_alternate_chain_and_ignores_invalid_forks()
      {
         use crate::node::parallel_ibd::headers::handle_consensus_invalid_block;

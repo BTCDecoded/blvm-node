@@ -1309,6 +1309,7 @@ impl Node {
                             );
                         }
                         Err(e) => {
+                            crate::node::parallel_ibd::CATCH_UP_CONTEXT_RETRIES.record_failure(&e);
                             if ibd_error_stops_node(&e) {
                                 error!(
                                     "[START_COMPONENTS] Parallel IBD failed fatally (live UTXO state is incomplete): {e:#}"
@@ -2325,6 +2326,9 @@ impl Node {
         if CATCH_UP_SEED_BLOCKED.load(Ordering::Acquire) {
             return Ok(());
         }
+        if crate::node::parallel_ibd::CATCH_UP_CONTEXT_RETRIES.exhausted() {
+            return Ok(());
+        }
 
         // Live 2026-07-16: failed seed/IBD catch-up was retried every few seconds for hours.
         {
@@ -2725,6 +2729,7 @@ impl Node {
         {
             Ok(true) => {
                 CATCH_UP_FAIL_STREAK.store(0, Ordering::Relaxed);
+                crate::node::parallel_ibd::CATCH_UP_CONTEXT_RETRIES.reset();
                 if let Err(e) = crate::storage::ibd_autorepair::clear_ibd_utxo_repair_flag(
                     self.data_dir.as_path(),
                 ) {
@@ -2770,6 +2775,13 @@ impl Node {
                     return Ok(());
                 }
                 warn!("[CATCH_UP] Parallel IBD failed: {rendered}");
+                if crate::node::parallel_ibd::CATCH_UP_CONTEXT_RETRIES.record_failure(&e) {
+                    error!(
+                        "[CATCH_UP] stored headers needed for validation stay unavailable; \
+                         no further IBD retries until restart: {rendered}"
+                    );
+                    return Ok(());
+                }
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
