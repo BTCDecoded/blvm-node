@@ -25,8 +25,6 @@ pub enum ReplayError {
     DuplicateRequestId(u64),
     #[error("request id table is full")]
     RequestIdTableFull,
-    #[error("message id table is full")]
-    MessageIdTableFull,
 }
 
 /// Bound on request ids remembered inside the expiration window.
@@ -113,7 +111,7 @@ impl ReplayProtection {
             message_ids.retain(|_, timestamp| *timestamp > cutoff);
         }
         if message_ids.len() >= MAX_TRACKED_MESSAGE_IDS {
-            return Err(ReplayError::MessageIdTableFull.into());
+            return Err(anyhow::anyhow!("message id table is full"));
         }
         message_ids.insert(message_id.to_string(), now);
 
