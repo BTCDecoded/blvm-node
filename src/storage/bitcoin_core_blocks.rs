@@ -228,7 +228,7 @@ impl BitcoinCoreBlockReader {
         for file_path in block_files {
             if let Err(e) = self.scan_block_file(&file_path, magic, &mut index) {
                 // Log error but continue with other files
-                eprintln!("Warning: Failed to scan block file {file_path:?}: {e}");
+                warn!("Failed to scan block file {file_path:?}: {e}");
             }
         }
 

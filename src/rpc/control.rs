@@ -106,8 +106,8 @@ struct ProcMemStats {
 }
 
 #[cfg(all(not(feature = "sysinfo"), target_os = "linux"))]
-fn read_proc_meminfo() -> Result<ProcMemStats, std::io::Error> {
-    let content = std::fs::read_to_string("/proc/meminfo")?;
+async fn read_proc_meminfo() -> Result<ProcMemStats, std::io::Error> {
+    let content = tokio::fs::read_to_string("/proc/meminfo").await?;
     let mut mem_total_kb: Option<u64> = None;
     let mut mem_free_kb: Option<u64> = None;
     let mut mem_available_kb: Option<u64> = None;
@@ -357,7 +357,7 @@ impl ControlRpc {
                     // Fallback: parse /proc/meminfo on Linux when sysinfo not available
                     #[cfg(target_os = "linux")]
                     {
-                        if let Ok(stats) = read_proc_meminfo() {
+                        if let Ok(stats) = read_proc_meminfo().await {
                             return Ok(memory_stats_value(
                                 stats.used,
                                 stats.free,

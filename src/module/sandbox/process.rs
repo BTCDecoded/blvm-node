@@ -345,7 +345,7 @@ impl ProcessSandbox {
             if let Some(pid) = pid {
                 // Read resource usage from /proc/<pid>/stat (Linux-specific)
                 let proc_stat_path = format!("/proc/{pid}/stat");
-                if let Ok(stat_content) = std::fs::read_to_string(&proc_stat_path) {
+                if let Ok(stat_content) = tokio::fs::read_to_string(&proc_stat_path).await {
                     let fields: Vec<&str> = stat_content.split_whitespace().collect();
                     if fields.len() >= 24 {
                         // Field 14 (index 13): utime - CPU time spent in user mode (clock ticks)
@@ -383,9 +383,16 @@ impl ProcessSandbox {
                         };
 
                         // Count file descriptors from /proc/<pid>/fd
-                        let fd_count = std::fs::read_dir(format!("/proc/{pid}/fd"))
-                            .map(|dir| dir.count() as u32)
-                            .unwrap_or(0);
+                        let fd_count = match tokio::fs::read_dir(format!("/proc/{pid}/fd")).await {
+                            Ok(mut dir) => {
+                                let mut count = 0u32;
+                                while dir.next_entry().await.ok().flatten().is_some() {
+                                    count = count.saturating_add(1);
+                                }
+                                count
+                            }
+                            Err(_) => 0,
+                        };
 
                         // Child process count not tracked (would require /proc tree walk).
                         let child_processes = 0;

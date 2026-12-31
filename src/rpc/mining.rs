@@ -243,8 +243,10 @@ impl MiningRpc {
                 Option<u64>,
                 Option<usize>,
                 Option<usize>,
+                Option<[u8; 32]>,
+                Option<usize>,
             )> = {
-                std::cell::RefCell::new((None, Instant::now(), None, None, None))
+                std::cell::RefCell::new((None, Instant::now(), None, None, None, None, None))
             };
         }
 
@@ -260,6 +262,14 @@ impl MiningRpc {
             .mempool
             .as_ref()
             .map(|mempool| Arc::as_ptr(mempool) as usize);
+        let tip_hash = self
+            .storage
+            .as_ref()
+            .and_then(|storage| storage.chain().get_tip_hash().ok().flatten());
+        let storage_id = self
+            .storage
+            .as_ref()
+            .map(|storage| Arc::as_ptr(storage) as usize);
         let should_refresh = CACHED_MINING_INFO.with(|cache| {
             let cache = cache.borrow();
             cache.0.is_none()
@@ -267,6 +277,8 @@ impl MiningRpc {
                 || cache.2 != Some(current_height)
                 || cache.3 != pool_id
                 || cache.4 != pooled_now
+                || cache.5 != tip_hash
+                || cache.6 != storage_id
         });
 
         if should_refresh {
@@ -361,6 +373,8 @@ impl MiningRpc {
                     Some(current_height),
                     pool_id,
                     pooled_now,
+                    tip_hash,
+                    storage_id,
                 );
             });
 
@@ -369,7 +383,11 @@ impl MiningRpc {
             // Return cached value
             CACHED_MINING_INFO.with(|cache| {
                 let cache = cache.borrow();
-                Ok(cache.0.as_ref().unwrap().clone())
+                cache
+                    .0
+                    .as_ref()
+                    .cloned()
+                    .ok_or_else(|| RpcError::internal_error("mining info cache miss".to_string()))
             })
         }
     }

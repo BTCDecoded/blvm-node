@@ -416,4 +416,8 @@ impl NodeAPI for MockNodeAPI {
     async fn unregister_core_rpc_override(&self, _method: &str) -> Result<(), ModuleError> {
         Ok(())
     }
+
+    async fn stream_send(&self, _conn_id: u64, _bytes: Vec<u8>) -> Result<(), ModuleError> {
+        Ok(())
+    }
 }

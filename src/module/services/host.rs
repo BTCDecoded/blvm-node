@@ -4,23 +4,29 @@
 //! (hyper HTTP/1.1) or `stream` (TCP). Unload and crash drop the listeners.
 //!
 //! Limits that already exist elsewhere:
-//! - invocation and stream idle timeout: 30s, same as `IpcRpcHandler`
+//! - invocation timeout: 30s, same as `IpcRpcHandler`
 //!   (`Duration::from_secs(30)` in `module/rpc/ipc_handler.rs`)
+//! - a hosted stream stays open while the client is idle, so a subscribed
+//!   Electrum client is not dropped after 30s of silence
+//! - a silent stream still closes after `DEFAULT_STREAM_IDLE_CEILING`
 //! - connection cap when `max_connections` is unset: 256, the figure in the
 //!   `[services.*]` example
 //! - per-peer rate: `ConnectionRateLimiter` with the RPC defaults
 //!   `max_connections_per_ip_per_minute` (10) and
 //!   `connection_rate_limit_window_seconds` (60)
+//! - concurrent sockets from one IP: `DEFAULT_MAX_CONNECTIONS_PER_IP`
+//! - accepted sockets enable TCP keepalive
+//! - `StreamSend` uses a bounded queue; a full queue closes that connection
 //! - one stream read is capped at `rpc::server::DEFAULT_MAX_REQUEST_SIZE`
 //!
 //! `tls_cert`, when set, refuses a plaintext listener. This host does not
 //! terminate TLS.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -52,6 +58,16 @@ pub const DEFAULT_MAX_CONNECTIONS: u32 = 256;
 const PER_PEER_PER_MINUTE: usize = 10;
 /// RPC `connection_rate_limit_window_seconds`.
 const PER_PEER_WINDOW_SECS: u64 = 60;
+/// Concurrent hosted sockets from one IP. Separate from the accept-rate limit.
+pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 8;
+/// Hard idle ceiling. The short idle tick only rechecks shutdown.
+pub const DEFAULT_STREAM_IDLE_CEILING: Duration = Duration::from_secs(10 * 60);
+/// Bound on queued `StreamSend` frames for one connection.
+pub const STREAM_SEND_QUEUE: usize = 32;
+/// How long one hosted stream write may stall.
+pub const SERVICE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// TCP keepalive idle time for hosted sockets.
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceKind {
@@ -108,7 +124,7 @@ pub trait HostedModule: Send + Sync {
 
 struct LiveConn {
     module: String,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: mpsc::Sender<Vec<u8>>,
     close: watch::Sender<bool>,
 }
 
@@ -127,6 +143,13 @@ struct Inner {
     conns: Mutex<HashMap<u64, LiveConn>>,
     next_conn: AtomicU64,
     provides: Mutex<HashMap<String, Vec<String>>>,
+    /// How long a stream read waits before the loop checks shutdown again.
+    /// A timeout does not close the connection.
+    stream_idle: std::sync::Mutex<Duration>,
+    /// Close a stream that stays silent this long. Separate from `stream_idle`.
+    stream_idle_ceiling: std::sync::Mutex<Duration>,
+    /// How long one hosted stream write may stall.
+    write_timeout: std::sync::Mutex<Duration>,
 }
 
 /// Listeners owned by the node, keyed by module name.
@@ -149,8 +172,62 @@ impl ServiceHost {
                 conns: Mutex::new(HashMap::new()),
                 next_conn: AtomicU64::new(1),
                 provides: Mutex::new(HashMap::new()),
+                stream_idle: std::sync::Mutex::new(SERVICE_INVOCATION_TIMEOUT),
+                stream_idle_ceiling: std::sync::Mutex::new(DEFAULT_STREAM_IDLE_CEILING),
+                write_timeout: std::sync::Mutex::new(SERVICE_WRITE_TIMEOUT),
             }),
         }
+    }
+
+    #[cfg(test)]
+    fn set_stream_idle(&self, idle: Duration) {
+        *self
+            .inner
+            .stream_idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = idle;
+    }
+
+    fn stream_idle(&self) -> Duration {
+        *self
+            .inner
+            .stream_idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    fn set_stream_idle_ceiling(&self, ceiling: Duration) {
+        *self
+            .inner
+            .stream_idle_ceiling
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = ceiling;
+    }
+
+    fn stream_idle_ceiling(&self) -> Duration {
+        *self
+            .inner
+            .stream_idle_ceiling
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    fn set_write_timeout(&self, timeout: Duration) {
+        *self
+            .inner
+            .write_timeout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = timeout;
+    }
+
+    fn write_timeout(&self) -> Duration {
+        *self
+            .inner
+            .write_timeout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub async fn bind(
@@ -226,6 +303,7 @@ impl ServiceHost {
         let task_slot = Arc::clone(bindings);
         let task = tokio::spawn(async move {
             let inflight = Arc::new(AtomicUsize::new(0));
+            let per_ip = Arc::new(std::sync::Mutex::new(HashMap::<IpAddr, usize>::new()));
             let rates = Arc::new(Mutex::new(ConnectionRateLimiter::new(
                 PER_PEER_PER_MINUTE,
                 PER_PEER_WINDOW_SECS,
@@ -251,6 +329,16 @@ impl ServiceHost {
                             continue;
                         }
                         let guard = InflightGuard(Arc::clone(&inflight));
+                        if !acquire_ip(&per_ip, peer.ip()) {
+                            continue;
+                        }
+                        let ip_guard = PerIpGuard {
+                            counts: Arc::clone(&per_ip),
+                            ip: peer.ip(),
+                        };
+                        if let Err(err) = enable_keepalive(&stream) {
+                            tracing::debug!(error = %err, "hosted keepalive");
+                        }
                         let host = host.clone();
                         let handler = Arc::clone(&handler);
                         let module = module.clone();
@@ -266,6 +354,7 @@ impl ServiceHost {
                             .unwrap_or_else(|e| e.into_inner());
                         let conn = tokio::spawn(async move {
                             let _guard = guard;
+                            let _ip_guard = ip_guard;
                             let _task_guard = ConnTaskGuard {
                                 tasks: conn_tasks_for_task,
                                 id: task_id,
@@ -340,9 +429,16 @@ impl ServiceHost {
         if conn.module != module {
             return Err(format!("connection {conn_id} is not owned by {module}"));
         }
-        conn.tx
-            .send(bytes.to_vec())
-            .map_err(|_| format!("connection {conn_id} is closed"))
+        match conn.tx.try_send(bytes.to_vec()) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let _ = conn.close.send(true);
+                Err(format!("connection {conn_id} send queue is full"))
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(format!("connection {conn_id} is closed"))
+            }
+        }
     }
 
     /// `StreamClose` from the module that owns `conn_id`.
@@ -401,6 +497,69 @@ struct InflightGuard(Arc<AtomicUsize>);
 impl Drop for InflightGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct PerIpGuard {
+    counts: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl Drop for PerIpGuard {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
+fn acquire_ip(counts: &std::sync::Mutex<HashMap<IpAddr, usize>>, ip: IpAddr) -> bool {
+    let mut counts = counts.lock().unwrap_or_else(|e| e.into_inner());
+    let count = counts.entry(ip).or_insert(0);
+    if *count >= DEFAULT_MAX_CONNECTIONS_PER_IP {
+        return false;
+    }
+    *count += 1;
+    true
+}
+
+fn enable_keepalive(stream: &TcpStream) -> std::io::Result<()> {
+    let sock = socket2::SockRef::from(stream);
+    sock.set_keepalive(true)?;
+    sock.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(TCP_KEEPALIVE_IDLE))?;
+    Ok(())
+}
+
+async fn write_with_timeout(
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    bytes: &[u8],
+    timeout: Duration,
+) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, write_half.write_all(bytes)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn write_or_close(
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    bytes: &[u8],
+    timeout: Duration,
+    close_rx: &mut watch::Receiver<bool>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        ok = write_with_timeout(write_half, bytes, timeout) => ok,
+        changed = close_rx.changed() => {
+            !(changed.is_err() || *close_rx.borrow())
+        }
+        changed = shutdown.changed() => {
+            !(changed.is_err() || *shutdown.borrow())
+        }
     }
 }
 
@@ -554,7 +713,7 @@ async fn serve_stream(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let conn_id = host.inner.next_conn.fetch_add(1, Ordering::SeqCst);
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::channel(STREAM_SEND_QUEUE);
     let (close_tx, mut close_rx) = watch::channel(false);
     host.inner.conns.lock().await.insert(
         conn_id,
@@ -578,6 +737,7 @@ async fn serve_stream(
     let (mut read_half, mut write_half) = stream.into_split();
     let mut buf = vec![0u8; DEFAULT_MAX_REQUEST_SIZE];
     let mut seq = 0u64;
+    let mut last_activity = Instant::now();
     loop {
         if *shutdown.borrow() || *close_rx.borrow() {
             break;
@@ -596,20 +756,36 @@ async fn serve_stream(
             outgoing = rx.recv() => {
                 match outgoing {
                     Some(bytes) => {
-                        if write_half.write_all(&bytes).await.is_err() {
+                        if !write_or_close(
+                            &mut write_half,
+                            &bytes,
+                            host.write_timeout(),
+                            &mut close_rx,
+                            &mut shutdown,
+                        )
+                        .await
+                        {
                             break;
                         }
+                        last_activity = Instant::now();
                     }
                     None => break,
                 }
             }
             incoming = tokio::time::timeout(
-                SERVICE_INVOCATION_TIMEOUT,
+                host.stream_idle(),
                 read_half.read(&mut buf),
             ) => {
                 match incoming {
-                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                    Ok(Ok(0)) | Ok(Err(_)) => break,
+                    // Idle tick is normal for a subscribed client. The ceiling closes silence.
+                    Err(_) => {
+                        if last_activity.elapsed() >= host.stream_idle_ceiling() {
+                            break;
+                        }
+                    }
                     Ok(Ok(n)) => {
+                        last_activity = Instant::now();
                         seq = seq.saturating_add(1);
                         match handler
                             .stream(StreamEvent::Data {
@@ -620,7 +796,15 @@ async fn serve_stream(
                             .await
                         {
                             Ok(echo) if !echo.is_empty() => {
-                                if write_half.write_all(&echo).await.is_err() {
+                                if !write_or_close(
+                                    &mut write_half,
+                                    &echo,
+                                    host.write_timeout(),
+                                    &mut close_rx,
+                                    &mut shutdown,
+                                )
+                                .await
+                                {
                                     break;
                                 }
                             }
@@ -851,6 +1035,143 @@ mod tests {
         reply.abort();
     }
 
+    #[tokio::test]
+    async fn idle_stream_stays_open_for_a_later_request() {
+        struct Echo;
+
+        #[async_trait]
+        impl HostedModule for Echo {
+            async fn http(&self, _req: ServiceHttpRequest) -> Result<ServiceHttpResponse, String> {
+                Err("http is unused".to_string())
+            }
+
+            async fn stream(&self, event: StreamEvent) -> Result<Vec<u8>, String> {
+                match event {
+                    StreamEvent::Data { bytes, .. } => Ok(bytes),
+                    StreamEvent::Open { .. } | StreamEvent::Close { .. } => Ok(Vec::new()),
+                }
+            }
+        }
+
+        let host = ServiceHost::new();
+        host.set_stream_idle(Duration::from_millis(50));
+        let addrs = host
+            .bind(
+                "idle-mod",
+                vec![BindRequest {
+                    name: "electrum".to_string(),
+                    kind: ServiceKind::Stream,
+                    listen: "127.0.0.1:0".parse().unwrap(),
+                    max_connections: DEFAULT_MAX_CONNECTIONS,
+                    tls_cert: None,
+                }],
+                Arc::new(Echo),
+            )
+            .await
+            .unwrap();
+        let mut socket = TcpStream::connect(addrs[0]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        socket.write_all(b"ping\n").await.unwrap();
+        let mut buf = vec![0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buf))
+            .await
+            .expect("idle stream reply")
+            .unwrap();
+        assert_eq!(&buf[..n], b"ping\n");
+        host.unbind("idle-mod").await;
+    }
+
+    #[tokio::test]
+    async fn silent_stream_closes_after_the_idle_ceiling() {
+        struct Echo;
+
+        #[async_trait]
+        impl HostedModule for Echo {
+            async fn http(&self, _req: ServiceHttpRequest) -> Result<ServiceHttpResponse, String> {
+                Err("http is unused".to_string())
+            }
+
+            async fn stream(&self, event: StreamEvent) -> Result<Vec<u8>, String> {
+                match event {
+                    StreamEvent::Data { bytes, .. } => Ok(bytes),
+                    StreamEvent::Open { .. } | StreamEvent::Close { .. } => Ok(Vec::new()),
+                }
+            }
+        }
+
+        let host = ServiceHost::new();
+        host.set_stream_idle(Duration::from_millis(20));
+        host.set_stream_idle_ceiling(Duration::from_millis(80));
+        let addrs = host
+            .bind(
+                "ceiling-mod",
+                vec![BindRequest {
+                    name: "electrum".to_string(),
+                    kind: ServiceKind::Stream,
+                    listen: "127.0.0.1:0".parse().unwrap(),
+                    max_connections: DEFAULT_MAX_CONNECTIONS,
+                    tls_cert: None,
+                }],
+                Arc::new(Echo),
+            )
+            .await
+            .unwrap();
+        let mut socket = TcpStream::connect(addrs[0]).await.unwrap();
+        let mut buf = vec![0u8; 8];
+        let closed = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buf))
+            .await
+            .expect("ceiling should close the silent stream")
+            .unwrap();
+        assert_eq!(closed, 0);
+        host.unbind("ceiling-mod").await;
+    }
+
+    #[tokio::test]
+    async fn one_ip_cannot_hold_more_than_the_concurrent_cap() {
+        struct Hold;
+
+        #[async_trait]
+        impl HostedModule for Hold {
+            async fn http(&self, _req: ServiceHttpRequest) -> Result<ServiceHttpResponse, String> {
+                Err("http is unused".to_string())
+            }
+
+            async fn stream(&self, _event: StreamEvent) -> Result<Vec<u8>, String> {
+                Ok(Vec::new())
+            }
+        }
+
+        let host = ServiceHost::new();
+        let addrs = host
+            .bind(
+                "cap-mod",
+                vec![BindRequest {
+                    name: "electrum".to_string(),
+                    kind: ServiceKind::Stream,
+                    listen: "127.0.0.1:0".parse().unwrap(),
+                    max_connections: DEFAULT_MAX_CONNECTIONS,
+                    tls_cert: None,
+                }],
+                Arc::new(Hold),
+            )
+            .await
+            .unwrap();
+        let mut held = Vec::new();
+        for _ in 0..DEFAULT_MAX_CONNECTIONS_PER_IP {
+            held.push(TcpStream::connect(addrs[0]).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut extra = TcpStream::connect(addrs[0]).await.unwrap();
+        let mut buf = vec![0u8; 8];
+        let closed = tokio::time::timeout(Duration::from_secs(2), extra.read(&mut buf))
+            .await
+            .expect("extra connection from the same IP should be closed")
+            .unwrap();
+        assert_eq!(closed, 0);
+        drop(held);
+        host.unbind("cap-mod").await;
+    }
+
     struct OkHttpModule;
 
     #[async_trait]
@@ -989,5 +1310,177 @@ mod tests {
             .await
             .expect("server task should exit")
             .unwrap();
+    }
+
+    struct Hold;
+
+    #[async_trait]
+    impl HostedModule for Hold {
+        async fn http(&self, _req: ServiceHttpRequest) -> Result<ServiceHttpResponse, String> {
+            Err("http is unused".to_string())
+        }
+
+        async fn stream(&self, _event: StreamEvent) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    async fn wait_for_conn(host: &ServiceHost, module: &str, conn_id: u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match host.write(module, conn_id, b"").await {
+                Ok(()) => return,
+                Err(err) if err.contains("unknown connection") => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "connection {conn_id} never registered"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => panic!("waiting for connection {conn_id}: {err}"),
+            }
+        }
+    }
+
+    fn shrink_recv_buffer(socket: &TcpStream) {
+        let sock = socket2::SockRef::from(socket);
+        sock.set_recv_buffer_size(1024).expect("recv buffer");
+    }
+
+    async fn drain_until_closed(socket: &mut TcpStream) {
+        let mut buf = vec![0u8; 64 * 1024];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let read = tokio::time::timeout(remaining, socket.read(&mut buf))
+                .await
+                .expect("connection should close");
+            match read {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_socket_enables_keepalive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        enable_keepalive(&server).unwrap();
+        let sock = socket2::SockRef::from(&server);
+        assert!(sock.keepalive().unwrap());
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn full_stream_send_queue_closes_the_connection() {
+        let host = ServiceHost::new();
+        let addrs = host
+            .bind(
+                "queue-mod",
+                vec![BindRequest {
+                    name: "electrum".to_string(),
+                    kind: ServiceKind::Stream,
+                    listen: "127.0.0.1:0".parse().unwrap(),
+                    max_connections: DEFAULT_MAX_CONNECTIONS,
+                    tls_cert: None,
+                }],
+                Arc::new(Hold),
+            )
+            .await
+            .unwrap();
+        let socket = TcpStream::connect(addrs[0]).await.unwrap();
+        wait_for_conn(&host, "queue-mod", 1).await;
+
+        let payload = vec![0u8; 64 * 1024];
+        let mut filled = false;
+        for _ in 0..256 {
+            match host.write("queue-mod", 1, &payload).await {
+                Ok(()) => tokio::task::yield_now().await,
+                Err(err) if err.contains("send queue is full") => {
+                    filled = true;
+                    break;
+                }
+                Err(err) => panic!("unexpected write error: {err}"),
+            }
+        }
+        assert!(filled, "StreamSend queue never filled");
+
+        let mut socket = socket;
+        drain_until_closed(&mut socket).await;
+        host.unbind("queue-mod").await;
+    }
+
+    #[tokio::test]
+    async fn stalled_stream_write_closes_after_the_write_timeout() {
+        let host = ServiceHost::new();
+        host.set_write_timeout(Duration::from_millis(80));
+        let addrs = host
+            .bind(
+                "write-mod",
+                vec![BindRequest {
+                    name: "electrum".to_string(),
+                    kind: ServiceKind::Stream,
+                    listen: "127.0.0.1:0".parse().unwrap(),
+                    max_connections: DEFAULT_MAX_CONNECTIONS,
+                    tls_cert: None,
+                }],
+                Arc::new(Hold),
+            )
+            .await
+            .unwrap();
+        let socket = TcpStream::connect(addrs[0]).await.unwrap();
+        wait_for_conn(&host, "write-mod", 1).await;
+
+        let payload = vec![0u8; 1024 * 1024];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match host.write("write-mod", 1, &payload).await {
+                Ok(()) => {}
+                Err(_) => break,
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while host.live_connection_task_count("write-mod").await != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "stalled write should close the connection"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(socket);
+        host.unbind("write-mod").await;
+    }
+
+    #[tokio::test]
+    async fn write_with_timeout_fails_when_the_peer_stops_reading() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        shrink_recv_buffer(&client);
+        let (server, _) = listener.accept().await.unwrap();
+        let sock = socket2::SockRef::from(&server);
+        sock.set_send_buffer_size(1024).expect("send buffer");
+        let (_read_half, mut write_half) = server.into_split();
+        let payload = vec![0u8; 1024 * 1024];
+        let mut timed_out = false;
+        for _ in 0..16 {
+            if !write_with_timeout(&mut write_half, &payload, Duration::from_millis(80)).await {
+                timed_out = true;
+                break;
+            }
+        }
+        assert!(
+            timed_out,
+            "write should time out when the peer does not read"
+        );
+        drop(client);
     }
 }

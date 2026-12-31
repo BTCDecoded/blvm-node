@@ -76,7 +76,7 @@ Reviewers will check:
 
 On **`iroh`**, **`quinn`**, **`hickory`**, **`time`**, or other security-sensitive upgrades:
 
-1. Follow **`docs/AUDIT_SUPPRESSIONS.md`** — temporarily clear **`.cargo/audit.toml`** ignores, run **`cargo audit`**, and shrink ignores only when the graph supports it.
+1. Follow **`docs/AUDIT_SUPPRESSIONS.md`** — run **`cargo audit`**. The ignore list is empty; add an ID only when no patched release is available.
 2. Attach raw audit output (or **`cargo tree -i`** snippets) to the PR when advisories remain **or** when another transitive edge still pulls a flagged version after fixing the primary dependency path.
 
 ## Getting Help

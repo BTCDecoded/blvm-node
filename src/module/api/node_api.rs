@@ -2722,6 +2722,23 @@ impl NodeAPI for NodeApiImpl {
             .insert(module_id, health);
         Ok(())
     }
+
+    async fn stream_send(&self, conn_id: u64, bytes: Vec<u8>) -> Result<(), ModuleError> {
+        let module_id = self.get_module_id().ok_or_else(|| {
+            ModuleError::OperationError("module id required for stream_send".to_string())
+        })?;
+        let manager = self.module_manager.as_ref().ok_or_else(|| {
+            ModuleError::OperationError("module manager is not attached".to_string())
+        })?;
+        let host = manager.lock().await.service_host();
+        host.write(
+            crate::module::module_name_from_id(&module_id),
+            conn_id,
+            &bytes,
+        )
+        .await
+        .map_err(ModuleError::OperationError)
+    }
 }
 
 fn hash_rate_from_tip(storage: &crate::storage::Storage) -> f64 {

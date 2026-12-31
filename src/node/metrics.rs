@@ -227,14 +227,26 @@ impl MetricsCollector {
             })
             .as_secs();
 
-        let mut system = self.system.lock().unwrap();
+        let mut system = self.system.lock().unwrap_or_else(|e| e.into_inner());
         system.uptime_seconds = uptime;
 
         NodeMetrics {
-            network: self.network.lock().unwrap().clone(),
-            storage: self.storage.lock().unwrap().clone(),
-            rpc: self.rpc.lock().unwrap().clone(),
-            performance: self.performance.lock().unwrap().clone(),
+            network: self
+                .network
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            storage: self
+                .storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            rpc: self.rpc.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            performance: self
+                .performance
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             system: system.clone(),
             timestamp,
         }
@@ -245,7 +257,7 @@ impl MetricsCollector {
     where
         F: FnOnce(&mut NetworkMetrics),
     {
-        let mut metrics = self.network.lock().unwrap();
+        let mut metrics = self.network.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut metrics);
     }
 
@@ -254,7 +266,7 @@ impl MetricsCollector {
     where
         F: FnOnce(&mut StorageMetrics),
     {
-        let mut metrics = self.storage.lock().unwrap();
+        let mut metrics = self.storage.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut metrics);
     }
 
@@ -263,7 +275,7 @@ impl MetricsCollector {
     where
         F: FnOnce(&mut RpcMetrics),
     {
-        let mut metrics = self.rpc.lock().unwrap();
+        let mut metrics = self.rpc.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut metrics);
     }
 
@@ -272,7 +284,7 @@ impl MetricsCollector {
     where
         F: FnOnce(&mut PerformanceMetrics),
     {
-        let mut metrics = self.performance.lock().unwrap();
+        let mut metrics = self.performance.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut metrics);
     }
 

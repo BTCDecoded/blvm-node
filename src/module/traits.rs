@@ -762,6 +762,13 @@ pub trait NodeAPI: Send + Sync {
             "http_post is not implemented for this NodeAPI".to_string(),
         ))
     }
+
+    /// Write unsolicited bytes onto a hosted stream connection owned by this module.
+    async fn stream_send(&self, _conn_id: u64, _bytes: Vec<u8>) -> Result<(), ModuleError> {
+        Err(ModuleError::OperationError(
+            "stream_send is not implemented for this NodeAPI".to_string(),
+        ))
+    }
 }
 
 /// Event types that modules can subscribe to

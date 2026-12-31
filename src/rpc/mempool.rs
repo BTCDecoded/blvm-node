@@ -222,7 +222,7 @@ impl MempoolRpc {
                 .unwrap_or_else(|| std::path::Path::new(&data_dir).join("mempool.dat"));
 
             if let Some(parent) = mempool_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
+                tokio::fs::create_dir_all(parent).await.map_err(|e| {
                     crate::rpc::errors::RpcError::internal_error(format!(
                         "Failed to create mempool directory: {e}"
                     ))

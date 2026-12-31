@@ -647,6 +647,19 @@ impl NodeAPI for NodeApiIpc {
         .await
     }
 
+    async fn stream_send(&self, conn_id: u64, bytes: Vec<u8>) -> Result<(), ModuleError> {
+        self.request(
+            RequestPayload::StreamSend { conn_id, bytes },
+            |payload| match payload {
+                ResponsePayload::Bool(_) => Ok(()),
+                _ => Err(ModuleError::OperationError(
+                    "Unexpected response type".to_string(),
+                )),
+            },
+        )
+        .await
+    }
+
     async fn get_fee_estimate(&self, target_blocks: u32) -> Result<u64, ModuleError> {
         self.request(
             RequestPayload::GetFeeEstimate { target_blocks },
