@@ -129,38 +129,39 @@ impl Storage {
             drop(guard);
             return self.refresh_tip_utxo_commitment();
         }
-        for entry in undo.entries.iter().rev() {
-            match (&entry.previous_utxo, &entry.new_utxo) {
-                (Some(prev), None) => {
+        let apply = (|| {
+            for entry in undo.entries.iter().rev() {
+                let prev_spendable = entry.previous_utxo.as_ref().filter(|prev| {
+                    !crate::storage::ibd_engine::types::is_provably_unspendable(&prev.script_pubkey)
+                });
+                let new_spendable = entry.new_utxo.as_ref().filter(|new| {
+                    !crate::storage::ibd_engine::types::is_provably_unspendable(&new.script_pubkey)
+                });
+                if let Some(prev) = prev_spendable {
                     state
                         .tree
                         .remove(&entry.outpoint, prev.as_ref())
                         .map_err(|e| anyhow::anyhow!("tip commitment remove: {e:?}"))?;
                 }
-                (None, Some(new)) => {
+                if let Some(new) = new_spendable {
                     state
                         .tree
                         .insert(entry.outpoint, new.as_ref().clone())
                         .map_err(|e| anyhow::anyhow!("tip commitment insert: {e:?}"))?;
                 }
-                (Some(prev), Some(new)) => {
-                    state
-                        .tree
-                        .remove(&entry.outpoint, prev.as_ref())
-                        .map_err(|e| anyhow::anyhow!("tip commitment remove: {e:?}"))?;
-                    state
-                        .tree
-                        .insert(entry.outpoint, new.as_ref().clone())
-                        .map_err(|e| anyhow::anyhow!("tip commitment insert: {e:?}"))?;
-                }
-                (None, None) => {}
             }
+            let commitment = state.tree.generate_commitment(*block_hash, height);
+            store.store_commitment(block_hash, height, &commitment)?;
+            state.height = height;
+            state.hash = *block_hash;
+            Ok(Some(commitment))
+        })();
+        if apply.is_err() {
+            *guard = None;
+            drop(guard);
+            let _ = self.refresh_tip_utxo_commitment();
         }
-        let commitment = state.tree.generate_commitment(*block_hash, height);
-        store.store_commitment(block_hash, height, &commitment)?;
-        state.height = height;
-        state.hash = *block_hash;
-        Ok(Some(commitment))
+        apply
     }
 
     /// Merkle proof from the cached tip tree. `None` when the tree is not ready
@@ -302,5 +303,58 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn advance_skips_provably_unspendable_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let genesis = blvm_protocol::BlockHeader {
+            version: 1,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [1u8; 32],
+            timestamp: 1_700_000_000,
+            bits: 0x207fffff,
+            nonce: 1,
+        };
+        storage.chain().initialize(&genesis).unwrap();
+        let parent = storage.chain().get_tip_hash().unwrap().unwrap();
+        let first = OutPoint {
+            hash: [1u8; 32],
+            index: 0,
+        };
+        storage.utxos().add_utxo(&first, &coin(1, 0)).unwrap();
+        let refreshed = storage.refresh_tip_utxo_commitment().unwrap().unwrap();
+
+        let op_return = OutPoint {
+            hash: [3u8; 32],
+            index: 0,
+        };
+        let burned = UTXO {
+            value: 0,
+            script_pubkey: vec![0x6a].into(),
+            height: 1,
+            is_coinbase: false,
+        };
+        let next = [9u8; 32];
+        let undo = blvm_consensus::reorganization::BlockUndoLog {
+            entries: vec![blvm_consensus::reorganization::UndoEntry {
+                outpoint: op_return,
+                previous_utxo: None,
+                new_utxo: Some(Arc::new(burned)),
+            }],
+        };
+        let advanced = storage
+            .advance_tip_utxo_commitment(&parent, &next, 1, &undo)
+            .unwrap()
+            .expect("advanced commitment");
+        assert_eq!(advanced.utxo_count, refreshed.utxo_count);
+        assert!(
+            storage
+                .tip_utxo_proof(&op_return, 1, next)
+                .unwrap()
+                .is_none()
+        );
+        assert!(storage.tip_utxo_proof(&first, 1, next).unwrap().is_some());
     }
 }

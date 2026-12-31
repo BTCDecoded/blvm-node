@@ -7002,3 +7002,60 @@ fn cleared_pool_forgets_its_wtxids() {
     assert!(mempool.get_transaction_by_wtxid(&wtxid).is_none());
     assert!(mempool.pooled_inventory(true).is_empty());
 }
+
+#[test]
+fn ranking_stays_populated_while_the_pool_holds_a_known_prevout() {
+    use blvm_protocol::OutPoint;
+    use std::sync::Arc;
+    use std::thread;
+
+    let mut keep = legacy_empty_script();
+    keep.inputs[0].prevout = OutPoint {
+        hash: [1u8; 32],
+        index: 0,
+    };
+    let mut extra = legacy_empty_script();
+    extra.inputs[0].prevout = OutPoint {
+        hash: [2u8; 32],
+        index: 0,
+    };
+    extra.outputs[0].value = 900;
+
+    let mut set = funded(vec![blvm_protocol::opcodes::OP_1], 2_000);
+    set.insert(
+        extra.inputs[0].prevout,
+        Arc::new(blvm_protocol::UTXO {
+            value: 2_000,
+            script_pubkey: vec![blvm_protocol::opcodes::OP_1].into(),
+            height: 0,
+            is_coinbase: false,
+        }),
+    );
+
+    let mempool = Arc::new(MempoolManager::new());
+    mempool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(set.clone())));
+    assert!(mempool.add_transaction(keep).unwrap());
+
+    let ranker = Arc::clone(&mempool);
+    let rank_set = set.clone();
+    let handle = thread::spawn(move || {
+        for _ in 0..200 {
+            if ranker.size() > 0 {
+                let ranked = ranker.get_prioritized_transactions(10, &rank_set);
+                assert!(
+                    !ranked.is_empty(),
+                    "ranking went empty while the pool still held a transaction"
+                );
+            }
+        }
+    });
+
+    for _ in 0..50 {
+        assert!(mempool.add_transaction(extra.clone()).unwrap());
+        let extra_id = blvm_protocol::block::calculate_tx_id(&extra);
+        assert!(mempool.remove_transaction(&extra_id));
+    }
+    handle.join().unwrap();
+    assert_eq!(mempool.size(), 1);
+    assert!(!mempool.get_prioritized_transactions(10, &set).is_empty());
+}

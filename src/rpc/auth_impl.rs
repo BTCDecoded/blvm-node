@@ -500,22 +500,20 @@ impl RpcAuthManager {
                     }
                 }
 
-                if self.auth_required {
-                    if record_failure {
-                        self.auth_failure_tracker.record_failure(client_addr).await;
-                    }
-                    SecurityEvent::AuthFailure {
-                        client_addr,
-                        reason: "Invalid HTTP Basic credentials".to_string(),
-                    }
-                    .log();
-                    return AuthResult {
-                        user_id: None,
-                        requires_auth: self.auth_required,
-                        error: Some("Invalid authentication credentials".to_string()),
-                    };
+                if record_failure {
+                    self.auth_failure_tracker.record_failure(client_addr).await;
                 }
-            } else if self.auth_required {
+                SecurityEvent::AuthFailure {
+                    client_addr,
+                    reason: "Invalid HTTP Basic credentials".to_string(),
+                }
+                .log();
+                return AuthResult {
+                    user_id: None,
+                    requires_auth: self.auth_required,
+                    error: Some("Invalid authentication credentials".to_string()),
+                };
+            } else {
                 if record_failure {
                     self.auth_failure_tracker.record_failure(client_addr).await;
                 }
@@ -1241,6 +1239,31 @@ mod basic_password_hash {
         wrong.insert("authorization", "Bearer missing-token".parse().unwrap());
         let denied = manager.authenticate_request(&wrong, addr).await;
         assert!(denied.user_id.is_none(), "{denied:?}");
+    }
+
+    #[tokio::test]
+    async fn optional_auth_rejects_a_presented_bad_basic_password() {
+        let manager = RpcAuthManager::new(false);
+        manager
+            .set_basic_auth(Some("rpc".to_string()), "secret".to_string())
+            .await
+            .unwrap();
+        let addr: SocketAddr = "127.0.0.1:8332".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            "Basic cnBjOndyb25n".parse().unwrap(), // rpc:wrong
+        );
+        let denied = manager.authenticate_request(&headers, addr).await;
+        assert!(denied.error.is_some(), "{denied:?}");
+
+        let allowed = manager.authenticate_request(&HeaderMap::new(), addr).await;
+        assert!(allowed.error.is_none(), "{allowed:?}");
+
+        let mut unknown = HeaderMap::new();
+        unknown.insert("authorization", "Digest abc".parse().unwrap());
+        let denied_scheme = manager.authenticate_request(&unknown, addr).await;
+        assert!(denied_scheme.error.is_some(), "{denied_scheme:?}");
     }
 
     #[tokio::test]

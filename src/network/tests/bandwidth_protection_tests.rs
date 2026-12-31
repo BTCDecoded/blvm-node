@@ -176,6 +176,32 @@ async fn test_utxo_set_very_restrictive_limit() {
 }
 
 #[tokio::test]
+async fn utxo_commitments_rejects_the_201st_request() {
+    let manager = create_test_manager();
+    let peer_addr: SocketAddr = "127.0.0.1:8333".parse().unwrap();
+
+    for _ in 0..200 {
+        assert!(
+            manager
+                .check_service_request(ServiceType::UtxoCommitments, peer_addr)
+                .await
+                .unwrap()
+        );
+        manager
+            .record_service_request(ServiceType::UtxoCommitments, peer_addr)
+            .await;
+    }
+
+    assert!(
+        !manager
+            .check_service_request(ServiceType::UtxoCommitments, peer_addr)
+            .await
+            .unwrap(),
+        "the 201st UTXO commitment request must be denied"
+    );
+}
+
+#[tokio::test]
 async fn utxo_chunk_has_limits_and_does_not_use_the_utxo_set_request_cap() {
     let manager = create_test_manager();
     let peer_addr: SocketAddr = "127.0.0.1:8333".parse().unwrap();

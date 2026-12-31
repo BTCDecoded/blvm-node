@@ -140,11 +140,23 @@ pub const MAX_CHECKSUM_BODY_BYTES: usize = 1024 * 1024;
 /// Upper bound for one GitHub HTTPS body during module bootstrap.
 pub const MAX_MODULE_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 
-fn https_host(url: &str) -> Option<&str> {
-    let rest = url.strip_prefix("https://")?;
-    let host = rest.split('/').next().unwrap_or("");
-    let host = host.split(':').next().unwrap_or("");
-    if host.is_empty() { None } else { Some(host) }
+/// Host of an HTTPS URL, using the same parser `hyper` uses for the request.
+/// Userinfo (`user:pass@host`) is rejected so a crafted authority cannot pass
+/// an allowlist check and then connect to a different host.
+fn https_host(url: &str) -> Option<String> {
+    let uri: http::Uri = url.parse().ok()?;
+    if uri.scheme_str() != Some("https") {
+        return None;
+    }
+    let authority = uri.authority()?;
+    if authority.as_str().contains('@') {
+        return None;
+    }
+    let host = uri.host()?;
+    if host.is_empty() {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
 }
 
 fn github_https_host_ok(url: &str) -> bool {
@@ -152,7 +164,7 @@ fn github_https_host_ok(url: &str) -> bool {
         return false;
     };
     matches!(
-        host,
+        host.as_str(),
         "github.com"
             | "api.github.com"
             | "raw.githubusercontent.com"
@@ -164,12 +176,10 @@ fn github_https_host_ok(url: &str) -> bool {
 /// A bootstrap redirect must stay on HTTPS and either keep the original host
 /// or land on a GitHub release host.
 fn redirect_target_allowed(origin_url: &str, next: &str) -> bool {
-    if !next.starts_with("https://") {
+    let Some(next_host) = https_host(next) else {
         return false;
-    }
-    let origin_host = https_host(origin_url);
-    let next_host = https_host(next);
-    let same_origin = origin_host.is_some() && next_host == origin_host;
+    };
+    let same_origin = https_host(origin_url).as_ref() == Some(&next_host);
     same_origin || github_https_host_ok(next)
 }
 
@@ -223,9 +233,9 @@ impl ReleaseClient {
         accept: Option<&str>,
         max_bytes: usize,
     ) -> Result<(u16, Vec<u8>), ModuleError> {
-        if !url.starts_with("https://") {
+        if https_host(url).is_none() {
             return Err(ModuleError::OperationError(format!(
-                "GET {url} is not HTTPS"
+                "GET {url} is not a usable HTTPS URL"
             )));
         }
         let mut current = url.to_string();
@@ -244,7 +254,7 @@ impl ReleaseClient {
                         "GET {current} returned HTTP {status} without a Location header"
                     )));
                 };
-                if !next.starts_with("https://") {
+                if https_host(&next).is_none() {
                     return Err(ModuleError::OperationError(format!(
                         "GET {current} redirected to a non-https URL"
                     )));
@@ -553,6 +563,11 @@ mod tests {
         ));
         assert!(!github_https_host_ok("https://evil.github.com/foo"));
         assert!(!github_https_host_ok("https://example.com/foo"));
+        assert!(github_https_host_ok("https://GITHUB.COM/foo"));
+        assert!(!github_https_host_ok(
+            "https://github.com:x@evil.com/payload"
+        ));
+        assert_eq!(https_host("https://[::1]/foo").as_deref(), Some("[::1]"));
     }
 
     #[test]
@@ -572,7 +587,7 @@ mod tests {
             .get("http://example.com/module", None)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("not HTTPS"), "{err}");
+        assert!(err.to_string().contains("not a usable HTTPS URL"), "{err}");
     }
 
     #[test]
@@ -595,6 +610,15 @@ mod tests {
             "https://github.com/BTCDecoded/blvm-zmq/releases/download/v0.1.0/mod",
             "https://evil.example/foo"
         ));
+        assert!(!redirect_target_allowed(
+            "https://github.com/BTCDecoded/blvm-zmq/releases/download/v0.1.0/mod",
+            "https://github.com:x@evil.com/payload"
+        ));
+        assert!(!redirect_target_allowed(
+            origin,
+            "https://registry.example:x@127.0.0.1/secret"
+        ));
+        assert!(https_host("https://registry.example/modules.json").is_some());
     }
 
     #[test]

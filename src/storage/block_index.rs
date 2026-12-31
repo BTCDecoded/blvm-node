@@ -270,9 +270,6 @@ impl BlockIndex {
             };
             len += 1;
             current = entry.prev_hash;
-            if len > 10_000 {
-                break;
-            }
         }
         Ok(len)
     }
@@ -290,9 +287,6 @@ impl BlockIndex {
                 break;
             };
             current = entry.prev_hash;
-            if set.len() > 10_000 {
-                break;
-            }
         }
         Ok(set)
     }
@@ -336,6 +330,29 @@ mod tests {
         assert!(tips.iter().any(|(h, _)| *h == fork_b));
         assert_eq!(index.branch_length(&main_a, &main_a).unwrap(), 0);
         assert_eq!(index.branch_length(&fork_b, &main_a).unwrap(), 1);
+    }
+
+    #[test]
+    fn branch_length_walks_past_ten_thousand_blocks() {
+        let (_dir, index) = open_index();
+        let mut prev = [0u8; 32];
+        index
+            .insert(&prev, 0, &[0u8; 32], BlockIndexStatus::Valid)
+            .unwrap();
+        for height in 1..=10_002u64 {
+            let mut hash = [0u8; 32];
+            hash[..8].copy_from_slice(&height.to_le_bytes());
+            index
+                .insert(&hash, height, &prev, BlockIndexStatus::Valid)
+                .unwrap();
+            prev = hash;
+        }
+        let mut fork = [0u8; 32];
+        fork[31] = 0xff;
+        index
+            .insert(&fork, 1, &[0u8; 32], BlockIndexStatus::Valid)
+            .unwrap();
+        assert_eq!(index.branch_length(&fork, &prev).unwrap(), 1);
     }
 
     #[test]

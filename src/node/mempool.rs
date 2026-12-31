@@ -145,6 +145,10 @@ pub struct MempoolManager {
     /// UTXO set hash for change detection (optimization: only recalculate when UTXO set changes)
     /// Uses RwLock for interior mutability
     utxo_set_hash: RwLock<Option<u64>>,
+    /// Serializes fee-map swaps with add/remove updates. Never held while taking `pool`.
+    fee_rebuild: Mutex<()>,
+    /// Bumped whenever the pool or fee deltas change so a rebuild can retry.
+    fee_generation: std::sync::atomic::AtomicU64,
     /// Event publisher for mempool events (optional)
     /// Uses Arc for shared ownership and interior mutability
     event_publisher: RwLock<Option<Arc<EventPublisher>>>,
@@ -1126,6 +1130,8 @@ impl MempoolManager {
             tx_dependencies: RwLock::new(HashMap::new()),
             tx_descendants: RwLock::new(HashMap::new()),
             utxo_set_hash: RwLock::new(None),
+            fee_rebuild: Mutex::new(()),
+            fee_generation: std::sync::atomic::AtomicU64::new(0),
             event_publisher: RwLock::new(None),
             storage: RwLock::new(None),
             snapshot_prevout: RwLock::new(None),
@@ -1184,6 +1190,8 @@ impl MempoolManager {
             tx_dependencies: RwLock::new(HashMap::new()),
             tx_descendants: RwLock::new(HashMap::new()),
             utxo_set_hash: RwLock::new(None),
+            fee_rebuild: Mutex::new(()),
+            fee_generation: std::sync::atomic::AtomicU64::new(0),
             event_publisher: RwLock::new(None),
             storage: RwLock::new(None),
             snapshot_prevout: RwLock::new(None),
@@ -4043,21 +4051,24 @@ impl MempoolManager {
 
         // Cache fee rate at insert (sat/vB) so eviction/sorting do not see stale zero rates.
         let fee_rate = fee_rate_sat_vb;
-        self.fee_cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(tx_hash, fee_rate);
-        self.fee_basis
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(tx_hash, (fee_sats, candidate_vsize));
-        self.fee_index
-            .write()
-            .unwrap()
-            .entry(Reverse(fee_rate))
-            .or_default()
-            .push(tx_hash);
-        self.invalidate_fee_ranking();
+        {
+            let _rebuild = self.fee_rebuild.lock().unwrap_or_else(|e| e.into_inner());
+            self.fee_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(tx_hash, fee_rate);
+            self.fee_basis
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(tx_hash, (fee_sats, candidate_vsize));
+            self.fee_index
+                .write()
+                .unwrap()
+                .entry(Reverse(fee_rate))
+                .or_default()
+                .push(tx_hash);
+            self.bump_fee_generation();
+        }
         if let Some(tracking) = rbf_replacement {
             self.rbf_tracking
                 .write()
@@ -4336,23 +4347,26 @@ impl MempoolManager {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(victim.hash);
-            if let Some(fee_rate) = victim.fee_rate {
-                self.fee_cache
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(victim.hash, fee_rate);
-                self.fee_index
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entry(Reverse(fee_rate))
-                    .or_default()
-                    .push(victim.hash);
-            }
-            if let Some(basis) = victim.fee_basis {
-                self.fee_basis
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(victim.hash, basis);
+            {
+                let _rebuild = self.fee_rebuild.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(fee_rate) = victim.fee_rate {
+                    self.fee_cache
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(victim.hash, fee_rate);
+                    self.fee_index
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(Reverse(fee_rate))
+                        .or_default()
+                        .push(victim.hash);
+                }
+                if let Some(basis) = victim.fee_basis {
+                    self.fee_basis
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(victim.hash, basis);
+                }
             }
             if let Some(timestamp) = victim.timestamp {
                 self.tx_timestamps
@@ -4371,6 +4385,10 @@ impl MempoolManager {
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(victim.hash, delta);
+            }
+            {
+                let _rebuild = self.fee_rebuild.lock().unwrap_or_else(|e| e.into_inner());
+                self.bump_fee_generation();
             }
             if let Some(tracking) = &victim.tracking {
                 self.rbf_tracking
@@ -4396,7 +4414,6 @@ impl MempoolManager {
                 self.update_dependency_graph(&tx, &hash);
             }
         }
-        self.invalidate_fee_ranking();
     }
 
     /// Witness txid recorded when the transaction entered the pool.
@@ -4540,11 +4557,12 @@ impl MempoolManager {
             return false;
         }
         {
+            let _rebuild = self.fee_rebuild.lock().unwrap_or_else(|e| e.into_inner());
             let mut deltas = self.fee_deltas.write().unwrap_or_else(|e| e.into_inner());
             let entry = deltas.entry(*hash).or_insert(0);
             *entry = entry.saturating_add(fee_delta);
+            self.bump_fee_generation();
         }
-        self.invalidate_fee_ranking();
         true
     }
 
@@ -4555,6 +4573,12 @@ impl MempoolManager {
             .utxo_set_hash
             .write()
             .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn bump_fee_generation(&self) {
+        self.fee_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.invalidate_fee_ranking();
     }
 
     /// Calculate a simple hash of the UTXO set for change detection
@@ -4585,129 +4609,130 @@ impl MempoolManager {
         // Calculate current UTXO set hash
         let current_hash = Self::calculate_utxo_set_hash(utxo_set);
 
-        // Check if UTXO set changed
-        let mut last_hash = self
-            .utxo_set_hash
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if Some(current_hash) == *last_hash {
-            // UTXO set unchanged - skip recalculation
-            drop(last_hash);
-            return;
-        }
+        loop {
+            {
+                let last_hash = self.utxo_set_hash.read().unwrap_or_else(|e| e.into_inner());
+                if Some(current_hash) == *last_hash {
+                    return;
+                }
+            }
 
-        // UTXO set changed - update hash and recalculate
-        *last_hash = Some(current_hash);
-        drop(last_hash);
+            let generation = self
+                .fee_generation
+                .load(std::sync::atomic::Ordering::Acquire);
 
-        // Clear existing index (we'll rebuild it)
-        let mut fee_index = self.fee_index.write().unwrap_or_else(|e| e.into_inner());
-        fee_index.clear();
-        drop(fee_index);
+            // Snapshot under pool lock only — never hold fee_cache/fee_index writes while locking pool
+            // (avoids deadlock with remove_transaction: pool → fee_cache).
+            let txs_snapshot: Vec<(Hash, Transaction)> = {
+                let pool = self.pool_lock();
+                pool.transactions
+                    .iter()
+                    .map(|(h, t)| (*h, t.clone()))
+                    .collect()
+            };
 
-        {
-            let mut fee_cache = self.fee_cache.write().unwrap_or_else(|e| e.into_inner());
-            fee_cache.clear();
-            self.fee_basis
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-        }
-
-        // Snapshot under pool lock only — never hold fee_cache/fee_index writes while locking pool
-        // (avoids deadlock with remove_transaction: pool → fee_cache).
-        let txs_snapshot: Vec<(Hash, Transaction)> = {
-            let pool = self.pool_lock();
-            pool.transactions
+            let all_prevouts: Vec<(Hash, OutPoint)> = txs_snapshot
                 .iter()
-                .map(|(h, t)| (*h, t.clone()))
-                .collect()
-        };
+                .flat_map(|(tx_hash, tx)| {
+                    tx.inputs.iter().map(move |input| (*tx_hash, input.prevout))
+                })
+                .collect();
 
-        let all_prevouts: Vec<(Hash, OutPoint)> = txs_snapshot
-            .iter()
-            .flat_map(|(tx_hash, tx)| tx.inputs.iter().map(move |input| (*tx_hash, input.prevout)))
-            .collect();
-
-        let mut utxo_cache: HashMap<&OutPoint, u64> = HashMap::with_capacity(all_prevouts.len());
-        let parents: HashMap<&Hash, &Transaction> =
-            txs_snapshot.iter().map(|(hash, tx)| (hash, tx)).collect();
-        for (_, prevout) in &all_prevouts {
-            if let Some(utxo) = utxo_set.get(prevout) {
-                if let Some(sats) = money_sats(utxo.value) {
+            let mut utxo_cache: HashMap<&OutPoint, u64> =
+                HashMap::with_capacity(all_prevouts.len());
+            let parents: HashMap<&Hash, &Transaction> =
+                txs_snapshot.iter().map(|(hash, tx)| (hash, tx)).collect();
+            for (_, prevout) in &all_prevouts {
+                if let Some(utxo) = utxo_set.get(prevout) {
+                    if let Some(sats) = money_sats(utxo.value) {
+                        utxo_cache.insert(prevout, sats);
+                    }
+                    continue;
+                }
+                let Some(parent) = parents.get(&prevout.hash) else {
+                    continue;
+                };
+                let Some(output) = parent.outputs.get(prevout.index as usize) else {
+                    continue;
+                };
+                if let Some(sats) = money_sats(output.value) {
                     utxo_cache.insert(prevout, sats);
                 }
-                continue;
             }
-            let Some(parent) = parents.get(&prevout.hash) else {
-                continue;
-            };
-            let Some(output) = parent.outputs.get(prevout.index as usize) else {
-                continue;
-            };
-            if let Some(sats) = money_sats(output.value) {
-                utxo_cache.insert(prevout, sats);
-            }
-        }
 
-        for (tx_hash, tx) in &txs_snapshot {
-            let mut input_total = 0u64;
-            let mut within_money = true;
-            let mut fee_known = true;
-            for input in &tx.inputs {
-                let Some(&value) = utxo_cache.get(&input.prevout) else {
-                    fee_known = false;
-                    break;
-                };
-                match add_money(input_total, value) {
-                    Some(sum) => input_total = sum,
-                    None => {
-                        within_money = false;
+            let mut new_index: BTreeMap<Reverse<u64>, Vec<Hash>> = BTreeMap::new();
+            let mut new_cache: HashMap<Hash, u64> = HashMap::new();
+            let mut new_basis: HashMap<Hash, (u64, u64)> = HashMap::new();
+
+            for (tx_hash, tx) in &txs_snapshot {
+                let mut input_total = 0u64;
+                let mut within_money = true;
+                let mut fee_known = true;
+                for input in &tx.inputs {
+                    let Some(&value) = utxo_cache.get(&input.prevout) else {
+                        fee_known = false;
                         break;
+                    };
+                    match add_money(input_total, value) {
+                        Some(sum) => input_total = sum,
+                        None => {
+                            within_money = false;
+                            break;
+                        }
                     }
                 }
+                if !fee_known {
+                    continue;
+                }
+
+                let fee = if within_money {
+                    match output_sum_sats(tx) {
+                        Some(output_total) => input_total.saturating_sub(output_total),
+                        None => 0,
+                    }
+                } else {
+                    0
+                };
+                let size = self.pooled_vsize(tx_hash, tx, utxo_set) as usize;
+                let delta = self
+                    .fee_deltas
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(tx_hash)
+                    .copied()
+                    .unwrap_or(0);
+                let effective_fee = effective_ranked_fee(fee, delta);
+                // Store fee rate in sat/vB (consistent with min_relay_fee_rate config units).
+                let fee_rate = if size > 0 {
+                    effective_fee / size as u64
+                } else {
+                    0
+                };
+
+                new_cache.insert(*tx_hash, fee_rate);
+                new_basis.insert(*tx_hash, (effective_fee, size as u64));
+                new_index
+                    .entry(Reverse(fee_rate))
+                    .or_default()
+                    .push(*tx_hash);
             }
-            if !fee_known {
+
+            let _rebuild = self.fee_rebuild.lock().unwrap_or_else(|e| e.into_inner());
+            if self
+                .fee_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != generation
+            {
                 continue;
             }
-
-            let fee = if within_money {
-                match output_sum_sats(tx) {
-                    Some(output_total) => input_total.saturating_sub(output_total),
-                    None => 0,
-                }
-            } else {
-                0
-            };
-            let size = self.pooled_vsize(tx_hash, tx, utxo_set) as usize;
-            let delta = self
-                .fee_deltas
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(tx_hash)
-                .copied()
-                .unwrap_or(0);
-            let effective_fee = effective_ranked_fee(fee, delta);
-            // Store fee rate in sat/vB (consistent with min_relay_fee_rate config units).
-            let fee_rate = if size > 0 {
-                effective_fee / size as u64
-            } else {
-                0
-            };
-
-            {
-                let mut fee_cache = self.fee_cache.write().unwrap_or_else(|e| e.into_inner());
-                fee_cache.insert(*tx_hash, fee_rate);
-                self.fee_basis
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(*tx_hash, (effective_fee, size as u64));
-            }
-            let mut fee_index = self.fee_index.write().unwrap_or_else(|e| e.into_inner());
-            fee_index
-                .entry(Reverse(fee_rate))
-                .or_default()
-                .push(*tx_hash);
+            *self.fee_index.write().unwrap_or_else(|e| e.into_inner()) = new_index;
+            *self.fee_cache.write().unwrap_or_else(|e| e.into_inner()) = new_cache;
+            *self.fee_basis.write().unwrap_or_else(|e| e.into_inner()) = new_basis;
+            *self
+                .utxo_set_hash
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(current_hash);
+            return;
         }
     }
 
@@ -5122,23 +5147,27 @@ impl MempoolManager {
             .remove(hash);
 
         // Remove from fee index
-        if let Some(fee_rate) = self
-            .fee_cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(hash)
         {
-            self.fee_basis
+            let _rebuild = self.fee_rebuild.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(fee_rate) = self
+                .fee_cache
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(hash);
-            let mut fee_index = self.fee_index.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(tx_hashes) = fee_index.get_mut(&Reverse(fee_rate)) {
-                tx_hashes.retain(|&h| h != *hash);
-                if tx_hashes.is_empty() {
-                    fee_index.remove(&Reverse(fee_rate));
+                .remove(hash)
+            {
+                self.fee_basis
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(hash);
+                let mut fee_index = self.fee_index.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(tx_hashes) = fee_index.get_mut(&Reverse(fee_rate)) {
+                    tx_hashes.retain(|&h| h != *hash);
+                    if tx_hashes.is_empty() {
+                        fee_index.remove(&Reverse(fee_rate));
+                    }
                 }
             }
+            self.bump_fee_generation();
         }
 
         // Remove RBF tracking
@@ -5206,7 +5235,6 @@ impl MempoolManager {
             });
         }
 
-        self.invalidate_fee_ranking();
         if let Some(estimator) = self.fee_estimator() {
             estimator.on_tx_removed(hash);
         }
@@ -5227,18 +5255,22 @@ impl MempoolManager {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.fee_index
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.fee_cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.fee_basis
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        {
+            let _rebuild = self.fee_rebuild.lock().unwrap_or_else(|e| e.into_inner());
+            self.fee_index
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.fee_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.fee_basis
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.bump_fee_generation();
+        }
         self.fee_deltas
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -5255,7 +5287,6 @@ impl MempoolManager {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.invalidate_fee_ranking();
 
         // Publish mempool cleared event
         if let Some(ref event_pub) = *self
