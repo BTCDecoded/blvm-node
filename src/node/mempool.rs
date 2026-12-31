@@ -4907,25 +4907,28 @@ impl MempoolManager {
 
         // A chain coin wins. An empty snapshot still has to price a mempool parent.
         // Skipping that lookup counted those pay-to-script-hash and witness sigops as zero.
-        let pool = self.pool_lock();
-        let owned_utxos: Vec<Option<UTXO>> = tx
-            .inputs
-            .iter()
-            .map(|input| {
-                if let Some(utxo) = utxo_set.get(&input.prevout) {
-                    return Some((**utxo).clone());
-                }
-                pool.transactions
-                    .get(&input.prevout.hash)
-                    .and_then(|parent| parent.outputs.get(input.prevout.index as usize))
-                    .map(|output| UTXO {
-                        value: output.value,
-                        script_pubkey: output.script_pubkey.clone().into(),
-                        height: 0,
-                        is_coinbase: false,
-                    })
-            })
-            .collect();
+        // Copy the coins, then drop the pool lock. Weight estimation looks up prevout
+        // scripts and takes the same non-reentrant mutex.
+        let owned_utxos: Vec<Option<UTXO>> = {
+            let pool = self.pool_lock();
+            tx.inputs
+                .iter()
+                .map(|input| {
+                    if let Some(utxo) = utxo_set.get(&input.prevout) {
+                        return Some((**utxo).clone());
+                    }
+                    pool.transactions
+                        .get(&input.prevout.hash)
+                        .and_then(|parent| parent.outputs.get(input.prevout.index as usize))
+                        .map(|output| UTXO {
+                            value: output.value,
+                            script_pubkey: output.script_pubkey.clone().into(),
+                            height: 0,
+                            is_coinbase: false,
+                        })
+                })
+                .collect()
+        };
         let refs: Vec<Option<&UTXO>> = owned_utxos.iter().map(|utxo| utxo.as_ref()).collect();
         let sigop_cost = if count_sigops {
             get_transaction_sigop_cost_with_utxos(tx, &refs, witnesses, SEGWIT_STANDARD_FLAGS)
