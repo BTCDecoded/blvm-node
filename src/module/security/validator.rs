@@ -127,7 +127,6 @@ impl RequestValidator {
             | RequestPayload::GetNetworkPeers
             // Chain API - read-only
             | RequestPayload::GetChainInfo
-            | RequestPayload::GetCtvPaymentContext
             | RequestPayload::GetBlockByHeight { .. }
             | RequestPayload::GetBlockAndWitnesses { .. }
             // Lightning API - read-only

@@ -39,6 +39,21 @@ use crate::storage::Storage;
 use crate::{Block, BlockHeader, Hash, OutPoint, Transaction, UTXO};
 use hex;
 
+/// Serve the CTV payment-context read, or forward a normal module call.
+pub async fn call_module_or_ctv_context(
+    node_api: &(dyn NodeAPI + Send + Sync),
+    target_module_id: Option<&str>,
+    method: &str,
+    params: Vec<u8>,
+) -> Result<Vec<u8>, ModuleError> {
+    if method == crate::module::traits::CTV_PAYMENT_CONTEXT_METHOD {
+        let info = node_api.get_ctv_payment_context().await?;
+        return bincode::serialize(&info)
+            .map_err(|e| ModuleError::SerializationError(e.to_string()));
+    }
+    node_api.call_module(target_module_id, method, params).await
+}
+
 /// Module ids are `{name}_{32 hex}`. Service bits are stored under `name`, which is what unload uses.
 fn module_service_bit_owner(module_id: &str) -> &str {
     crate::module::module_name_from_id(module_id)

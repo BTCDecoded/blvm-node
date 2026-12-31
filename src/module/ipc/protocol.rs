@@ -227,8 +227,6 @@ pub enum MessageType {
     GetFeeTable,
     /// Module asks the node to POST a JSON body. Appended so existing indices stay put.
     HttpPost,
-    /// CTV payment context. Appended so existing indices stay put.
-    GetCtvPaymentContext,
 }
 
 /// Request message from module to node
@@ -532,8 +530,6 @@ pub enum RequestPayload {
         /// `Authorization` header value. Not logged.
         authorization: Option<String>,
     },
-    /// CTV payment context. Appended so existing indices stay put.
-    GetCtvPaymentContext,
 }
 
 /// One name a module wants to publish quotes under.
@@ -822,8 +818,6 @@ pub enum ResponsePayload {
     },
     /// Result of [`RequestPayload::GetFeeTable`].
     NativeFeeTable(NativeFeeTableWire),
-    /// Result of [`RequestPayload::GetCtvPaymentContext`]. Appended so existing indices stay put.
-    CtvPaymentContext(crate::module::traits::CtvPaymentContext),
 }
 
 /// Event message from node to subscribed modules
@@ -1524,10 +1518,6 @@ mod generation0_layout {
                 .unwrap()
             ),
             86
-        );
-        assert_eq!(
-            index(&bincode::serialize(&RequestPayload::GetCtvPaymentContext).unwrap()),
-            87
         );
         assert_eq!(
             index(&bincode::serialize(&MessageType::Handshake).unwrap()),

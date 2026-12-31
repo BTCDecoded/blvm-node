@@ -1288,6 +1288,12 @@ pub struct CtvPaymentContext {
     pub min_relay_fee_sat_per_kvb: u64,
 }
 
+/// IPC `CallModule` method that returns bincode [`CtvPaymentContext`].
+///
+/// Published module binaries bake `RequestPayload` discriminants, so this read
+/// stays on the existing `CallModule` request. Permission is `read_chain_state`.
+pub const CTV_PAYMENT_CONTEXT_METHOD: &str = "node.get_ctv_payment_context";
+
 /// Bounded snapshot of block hashes on the full-block serve denylist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockServeDenylistSnapshot {

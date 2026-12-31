@@ -124,7 +124,6 @@ impl NodeApiIpc {
             RequestPayload::GetNetworkStats => MessageType::GetNetworkStats,
             RequestPayload::GetNetworkPeers => MessageType::GetNetworkPeers,
             RequestPayload::GetChainInfo => MessageType::GetChainInfo,
-            RequestPayload::GetCtvPaymentContext => MessageType::GetCtvPaymentContext,
             RequestPayload::GetBlockByHeight { .. } => MessageType::GetBlockByHeight,
             RequestPayload::GetBlockAndWitnesses { .. } => MessageType::GetBlockAndWitnesses,
             RequestPayload::GetLightningNodeUrl => MessageType::GetLightningNodeUrl,
@@ -418,16 +417,14 @@ impl NodeAPI for NodeApiIpc {
     }
 
     async fn get_ctv_payment_context(&self) -> Result<CtvPaymentContext, ModuleError> {
-        self.request(
-            RequestPayload::GetCtvPaymentContext,
-            |payload| match payload {
-                ResponsePayload::CtvPaymentContext(info) => Ok(info),
-                _ => Err(ModuleError::OperationError(
-                    "Unexpected response type".to_string(),
-                )),
-            },
-        )
-        .await
+        let bytes = self
+            .call_module(
+                None,
+                crate::module::traits::CTV_PAYMENT_CONTEXT_METHOD,
+                Vec::new(),
+            )
+            .await?;
+        bincode::deserialize(&bytes).map_err(|e| ModuleError::SerializationError(e.to_string()))
     }
 
     async fn get_block_by_height(&self, height: u64) -> Result<Option<Block>, ModuleError> {

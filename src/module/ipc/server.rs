@@ -1713,7 +1713,8 @@ impl ConnectionCtx {
                         };
                         let payload = crate::module::api::node_api::with_current_module_id(
                             connection.module_id.clone(),
-                            node_api.call_module(
+                            crate::module::api::node_api::call_module_or_ctv_context(
+                                node_api.as_ref(),
                                 target_module_id.as_deref(),
                                 method,
                                 params.clone(),
@@ -2016,13 +2017,6 @@ impl ConnectionCtx {
                 Ok(ResponseMessage::success(
                     request.correlation_id,
                     ResponsePayload::ChainInfo(info),
-                ))
-            }
-            RequestPayload::GetCtvPaymentContext => {
-                let info = node_api.get_ctv_payment_context().await?;
-                Ok(ResponseMessage::success(
-                    request.correlation_id,
-                    ResponsePayload::CtvPaymentContext(info),
                 ))
             }
             RequestPayload::GetBlockByHeight { height } => {
@@ -2472,9 +2466,13 @@ impl ConnectionCtx {
                 method,
                 params,
             } => {
-                let response = node_api
-                    .call_module(target_module_id.as_deref(), method.as_str(), params.clone())
-                    .await?;
+                let response = crate::module::api::node_api::call_module_or_ctv_context(
+                    node_api.as_ref(),
+                    target_module_id.as_deref(),
+                    method.as_str(),
+                    params.clone(),
+                )
+                .await?;
                 Ok(ResponseMessage::success(
                     request.correlation_id,
                     ResponsePayload::ModuleApiResponse(response),

@@ -49,21 +49,38 @@ async fn connect(server: &Server, name: &str) -> (String, ModuleIpcClient) {
     let id = format!("{name}_{}", "ab".repeat(16));
     server.ipc.issue_module_id(&id);
     server.ipc.record_module_pid(&id, std::process::id());
-    let mut client = ModuleIpcClient::connect(&server.socket).await.unwrap();
-    let correlation_id = client.next_correlation_id();
-    let response = client
-        .request(RequestMessage {
-            correlation_id,
-            request_type: MessageType::Handshake,
-            payload: RequestPayload::Handshake {
-                module_id: id.clone(),
-                module_name: name.to_string(),
-                version: "0.0.0".to_string(),
-            },
-        })
-        .await
-        .unwrap();
-    assert!(response.success, "{:?}", response.error);
+    // Channel removal happens before the session claim is released. Retry
+    // handshake until that claim is gone.
+    let mut client = tokio::time::timeout(WAIT, async {
+        loop {
+            let mut client = ModuleIpcClient::connect(&server.socket).await.unwrap();
+            let correlation_id = client.next_correlation_id();
+            match client
+                .request(RequestMessage {
+                    correlation_id,
+                    request_type: MessageType::Handshake,
+                    payload: RequestPayload::Handshake {
+                        module_id: id.clone(),
+                        module_name: name.to_string(),
+                        version: "0.0.0".to_string(),
+                    },
+                })
+                .await
+            {
+                Ok(response) if response.success => return client,
+                Ok(response)
+                    if response.error.as_deref()
+                        == Some("module already has an active IPC session") =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok(response) => panic!("{:?}", response.error),
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
     tokio::time::timeout(WAIT, async {
         while server.ipc.get_rpc_channel(&id).await.is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
