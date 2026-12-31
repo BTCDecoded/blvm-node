@@ -1106,7 +1106,7 @@ impl ModuleManager {
         let module_id = format!("{module_name}_{}", new_request_id());
         let socket_path = self.ipc_socket_path();
         if let Some(parent) = socket_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
                 ModuleError::InitializationError(format!(
                     "Failed to create module socket directory: {e}"
                 ))
@@ -1115,7 +1115,7 @@ impl ModuleManager {
         let data_dir = self.spawner.data_dir.join(module_name);
 
         // Ensure module data directory exists
-        std::fs::create_dir_all(&data_dir).map_err(|e| {
+        tokio::fs::create_dir_all(&data_dir).await.map_err(|e| {
             ModuleError::InitializationError(format!("Failed to create module data directory: {e}"))
         })?;
 
@@ -1720,9 +1720,10 @@ impl ModuleManager {
 
                 // Load config if it exists
                 let config_path = discovered.directory.join("config.toml");
-                let dependent_config = if config_path.exists() {
+                let dependent_config = if tokio::fs::try_exists(&config_path).await.unwrap_or(false)
+                {
                     // Try to load config from TOML file
-                    match std::fs::read_to_string(&config_path) {
+                    match tokio::fs::read_to_string(&config_path).await {
                         Ok(contents) => {
                             // Parse TOML config
                             match toml::from_str::<toml::Value>(&contents) {

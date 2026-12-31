@@ -3,6 +3,7 @@
 //! Provides performance tracking, profiling hooks, and performance metrics collection.
 
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -10,13 +11,13 @@ use std::time::{Duration, Instant};
 /// Performance profiler for tracking operation timings
 pub struct PerformanceProfiler {
     /// Block processing times
-    block_processing_times: Arc<Mutex<Vec<Duration>>>,
+    block_processing_times: Arc<Mutex<VecDeque<Duration>>>,
     /// Transaction validation times
-    tx_validation_times: Arc<Mutex<Vec<Duration>>>,
+    tx_validation_times: Arc<Mutex<VecDeque<Duration>>>,
     /// Storage operation times
-    storage_operation_times: Arc<Mutex<Vec<Duration>>>,
+    storage_operation_times: Arc<Mutex<VecDeque<Duration>>>,
     /// Network operation times
-    network_operation_times: Arc<Mutex<Vec<Duration>>>,
+    network_operation_times: Arc<Mutex<VecDeque<Duration>>>,
     /// Maximum samples to keep per operation type
     max_samples: usize,
 }
@@ -25,70 +26,102 @@ impl PerformanceProfiler {
     /// Create a new performance profiler
     pub fn new(max_samples: usize) -> Self {
         Self {
-            block_processing_times: Arc::new(Mutex::new(Vec::new())),
-            tx_validation_times: Arc::new(Mutex::new(Vec::new())),
-            storage_operation_times: Arc::new(Mutex::new(Vec::new())),
-            network_operation_times: Arc::new(Mutex::new(Vec::new())),
+            block_processing_times: Arc::new(Mutex::new(VecDeque::new())),
+            tx_validation_times: Arc::new(Mutex::new(VecDeque::new())),
+            storage_operation_times: Arc::new(Mutex::new(VecDeque::new())),
+            network_operation_times: Arc::new(Mutex::new(VecDeque::new())),
             max_samples,
         }
     }
 
     /// Record block processing time
     pub fn record_block_processing(&self, duration: Duration) {
-        let mut times = self.block_processing_times.lock().unwrap();
-        times.push(duration);
+        let mut times = self
+            .block_processing_times
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        times.push_back(duration);
         if times.len() > self.max_samples {
-            times.remove(0);
+            times.pop_front();
         }
     }
 
     /// Record transaction validation time
     pub fn record_tx_validation(&self, duration: Duration) {
-        let mut times = self.tx_validation_times.lock().unwrap();
-        times.push(duration);
+        let mut times = self
+            .tx_validation_times
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        times.push_back(duration);
         if times.len() > self.max_samples {
-            times.remove(0);
+            times.pop_front();
         }
     }
 
     /// Record storage operation time
     pub fn record_storage_operation(&self, duration: Duration) {
-        let mut times = self.storage_operation_times.lock().unwrap();
-        times.push(duration);
+        let mut times = self
+            .storage_operation_times
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        times.push_back(duration);
         if times.len() > self.max_samples {
-            times.remove(0);
+            times.pop_front();
         }
     }
 
     /// Record network operation time
     pub fn record_network_operation(&self, duration: Duration) {
-        let mut times = self.network_operation_times.lock().unwrap();
-        times.push(duration);
+        let mut times = self
+            .network_operation_times
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        times.push_back(duration);
         if times.len() > self.max_samples {
-            times.remove(0);
+            times.pop_front();
         }
     }
 
     /// Get performance statistics
     pub fn get_stats(&self) -> PerformanceStats {
         PerformanceStats {
-            block_processing: self.calculate_stats(&self.block_processing_times.lock().unwrap()),
-            tx_validation: self.calculate_stats(&self.tx_validation_times.lock().unwrap()),
-            storage_operations: self.calculate_stats(&self.storage_operation_times.lock().unwrap()),
-            network_operations: self.calculate_stats(&self.network_operation_times.lock().unwrap()),
+            block_processing: self.calculate_stats(
+                &self
+                    .block_processing_times
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            ),
+            tx_validation: self.calculate_stats(
+                &self
+                    .tx_validation_times
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            ),
+            storage_operations: self.calculate_stats(
+                &self
+                    .storage_operation_times
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            ),
+            network_operations: self.calculate_stats(
+                &self
+                    .network_operation_times
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            ),
         }
     }
 
-    fn calculate_stats(&self, times: &[Duration]) -> OperationStats {
+    fn calculate_stats(&self, times: &VecDeque<Duration>) -> OperationStats {
         if times.is_empty() {
             return OperationStats::default();
         }
 
-        let total: Duration = times.iter().sum();
+        let total: Duration = times.iter().copied().sum();
         let count = times.len();
         let avg = total / count as u32;
 
-        let mut sorted = times.to_vec();
+        let mut sorted: Vec<Duration> = times.iter().copied().collect();
         sorted.sort();
 
         let p50 = sorted[count / 2];

@@ -418,9 +418,13 @@ impl ModuleRegistry {
         })?;
 
         // Load binary if path exists
-        let binary = if cached.local_path.exists() {
+        let binary = if tokio::fs::try_exists(&cached.local_path)
+            .await
+            .unwrap_or(false)
+        {
             Some(
-                std::fs::read(&cached.local_path)
+                tokio::fs::read(&cached.local_path)
+                    .await
                     .map_err(|e| ModuleError::op_err("Failed to read cached binary", e))?,
             )
         } else {

@@ -2,14 +2,13 @@
 
 Single source of **`ignore`** IDs is **`.cargo/audit.toml`**. CI runs plain **`cargo audit`** from this repo root (no duplicate **`--ignore`** flags in workflows).
 
-This page records **why** each advisory remains suppressed and how to **re-verify** after dependency bumps. Update the **Last reviewed** column when you shrink the ignore list or confirm an ID still applies.
+The ignore list is empty. The live graph uses iroh 1.0.0, hickory-proto 0.26.3, and quinn-proto 0.11.19. `cargo audit` reports no vulnerabilities with that empty list.
 
 ## Review procedure (B2 / B′)
 
-1. Temporarily rename **`.cargo/audit.toml`** (or empty the `[advisories].ignore` array).
-2. Run **`cargo audit`** and capture full output.
-3. For each remaining **`RUSTSEC-*`**, run **`cargo tree -i <crate>`** (crate name from the advisory output) and paste the path into this table or the bump PR.
-4. Restore **`audit.toml`** only after narratives match reality.
+1. Run **`cargo audit`** and capture full output.
+2. For each remaining **`RUSTSEC-*`**, run **`cargo tree -i <crate>`** (crate name from the advisory output) and record the path in the bump PR.
+3. Add an ignore only when no patched release is available, and document the reason next to that ID.
 
 **Note:** `cargo audit` may also print **warnings** (unmaintained / unsound) that are **not** in **`audit.toml`**; treat those separately.
 
@@ -17,15 +16,7 @@ This page records **why** each advisory remains suppressed and how to **re-verif
 
 | Advisory ID | Subject (short) | Notes / typical dependency path | Exit criterion | Last reviewed |
 |---------------|-----------------|-----------------------------------|----------------|---------------|
-| RUSTSEC-2024-0421 | **`idna`** | Narrative: transitively tied to DNS / **`iroh`** migration (see **`Cargo.toml`** security comment). | Clean **`cargo audit`** without ignore, or upstream removes vulnerable edge. | 2026-05-17 |
-| RUSTSEC-2025-0009 | **`ring`** | Narrative: **`iroh`** upgrade path (see **`Cargo.toml`**). | Same | 2026-05-17 |
-| RUSTSEC-2023-0071 | **`rsa`** | Narrative: **`iroh`** upgrade path (see **`Cargo.toml`**). | Same | 2026-05-17 |
-| RUSTSEC-2026-0007 | **`bytes`** | Direct pin **`bytes = "=1.11.1"`** addresses overflow class; ID may still appear if another edge pulls an older **`bytes`**. Verify with **`cargo tree -i bytes`**. | Single **`bytes`** version in graph at patched line | 2026-05-17 |
-| RUSTSEC-2026-0009 | **`time`** | Git **`[patch.crates-io]`** to tagged **`time`** (see **`Cargo.toml`**). | crates.io release absorbs patch; drop **`patch`** + ignore | 2026-05-17 |
-| RUSTSEC-2026-0204 | **`crossbeam-epoch`** — invalid pointer deref in **`fmt::Pointer`** for null **`Atomic`/`Shared`** | Transitive via **`rayon`** → **`blvm-consensus`**. Only triggers when formatting a null epoch pointer with **`{:p}`**; production code does not. Patched **`>=0.9.20`**. | **`rayon`** / consensus graph pulls **`crossbeam-epoch` >= 0.9.20`**, or drop ignore after verify | 2026-08-18 |
-| RUSTSEC-2026-0383 | **`webpki-root-certs`** — bundled roots trust distrusted emSign intermediates | [`RUSTSEC-2026-0383`](https://rustsec.org/advisories/RUSTSEC-2026-0383). Path: **`iroh`** 0.95.1 → **`rustls-platform-verifier`** 0.5.3 → **`webpki-root-certs`** 0.26.11 (target-specific edge; `cargo tree --target all`). 0.26.11 is a shim over **`webpki-root-certs`** 1.x, which resolves to patched **1.0.10**. | **`iroh`** bump onto **`rustls-platform-verifier`** ≥0.6 (already in graph at 0.6.2 via another edge). Revisit by **2027-01-20**. | 2026-10-20 |
-
-The **`hickory-proto`** (0118, 0119) and **`quinn-proto`** (0037, 0338–0342) rows were removed after the move to **`iroh`** 1.0.0, which resolves **`hickory-proto`** 0.26.3 and **`quinn-proto`** 0.11.19 in the committed **`Cargo.lock`**; **`cargo audit`** reports no vulnerabilities with an empty ignore list.
+| — | none | Ignore list is empty. | Keep `cargo audit` clean without ignores. | 2026-12-31 |
 
 **Owner:** Bitcoin Commons maintainers / release sheriffs for **`blvm-node`**.
 
