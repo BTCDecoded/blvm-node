@@ -10,8 +10,9 @@ use crate::module::ipc::protocol::{
 };
 use crate::module::ipc::session::SessionRequest;
 use crate::module::traits::{
-    BlockServeDenylistSnapshot, ChainInfo, EventType, LightningInfo, MempoolSize, ModuleError,
-    NetworkStats, NodeAPI, PaymentState, PeerInfo, SyncStatus, TxServeDenylistSnapshot,
+    BlockServeDenylistSnapshot, ChainInfo, CtvPaymentContext, EventType, LightningInfo,
+    MempoolSize, ModuleError, NetworkStats, NodeAPI, PaymentState, PeerInfo, SyncStatus,
+    TxServeDenylistSnapshot,
 };
 use crate::{Block, BlockHeader, Hash, OutPoint, Transaction, UTXO};
 use async_trait::async_trait;
@@ -413,6 +414,17 @@ impl NodeAPI for NodeApiIpc {
             )),
         })
         .await
+    }
+
+    async fn get_ctv_payment_context(&self) -> Result<CtvPaymentContext, ModuleError> {
+        let bytes = self
+            .call_module(
+                None,
+                crate::module::traits::CTV_PAYMENT_CONTEXT_METHOD,
+                Vec::new(),
+            )
+            .await?;
+        bincode::deserialize(&bytes).map_err(|e| ModuleError::SerializationError(e.to_string()))
     }
 
     async fn get_block_by_height(&self, height: u64) -> Result<Option<Block>, ModuleError> {

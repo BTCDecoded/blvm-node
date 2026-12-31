@@ -29,15 +29,30 @@ use crate::module::ipc::protocol::EventPayload;
 use crate::module::ipc::protocol::ModuleMessage;
 use crate::module::metrics::manager::{Metric, MetricsManager};
 use crate::module::traits::{
-    BlockServeDenylistSnapshot, ChainInfo, EventType, LightningInfo, MempoolSize, ModuleError,
-    ModuleInfo, ModuleState, NetworkStats, NodeAPI, PaymentState, PeerInfo, SubmitBlockResult,
-    SyncStatus, TxServeDenylistSnapshot, module_error_msg,
+    BlockServeDenylistSnapshot, ChainInfo, CtvPaymentContext, EventType, LightningInfo,
+    MempoolSize, ModuleError, ModuleInfo, ModuleState, NetworkStats, NodeAPI, PaymentState,
+    PeerInfo, SubmitBlockResult, SyncStatus, TxServeDenylistSnapshot, module_error_msg,
 };
 use crate::network::{NetworkManager, transport::TransportAddr};
 use crate::node::mempool::MempoolManager;
 use crate::storage::Storage;
 use crate::{Block, BlockHeader, Hash, OutPoint, Transaction, UTXO};
 use hex;
+
+/// Serve the CTV payment-context read, or forward a normal module call.
+pub async fn call_module_or_ctv_context(
+    node_api: &(dyn NodeAPI + Send + Sync),
+    target_module_id: Option<&str>,
+    method: &str,
+    params: Vec<u8>,
+) -> Result<Vec<u8>, ModuleError> {
+    if method == crate::module::traits::CTV_PAYMENT_CONTEXT_METHOD {
+        let info = node_api.get_ctv_payment_context().await?;
+        return bincode::serialize(&info)
+            .map_err(|e| ModuleError::SerializationError(e.to_string()));
+    }
+    node_api.call_module(target_module_id, method, params).await
+}
 
 /// Module ids are `{name}_{32 hex}`. Service bits are stored under `name`, which is what unload uses.
 fn module_service_bit_owner(module_id: &str) -> &str {
@@ -1137,6 +1152,42 @@ impl NodeAPI for NodeApiImpl {
             difficulty,
             chain_work,
             is_synced,
+        })
+    }
+
+    async fn get_ctv_payment_context(&self) -> Result<CtvPaymentContext, ModuleError> {
+        let height = self.get_block_height().await?;
+        let network = self
+            .storage
+            .chain()
+            .consensus_network()
+            .map_err(|err| ModuleError::op_err("Failed to read chain info", err))?;
+        let network_name = match network {
+            blvm_protocol::types::Network::Mainnet => "mainnet",
+            blvm_protocol::types::Network::Testnet => "testnet",
+            blvm_protocol::types::Network::Testnet4 => "testnet4",
+            blvm_protocol::types::Network::Regtest => "regtest",
+            blvm_protocol::types::Network::Signet => "signet",
+        };
+        let ctv_compiled = cfg!(feature = "ctv");
+        let table = blvm_protocol::activation::ForkActivationTable::from_network(network);
+        let ctv_active = ctv_compiled
+            && blvm_protocol::activation::IsForkActive::is_fork_active(
+                &table,
+                blvm_protocol::types::ForkId::Ctv,
+                height,
+            );
+        let min_relay_fee_sat_per_kvb = self
+            .mempool_manager
+            .as_ref()
+            .map(|mempool| mempool.min_relay_fee_sat_per_kvb())
+            .unwrap_or(100);
+        Ok(CtvPaymentContext {
+            network: network_name.to_string(),
+            height,
+            ctv_compiled,
+            ctv_active,
+            min_relay_fee_sat_per_kvb,
         })
     }
 

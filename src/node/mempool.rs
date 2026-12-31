@@ -329,7 +329,26 @@ const MAX_STANDARD_SCRIPTSIG_SIZE: usize = 1_650;
 /// through `OP_16`, is standard for a direct push of 2–40 bytes. An `OP_RETURN`
 /// is standard up to `max_op_return_script_bytes` when every following byte is a push.
 /// That limit is the whole script, opcode included.
-fn output_script_is_standard(script: &[u8], max_op_return_script_bytes: usize) -> bool {
+fn exact_bare_ctv_script(script: &[u8]) -> bool {
+    #[cfg(feature = "ctv")]
+    {
+        blvm_protocol::bip119::parse_bare_ctv_script(script).is_some()
+    }
+    #[cfg(not(feature = "ctv"))]
+    {
+        let _ = script;
+        false
+    }
+}
+
+fn output_script_is_standard(
+    script: &[u8],
+    max_op_return_script_bytes: usize,
+    allow_bare_ctv: bool,
+) -> bool {
+    if allow_bare_ctv && exact_bare_ctv_script(script) {
+        return true;
+    }
     use blvm_protocol::opcodes::{
         OP_CHECKSIG, OP_DUP, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, OP_RETURN, PUSH_20_BYTES,
         PUSH_33_BYTES, PUSH_65_BYTES, SECP256K1_PUBKEY_COMPRESSED_EVEN,
@@ -379,8 +398,12 @@ fn output_script_is_standard(script: &[u8], max_op_return_script_bytes: usize) -
 }
 
 /// A spent script Core's solver recognizes. A larger bare multisig is still that type.
-fn spent_script_is_standard(script: &[u8], max_op_return_script_bytes: usize) -> bool {
-    output_script_is_standard(script, max_op_return_script_bytes)
+fn spent_script_is_standard(
+    script: &[u8],
+    max_op_return_script_bytes: usize,
+    allow_bare_ctv: bool,
+) -> bool {
+    output_script_is_standard(script, max_op_return_script_bytes, allow_bare_ctv)
         || bare_multisig_within(script, 16)
 }
 
@@ -920,6 +943,7 @@ fn consensus_checks_reject(
     hashcover_active: bool,
     hashstone_active: bool,
     panic_active: bool,
+    ctv_active: bool,
 ) -> bool {
     use blvm_protocol::ValidationResult;
     use blvm_protocol::block::calculate_script_flags_for_block_network;
@@ -979,6 +1003,14 @@ fn consensus_checks_reject(
             | blvm_protocol::script::flags::SCRIPT_VERIFY_CSMUX
             | blvm_protocol::script::flags::SCRIPT_VERIFY_PANIC;
     }
+    // Mempool flags otherwise follow mainnet. Bare CTV spends need the CTV
+    // verify bit when this node actually enforces BIP 119.
+    #[cfg(feature = "ctv")]
+    if ctv_active {
+        flags |= blvm_protocol::script::flags::SCRIPT_VERIFY_DEFAULT_CHECK_TEMPLATE_VERIFY_HASH;
+    }
+    #[cfg(not(feature = "ctv"))]
+    let _ = ctv_active;
     if require_standard {
         flags |= blvm_protocol::script::flags::SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS
             | blvm_protocol::script::flags::SCRIPT_VERIFY_MINIMALIF
@@ -1269,6 +1301,46 @@ impl MempoolManager {
             Some(storage) => storage.chain().consensus_network(),
             None => Ok(blvm_protocol::types::Network::Mainnet),
         }
+    }
+
+    /// Bare CTV is standard only when this binary compiled `ctv` and the fork
+    /// table says CTV is active at the next-block height.
+    fn ctv_relay_active(&self) -> bool {
+        if !cfg!(feature = "ctv") {
+            return false;
+        }
+        let network = self
+            .chain_network()
+            .unwrap_or(blvm_protocol::types::Network::Mainnet);
+        let height = self.finality_context().map(|(h, _)| h).unwrap_or(0);
+        let table = blvm_protocol::activation::ForkActivationTable::from_network(network);
+        blvm_protocol::activation::IsForkActive::is_fork_active(
+            &table,
+            blvm_protocol::types::ForkId::Ctv,
+            height,
+        )
+    }
+
+    fn prevout_script(&self, prevout: &OutPoint) -> Option<Vec<u8>> {
+        if let Some(utxo_set) = self
+            .utxo_set_arc
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            && let Ok(guard) = utxo_set.try_lock()
+            && let Some(utxo) = guard.get(prevout)
+        {
+            return Some(utxo.script_pubkey.as_ref().to_vec());
+        }
+        {
+            let pool = self.pool_lock();
+            if let Some(parent) = pool.transactions.get(&prevout.hash)
+                && let Some(output) = parent.outputs.get(prevout.index as usize)
+            {
+                return Some(output.script_pubkey.clone());
+            }
+        }
+        None
     }
 
     /// Median time of the block before `coin_height`.
@@ -2683,11 +2755,13 @@ impl MempoolManager {
         if require_standard && self.transaction_weight(tx, witnesses) > MAX_STANDARD_TX_WEIGHT {
             return Err("tx-size");
         }
+        let allow_bare_ctv = self.ctv_relay_active();
         if require_standard
             && tx.outputs.iter().any(|output| {
                 !output_script_is_standard(
                     output.script_pubkey.as_ref(),
                     max_op_return_script_bytes,
+                    allow_bare_ctv,
                 )
             })
         {
@@ -2738,7 +2812,11 @@ impl MempoolManager {
         if require_standard
             && self.script_prevouts(tx, utxo_set).iter().any(|prevout| {
                 prevout.as_ref().is_some_and(|prevout| {
-                    !spent_script_is_standard(prevout.script.as_ref(), max_op_return_script_bytes)
+                    !spent_script_is_standard(
+                        prevout.script.as_ref(),
+                        max_op_return_script_bytes,
+                        allow_bare_ctv,
+                    )
                 })
             })
         {
@@ -2947,6 +3025,7 @@ impl MempoolManager {
             hashcover_active,
             hashstone_active,
             panic_active,
+            self.ctv_relay_active(),
         ) {
             return true;
         }
@@ -3487,11 +3566,13 @@ impl MempoolManager {
             );
             return Ok(false);
         }
+        let allow_bare_ctv = self.ctv_relay_active();
         if effective_policy.require_standard
             && tx.outputs.iter().any(|output| {
                 !output_script_is_standard(
                     output.script_pubkey.as_ref(),
                     effective_policy.max_op_return_script_bytes,
+                    allow_bare_ctv,
                 )
             })
         {
@@ -3699,6 +3780,7 @@ impl MempoolManager {
                     !spent_script_is_standard(
                         prevout.script.as_ref(),
                         effective_policy.max_op_return_script_bytes,
+                        allow_bare_ctv,
                     )
                 })
             })
@@ -3775,6 +3857,7 @@ impl MempoolManager {
             hashcover_active,
             hashstone_active,
             panic_active,
+            self.ctv_relay_active(),
         ) {
             warn!(
                 "Transaction {} rejected: failed consensus checks",
@@ -4824,25 +4907,28 @@ impl MempoolManager {
 
         // A chain coin wins. An empty snapshot still has to price a mempool parent.
         // Skipping that lookup counted those pay-to-script-hash and witness sigops as zero.
-        let pool = self.pool_lock();
-        let owned_utxos: Vec<Option<UTXO>> = tx
-            .inputs
-            .iter()
-            .map(|input| {
-                if let Some(utxo) = utxo_set.get(&input.prevout) {
-                    return Some((**utxo).clone());
-                }
-                pool.transactions
-                    .get(&input.prevout.hash)
-                    .and_then(|parent| parent.outputs.get(input.prevout.index as usize))
-                    .map(|output| UTXO {
-                        value: output.value,
-                        script_pubkey: output.script_pubkey.clone().into(),
-                        height: 0,
-                        is_coinbase: false,
-                    })
-            })
-            .collect();
+        // Copy the coins, then drop the pool lock. Weight estimation looks up prevout
+        // scripts and takes the same non-reentrant mutex.
+        let owned_utxos: Vec<Option<UTXO>> = {
+            let pool = self.pool_lock();
+            tx.inputs
+                .iter()
+                .map(|input| {
+                    if let Some(utxo) = utxo_set.get(&input.prevout) {
+                        return Some((**utxo).clone());
+                    }
+                    pool.transactions
+                        .get(&input.prevout.hash)
+                        .and_then(|parent| parent.outputs.get(input.prevout.index as usize))
+                        .map(|output| UTXO {
+                            value: output.value,
+                            script_pubkey: output.script_pubkey.clone().into(),
+                            height: 0,
+                            is_coinbase: false,
+                        })
+                })
+                .collect()
+        };
         let refs: Vec<Option<&UTXO>> = owned_utxos.iter().map(|utxo| utxo.as_ref()).collect();
         let sigop_cost = if count_sigops {
             get_transaction_sigop_cost_with_utxos(tx, &refs, witnesses, SEGWIT_STANDARD_FLAGS)
@@ -4883,7 +4969,8 @@ impl MempoolManager {
     }
 
     /// Guess used when witness stacks were not supplied.
-    /// An empty `script_sig` is counted as a native segwit input.
+    /// An empty `script_sig` is counted as a native segwit input, unless the
+    /// prevout is an exact bare CTV script. That spend is not segwit.
     fn estimate_transaction_weight(&self, tx: &Transaction) -> u64 {
         let mut base_size: usize = 10;
         let mut witness_size: usize = 0;
@@ -4892,8 +4979,13 @@ impl MempoolManager {
         for input in &tx.inputs {
             base_size += 41 + input.script_sig.len();
             if input.script_sig.is_empty() {
-                witness_size += 107;
-                segwit_inputs += 1;
+                let bare_ctv_spend = self
+                    .prevout_script(&input.prevout)
+                    .is_some_and(|script| exact_bare_ctv_script(&script));
+                if !bare_ctv_spend {
+                    witness_size += 107;
+                    segwit_inputs += 1;
+                }
             }
         }
         for output in &tx.outputs {

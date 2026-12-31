@@ -1662,10 +1662,12 @@ fn empty_mempool_table_matches_current_standardness_limits() {
     assert!(super::output_script_is_standard(
         &op_return_of_len(100_000),
         policy.max_op_return_script_bytes,
+        false,
     ));
     assert!(!super::output_script_is_standard(
         &op_return_of_len(100_001),
         policy.max_op_return_script_bytes,
+        false,
     ));
 
     let (prevout, base_sig) = p2sh_of_op_1();
@@ -7058,4 +7060,175 @@ fn ranking_stays_populated_while_the_pool_holds_a_known_prevout() {
     handle.join().unwrap();
     assert_eq!(mempool.size(), 1);
     assert!(!mempool.get_prioritized_transactions(10, &set).is_empty());
+}
+
+fn bare_ctv_script() -> Vec<u8> {
+    let mut script = vec![0x20];
+    script.extend_from_slice(&[0x42u8; 32]);
+    script.push(0xb3);
+    script
+}
+
+fn init_chain_network(storage: &crate::storage::Storage, network: &str) {
+    let header = blvm_protocol::BlockHeader {
+        version: 1,
+        prev_block_hash: [0u8; 32],
+        merkle_root: [0u8; 32],
+        timestamp: 1,
+        bits: 0x207fffff,
+        nonce: 0,
+    };
+    storage
+        .chain()
+        .initialize_from_network_metadata(&header, network, 0, 150)
+        .unwrap();
+}
+
+fn zero_fee_standard_policy() -> MempoolPolicyConfig {
+    let mut policy = MempoolPolicyConfig::default();
+    policy.min_tx_fee = 0;
+    policy.min_relay_fee_rate = 0;
+    policy
+}
+
+fn standard_anyone_can_fund(value: i64) -> blvm_protocol::UtxoSet {
+    funded(p2sh_of_op_1().0, value)
+}
+
+fn funding_tx_paying(script_pubkey: Vec<u8>, value: i64) -> Transaction {
+    let mut tx = legacy_empty_script();
+    tx.inputs[0].script_sig = p2sh_of_op_1().1;
+    tx.outputs[0].script_pubkey = script_pubkey.into();
+    tx.outputs[0].value = value;
+    tx
+}
+
+#[test]
+fn bare_ctv_output_is_nonstandard_when_ctv_is_inactive() {
+    use std::sync::Arc;
+
+    let mempool = MempoolManager::new();
+    mempool.set_policy_config(Some(zero_fee_standard_policy()));
+    mempool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(standard_anyone_can_fund(
+        50_000,
+    ))));
+    let tx = funding_tx_paying(bare_ctv_script(), 40_000);
+    assert!(!mempool.add_transaction(tx).unwrap());
+}
+
+#[test]
+fn suffix_bare_ctv_stays_nonstandard_even_if_the_exact_form_is_allowed() {
+    let mut suffix = vec![0x51];
+    suffix.extend_from_slice(&bare_ctv_script());
+    assert!(!super::output_script_is_standard(&suffix, 83, true));
+    assert!(!super::exact_bare_ctv_script(&suffix));
+}
+
+#[cfg(feature = "ctv")]
+#[test]
+fn bare_ctv_is_standard_on_regtest_when_ctv_is_compiled() {
+    use std::sync::Arc;
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(
+        crate::storage::Storage::new_with_network(
+            temp.path(),
+            blvm_protocol::types::Network::Regtest,
+        )
+        .unwrap(),
+    );
+    init_chain_network(&storage, "regtest");
+    let mempool = MempoolManager::new();
+    mempool.set_policy_config(Some(zero_fee_standard_policy()));
+    mempool.set_storage(storage);
+    mempool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(standard_anyone_can_fund(
+        50_000,
+    ))));
+
+    let funding = funding_tx_paying(bare_ctv_script(), 40_000);
+    assert!(mempool.add_transaction(funding).unwrap());
+}
+
+#[test]
+fn bare_ctv_spend_is_nonstandard_when_ctv_is_inactive() {
+    use std::sync::Arc;
+
+    let mempool = MempoolManager::new();
+    mempool.set_policy_config(Some(zero_fee_standard_policy()));
+    let utxos = funded(bare_ctv_script(), 50_000);
+    mempool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(utxos.clone())));
+    let mut spend = legacy_empty_script();
+    spend.outputs[0].value = 40_000;
+    assert_eq!(
+        mempool.preview_accept(&spend, None, &utxos),
+        Err("bad-txns-nonstandard-inputs")
+    );
+}
+
+#[cfg(feature = "ctv")]
+#[test]
+fn bare_ctv_spend_is_standard_on_regtest_when_ctv_is_compiled() {
+    use std::sync::Arc;
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(
+        crate::storage::Storage::new_with_network(
+            temp.path(),
+            blvm_protocol::types::Network::Regtest,
+        )
+        .unwrap(),
+    );
+    init_chain_network(&storage, "regtest");
+    let mempool = MempoolManager::new();
+    mempool.set_policy_config(Some(zero_fee_standard_policy()));
+    mempool.set_storage(storage);
+
+    let mut spend = legacy_empty_script();
+    spend.version = 2;
+    spend.outputs[0].value = 40_000;
+    let hash = blvm_protocol::bip119::calculate_template_hash(&spend, 0).unwrap();
+    let script = blvm_protocol::bip119::bare_ctv_script(&hash);
+    let utxos = funded(script, 50_000);
+    mempool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(utxos.clone())));
+    assert!(mempool.preview_accept(&spend, None, &utxos).is_ok());
+    assert!(mempool.add_transaction(spend).unwrap());
+}
+
+#[cfg(feature = "ctv")]
+#[test]
+fn bare_ctv_spend_weight_is_non_witness_when_script_sig_is_empty() {
+    use std::sync::Arc;
+
+    let mempool = MempoolManager::new();
+    mempool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(funded(
+        bare_ctv_script(),
+        50_000,
+    ))));
+    let tx = legacy_empty_script();
+    let stripped = (serialize_transaction(&tx).len() as u64).saturating_mul(4);
+    assert_eq!(mempool.estimate_transaction_weight(&tx), stripped);
+}
+
+#[cfg(feature = "ctv")]
+#[test]
+fn bare_ctv_stays_nonstandard_on_mainnet_even_when_compiled() {
+    use std::sync::Arc;
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(
+        crate::storage::Storage::new_with_network(
+            temp.path(),
+            blvm_protocol::types::Network::Mainnet,
+        )
+        .unwrap(),
+    );
+    init_chain_network(&storage, "mainnet");
+    let mempool = MempoolManager::new();
+    mempool.set_policy_config(Some(zero_fee_standard_policy()));
+    mempool.set_storage(storage);
+    mempool.set_utxo_set_arc(Arc::new(tokio::sync::Mutex::new(standard_anyone_can_fund(
+        50_000,
+    ))));
+    let tx = funding_tx_paying(bare_ctv_script(), 40_000);
+    assert!(!mempool.add_transaction(tx).unwrap());
 }

@@ -317,6 +317,11 @@ impl PermissionChecker {
             RequestPayload::PublishEvent { .. } => Permission::PublishEvents,
             RequestPayload::SubscribeModuleEventNames { .. } => Permission::SubscribeEvents,
             // Module-to-Module Communication
+            RequestPayload::CallModule { method, .. }
+                if method == crate::module::traits::CTV_PAYMENT_CONTEXT_METHOD =>
+            {
+                Permission::ReadChainState
+            }
             RequestPayload::CallModule { .. } => Permission::CallModule,
             RequestPayload::RegisterModuleApi { .. } => Permission::RegisterModuleApi,
             RequestPayload::UnregisterModuleApi => Permission::RegisterModuleApi,

@@ -513,10 +513,13 @@ impl ModuleApiHub {
                 method,
                 params,
             } => {
-                let response = self
-                    .node_api
-                    .call_module(target_module_id.as_deref(), method, params.clone())
-                    .await?;
+                let response = crate::module::api::node_api::call_module_or_ctv_context(
+                    self.node_api.as_ref(),
+                    target_module_id.as_deref(),
+                    method,
+                    params.clone(),
+                )
+                .await?;
                 ResponsePayload::ModuleApiResponse(response)
             }
             RequestPayload::RegisterModuleApi {

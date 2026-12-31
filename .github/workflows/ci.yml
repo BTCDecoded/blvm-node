@@ -477,6 +477,13 @@ jobs:
       - name: Run tests (redb feature)
         run: cargo test --features redb --test storage_redb_tests --test storage_tests --test storage_rocksdb_integration_tests
 
+      # `ctv` is not in default features. Default `blvm` stays without CTV.
+      # These tests cover bare-CTV standardness and the appended IPC index.
+      - name: Run tests (ctv feature, lib)
+        run: |
+          cargo test --features ctv --lib bare_ctv
+          cargo test --features ctv --lib published_module_wire_indices_stay_put
+
       - name: Dump disk usage on failure
         if: failure()
         run: |
@@ -639,6 +646,8 @@ jobs:
             -A unused \
             -A unused-comparisons \
             -A deprecated
+          # `ctv` is not in default features. Check the CTV library surface too.
+          cargo clippy --features ctv --lib --bins --examples -- -D warnings
 
   verify:
     name: Verify

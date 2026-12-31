@@ -399,9 +399,9 @@ dependencies = [
 
 [[package]]
 name = "blvm-consensus"
-version = "0.1.113"
+version = "0.1.115"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4a66dc67e77b1190dcd38eee81e6c25f8b6dda5f9022bd34a018921d5cfdff9"
+checksum = "c606f43a53f4e96aff80401995a84e6a8126c7e8f726035c71678a90be0d3714"
 dependencies = [
  "bitcoin_hashes",
  "blvm-primitives",
@@ -423,6 +423,8 @@ dependencies = [
 [[package]]
 name = "blvm-muhash"
 version = "0.1.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb525c887c1fcb634973017d11c844bde0d06021843be756c4998d649c074c79"
 dependencies = [
  "chacha20 0.10.2",
  "hex",
@@ -527,9 +529,9 @@ dependencies = [
 
 [[package]]
 name = "blvm-protocol"
-version = "0.1.72"
+version = "0.1.73"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de922a726c69a5402afd5d690efb06b6aeb05e1ea098e91b0279ff7f08dbff48"
+checksum = "955371f65073405e283d6d438c76f3a9a8d6e2a612bc7a2978b01583e465e2df"
 dependencies = [
  "aead 0.5.2",
  "anyhow",
@@ -560,6 +562,8 @@ dependencies = [
 [[package]]
 name = "blvm-secp256k1"
 version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b3a58ea6c5b35eb60d8e726c711ee9bb7ea07df51a0f19d70e7fe4e9c4e18990"
 dependencies = [
  "cc",
  "crossbeam-channel",
