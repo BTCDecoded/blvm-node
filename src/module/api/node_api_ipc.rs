@@ -10,8 +10,9 @@ use crate::module::ipc::protocol::{
 };
 use crate::module::ipc::session::SessionRequest;
 use crate::module::traits::{
-    BlockServeDenylistSnapshot, ChainInfo, EventType, LightningInfo, MempoolSize, ModuleError,
-    NetworkStats, NodeAPI, PaymentState, PeerInfo, SyncStatus, TxServeDenylistSnapshot,
+    BlockServeDenylistSnapshot, ChainInfo, CtvPaymentContext, EventType, LightningInfo,
+    MempoolSize, ModuleError, NetworkStats, NodeAPI, PaymentState, PeerInfo, SyncStatus,
+    TxServeDenylistSnapshot,
 };
 use crate::{Block, BlockHeader, Hash, OutPoint, Transaction, UTXO};
 use async_trait::async_trait;
@@ -123,6 +124,7 @@ impl NodeApiIpc {
             RequestPayload::GetNetworkStats => MessageType::GetNetworkStats,
             RequestPayload::GetNetworkPeers => MessageType::GetNetworkPeers,
             RequestPayload::GetChainInfo => MessageType::GetChainInfo,
+            RequestPayload::GetCtvPaymentContext => MessageType::GetCtvPaymentContext,
             RequestPayload::GetBlockByHeight { .. } => MessageType::GetBlockByHeight,
             RequestPayload::GetBlockAndWitnesses { .. } => MessageType::GetBlockAndWitnesses,
             RequestPayload::GetLightningNodeUrl => MessageType::GetLightningNodeUrl,
@@ -412,6 +414,19 @@ impl NodeAPI for NodeApiIpc {
                 "Unexpected response type".to_string(),
             )),
         })
+        .await
+    }
+
+    async fn get_ctv_payment_context(&self) -> Result<CtvPaymentContext, ModuleError> {
+        self.request(
+            RequestPayload::GetCtvPaymentContext,
+            |payload| match payload {
+                ResponsePayload::CtvPaymentContext(info) => Ok(info),
+                _ => Err(ModuleError::OperationError(
+                    "Unexpected response type".to_string(),
+                )),
+            },
+        )
         .await
     }
 

@@ -828,6 +828,10 @@ pub struct PaymentProofMessage {
     pub covenant_proof: Vec<u8>,
     /// Optional serialized transaction template.
     pub transaction_template: Option<Vec<u8>>,
+    /// Funding transaction id of the bare CTV output.
+    pub funding_txid: Hash,
+    /// Funding output index of the bare CTV output.
+    pub funding_vout: u32,
 }
 
 /// settlementnotification message - Settlement status update

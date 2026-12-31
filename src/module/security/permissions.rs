@@ -261,6 +261,7 @@ impl PermissionChecker {
             RequestPayload::GetNetworkPeers => Permission::ReadNetwork,
             // Chain API
             RequestPayload::GetChainInfo => Permission::ReadChainState,
+            RequestPayload::GetCtvPaymentContext => Permission::ReadChainState,
             RequestPayload::GetBlockByHeight { .. } => Permission::ReadBlockchain,
             RequestPayload::GetBlockAndWitnesses { .. } => Permission::ReadBlockchain,
             // Lightning API

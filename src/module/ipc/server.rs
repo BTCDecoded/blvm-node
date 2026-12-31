@@ -2018,6 +2018,13 @@ impl ConnectionCtx {
                     ResponsePayload::ChainInfo(info),
                 ))
             }
+            RequestPayload::GetCtvPaymentContext => {
+                let info = node_api.get_ctv_payment_context().await?;
+                Ok(ResponseMessage::success(
+                    request.correlation_id,
+                    ResponsePayload::CtvPaymentContext(info),
+                ))
+            }
             RequestPayload::GetBlockByHeight { height } => {
                 let block = node_api.get_block_by_height(*height).await?;
                 Ok(ResponseMessage::success(

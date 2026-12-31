@@ -384,6 +384,10 @@ impl ModuleApiHub {
                 let info = self.node_api.get_chain_info().await?;
                 ResponsePayload::ChainInfo(info)
             }
+            RequestPayload::GetCtvPaymentContext => {
+                let info = self.node_api.get_ctv_payment_context().await?;
+                ResponsePayload::CtvPaymentContext(info)
+            }
             RequestPayload::GetBlockByHeight { height } => {
                 let block = self.node_api.get_block_by_height(*height).await?;
                 ResponsePayload::BlockByHeight(block)
@@ -1048,6 +1052,7 @@ impl ModuleApiHub {
             RequestPayload::GetNetworkStats => "get_network_stats",
             RequestPayload::GetNetworkPeers => "get_network_peers",
             RequestPayload::GetChainInfo => "get_chain_info",
+            RequestPayload::GetCtvPaymentContext => "get_ctv_payment_context",
             RequestPayload::GetBlockByHeight { .. } => "get_block_by_height",
             RequestPayload::GetBlockAndWitnesses { .. } => "get_block_and_witnesses",
             RequestPayload::GetLightningNodeUrl => "get_lightning_node_url",

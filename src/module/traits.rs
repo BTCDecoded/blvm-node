@@ -234,6 +234,17 @@ pub trait NodeAPI: Send + Sync {
     /// Get chain information (tip, height, difficulty, etc.)
     async fn get_chain_info(&self) -> Result<ChainInfo, ModuleError>;
 
+    /// CTV payment facts for this node: network, tip height, compiled `ctv`,
+    /// fork-table activation, and the mempool relay floor.
+    ///
+    /// Default fails closed so a mock that does not implement the read cannot
+    /// report CTV active.
+    async fn get_ctv_payment_context(&self) -> Result<CtvPaymentContext, ModuleError> {
+        Err(ModuleError::OperationError(
+            "CTV payment context unavailable".to_string(),
+        ))
+    }
+
     /// Get block by height
     async fn get_block_by_height(&self, height: u64) -> Result<Option<Block>, ModuleError>;
 
@@ -1260,6 +1271,21 @@ pub struct ChainInfo {
     pub chain_work: u64,
     /// Is synced
     pub is_synced: bool,
+}
+
+/// Node facts a payment module needs before it issues or verifies a CTV covenant.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CtvPaymentContext {
+    /// Consensus network name: `mainnet`, `testnet`, `testnet4`, `regtest`, or `signet`.
+    pub network: String,
+    /// Current tip height.
+    pub height: u64,
+    /// This binary was built with `ctv`.
+    pub ctv_compiled: bool,
+    /// `ctv_compiled` and the fork table says CTV is active at `height`.
+    pub ctv_active: bool,
+    /// Mempool min relay fee in sat/kvB. An unset policy uses `100`.
+    pub min_relay_fee_sat_per_kvb: u64,
 }
 
 /// Bounded snapshot of block hashes on the full-block serve denylist.

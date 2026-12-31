@@ -1214,6 +1214,13 @@ impl NetworkManager {
                     .send(NetworkMessage::ModuleListReceived(data, peer_addr));
                 return Ok(());
             }
+            #[cfg(feature = "ctv")]
+            ProtocolMessage::PaymentProof(_) => {
+                let _ = self
+                    .peer_tx()
+                    .send(NetworkMessage::PaymentProofReceived(data, peer_addr));
+                return Ok(());
+            }
             ProtocolMessage::Headers(headers_msg) => {
                 let max_headers = self.protocol_limits().max_headers_results;
                 if crate::config::headers_message_exceeds_limit(

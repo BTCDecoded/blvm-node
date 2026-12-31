@@ -10,9 +10,9 @@ use blvm_node::module::metrics::manager::Metric;
 use blvm_node::module::process::monitor::ModuleHealth;
 use blvm_node::module::timers::manager::{TaskCallback, TaskId, TimerCallback, TimerId};
 use blvm_node::module::traits::{
-    BlockServeDenylistSnapshot, ChainInfo, EventType, LightningInfo, MempoolSize, ModuleError,
-    ModuleInfo, NetworkStats, NodeAPI, PaymentState, PeerInfo, SubmitBlockResult, SyncStatus,
-    TxServeDenylistSnapshot,
+    BlockServeDenylistSnapshot, ChainInfo, CtvPaymentContext, EventType, LightningInfo,
+    MempoolSize, ModuleError, ModuleInfo, NetworkStats, NodeAPI, PaymentState, PeerInfo,
+    SubmitBlockResult, SyncStatus, TxServeDenylistSnapshot,
 };
 use blvm_node::{Block, BlockHeader, Hash, OutPoint, Transaction, UTXO};
 
@@ -123,6 +123,16 @@ impl NodeAPI for MockNodeAPI {
             difficulty: 0.0,
             chain_work: 0,
             is_synced: false,
+        })
+    }
+
+    async fn get_ctv_payment_context(&self) -> Result<CtvPaymentContext, ModuleError> {
+        Ok(CtvPaymentContext {
+            network: "regtest".to_string(),
+            height: 0,
+            ctv_compiled: false,
+            ctv_active: false,
+            min_relay_fee_sat_per_kvb: 100,
         })
     }
 
