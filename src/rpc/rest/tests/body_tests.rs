@@ -94,6 +94,22 @@ async fn relatives_of_an_unknown_mempool_transaction_return_404() {
 }
 
 #[tokio::test]
+async fn post_transactions_reaches_submit_instead_of_rejecting_the_path() {
+    let (addr, handle) = start_rest().await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = b"POST /api/v1/transactions HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad";
+    stream.write_all(req).await.unwrap();
+    let (status, body) = read_http_response(&mut stream).await;
+    handle.abort();
+    assert_ne!(status, 0, "{body}");
+    assert!(
+        !body.contains("Invalid transaction endpoint path"),
+        "POST /api/v1/transactions must reach submit, got {status}: {body}"
+    );
+    assert_eq!(status, 400, "{body}");
+}
+
+#[tokio::test]
 async fn truncated_json_body_returns_400() {
     let (addr, handle) = start_rest().await;
     let mut stream = TcpStream::connect(addr).await.unwrap();

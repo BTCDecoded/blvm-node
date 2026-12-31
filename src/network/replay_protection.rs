@@ -25,10 +25,14 @@ pub enum ReplayError {
     DuplicateRequestId(u64),
     #[error("request id table is full")]
     RequestIdTableFull,
+    #[error("message id table is full")]
+    MessageIdTableFull,
 }
 
 /// Bound on request ids remembered inside the expiration window.
 const MAX_TRACKED_REQUEST_IDS: usize = 100_000;
+/// Bound on message ids remembered inside the expiration window.
+const MAX_TRACKED_MESSAGE_IDS: usize = 100_000;
 
 /// Replay protection manager
 ///
@@ -103,8 +107,14 @@ impl ReplayProtection {
             return Err(ReplayError::DuplicateMessageId(message_id.to_string()).into());
         }
 
-        // Store the message ID with current timestamp
         let now = current_timestamp();
+        if message_ids.len() >= MAX_TRACKED_MESSAGE_IDS {
+            let cutoff = now.saturating_sub(self.message_id_expiration.as_secs());
+            message_ids.retain(|_, timestamp| *timestamp > cutoff);
+        }
+        if message_ids.len() >= MAX_TRACKED_MESSAGE_IDS {
+            return Err(ReplayError::MessageIdTableFull.into());
+        }
         message_ids.insert(message_id.to_string(), now);
 
         Ok(())
@@ -365,6 +375,26 @@ mod tests {
         let (msg_count, req_count) = protection.stats().await;
         assert_eq!(msg_count, 0);
         assert_eq!(req_count, 0);
+    }
+
+    #[tokio::test]
+    async fn message_id_table_rejects_when_full() {
+        let protection = ReplayProtection::new();
+        let now = current_timestamp() as i64;
+        for i in 0..MAX_TRACKED_MESSAGE_IDS {
+            protection
+                .check_message_id(&format!("id-{i}"), now)
+                .await
+                .unwrap();
+        }
+        let err = protection
+            .check_message_id("overflow", now)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("message id table is full"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

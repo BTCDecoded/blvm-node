@@ -97,6 +97,12 @@ impl ModuleProcessSpawner {
         let _ = &ipc_handle;
         info!("Spawning module process: {}", module_name);
 
+        if !crate::module::module_name_is_single_component(module_name) {
+            return Err(ModuleError::InitializationError(format!(
+                "module name {module_name} is not a single path component"
+            )));
+        }
+
         // Verify binary exists
         if !binary_path.exists() {
             return Err(ModuleError::ModuleNotFound(format!(
@@ -104,16 +110,15 @@ impl ModuleProcessSpawner {
             )));
         }
 
-        // Create module data directory
+        // Validate the data directory before creating it so a bad name cannot
+        // mkdir outside the sandbox.
         let module_data_dir = self.data_dir.join(module_name);
-        std::fs::create_dir_all(&module_data_dir).map_err(|e| {
-            ModuleError::InitializationError(format!("Failed to create module data directory: {e}"))
-        })?;
-
-        // Validate data directory is within sandbox
         if let Some(ref fs_sandbox) = self.filesystem_sandbox {
             fs_sandbox.validate_path(&module_data_dir)?;
         }
+        std::fs::create_dir_all(&module_data_dir).map_err(|e| {
+            ModuleError::InitializationError(format!("Failed to create module data directory: {e}"))
+        })?;
 
         // Use node's IPC socket path from context (modules connect to node; node listens on one socket)
         let socket_path = PathBuf::from(&context.socket_path);
@@ -193,6 +198,7 @@ impl ModuleProcessSpawner {
             };
             handle.record_module_pid(&context.module_id, pid);
         }
+        drain_module_stdout(module_name, child.stdout.take());
         let stderr_tail = drain_module_stderr(module_name, child.stderr.take());
 
         // Apply resource limits if sandbox is configured. A failure kills the child.
@@ -337,6 +343,20 @@ impl ModuleProcessSpawner {
             )
         })
     }
+}
+
+fn drain_module_stdout(module_name: &str, stdout: Option<tokio::process::ChildStdout>) {
+    let Some(stdout) = stdout else {
+        return;
+    };
+    let module_name = module_name.to_string();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            debug!("module {module_name} stdout: {line}");
+        }
+    });
 }
 
 fn drain_module_stderr(
@@ -497,5 +517,59 @@ mod tests {
         assert!(!line.contains("super-secret-value"));
         assert!(!line.contains("MODULE_CONFIG"));
         assert!(line.contains("demo"));
+    }
+
+    #[tokio::test]
+    async fn unread_stdout_pipe_does_not_block_after_drain() {
+        use std::process::Stdio;
+        use tokio::process::Command;
+
+        let mut child = Command::new("python3")
+            .args([
+                "-c",
+                "import sys; sys.stdout.write('x'*262144); sys.stdout.flush()",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn writer");
+        super::drain_module_stdout("drain-test", child.stdout.take());
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await
+            .expect("drained stdout must not block the child")
+            .expect("wait");
+        assert!(status.success());
+    }
+
+    #[tokio::test]
+    async fn spawn_rejects_a_parent_module_name_before_mkdir() {
+        use crate::module::traits::ModuleContext;
+        use std::collections::HashMap;
+
+        let root = tempfile::tempdir().unwrap();
+        let modules = root.path().join("modules");
+        let data = root.path().join("data");
+        let sockets = root.path().join("sockets");
+        std::fs::create_dir_all(&modules).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&sockets).unwrap();
+
+        let spawner = super::ModuleProcessSpawner::new(&modules, &data, &sockets);
+        let context = ModuleContext::new(
+            "../x".to_string(),
+            sockets.join("node.sock").display().to_string(),
+            data.display().to_string(),
+            HashMap::new(),
+        );
+        let err = match spawner
+            .spawn("../x", Path::new("/no/such/module-binary"), context, 1)
+            .await
+        {
+            Ok(_) => panic!("parent module name must be rejected before spawn"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("single path component"), "{err}");
+        assert!(!root.path().join("x").exists());
+        assert!(!data.join("x").exists());
     }
 }

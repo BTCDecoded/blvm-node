@@ -145,7 +145,7 @@ async fn test_auth_valid_token_accepted() {
 }
 
 #[tokio::test]
-async fn test_auth_invalid_basic_ignored_when_not_required() {
+async fn test_auth_invalid_basic_rejected_when_not_required() {
     let manager = RpcAuthManager::new(false);
     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
     let mut headers = HeaderMap::new();
@@ -156,11 +156,8 @@ async fn test_auth_invalid_basic_ignored_when_not_required() {
 
     let result = manager.authenticate_request(&headers, addr).await;
     assert!(!result.requires_auth);
-    assert!(result.error.is_none());
-    match result.user_id {
-        Some(UserId::Ip(ip)) => assert_eq!(ip, addr.ip()),
-        _ => panic!("Expected IP-based user_id when auth not required"),
-    }
+    assert!(result.user_id.is_none());
+    assert!(result.error.is_some());
 }
 
 #[tokio::test]

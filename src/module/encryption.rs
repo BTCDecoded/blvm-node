@@ -280,6 +280,17 @@ mod tests {
         assert!(!dir.path().join("x").exists());
         assert!(!dir.path().join("encrypted").join("..").join("x").exists());
     }
+
+    #[tokio::test]
+    async fn store_decrypted_module_rejects_a_parent_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = store_decrypted_module(dir.path(), "../x", b"bin", b"name = \"x\"")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Invalid module name"), "{err}");
+        assert!(!dir.path().join("x").exists());
+        assert!(!dir.path().join("decrypted").join("..").join("x").exists());
+    }
 }
 
 /// Store decrypted module to disk
@@ -291,6 +302,12 @@ pub async fn store_decrypted_module(
 ) -> Result<PathBuf, ModuleError> {
     use std::fs;
     use tokio::io::AsyncWriteExt;
+
+    if !crate::module::module_name_is_single_component(module_name) {
+        return Err(ModuleError::OperationError(format!(
+            "Invalid module name '{module_name}'"
+        )));
+    }
 
     // Create decrypted modules directory
     let decrypted_dir = modules_dir.join("decrypted");

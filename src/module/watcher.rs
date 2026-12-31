@@ -4,6 +4,7 @@
 //! for changes to module.toml, config.toml, or module binaries and triggers
 //! reload for loaded modules.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -97,8 +98,8 @@ impl ModuleWatcher {
         let handle = tokio::spawn(async move {
             let mut debounce = tokio::time::interval(Duration::from_millis(DEBOUNCE_MS));
             debounce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut pending_reload: Option<String> = None;
-            let mut pending_unload: Option<String> = None;
+            let mut pending_reload: HashSet<String> = HashSet::new();
+            let mut pending_unload: HashSet<String> = HashSet::new();
 
             loop {
                 tokio::select! {
@@ -108,7 +109,7 @@ impl ModuleWatcher {
                                 EventKind::Modify(_) | EventKind::Create(_) => {
                                     for path in &ev.paths {
                                         if let Some(name) = watcher_self.module_name_from_path(path) {
-                                            pending_reload = Some(name);
+                                            pending_reload.insert(name);
                                             break;
                                         }
                                     }
@@ -116,7 +117,7 @@ impl ModuleWatcher {
                                 EventKind::Remove(_) => {
                                     for path in &ev.paths {
                                         if let Some(name) = watcher_self.module_name_from_path(path) {
-                                            pending_unload = Some(name);
+                                            pending_unload.insert(name);
                                             break;
                                         }
                                     }
@@ -128,14 +129,23 @@ impl ModuleWatcher {
                         }
                     }
                     _ = debounce.tick() => {
-                        if let Some(name) = pending_unload.take() {
+                        if !watcher_self.debounce_elapsed().await {
+                            continue;
+                        }
+                        let unload: Vec<String> = pending_unload.drain().collect();
+                        let reload: Vec<String> = pending_reload.drain().collect();
+                        if unload.is_empty() && reload.is_empty() {
+                            continue;
+                        }
+                        watcher_self.mark_reloaded().await;
+                        for name in unload {
                             if watcher_self.config.auto_unload {
                                 if let Err(e) = watcher_self.try_unload(&name).await {
                                     warn!("Module watcher unload failed for {}: {}", name, e);
                                 }
                             }
                         }
-                        if let Some(name) = pending_reload.take() {
+                        for name in reload {
                             if let Err(e) = watcher_self.try_reload_or_load(&name).await {
                                 warn!("Module watcher reload/load failed for {}: {}", name, e);
                             }
@@ -182,14 +192,16 @@ impl ModuleWatcher {
         }
     }
 
-    async fn try_reload_or_load(&self, name: &str) -> Result<(), ModuleError> {
-        let mut last = self.last_reload.lock().await;
-        if last.elapsed() < Duration::from_millis(DEBOUNCE_MS) {
-            return Ok(());
-        }
-        *last = std::time::Instant::now();
-        drop(last);
+    async fn debounce_elapsed(&self) -> bool {
+        let last = self.last_reload.lock().await;
+        last.elapsed() >= Duration::from_millis(DEBOUNCE_MS)
+    }
 
+    async fn mark_reloaded(&self) {
+        *self.last_reload.lock().await = std::time::Instant::now();
+    }
+
+    async fn try_reload_or_load(&self, name: &str) -> Result<(), ModuleError> {
         let mut manager = self.module_manager.lock().await;
         let loaded = manager.list_modules().await.contains(&name.to_string());
         if loaded {
@@ -218,6 +230,23 @@ impl ModuleWatcher {
             );
             Ok(())
         }
+    }
+}
+
+#[cfg(all(test, feature = "module-watcher"))]
+mod tests {
+    use super::*;
+    use crate::module::manager::ModuleManager;
+
+    #[tokio::test]
+    async fn debounce_holds_until_the_window_elapses() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ModuleManager::new(dir.path(), dir.path(), dir.path());
+        let watcher = ModuleWatcher::new(dir.path(), Arc::new(tokio::sync::Mutex::new(manager)));
+        assert!(!watcher.debounce_elapsed().await);
+        watcher.mark_reloaded().await;
+        tokio::time::sleep(Duration::from_millis(DEBOUNCE_MS + 20)).await;
+        assert!(watcher.debounce_elapsed().await);
     }
 }
 

@@ -732,6 +732,16 @@ impl RestApiServer {
         match path_parts.get(3) {
             Some(&"height") => {
                 // /api/v1/blocks/height/{height}
+                if method != Method::GET {
+                    return Self::error_response_with_headers(
+                        security_headers,
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        "METHOD_NOT_ALLOWED",
+                        "Only GET method is supported for block height endpoints",
+                        None,
+                        request_id,
+                    );
+                }
                 if let Some(height_str) = path_parts.get(4) {
                     match height_str.parse::<u64>() {
                         Ok(height) => {
@@ -995,10 +1005,12 @@ impl RestApiServer {
         let path_parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 
         // Expected: ["api", "v1", "transactions", ...]
-        if path_parts.len() < 4
+        // POST /api/v1/transactions is the submit path and has no fourth segment.
+        if path_parts.len() < 3
             || path_parts[0] != "api"
             || path_parts[1] != "v1"
             || path_parts[2] != "transactions"
+            || (method != Method::POST && path_parts.len() < 4)
         {
             return Self::error_response_with_headers(
                 security_headers,
@@ -1373,7 +1385,8 @@ impl RestApiServer {
             || path_parts[1] != "v1"
             || path_parts[2] != "addresses"
         {
-            return Self::error_response(
+            return Self::error_response_with_headers(
+                security_headers,
                 StatusCode::BAD_REQUEST,
                 "BAD_REQUEST",
                 "Invalid address endpoint path",
@@ -2222,17 +2235,6 @@ impl RestApiServer {
         }
     }
 
-    /// Create an error response
-    fn error_response(
-        status: StatusCode,
-        code: &str,
-        message: &str,
-        details: Option<serde_json::Value>,
-        request_id: String,
-    ) -> Response<Full<Bytes>> {
-        Self::error_response_with_headers(true, status, code, message, details, request_id)
-    }
-
     /// Create an error response with security headers
     fn json_body_error_response(
         security_headers_enabled: bool,
@@ -2470,5 +2472,44 @@ mod fee_request_tests {
         let body = missing.into_body().collect().await.unwrap().to_bytes();
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains("Supported: estimate, lnd"), "{text}");
+    }
+
+    fn rest_server() -> Arc<RestApiServer> {
+        Arc::new(RestApiServer::new(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(blockchain::BlockchainRpc::new()),
+            Arc::new(network::NetworkRpc::new()),
+            Arc::new(mempool::MempoolRpc::new()),
+            Arc::new(mining::MiningRpc::new()),
+            Arc::new(rawtx::RawTxRpc::new()),
+        ))
+    }
+
+    #[tokio::test]
+    async fn block_height_rejects_a_non_get_method() {
+        let response = RestApiServer::handle_block_request(
+            rest_server(),
+            Method::POST,
+            "/api/v1/blocks/height/1",
+            "req".to_string(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn invalid_address_path_keeps_security_headers() {
+        let response = RestApiServer::handle_address_request(
+            rest_server(),
+            Method::GET,
+            "/api/v1/addresses",
+            "req".to_string(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers().get("X-Content-Type-Options").unwrap(),
+            "nosniff"
+        );
     }
 }

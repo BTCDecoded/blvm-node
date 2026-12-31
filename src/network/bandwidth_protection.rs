@@ -275,6 +275,20 @@ impl BandwidthProtectionManager {
         );
 
         service_limits.insert(
+            TrackedService::Public(ServiceType::UtxoCommitments),
+            ServiceLimits {
+                max_bandwidth_per_peer_per_day: 20 * 1024 * 1024 * 1024,
+                max_bandwidth_per_peer_per_hour: 5 * 1024 * 1024 * 1024,
+                max_bandwidth_per_ip_per_day: 40 * 1024 * 1024 * 1024,
+                max_bandwidth_per_ip_per_hour: 10 * 1024 * 1024 * 1024,
+                max_bandwidth_per_subnet_per_day: 200 * 1024 * 1024 * 1024,
+                max_bandwidth_per_subnet_per_hour: 50 * 1024 * 1024 * 1024,
+                max_requests_per_hour: Some(200),
+                cpu_time_limit_ms: None,
+            },
+        );
+
+        service_limits.insert(
             TrackedService::Public(ServiceType::FilteredBlocks),
             ServiceLimits {
                 max_bandwidth_per_peer_per_day: 20 * 1024 * 1024 * 1024, // 20 GB/day
@@ -361,10 +375,10 @@ impl BandwidthProtectionManager {
             Some(l) => l,
             None => {
                 warn!(
-                    "No limits configured for service type {:?}, allowing request",
+                    "No limits configured for service type {:?}, denying request",
                     service_type
                 );
-                return Ok(true); // No limits = allow
+                return Ok(false);
             }
         };
 
