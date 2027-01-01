@@ -112,6 +112,8 @@ impl IrohTransport {
             peer_addr: TransportAddr::Iroh(peer_addr_bytes),
             connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             recv_queue: std::sync::Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            prefetching: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            owners: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
             max_message_length: self.max_message_length,
         })
     }
@@ -183,6 +185,8 @@ impl Transport for IrohTransport {
             peer_addr: TransportAddr::Iroh(peer_addr_bytes),
             connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             recv_queue: std::sync::Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            prefetching: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            owners: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
             max_message_length: self.max_message_length,
         })
     }
@@ -234,6 +238,8 @@ impl TransportListener for IrohListener {
                 peer_addr: peer_addr.clone(),
                 connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 recv_queue: std::sync::Arc::new(std::sync::Mutex::new(VecDeque::new())),
+                prefetching: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                owners: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
                 max_message_length: self.max_message_length,
             },
             peer_addr,
@@ -255,16 +261,40 @@ pub struct IrohConnection {
     max_message_length: usize,
     /// Buffered messages from additional incoming uni streams (multi-stream QUIC).
     recv_queue: std::sync::Arc<std::sync::Mutex<VecDeque<Vec<u8>>>>,
+    prefetching: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    owners: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[cfg(feature = "iroh")]
 impl IrohConnection {
+    fn queued_bytes(queue: &VecDeque<Vec<u8>>) -> usize {
+        queue.iter().map(Vec::len).sum()
+    }
+
+    fn release_queued(&self) {
+        let mut queue = self.recv_queue.lock().unwrap_or_else(|e| e.into_inner());
+        for data in queue.drain(..) {
+            if !data.is_empty() {
+                crate::network::peer::release_frame_budget(data.len());
+            }
+        }
+    }
+
     async fn read_message_from_stream(
         mut stream: iroh::endpoint::RecvStream,
         max_message_length: usize,
     ) -> Result<Vec<u8>> {
         let mut len_bytes = [0u8; 4];
-        stream.read_exact(&mut len_bytes).await?;
+        match tokio::time::timeout(
+            crate::network::peer::FRAME_READ_TIMEOUT,
+            stream.read_exact(&mut len_bytes),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Err(anyhow::anyhow!("length read timed out")),
+        }
         let len = u32::from_be_bytes(len_bytes) as usize;
 
         if len == 0 {
@@ -277,42 +307,98 @@ impl IrohConnection {
             ));
         }
 
+        // Command is unknown until the payload is read, so use the non-block budget.
+        if !crate::network::peer::reserve_transport_frame(len, false).await {
+            return Err(anyhow::anyhow!("receive queue is full"));
+        }
+        let mut budget = crate::network::peer::RxBudgetGuard::new(len);
+
         let mut buffer = vec![0u8; len];
-        stream.read_exact(&mut buffer).await?;
+        let read = tokio::time::timeout(
+            crate::network::peer::FRAME_READ_TIMEOUT,
+            stream.read_exact(&mut buffer),
+        )
+        .await;
+        if !matches!(read, Ok(Ok(_))) {
+            return Err(anyhow::anyhow!("payload read timed out or failed"));
+        }
+        budget.disarm();
         Ok(buffer)
     }
 
-    async fn prefetch_ready_streams(&self) {
-        const PREFETCH_CAP: usize = 32;
-        while let Ok(Ok(stream)) =
-            tokio::time::timeout(std::time::Duration::from_millis(0), self.conn.accept_uni()).await
+    fn kick_prefetch(&self) {
+        if self
+            .prefetching
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
+            return;
+        }
+        let conn = self.conn.clone();
+        let recv_queue = std::sync::Arc::clone(&self.recv_queue);
+        let connected = std::sync::Arc::clone(&self.connected);
+        let prefetching = std::sync::Arc::clone(&self.prefetching);
+        let max_message_length = self.max_message_length;
+        tokio::spawn(async move {
+            Self::prefetch_ready_streams(conn, recv_queue, connected, max_message_length).await;
+            prefetching.store(false, std::sync::atomic::Ordering::Release);
+        });
+    }
+
+    async fn prefetch_ready_streams(
+        conn: Connection,
+        recv_queue: std::sync::Arc<std::sync::Mutex<VecDeque<Vec<u8>>>>,
+        connected: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        max_message_length: usize,
+    ) {
+        const PREFETCH_CAP: usize = 32;
+        let byte_cap = max_message_length.saturating_mul(2);
+        while let Ok(Ok(stream)) =
+            tokio::time::timeout(std::time::Duration::from_millis(0), conn.accept_uni()).await
+        {
+            if !connected.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             {
-                let queued = self
-                    .recv_queue
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .len();
-                if queued >= PREFETCH_CAP {
+                let queue = recv_queue.lock().unwrap_or_else(|e| e.into_inner());
+                if queue.len() >= PREFETCH_CAP || Self::queued_bytes(&queue) >= byte_cap {
                     break;
                 }
             }
-            match Self::read_message_from_stream(stream, self.max_message_length).await {
+            match Self::read_message_from_stream(stream, max_message_length).await {
                 Ok(data) if data.is_empty() => {
-                    self.connected
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    connected.store(false, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
-                Ok(data) => self
-                    .recv_queue
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push_back(data),
+                Ok(data) => {
+                    let mut queue = recv_queue.lock().unwrap_or_else(|e| e.into_inner());
+                    if !connected.load(std::sync::atomic::Ordering::Relaxed)
+                        || Self::queued_bytes(&queue).saturating_add(data.len()) > byte_cap
+                    {
+                        crate::network::peer::release_frame_budget(data.len());
+                        break;
+                    }
+                    queue.push_back(data);
+                }
                 Err(e) => {
                     debug!("Iroh prefetch stream read error: {e}");
                     break;
                 }
             }
+        }
+    }
+}
+
+#[cfg(feature = "iroh")]
+impl Drop for IrohConnection {
+    fn drop(&mut self) {
+        if self
+            .owners
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1
+        {
+            self.connected
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            self.release_queued();
         }
     }
 }
@@ -355,7 +441,8 @@ impl TransportConnection for IrohConnection {
             .unwrap_or_else(|e| e.into_inner())
             .pop_front();
         if let Some(data) = queued {
-            self.prefetch_ready_streams().await;
+            // Return the finished message before any further stream read.
+            self.kick_prefetch();
             return Ok(data);
         }
 
@@ -375,7 +462,8 @@ impl TransportConnection for IrohConnection {
             return Ok(Vec::new());
         }
 
-        self.prefetch_ready_streams().await;
+        // Return the finished message before prefetching the next stream.
+        self.kick_prefetch();
         Ok(data)
     }
 
@@ -394,10 +482,13 @@ impl TransportConnection for IrohConnection {
             self.connected
                 .store(false, std::sync::atomic::Ordering::Relaxed);
         }
+        self.release_queued();
         Ok(())
     }
 
     fn try_clone_connection(&self) -> Option<Box<dyn TransportConnection>> {
+        self.owners
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Some(Box::new(Self {
             conn: self.conn.clone(),
             peer_node_id: self.peer_node_id,
@@ -405,7 +496,168 @@ impl TransportConnection for IrohConnection {
             connected: std::sync::Arc::clone(&self.connected),
             max_message_length: self.max_message_length,
             recv_queue: std::sync::Arc::clone(&self.recv_queue),
+            prefetching: std::sync::Arc::clone(&self.prefetching),
+            owners: std::sync::Arc::clone(&self.owners),
         }))
+    }
+
+    fn recv_accounts_rx(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(all(test, feature = "iroh"))]
+mod tests {
+    use super::*;
+    use crate::network::transport::{Transport, TransportConnection, TransportListener};
+    use std::time::Duration;
+
+    #[tokio::test]
+    #[serial_test::serial(peer_rx)]
+    async fn recv_returns_a_finished_message_before_a_stalled_prefetch() {
+        let server = IrohTransport::without_relays().await.unwrap();
+        let client = IrohTransport::without_relays().await.unwrap();
+        let server_id = server.node_id();
+        let mut listener = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let direct_addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let first = tokio::time::timeout(Duration::from_secs(2), conn.recv())
+                .await
+                .expect("finished message must return before a stalled stream")
+                .unwrap();
+            first
+        });
+
+        let client_conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.connect_direct(server_id, direct_addr),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let payload = vec![7u8; 32];
+        let mut client_conn = client_conn;
+        client_conn.send(&payload).await.unwrap();
+
+        // Open a second uni stream that advertises a body and then stalls.
+        let mut stalled = client_conn.conn.open_uni().await.unwrap();
+        stalled.write_all(&64u32.to_be_bytes()).await.unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(3), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, payload);
+        crate::network::peer::release_frame_budget(first.len());
+        drop(stalled);
+    }
+
+    async fn wait_for_rx(pred: impl Fn(usize) -> bool, timeout: Duration) -> usize {
+        let start = std::time::Instant::now();
+        loop {
+            let now = crate::network::parse_offload::peer_rx_bytes();
+            if pred(now) {
+                return now;
+            }
+            if start.elapsed() > timeout {
+                panic!("peer RX bytes stayed at {now}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(peer_rx)]
+    async fn drop_releases_rx_budget_held_by_a_prefetched_frame() {
+        let server = IrohTransport::without_relays().await.unwrap();
+        let client = IrohTransport::without_relays().await.unwrap();
+        let server_id = server.node_id();
+        let mut listener = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let direct_addr = listener.local_addr().unwrap();
+
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let mut client_conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.connect_direct(server_id, direct_addr),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut server_conn = tokio::time::timeout(Duration::from_secs(5), accept)
+            .await
+            .unwrap()
+            .unwrap();
+        let write_half = server_conn.try_clone_connection().expect("iroh clones");
+
+        let first = vec![7u8; 32];
+        let second = vec![8u8; 48];
+        let before = crate::network::parse_offload::peer_rx_bytes();
+        client_conn.send(&first).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(3), server_conn.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, first);
+
+        client_conn.send(&second).await.unwrap();
+        // Keep prefetch alive after the second frame is queued.
+        let mut stalled = client_conn.conn.open_uni().await.unwrap();
+        stalled.write_all(&64u32.to_be_bytes()).await.unwrap();
+        wait_for_rx(
+            |now| now >= before + first.len() + second.len() + 64,
+            Duration::from_secs(3),
+        )
+        .await;
+
+        drop(write_half);
+        drop(server_conn);
+        crate::network::peer::release_frame_budget(first.len());
+        drop(stalled);
+        wait_for_rx(|now| now <= before, Duration::from_secs(3)).await;
+        assert_eq!(crate::network::parse_offload::peer_rx_bytes(), before);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(peer_rx)]
+    async fn shutdown_releases_rx_budget_reserved_for_an_unfinished_iroh_payload() {
+        let server = IrohTransport::without_relays().await.unwrap();
+        let client = IrohTransport::without_relays().await.unwrap();
+        let server_id = server.node_id();
+        let mut listener = server.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let direct_addr = listener.local_addr().unwrap();
+
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let mut client_conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.connect_direct(server_id, direct_addr),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (conn, iroh_addr) = tokio::time::timeout(Duration::from_secs(5), accept)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (message_tx, _message_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut peer = crate::network::peer::Peer::from_transport_connection(
+            conn,
+            "127.0.0.1:0".parse().unwrap(),
+            iroh_addr,
+            message_tx,
+        );
+
+        let before = crate::network::parse_offload::peer_rx_bytes();
+        let mut stalled = client_conn.conn.open_uni().await.unwrap();
+        stalled.write_all(&32u32.to_be_bytes()).await.unwrap();
+        wait_for_rx(|now| now >= before + 32, Duration::from_secs(2)).await;
+
+        peer.shutdown_connection();
+        wait_for_rx(|now| now <= before, Duration::from_secs(2)).await;
+        assert_eq!(crate::network::parse_offload::peer_rx_bytes(), before);
+        drop(stalled);
     }
 }
 

@@ -162,7 +162,7 @@ pub struct PermissionChecker {
     /// Default permissions granted to all modules
     default_permissions: PermissionSet,
     /// Module-specific permission overrides (module_id -> permissions)
-    module_permissions: std::collections::HashMap<String, PermissionSet>,
+    module_permissions: std::sync::Mutex<std::collections::HashMap<String, PermissionSet>>,
     /// Cached mapping from RequestPayload type to required Permission (avoid repeated matching)
     #[allow(dead_code)]
     payload_to_permission_cache: std::collections::HashMap<std::any::TypeId, Permission>,
@@ -180,30 +180,38 @@ impl PermissionChecker {
 
         Self {
             default_permissions: default,
-            module_permissions: std::collections::HashMap::new(),
+            module_permissions: std::sync::Mutex::new(std::collections::HashMap::new()),
             payload_to_permission_cache: std::collections::HashMap::new(),
         }
     }
 
     /// True when `register_module_permissions` stored a set for this id.
     /// An id that was never registered still receives [`Self::check_api_call`] defaults.
+    fn permissions_guard(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, PermissionSet>> {
+        self.module_permissions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn has_explicit_permissions(&self, module_id: &str) -> bool {
-        self.module_permissions.contains_key(module_id)
+        self.permissions_guard().contains_key(module_id)
     }
 
     /// Register module-specific permissions
-    pub fn register_module_permissions(&mut self, module_id: String, permissions: PermissionSet) {
+    pub fn register_module_permissions(&self, module_id: String, permissions: PermissionSet) {
         debug!(
             "Registering permissions for module {}: {:?}",
             module_id,
             permissions.to_vec()
         );
-        self.module_permissions.insert(module_id, permissions);
+        self.permissions_guard().insert(module_id, permissions);
     }
 
     /// Unregister module-specific permissions (when module unloads).
-    pub fn unregister_module_permissions(&mut self, module_id: &str) {
-        if self.module_permissions.remove(module_id).is_some() {
+    pub fn unregister_module_permissions(&self, module_id: &str) {
+        if self.permissions_guard().remove(module_id).is_some() {
             debug!("Unregistered permissions for module {}", module_id);
         }
     }
@@ -211,8 +219,9 @@ impl PermissionChecker {
     /// Check if a module has a specific permission
     #[inline]
     pub fn check_permission(&self, module_id: &str, permission: &Permission) -> bool {
+        let module_permissions = self.permissions_guard();
         // Check module-specific permissions first
-        if let Some(module_perms) = self.module_permissions.get(module_id) {
+        if let Some(module_perms) = module_permissions.get(module_id) {
             if module_perms.has(permission) {
                 return true;
             }
@@ -226,7 +235,7 @@ impl PermissionChecker {
 
     /// Get effective permissions for a module
     pub fn get_permissions(&self, module_id: &str) -> PermissionSet {
-        if let Some(module_perms) = self.module_permissions.get(module_id) {
+        if let Some(module_perms) = self.permissions_guard().get(module_id) {
             module_perms.clone()
         } else {
             self.default_permissions.clone()
@@ -382,7 +391,7 @@ mod tests {
 
     #[test]
     fn explicit_registration_gates_get_block_height() {
-        let mut checker = PermissionChecker::new();
+        let checker = PermissionChecker::new();
         assert!(!checker.has_explicit_permissions("height-guest"));
 
         let mut empty = PermissionSet::new();

@@ -75,7 +75,7 @@ async fn hub_call_module_delivers_the_real_caller_id() {
         .unwrap();
     let mut api = NodeApiImpl::new(storage);
     api.set_module_api_registry(api_registry, router);
-    let mut hub = ModuleApiHub::new(Arc::new(api));
+    let hub = ModuleApiHub::new(Arc::new(api));
 
     let mut permissions = PermissionSet::new();
     permissions.add(Permission::CallModule);
@@ -103,7 +103,7 @@ async fn hub_report_health_and_unregister_api_use_the_caller_id() {
     let router = Arc::new(ModuleRouter::new(Arc::clone(&api_registry)));
     let mut api = NodeApiImpl::new(storage);
     api.set_module_api_registry(Arc::clone(&api_registry), router);
-    let mut hub = ModuleApiHub::new(Arc::new(api));
+    let hub = ModuleApiHub::new(Arc::new(api));
 
     let mut permissions = PermissionSet::new();
     permissions.add(Permission::ReportMetrics);
@@ -155,7 +155,7 @@ async fn hub_unregister_core_rpc_override_cannot_drop_another_modules_override()
 
     let mut api = NodeApiImpl::new(storage);
     api.set_rpc_server(Arc::clone(&rpc));
-    let mut hub = ModuleApiHub::new(Arc::new(api));
+    let hub = ModuleApiHub::new(Arc::new(api));
 
     let mut permissions = PermissionSet::new();
     permissions.add(Permission::RegisterRpcEndpoint);
@@ -209,9 +209,8 @@ async fn ipc_call_module_bypass_delivers_the_real_caller_id() {
     api.set_module_api_registry(api_registry, router);
     let api = Arc::new(api);
 
-    let hub = Arc::new(tokio::sync::Mutex::new(ModuleApiHub::new(Arc::clone(&api))));
+    let hub = Arc::new(ModuleApiHub::new(Arc::clone(&api)));
     {
-        let mut hub = hub.lock().await;
         let mut permissions = PermissionSet::new();
         permissions.add(Permission::CallModule);
         hub.register_module_permissions("caller-a".to_string(), permissions);

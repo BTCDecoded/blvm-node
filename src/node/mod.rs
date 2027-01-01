@@ -638,6 +638,23 @@ impl Node {
             }
         }
 
+        // Recover coins and tip before RPC or the mempool snapshot can scan the UTXO tree.
+        if let Err(e) = self.storage.recover_chain_tip_from_blockstore() {
+            warn!(
+                "[START_COMPONENTS] recover_chain_tip_from_blockstore failed: {}",
+                e
+            );
+        }
+        crate::node::reorg_executor::recover_snapshot_commit(
+            self.storage.as_ref(),
+            self.storage.blocks().as_ref(),
+        )?;
+        match crate::node::reorg_executor::unindex_invalid_blocks(self.storage.as_ref()) {
+            Ok(0) => {}
+            Ok(removed) => info!("[START_COMPONENTS] removed {removed} stale indexed transactions"),
+            Err(e) => warn!("[START_COMPONENTS] stale transaction index cleanup failed: {e}"),
+        }
+
         // Sequential startup in this task: wire RPC auth/events/modules, then start RPC and subsystems.
 
         // Create early event publisher for RPC (BlockchainRpc needs it for invalidateblock → BlockDisconnected)
@@ -809,23 +826,6 @@ impl Node {
             }
         });
         info!("[START_COMPONENTS] Background message processor spawned");
-
-        // Rebuild `chain_info` from block index if missing (crash mid-flush, legacy IBD path).
-        if let Err(e) = self.storage.recover_chain_tip_from_blockstore() {
-            warn!(
-                "[START_COMPONENTS] recover_chain_tip_from_blockstore failed: {}",
-                e
-            );
-        }
-        crate::node::reorg_executor::recover_snapshot_commit(
-            self.storage.as_ref(),
-            self.storage.blocks().as_ref(),
-        )?;
-        match crate::node::reorg_executor::unindex_invalid_blocks(self.storage.as_ref()) {
-            Ok(0) => {}
-            Ok(removed) => info!("[START_COMPONENTS] removed {removed} stale indexed transactions"),
-            Err(e) => warn!("[START_COMPONENTS] stale transaction index cleanup failed: {e}"),
-        }
 
         // Fresh datadir: no `chain_info` yet — anchor with this network's genesis so RPC mining
         // (`generatetoaddress`, templates) and tip queries work without a prior sync.

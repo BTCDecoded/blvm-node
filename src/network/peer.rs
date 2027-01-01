@@ -110,6 +110,44 @@ fn reserve_raw_frame_attempts(ibd_active: bool, is_block: bool) -> usize {
     if ibd_active && is_block { 300 } else { 40 }
 }
 
+/// Payload reads that stall past this drop the connection and release RX budget.
+pub(crate) const FRAME_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub(crate) fn release_frame_budget(len: usize) {
+    crate::network::parse_offload::release_peer_rx(len);
+}
+
+/// Releases a reserved frame if the read is cancelled or fails before handoff.
+pub(crate) struct RxBudgetGuard {
+    len: usize,
+    armed: bool,
+}
+
+impl RxBudgetGuard {
+    pub(crate) fn new(len: usize) -> Self {
+        Self {
+            len,
+            armed: len > 0,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RxBudgetGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            release_frame_budget(self.len);
+        }
+    }
+}
+
+pub(crate) async fn reserve_transport_frame(len: usize, is_block: bool) -> bool {
+    reserve_raw_frame(len, is_block).await
+}
+
 async fn reserve_raw_frame(len: usize, is_block: bool) -> bool {
     use crate::network::parse_offload::{active_peer_rx_byte_cap, try_reserve_peer_rx_with_cap};
     let ibd_active = crate::node::parallel_ibd::PARALLEL_IBD_SESSION_ACTIVE.load(Ordering::Acquire);
@@ -148,11 +186,32 @@ where
             "v2 contents exceed the message cap",
         ));
     }
+    // The v1 command is not known until the body is decrypted, so use the
+    // non-block backpressure budget for the reserved contents.
+    if contents_len > 0 && !reserve_raw_frame(contents_len, false).await {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "receive queue is full",
+        ));
+    }
+    let mut budget = RxBudgetGuard::new(contents_len);
     let mut body = vec![0u8; 1 + contents_len + 16];
-    reader.read_exact(&mut body).await?;
-    let (contents, ignore) = recv
-        .decrypt_body(&body, &[])
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+    let read = tokio::time::timeout(FRAME_READ_TIMEOUT, reader.read_exact(&mut body)).await;
+    if !matches!(read, Ok(Ok(_))) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "v2 payload read timed out or failed",
+        ));
+    }
+    let (contents, ignore) = match recv.decrypt_body(&body, &[]) {
+        Ok(decoded) => decoded,
+        Err(err) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                err.to_string(),
+            ));
+        }
+    };
     if ignore {
         return Ok(None);
     }
@@ -173,6 +232,7 @@ where
             "v2 frame failed the v1 header checks",
         ));
     }
+    budget.disarm();
     Ok(Some(contents))
 }
 
@@ -306,9 +366,10 @@ impl Peer {
         // Spawn read task.
         let read_task = tokio::spawn(async move {
             loop {
-                let result = {
+                let (result, accounted) = {
                     let mut guard = conn_read.lock().await;
-                    guard.recv().await
+                    let accounted = guard.recv_accounts_rx();
+                    (guard.recv().await, accounted)
                 };
 
                 match result {
@@ -334,16 +395,20 @@ impl Peer {
                                 "Peer {:?} sent a frame that failed magic or checksum, disconnecting",
                                 transport_addr_clone
                             );
+                            if accounted {
+                                release_frame_budget(data.len());
+                            }
                             connected_read.store(false, Ordering::Release);
                             let _ =
                                 message_tx_clone.send(checksum_disconnect(&transport_addr_clone));
                             break;
                         }
-                        if !reserve_raw_frame(
-                            data.len(),
-                            crate::network::parse_offload::is_block_frame(&data),
-                        )
-                        .await
+                        if !accounted
+                            && !reserve_raw_frame(
+                                data.len(),
+                                crate::network::parse_offload::is_block_frame(&data),
+                            )
+                            .await
                         {
                             warn!(
                                 "Peer {:?} filled the receive queue ({} bytes), disconnecting",
@@ -539,23 +604,6 @@ impl Peer {
                     match read_v2_frame(&mut reader, recv, max_message_length).await {
                         Ok(Some(data)) => {
                             let peer = raw_peer_identity(&transport_addr_clone);
-                            if !reserve_raw_frame(
-                                data.len(),
-                                crate::network::parse_offload::is_block_frame(&data),
-                            )
-                            .await
-                            {
-                                warn!(
-                                    "Peer {:?} filled the receive queue ({} bytes), disconnecting",
-                                    transport_addr_clone,
-                                    data.len()
-                                );
-                                connected_read.store(false, Ordering::Release);
-                                let _ = message_tx_clone.send(NetworkMessage::PeerDisconnected(
-                                    transport_addr_clone.clone(),
-                                ));
-                                break;
-                            }
                             enqueue_raw(&message_tx_clone, data, peer);
                             continue;
                         }
@@ -612,6 +660,7 @@ impl Peer {
                 // Read payload if any. Magic is already checked, so a bad magic
                 // does not allocate the claimed length.
                 let max_payload = max_message_length.saturating_sub(24);
+                let mut budget = RxBudgetGuard::new(0);
                 let payload = if payload_len > 0 {
                     if payload_len > max_payload {
                         warn!(
@@ -624,13 +673,40 @@ impl Peer {
                         ));
                         break;
                     }
+                    let frame_len = 24 + payload_len;
+                    let is_block = crate::network::parse_offload::is_block_frame(&header);
+                    if !reserve_raw_frame(frame_len, is_block).await {
+                        warn!(
+                            "Peer {:?} filled the receive queue ({} bytes), disconnecting",
+                            transport_addr_clone, frame_len
+                        );
+                        connected_read.store(false, Ordering::Release);
+                        let _ = message_tx_clone.send(NetworkMessage::PeerDisconnected(
+                            transport_addr_clone.clone(),
+                        ));
+                        break;
+                    }
+                    budget = RxBudgetGuard::new(frame_len);
                     let mut payload = vec![0u8; payload_len];
-                    match reader.read_exact(&mut payload).await {
-                        Ok(_) => payload,
-                        Err(e) => {
+                    match tokio::time::timeout(FRAME_READ_TIMEOUT, reader.read_exact(&mut payload))
+                        .await
+                    {
+                        Ok(Ok(_)) => payload,
+                        Ok(Err(e)) => {
                             warn!(
                                 "Peer read payload error for {:?}: {}",
                                 transport_addr_clone, e
+                            );
+                            connected_read.store(false, Ordering::Release);
+                            let _ = message_tx_clone.send(NetworkMessage::PeerDisconnected(
+                                transport_addr_clone.clone(),
+                            ));
+                            break;
+                        }
+                        Err(_) => {
+                            warn!(
+                                "Peer {:?} payload read timed out, disconnecting",
+                                transport_addr_clone
                             );
                             connected_read.store(false, Ordering::Release);
                             let _ = message_tx_clone.send(NetworkMessage::PeerDisconnected(
@@ -655,11 +731,12 @@ impl Peer {
                 data.extend_from_slice(&payload);
 
                 let peer = raw_peer_identity(&transport_addr_clone);
-                if !reserve_raw_frame(
-                    data.len(),
-                    crate::network::parse_offload::is_block_frame(&data),
-                )
-                .await
+                if payload.is_empty()
+                    && !reserve_raw_frame(
+                        data.len(),
+                        crate::network::parse_offload::is_block_frame(&data),
+                    )
+                    .await
                 {
                     warn!(
                         "Peer {:?} filled the receive queue ({} bytes), disconnecting",
@@ -672,6 +749,10 @@ impl Peer {
                     ));
                     break;
                 }
+                if payload.is_empty() {
+                    budget = RxBudgetGuard::new(data.len());
+                }
+                budget.disarm();
                 enqueue_raw(&message_tx_clone, data, peer);
             }
         });
@@ -1174,9 +1255,23 @@ mod write_error_tests {
 mod shutdown_tests {
     use super::Peer;
     use std::time::Duration;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::mpsc;
+
+    async fn wait_for_rx(pred: impl Fn(usize) -> bool, timeout: Duration) -> usize {
+        let start = std::time::Instant::now();
+        loop {
+            let now = crate::network::parse_offload::peer_rx_bytes();
+            if pred(now) {
+                return now;
+            }
+            if start.elapsed() > timeout {
+                panic!("peer RX bytes stayed at {now}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 
     #[tokio::test]
     async fn shutdown_closes_the_tcp_connection() {
@@ -1194,6 +1289,30 @@ mod shutdown_tests {
             .unwrap()
             .unwrap();
         assert_eq!(read, 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(peer_rx)]
+    async fn shutdown_releases_rx_budget_reserved_for_an_unfinished_tcp_payload() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let (message_tx, _message_rx) = mpsc::unbounded_channel();
+        let mut peer = Peer::from_tcp_stream_split(server, addr, message_tx, 4_000_000);
+
+        let frame =
+            crate::network::protocol::ProtocolParser::serialize_command_payload("ping", &[9u8; 16])
+                .unwrap();
+        let before = crate::network::parse_offload::peer_rx_bytes();
+        let mut client = client;
+        client.write_all(&frame[..24]).await.unwrap();
+        wait_for_rx(|now| now >= before + frame.len(), Duration::from_secs(2)).await;
+
+        peer.shutdown_connection();
+        wait_for_rx(|now| now <= before, Duration::from_secs(2)).await;
+        assert_eq!(crate::network::parse_offload::peer_rx_bytes(), before);
+        drop(client);
     }
 
     #[test]

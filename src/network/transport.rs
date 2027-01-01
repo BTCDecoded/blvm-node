@@ -179,6 +179,11 @@ pub trait TransportConnection: Send + Sync {
     fn try_clone_connection(&self) -> Option<Box<dyn TransportConnection>> {
         None
     }
+
+    /// True when [`Self::recv`] already reserved the returned frame against the RX cap.
+    fn recv_accounts_rx(&self) -> bool {
+        false
+    }
 }
 
 /// Transport listener - abstraction for accepting incoming connections

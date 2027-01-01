@@ -17,8 +17,8 @@ use stub_node_api::MockNodeAPI;
 #[tokio::test]
 async fn test_concurrent_requests() {
     // Test handling multiple concurrent requests
-    let node_api = Arc::new(MockNodeAPI);
-    let hub = Arc::new(tokio::sync::Mutex::new(ModuleApiHub::new(node_api)));
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = Arc::new(ModuleApiHub::new(node_api));
 
     let mut handles = vec![];
     for i in 0..10 {
@@ -33,8 +33,7 @@ async fn test_concurrent_requests() {
                     version: "1.0.0".to_string(),
                 },
             };
-            let mut hub_guard = hub_clone.lock().await;
-            hub_guard
+            hub_clone
                 .handle_request(&format!("test_module_{i}"), request)
                 .await
         }));
@@ -59,8 +58,8 @@ async fn test_concurrent_requests() {
 #[tokio::test]
 async fn test_permission_edge_cases() {
     // Test permission edge cases
-    let node_api = Arc::new(MockNodeAPI);
-    let mut hub = ModuleApiHub::new(node_api);
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = ModuleApiHub::new(node_api);
 
     // Test with empty permission set
     let empty_permissions = PermissionSet::new();
@@ -117,8 +116,8 @@ async fn test_permission_edge_cases() {
 #[tokio::test]
 async fn test_error_recovery() {
     // Test error recovery scenarios
-    let node_api = Arc::new(MockNodeAPI);
-    let mut hub = ModuleApiHub::new(node_api);
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = ModuleApiHub::new(node_api);
 
     // Test with invalid module ID mismatch
     let request = RequestMessage {

@@ -37,7 +37,7 @@ mod tests {
     #[tokio::test]
     async fn test_client_handshake() {
         let (_temp_dir, socket_path) = ipc_harness::setup_ipc_socket();
-        let node_api = Arc::new(MockNodeAPI);
+        let node_api = Arc::new(MockNodeAPI::default());
 
         let mut server_handle = ipc_harness::spawn_ipc_server(socket_path.clone(), node_api);
 
@@ -67,7 +67,7 @@ mod tests {
     #[tokio::test]
     async fn test_client_correlation_id_increment() {
         let (_temp_dir, socket_path) = ipc_harness::setup_ipc_socket();
-        let node_api = Arc::new(MockNodeAPI);
+        let node_api = Arc::new(MockNodeAPI::default());
 
         let mut server_handle = ipc_harness::spawn_ipc_server(socket_path.clone(), node_api);
 
@@ -98,7 +98,7 @@ mod tests {
     #[tokio::test]
     async fn test_client_request_response_matching() {
         let (_temp_dir, socket_path) = ipc_harness::setup_ipc_socket();
-        let node_api = Arc::new(MockNodeAPI);
+        let node_api = Arc::new(MockNodeAPI::default());
 
         let mut server_handle = ipc_harness::spawn_ipc_server(socket_path.clone(), node_api);
 
@@ -133,7 +133,7 @@ mod tests {
     #[tokio::test]
     async fn test_client_receive_event_timeout() {
         let (_temp_dir, socket_path) = ipc_harness::setup_ipc_socket();
-        let node_api = Arc::new(MockNodeAPI);
+        let node_api = Arc::new(MockNodeAPI::default());
 
         let mut server_handle = ipc_harness::spawn_ipc_server(socket_path.clone(), node_api);
 
@@ -163,7 +163,7 @@ mod tests {
     #[tokio::test]
     async fn test_client_connection_closed_error() {
         let (_temp_dir, socket_path) = ipc_harness::setup_ipc_socket();
-        let node_api = Arc::new(MockNodeAPI);
+        let node_api = Arc::new(MockNodeAPI::default());
 
         let mut server_handle = ipc_harness::spawn_ipc_server(socket_path.clone(), node_api);
 

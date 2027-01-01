@@ -59,7 +59,7 @@ pub struct ModuleIpcServer {
     /// Event manager for publishing events
     event_manager: Option<Arc<crate::module::api::events::EventManager>>,
     /// API hub for request routing
-    api_hub: Option<Arc<tokio::sync::Mutex<ModuleApiHub>>>,
+    api_hub: Option<Arc<ModuleApiHub>>,
     /// RPC request channels (module_id -> channel) for RPC endpoint registration
     /// Channel: (unused, method, params, response_tx)
     rpc_channels: Arc<
@@ -955,7 +955,7 @@ impl ModuleIpcServer {
     }
 
     /// Set API hub for request routing
-    pub fn with_api_hub(mut self, api_hub: Arc<tokio::sync::Mutex<ModuleApiHub>>) -> Self {
+    pub fn with_api_hub(mut self, api_hub: Arc<ModuleApiHub>) -> Self {
         self.api_hub = Some(api_hub);
         self
     }
@@ -1061,7 +1061,7 @@ impl ModuleIpcServer {
 #[derive(Clone)]
 struct ConnectionCtx {
     event_manager: Option<Arc<crate::module::api::events::EventManager>>,
-    api_hub: Option<Arc<tokio::sync::Mutex<ModuleApiHub>>>,
+    api_hub: Option<Arc<ModuleApiHub>>,
     rpc_channels: Arc<
         tokio::sync::RwLock<
             HashMap<
@@ -1668,9 +1668,7 @@ impl ConnectionCtx {
                 // Handle RegisterCliSpec: store in registry, respond, don't pass to hub
                 if let RequestPayload::RegisterCliSpec { spec } = &request.payload {
                     if let Some(hub) = &self.api_hub {
-                        hub.lock()
-                            .await
-                            .authorize_request(&connection.module_id, &request.payload)?;
+                        hub.authorize_request(&connection.module_id, &request.payload)?;
                     }
                     let issued_name = crate::module::module_name_from_id(&connection.module_id);
                     if spec.name != issued_name && spec.name != connection.module_id {
@@ -1706,11 +1704,8 @@ impl ConnectionCtx {
                         params,
                     } = &request.payload
                     {
-                        let node_api = {
-                            let hub_guard = hub.lock().await;
-                            hub_guard.authorize_request(&connection.module_id, &request.payload)?;
-                            hub_guard.node_api()
-                        };
+                        hub.authorize_request(&connection.module_id, &request.payload)?;
+                        let node_api = hub.node_api();
                         let payload = crate::module::api::node_api::with_current_module_id(
                             connection.module_id.clone(),
                             crate::module::api::node_api::call_module_or_ctv_context(
@@ -1726,9 +1721,7 @@ impl ConnectionCtx {
                             ResponsePayload::ModuleApiResponse(payload),
                         )
                     } else {
-                        let mut hub_guard = hub.lock().await;
-                        hub_guard
-                            .handle_request(&connection.module_id, request.clone())
+                        hub.handle_request(&connection.module_id, request.clone())
                             .await?
                     }
                 } else {

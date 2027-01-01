@@ -79,6 +79,10 @@ pub(crate) fn try_reserve_peer_rx_with_cap(n: usize, cap: usize) -> bool {
     }
 }
 
+pub(crate) fn peer_rx_bytes() -> usize {
+    PEER_RX_BYTES.load(Ordering::Relaxed)
+}
+
 pub(crate) fn release_peer_rx(n: usize) {
     let _ = PEER_RX_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
         Some(cur.saturating_sub(n))
@@ -397,6 +401,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(peer_rx)]
     fn peer_rx_byte_cap_refuses_a_frame_that_does_not_fit() {
         release_peer_rx(PEER_RX_BYTE_CAP);
         assert!(try_reserve_peer_rx(1024));

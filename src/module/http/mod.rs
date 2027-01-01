@@ -70,7 +70,7 @@ struct Slot {
 /// Node-side GET broker.
 #[derive(Debug)]
 pub struct HttpBroker {
-    policy: HttpPolicy,
+    policy: Mutex<HttpPolicy>,
     limits: Mutex<HashMap<String, Slot>>,
 }
 
@@ -83,21 +83,29 @@ impl Default for HttpBroker {
 impl HttpBroker {
     pub fn new(policy: HttpPolicy) -> Self {
         Self {
-            policy,
+            policy: Mutex::new(policy),
             limits: Mutex::new(HashMap::new()),
         }
     }
 
-    pub fn set_policy(&mut self, policy: HttpPolicy) {
-        self.policy = policy;
+    fn policy_snapshot(&self) -> HttpPolicy {
+        self.policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_policy(&self, policy: HttpPolicy) {
+        *self.policy.lock().unwrap_or_else(|e| e.into_inner()) = policy;
     }
 
     pub fn allow_list_for(&self, module_id: &str) -> Vec<String> {
-        if let Some(list) = self.policy.allow.get(module_id) {
+        let policy = self.policy_snapshot();
+        if let Some(list) = policy.allow.get(module_id) {
             return list.clone();
         }
         let name = module_name_from_id(module_id);
-        self.policy.allow.get(name).cloned().unwrap_or_default()
+        policy.allow.get(name).cloned().unwrap_or_default()
     }
 
     /// Reserve one of the 10/s and 4-in-flight slots. Call [`Self::end`] after the request.
@@ -178,8 +186,9 @@ impl HttpBroker {
         }
         #[cfg(feature = "module-http")]
         {
+            let policy = self.policy_snapshot();
             let response = send_post(
-                &self.policy,
+                &policy,
                 url,
                 &origin,
                 content_type,
@@ -236,8 +245,8 @@ impl HttpBroker {
             let mut redirects = 0u32;
             loop {
                 let origin = check_url(&current, &allow)?;
-                let response =
-                    send_get(&self.policy, &current, &origin, accept, timeout_ms).await?;
+                let policy = self.policy_snapshot();
+                let response = send_get(&policy, &current, &origin, accept, timeout_ms).await?;
                 if is_redirect(response.status) {
                     if redirects >= MAX_REDIRECTS {
                         return Err(HttpBrokerError::new(

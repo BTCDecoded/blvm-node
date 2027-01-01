@@ -37,8 +37,8 @@ fn serve(response: &'static [u8]) -> (u16, thread::JoinHandle<()>) {
 }
 
 fn hub_for(module: &str, allow: Vec<String>) -> ModuleApiHub {
-    let node_api = Arc::new(MockNodeAPI);
-    let mut hub = ModuleApiHub::new(node_api);
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = ModuleApiHub::new(node_api);
     let mut permissions = PermissionSet::new();
     permissions.add(Permission::HttpClient);
     hub.register_module_permissions(module.to_string(), permissions);
@@ -68,7 +68,7 @@ async fn allowed_local_origin_is_fetched() {
     let body = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
     let (port, handle) = serve(body);
     let origin = format!("http://127.0.0.1:{port}");
-    let mut hub = hub_for("fees-mod", vec![origin.clone()]);
+    let hub = hub_for("fees-mod", vec![origin.clone()]);
     let response = hub
         .handle_request("fees-mod", http_request(&format!("{origin}/fees")))
         .await
@@ -127,7 +127,7 @@ async fn unlisted_origin_redirect_and_private_address_are_refused() {
     });
 
     let origin = format!("http://127.0.0.1:{port}");
-    let mut hub = hub_for("fees-mod", vec![origin.clone()]);
+    let hub = hub_for("fees-mod", vec![origin.clone()]);
 
     let unlisted = hub
         .handle_request("fees-mod", http_request("https://not-listed.example/fees"))
@@ -238,7 +238,7 @@ async fn a_path_redirect_on_an_ipv6_origin_is_followed() {
     });
 
     let origin = format!("http://[::1]:{port}");
-    let mut hub = hub_for("fees-mod", vec![origin.clone()]);
+    let hub = hub_for("fees-mod", vec![origin.clone()]);
     let response = hub
         .handle_request("fees-mod", http_request(&format!("{origin}/start")))
         .await

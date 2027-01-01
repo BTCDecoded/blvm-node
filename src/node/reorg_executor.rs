@@ -124,8 +124,15 @@ fn abort_disconnected_reorg(
             .chain()
             .persist_ibd_utxo_muhash_running_only(&mh.serialize_running_state())?;
     }
-    let _ = tree.remove(SNAPSHOT_REORG_ROLLBACK_KEY);
+    clear_reorg_markers(tree);
     Ok(())
+}
+
+/// Drop the in-flight reorg markers after coins and the running MuHash are restored.
+fn clear_reorg_markers(tree: &dyn Tree) {
+    let _ = tree.remove(SNAPSHOT_REORG_JOURNAL_KEY);
+    let _ = tree.remove(SNAPSHOT_MUHASH_KEY);
+    let _ = tree.remove(SNAPSHOT_REORG_ROLLBACK_KEY);
 }
 
 struct ConnectedReorgRollback {
@@ -1564,28 +1571,14 @@ pub fn try_activate_heavier_fork(
                     }
                 }
                 Err(error) => {
-                    restore_disconnected_coins(
+                    abort_disconnected_reorg(
+                        storage,
                         tree.as_ref(),
                         codec,
                         &disconnected_undos,
                         live_muhash.as_mut(),
+                        chain_view_held,
                     )?;
-                    storage.note_chain_coins_changed();
-                    if chain_view_held {
-                        crate::node::chain_view::clear();
-                    }
-                    let restored: Vec<&BlockUndoLog> = disconnected_undos.iter().rev().collect();
-                    record_snapshot_coin_delta(
-                        storage,
-                        snapshot_batch_coin_delta(&[], &restored),
-                        None,
-                    )?;
-                    storage.chain().clear_export_count_before_reorg()?;
-                    if let Some(mh) = live_muhash.as_ref() {
-                        storage
-                            .chain()
-                            .persist_ibd_utxo_muhash_running_only(&mh.serialize_running_state())?;
-                    }
                     return Err(error);
                 }
             }
@@ -1925,28 +1918,14 @@ pub fn try_activate_heavier_fork(
         Err(error) => {
             *utxo_set = utxo_backup;
             if let Some(tree) = &live_tree {
-                restore_disconnected_coins(
+                abort_disconnected_reorg(
+                    storage,
                     tree.as_ref(),
                     storage.utxo_value_codec(),
                     &disconnected_undos,
                     live_muhash.as_mut(),
+                    chain_view_held,
                 )?;
-                storage.note_chain_coins_changed();
-                if chain_view_held {
-                    crate::node::chain_view::clear();
-                }
-                let restored: Vec<&BlockUndoLog> = disconnected_undos.iter().rev().collect();
-                record_snapshot_coin_delta(
-                    storage,
-                    snapshot_batch_coin_delta(&[], &restored),
-                    None,
-                )?;
-                storage.chain().clear_export_count_before_reorg()?;
-                if let Some(mh) = live_muhash.as_ref() {
-                    storage
-                        .chain()
-                        .persist_ibd_utxo_muhash_running_only(&mh.serialize_running_state())?;
-                }
             }
             if matches!(
                 error,
@@ -4938,6 +4917,56 @@ mod invalidation_tests {
         recover_snapshot_commit(&s, &s.blocks()).unwrap();
         assert_eq!(s.chain().get_tip_hash().unwrap(), Some(hashes[2]));
         assert!(s.chain().is_invalid(&hashes[3]).unwrap());
+    }
+
+    #[test]
+    fn failed_reorg_rollback_clears_short_marker_keys() {
+        for snapshot in [true, false] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (s, hashes) = chain(dir.path(), snapshot);
+            let tree = if snapshot {
+                s.open_engine_resume_snapshot().unwrap().unwrap().1
+            } else {
+                s.utxos().utxo_tree()
+            };
+            let undo = s
+                .blocks()
+                .get_undo_log(&hashes[3])
+                .unwrap()
+                .expect("undo for tip");
+            let coins = (0..4).map(coin).collect::<Vec<_>>();
+            s.chain()
+                .persist_ibd_utxo_muhash_running_only(&muhash(&coins).serialize_running_state())
+                .unwrap();
+            let mut muhash = running_hash_from_read(s.chain().get_ibd_utxo_muhash_running())
+                .unwrap()
+                .map(|bytes| blvm_muhash::MuHash3072::deserialize_running_state(&bytes));
+            commit_utxo_snapshot_delta(
+                tree.as_ref(),
+                s.utxo_value_codec(),
+                &[&undo],
+                &[],
+                None,
+                muhash.as_mut(),
+            )
+            .unwrap();
+            assert!(tree.get(SNAPSHOT_MUHASH_KEY).unwrap().is_some());
+            abort_disconnected_reorg(
+                &s,
+                tree.as_ref(),
+                s.utxo_value_codec(),
+                &[undo],
+                muhash.as_mut(),
+                false,
+            )
+            .unwrap();
+            assert!(tree.get(SNAPSHOT_REORG_JOURNAL_KEY).unwrap().is_none());
+            assert!(tree.get(SNAPSHOT_MUHASH_KEY).unwrap().is_none());
+            assert!(tree.get(SNAPSHOT_REORG_ROLLBACK_KEY).unwrap().is_none());
+            if !snapshot {
+                assert!(s.utxos().get_all_utxos().is_ok());
+            }
+        }
     }
 
     #[tokio::test]
