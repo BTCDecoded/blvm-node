@@ -835,6 +835,7 @@ impl SyncCoordinator {
                         Some((connect_height, block_hash)),
                         muhash.as_mut(),
                     )?;
+                    storage.note_chain_coins_changed();
                     let recovered = recover_if_snapshot_step_failed(
                         (|| -> Result<()> {
                             record_snapshot_coin_delta(

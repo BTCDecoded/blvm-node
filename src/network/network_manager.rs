@@ -436,6 +436,10 @@ pub struct NetworkManager {
     pub(crate) getaddr_responded: Arc<std::sync::Mutex<HashSet<SocketAddr>>>,
     /// Peers whose `mempool` reply is still being sent.
     pub(crate) mempool_reply_inflight: Arc<std::sync::Mutex<HashSet<SocketAddr>>>,
+    /// Peers with one outstanding `GetUtxoChunk` serve.
+    pub(crate) utxo_chunk_inflight: Arc<std::sync::Mutex<HashSet<SocketAddr>>>,
+    /// Peers with one outstanding `GetFilteredBlock` serve.
+    pub(crate) filtered_block_inflight: Arc<std::sync::Mutex<HashSet<SocketAddr>>>,
     /// When false, P2P Stratum TLV demux is skipped (requires `stratum-v2` feature).
     #[cfg(feature = "stratum-v2")]
     p2p_stratum_demux_enabled: bool,
@@ -782,6 +786,8 @@ impl NetworkManager {
             closed_on_request: Default::default(),
             getaddr_responded: Arc::new(std::sync::Mutex::new(HashSet::new())),
             mempool_reply_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            utxo_chunk_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            filtered_block_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
             #[cfg(feature = "stratum-v2")]
             p2p_stratum_demux_enabled,
         }
@@ -3180,6 +3186,67 @@ impl NetworkManager {
             if self.is_left_from_closed_on_request(&message).await {
                 continue;
             }
+            #[cfg(feature = "utxo-commitments")]
+            match message {
+                NetworkMessage::GetUtxoChunkReceived(data, peer_addr) => {
+                    if !self.begin_utxo_chunk_serve(peer_addr) {
+                        let bytes = data.len() as u64;
+                        self.bandwidth_protection()
+                            .record_utxo_chunk_bandwidth(peer_addr, bytes)
+                            .await;
+                        continue;
+                    }
+                    let nm = Arc::clone(self);
+                    tokio::spawn(async move {
+                        struct EndServe(Arc<NetworkManager>, SocketAddr);
+                        impl Drop for EndServe {
+                            fn drop(&mut self) {
+                                self.0.end_utxo_chunk_serve(self.1);
+                            }
+                        }
+                        let _guard = EndServe(Arc::clone(&nm), peer_addr);
+                        if let Err(e) = nm.handle_get_utxo_chunk_request(data, peer_addr).await {
+                            tracing::debug!("Error handling GetUtxoChunk from {peer_addr}: {e}");
+                        }
+                    });
+                    continue;
+                }
+                NetworkMessage::GetFilteredBlockReceived(data, peer_addr) => {
+                    if !self.begin_filtered_block_serve(peer_addr) {
+                        let bytes = data.len() as u64;
+                        self.bandwidth_protection()
+                            .record_service_bandwidth(
+                                crate::network::bandwidth_protection::ServiceType::FilteredBlocks,
+                                peer_addr,
+                                bytes,
+                            )
+                            .await;
+                        continue;
+                    }
+                    let nm = Arc::clone(self);
+                    tokio::spawn(async move {
+                        struct EndServe(Arc<NetworkManager>, SocketAddr);
+                        impl Drop for EndServe {
+                            fn drop(&mut self) {
+                                self.0.end_filtered_block_serve(self.1);
+                            }
+                        }
+                        let _guard = EndServe(Arc::clone(&nm), peer_addr);
+                        if let Err(e) = nm.handle_get_filtered_block_request(data, peer_addr).await
+                        {
+                            tracing::debug!(
+                                "Error handling GetFilteredBlock from {peer_addr}: {e}"
+                            );
+                        }
+                    });
+                    continue;
+                }
+                other => {
+                    super::network_message_dispatch::handle_network_message(self, other).await?;
+                    continue;
+                }
+            }
+            #[cfg(not(feature = "utxo-commitments"))]
             super::network_message_dispatch::handle_network_message(self, message).await?;
         }
         Ok(())
@@ -4273,6 +4340,34 @@ impl NetworkManager {
         &self,
     ) -> &Arc<super::bandwidth_protection::BandwidthProtectionManager> {
         &self.bandwidth_protection
+    }
+
+    pub(crate) fn begin_utxo_chunk_serve(&self, peer: SocketAddr) -> bool {
+        self.utxo_chunk_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer)
+    }
+
+    pub(crate) fn end_utxo_chunk_serve(&self, peer: SocketAddr) {
+        self.utxo_chunk_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&peer);
+    }
+
+    pub(crate) fn begin_filtered_block_serve(&self, peer: SocketAddr) -> bool {
+        self.filtered_block_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer)
+    }
+
+    pub(crate) fn end_filtered_block_serve(&self, peer: SocketAddr) {
+        self.filtered_block_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&peer);
     }
 
     pub(crate) fn storage(&self) -> &Option<Arc<Storage>> {
@@ -5382,5 +5477,28 @@ mod reconnect_ban_tests {
             !queue.contains_key(&permanent),
             "a permanent ban queued a reconnect"
         );
+    }
+}
+
+#[cfg(test)]
+mod chunk_serve_tests {
+    use super::NetworkManager;
+    use std::net::SocketAddr;
+
+    #[tokio::test]
+    async fn one_peer_holds_one_chunk_serve_and_another_peer_is_independent() {
+        let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let manager = NetworkManager::new(listen);
+        let first: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let second: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        assert!(manager.begin_utxo_chunk_serve(first));
+        assert!(!manager.begin_utxo_chunk_serve(first));
+        assert!(manager.begin_utxo_chunk_serve(second));
+        manager.end_utxo_chunk_serve(first);
+        assert!(manager.begin_utxo_chunk_serve(first));
+        assert!(manager.begin_filtered_block_serve(first));
+        assert!(!manager.begin_filtered_block_serve(first));
+        manager.end_filtered_block_serve(first);
+        assert!(manager.begin_filtered_block_serve(first));
     }
 }

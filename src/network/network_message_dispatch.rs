@@ -255,11 +255,18 @@ pub(crate) async fn handle_network_message(
         }
         #[cfg(feature = "utxo-commitments")]
         NetworkMessage::GetUtxoChunkReceived(data, peer_addr) => {
-            ignore_error(
-                || nm.handle_get_utxo_chunk_request(data, peer_addr),
-                &format!("Error handling GetUtxoChunk from {peer_addr}"),
-            )
-            .await;
+            if !nm.begin_utxo_chunk_serve(peer_addr) {
+                nm.bandwidth_protection()
+                    .record_utxo_chunk_bandwidth(peer_addr, data.len() as u64)
+                    .await;
+            } else {
+                ignore_error(
+                    || nm.handle_get_utxo_chunk_request(data, peer_addr),
+                    &format!("Error handling GetUtxoChunk from {peer_addr}"),
+                )
+                .await;
+                nm.end_utxo_chunk_serve(peer_addr);
+            }
         }
         #[cfg(feature = "utxo-commitments")]
         NetworkMessage::GetUtxoTipCheckReceived(data, peer_addr) => {
@@ -285,11 +292,22 @@ pub(crate) async fn handle_network_message(
         }
         #[cfg(feature = "utxo-commitments")]
         NetworkMessage::GetFilteredBlockReceived(data, peer_addr) => {
-            ignore_error(
-                || nm.handle_get_filtered_block_request(data, peer_addr),
-                &format!("Error handling GetFilteredBlock from {peer_addr}"),
-            )
-            .await;
+            if !nm.begin_filtered_block_serve(peer_addr) {
+                nm.bandwidth_protection()
+                    .record_service_bandwidth(
+                        crate::network::bandwidth_protection::ServiceType::FilteredBlocks,
+                        peer_addr,
+                        data.len() as u64,
+                    )
+                    .await;
+            } else {
+                ignore_error(
+                    || nm.handle_get_filtered_block_request(data, peer_addr),
+                    &format!("Error handling GetFilteredBlock from {peer_addr}"),
+                )
+                .await;
+                nm.end_filtered_block_serve(peer_addr);
+            }
         }
     }
     Ok(())

@@ -1365,6 +1365,7 @@ impl Node {
             resume_ceiling,
         );
 
+        crate::storage::chain_coins::spawn_coin_skip_rebuild(Arc::clone(&self.storage));
         #[cfg(feature = "utxo-commitments")]
         crate::storage::tip_commitment::spawn_tip_commitment_refresh(Arc::clone(&self.storage));
 
