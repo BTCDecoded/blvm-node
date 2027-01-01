@@ -4,7 +4,8 @@
 
 use anyhow::Result;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -37,7 +38,9 @@ pub struct Peer {
     pub(crate) send_tx: mpsc::Sender<Vec<u8>>,
     /// Read loop for this connection. Aborting it drops the read half.
     read_task: Option<tokio::task::AbortHandle>,
-    connected: bool,
+    connected: Arc<AtomicBool>,
+    /// Per-IP inbound reservation held for the lifetime of this connection.
+    inbound_slot: Option<super::startup::InboundIpSlot>,
     /// Connection time (Unix timestamp)
     conntime: u64,
     /// Last send time (Unix timestamp)
@@ -202,33 +205,8 @@ pub(crate) fn raw_peer_identity(
     }
 }
 
-pub(crate) fn checksum_disconnect(
-    addr: &super::transport::TransportAddr,
-    peer_id: u64,
-) -> NetworkMessage {
-    peer_disconnect(addr, peer_id)
-}
-
-pub(crate) fn peer_disconnect(
-    addr: &super::transport::TransportAddr,
-    peer_id: u64,
-) -> NetworkMessage {
-    NetworkMessage::PeerDisconnectedConn {
-        addr: addr.clone(),
-        peer_id,
-    }
-}
-
-/// Name the live connection when one is still in the table. An address-only
-/// event is leftover cleanup after that connection is already gone.
-pub(crate) fn disconnect_notice(
-    addr: &super::transport::TransportAddr,
-    peer_id: Option<u64>,
-) -> NetworkMessage {
-    match peer_id {
-        Some(peer_id) => peer_disconnect(addr, peer_id),
-        None => NetworkMessage::PeerDisconnected(addr.clone()),
-    }
+pub(crate) fn checksum_disconnect(addr: &super::transport::TransportAddr) -> NetworkMessage {
+    NetworkMessage::PeerDisconnected(addr.clone())
 }
 
 impl Peer {
@@ -255,7 +233,8 @@ impl Peer {
             message_tx,
             send_tx,
             read_task: None,
-            connected: true,
+            connected: Arc::new(AtomicBool::new(true)),
+            inbound_slot: None,
             conntime: now,
             last_send: now,
             last_recv: now,
@@ -302,12 +281,13 @@ impl Peer {
         let transport_addr_write = transport_addr.clone();
         let message_tx_clone = message_tx.clone();
         let message_tx_write = message_tx.clone();
-        let peer_id = next_peer_id();
+        let connected = Arc::new(AtomicBool::new(true));
+        let connected_read = Arc::clone(&connected);
+        let connected_write = Arc::clone(&connected);
 
         // Split into independent handles when the transport supports concurrent
         // read/write (TCP halves, QUIC/Iroh streams) so a blocked recv() never
         // holds a lock the write task needs.
-        use std::sync::Arc;
         use tokio::sync::Mutex;
         let (conn_read, conn_write): (
             Arc<Mutex<Box<dyn TransportConnection>>>,
@@ -338,8 +318,10 @@ impl Peer {
                             transport_addr_clone
                         );
                         // CRITICAL: Send PeerDisconnected to remove peer from PeerManager
-                        let _ =
-                            message_tx_clone.send(peer_disconnect(&transport_addr_clone, peer_id));
+                        connected_read.store(false, Ordering::Release);
+                        let _ = message_tx_clone.send(NetworkMessage::PeerDisconnected(
+                            transport_addr_clone.clone(),
+                        ));
                         break;
                     }
                     Ok(data) => {
@@ -352,8 +334,9 @@ impl Peer {
                                 "Peer {:?} sent a frame that failed magic or checksum, disconnecting",
                                 transport_addr_clone
                             );
-                            let _ = message_tx_clone
-                                .send(checksum_disconnect(&transport_addr_clone, peer_id));
+                            connected_read.store(false, Ordering::Release);
+                            let _ =
+                                message_tx_clone.send(checksum_disconnect(&transport_addr_clone));
                             break;
                         }
                         if !reserve_raw_frame(
@@ -367,8 +350,10 @@ impl Peer {
                                 transport_addr_clone,
                                 data.len()
                             );
-                            let _ = message_tx_clone
-                                .send(peer_disconnect(&transport_addr_clone, peer_id));
+                            connected_read.store(false, Ordering::Release);
+                            let _ = message_tx_clone.send(NetworkMessage::PeerDisconnected(
+                                transport_addr_clone.clone(),
+                            ));
                             break;
                         }
                         enqueue_raw(&message_tx_clone, data, peer);
@@ -376,8 +361,10 @@ impl Peer {
                     Err(e) => {
                         warn!("Peer read error for {:?}: {}", transport_addr_clone, e);
                         // CRITICAL: Send PeerDisconnected on read error
-                        let _ =
-                            message_tx_clone.send(peer_disconnect(&transport_addr_clone, peer_id));
+                        connected_read.store(false, Ordering::Release);
+                        let _ = message_tx_clone.send(NetworkMessage::PeerDisconnected(
+                            transport_addr_clone.clone(),
+                        ));
                         break;
                     }
                 }
@@ -403,8 +390,10 @@ impl Peer {
                     }
                     Err(e) => {
                         warn!("Peer write error for {:?}: {}", transport_addr_write, e);
-                        let _ =
-                            message_tx_write.send(peer_disconnect(&transport_addr_write, peer_id));
+                        connected_write.store(false, Ordering::Release);
+                        let _ = message_tx_write.send(NetworkMessage::PeerDisconnected(
+                            transport_addr_write.clone(),
+                        ));
                         break;
                     }
                 }
@@ -419,7 +408,8 @@ impl Peer {
             message_tx,
             send_tx,
             read_task: Some(read_task.abort_handle()),
-            connected: true,
+            connected,
+            inbound_slot: None,
             conntime: now,
             last_send: now,
             last_recv: now,
@@ -437,7 +427,7 @@ impl Peer {
             ping_sent_time: None,
             ping_sent_at: None,
             ping_secs: 0.0,
-            peer_id,
+            peer_id: next_peer_id(),
             ping_timeout_seconds: 1200, // 20 minutes default
             best_block_hash: None,
             best_block_height: None,
@@ -532,7 +522,9 @@ impl Peer {
         let transport_addr_write = transport_addr.clone();
         let message_tx_clone = message_tx.clone();
         let message_tx_write = message_tx.clone();
-        let peer_id = next_peer_id();
+        let connected = Arc::new(AtomicBool::new(true));
+        let connected_read = Arc::clone(&connected);
+        let connected_write = Arc::clone(&connected);
 
         // Spawn read task - owns the reader half exclusively
         #[cfg(feature = "bip324")]
@@ -558,8 +550,10 @@ impl Peer {
                                     transport_addr_clone,
                                     data.len()
                                 );
-                                let _ = message_tx_clone
-                                    .send(peer_disconnect(&transport_addr_clone, peer_id));
+                                connected_read.store(false, Ordering::Release);
+                                let _ = message_tx_clone.send(NetworkMessage::PeerDisconnected(
+                                    transport_addr_clone.clone(),
+                                ));
                                 break;
                             }
                             enqueue_raw(&message_tx_clone, data, peer);
@@ -572,8 +566,10 @@ impl Peer {
                             } else {
                                 warn!("Peer read error for {:?}: {}", transport_addr_clone, e);
                             }
-                            let _ = message_tx_clone
-                                .send(peer_disconnect(&transport_addr_clone, peer_id));
+                            connected_read.store(false, Ordering::Release);
+                            let _ = message_tx_clone.send(NetworkMessage::PeerDisconnected(
+                                transport_addr_clone.clone(),
+                            ));
                             break;
                         }
                     }
@@ -589,8 +585,10 @@ impl Peer {
                             warn!("Peer read error for {:?}: {}", transport_addr_clone, e);
                         }
                         // CRITICAL: Send PeerDisconnected to remove peer from PeerManager
-                        let _ =
-                            message_tx_clone.send(peer_disconnect(&transport_addr_clone, peer_id));
+                        connected_read.store(false, Ordering::Release);
+                        let _ = message_tx_clone.send(NetworkMessage::PeerDisconnected(
+                            transport_addr_clone.clone(),
+                        ));
                         break;
                     }
                 }
@@ -600,7 +598,10 @@ impl Peer {
                         "Peer {:?} sent a bad magic, disconnecting",
                         transport_addr_clone
                     );
-                    let _ = message_tx_clone.send(peer_disconnect(&transport_addr_clone, peer_id));
+                    connected_read.store(false, Ordering::Release);
+                    let _ = message_tx_clone.send(NetworkMessage::PeerDisconnected(
+                        transport_addr_clone.clone(),
+                    ));
                     break;
                 }
 
@@ -617,8 +618,10 @@ impl Peer {
                             "Peer {:?} sent oversized message: {} bytes",
                             transport_addr_clone, payload_len
                         );
-                        let _ =
-                            message_tx_clone.send(peer_disconnect(&transport_addr_clone, peer_id));
+                        connected_read.store(false, Ordering::Release);
+                        let _ = message_tx_clone.send(NetworkMessage::PeerDisconnected(
+                            transport_addr_clone.clone(),
+                        ));
                         break;
                     }
                     let mut payload = vec![0u8; payload_len];
@@ -629,8 +632,10 @@ impl Peer {
                                 "Peer read payload error for {:?}: {}",
                                 transport_addr_clone, e
                             );
-                            let _ = message_tx_clone
-                                .send(peer_disconnect(&transport_addr_clone, peer_id));
+                            connected_read.store(false, Ordering::Release);
+                            let _ = message_tx_clone.send(NetworkMessage::PeerDisconnected(
+                                transport_addr_clone.clone(),
+                            ));
                             break;
                         }
                     }
@@ -642,8 +647,8 @@ impl Peer {
                         "Peer {:?} sent a bad checksum, disconnecting",
                         transport_addr_clone
                     );
-                    let _ =
-                        message_tx_clone.send(checksum_disconnect(&transport_addr_clone, peer_id));
+                    connected_read.store(false, Ordering::Release);
+                    let _ = message_tx_clone.send(checksum_disconnect(&transport_addr_clone));
                     break;
                 }
                 let mut data = header.to_vec();
@@ -661,7 +666,10 @@ impl Peer {
                         transport_addr_clone,
                         data.len()
                     );
-                    let _ = message_tx_clone.send(peer_disconnect(&transport_addr_clone, peer_id));
+                    connected_read.store(false, Ordering::Release);
+                    let _ = message_tx_clone.send(NetworkMessage::PeerDisconnected(
+                        transport_addr_clone.clone(),
+                    ));
                     break;
                 }
                 enqueue_raw(&message_tx_clone, data, peer);
@@ -674,7 +682,7 @@ impl Peer {
             send_rx,
             message_tx_write,
             transport_addr_write,
-            peer_id,
+            connected_write,
             #[cfg(feature = "bip324")]
             v2_send,
         ));
@@ -687,7 +695,8 @@ impl Peer {
             send_tx,
             read_task: Some(read_task.abort_handle()),
             message_tx,
-            connected: true,
+            connected,
+            inbound_slot: None,
             conntime: now,
             last_send: now,
             last_recv: now,
@@ -711,7 +720,7 @@ impl Peer {
             ping_sent_time: None,
             ping_sent_at: None,
             ping_secs: 0.0,
-            peer_id,
+            peer_id: next_peer_id(),
             ping_timeout_seconds: 1200, // 20 minutes default
         }
     }
@@ -729,9 +738,9 @@ impl Peer {
         self.handle_peer_communication().await?;
 
         // Send disconnection notification
-        let _ = self
-            .message_tx
-            .send(peer_disconnect(&self.transport_addr, self.peer_id));
+        let _ = self.message_tx.send(NetworkMessage::PeerDisconnected(
+            self.transport_addr.clone(),
+        ));
 
         Ok(())
     }
@@ -748,7 +757,7 @@ impl Peer {
 
         // Connection close is automatically detected by the read task in from_transport_connection
         // When recv() returns empty data or error, the task breaks and sends PeerDisconnected
-        self.connected = false;
+        self.connected.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -766,7 +775,11 @@ impl Peer {
 
     /// Check if peer is connected
     pub fn is_connected(&self) -> bool {
-        self.connected
+        self.connected.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_inbound_slot(&mut self, slot: super::startup::InboundIpSlot) {
+        self.inbound_slot = Some(slot);
     }
 
     /// Get peer address
@@ -1015,7 +1028,7 @@ impl Peer {
         let (closed_tx, closed_rx) = mpsc::channel(1);
         drop(closed_rx);
         drop(std::mem::replace(&mut self.send_tx, closed_tx));
-        self.connected = false;
+        self.connected.store(false, Ordering::Release);
     }
 
     /// Check if peer has NoBan permission (won't be disconnected for misbehavior)
@@ -1050,7 +1063,7 @@ async fn run_peer_writer<W>(
     mut send_rx: mpsc::Receiver<Vec<u8>>,
     message_tx: mpsc::UnboundedSender<NetworkMessage>,
     addr: TransportAddr,
-    peer_id: u64,
+    connected: Arc<AtomicBool>,
     #[cfg(feature = "bip324")] mut v2_send: Option<blvm_protocol::v2_transport::V2Send>,
 ) where
     W: tokio::io::AsyncWrite + Unpin,
@@ -1063,7 +1076,8 @@ async fn run_peer_writer<W>(
                 Ok(packet) => packet,
                 Err(e) => {
                     warn!("Peer v2 encrypt error for {:?}: {}", addr, e);
-                    let _ = message_tx.send(peer_disconnect(&addr, peer_id));
+                    connected.store(false, Ordering::Release);
+                    let _ = message_tx.send(NetworkMessage::PeerDisconnected(addr));
                     break;
                 }
             }
@@ -1074,14 +1088,16 @@ async fn run_peer_writer<W>(
             Ok(()) => {
                 if let Err(e) = writer.flush().await {
                     warn!("Peer flush error for {:?}: {}", addr, e);
-                    let _ = message_tx.send(peer_disconnect(&addr, peer_id));
+                    connected.store(false, Ordering::Release);
+                    let _ = message_tx.send(NetworkMessage::PeerDisconnected(addr));
                     break;
                 }
                 debug!("Sent {} bytes to peer {:?}", data.len(), addr);
             }
             Err(e) => {
                 warn!("Peer write error for {:?}: {}", addr, e);
-                let _ = message_tx.send(peer_disconnect(&addr, peer_id));
+                connected.store(false, Ordering::Release);
+                let _ = message_tx.send(NetworkMessage::PeerDisconnected(addr));
                 break;
             }
         }
@@ -1125,22 +1141,21 @@ mod write_error_tests {
     async fn write_error_removes_the_peer() {
         let (send_tx, send_rx) = super::peer_outbound_channel();
         let (message_tx, mut message_rx) = mpsc::unbounded_channel();
+        let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let addr = TransportAddr::Tcp("127.0.0.1:8333".parse().unwrap());
         let writer = tokio::spawn(run_peer_writer(
             BrokenWrite,
             send_rx,
             message_tx,
             addr.clone(),
-            7,
+            std::sync::Arc::clone(&connected),
             #[cfg(feature = "bip324")]
             None,
         ));
         send_tx.try_send(vec![1, 2, 3]).unwrap();
         let message = message_rx.recv().await;
-        assert!(matches!(
-            message,
-            Some(NetworkMessage::PeerDisconnectedConn { addr: got, peer_id: 7 }) if got == addr
-        ));
+        assert!(matches!(message, Some(NetworkMessage::PeerDisconnected(got)) if got == addr));
+        assert!(!connected.load(std::sync::atomic::Ordering::Acquire));
         writer.await.unwrap();
     }
 
@@ -1222,18 +1237,12 @@ mod iroh_identity_tests {
         };
         assert_ne!(queued_a, queued_b);
 
-        match checksum_disconnect(&a, 1) {
-            NetworkMessage::PeerDisconnectedConn {
-                addr: got,
-                peer_id: 1,
-            } => assert_eq!(got, a),
+        match checksum_disconnect(&a) {
+            NetworkMessage::PeerDisconnected(got) => assert_eq!(got, a),
             other => panic!("checksum did not disconnect the sender: {other:?}"),
         }
-        match checksum_disconnect(&b, 2) {
-            NetworkMessage::PeerDisconnectedConn {
-                addr: got,
-                peer_id: 2,
-            } => assert_ne!(got, a),
+        match checksum_disconnect(&b) {
+            NetworkMessage::PeerDisconnected(got) => assert_ne!(got, a),
             other => panic!("checksum did not disconnect the sender: {other:?}"),
         }
 

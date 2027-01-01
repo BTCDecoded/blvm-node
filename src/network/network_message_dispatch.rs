@@ -60,10 +60,7 @@ pub(crate) async fn handle_network_message(
             handle_peer_connected(nm, addr).await;
         }
         NetworkMessage::PeerDisconnected(addr) => {
-            handle_peer_disconnected(nm, addr, None).await;
-        }
-        NetworkMessage::PeerDisconnectedConn { addr, peer_id } => {
-            handle_peer_disconnected(nm, addr, Some(peer_id)).await;
+            handle_peer_disconnected(nm, addr).await;
         }
         NetworkMessage::RawMessageReceived(data, peer) => {
             let peer_label = peer.clone();
@@ -440,14 +437,14 @@ async fn handle_peer_connected(nm: &NetworkManager, addr: TransportAddr) {
     }
 }
 
-async fn handle_peer_disconnected(nm: &NetworkManager, addr: TransportAddr, peer_id: Option<u64>) {
-    clean_up_disconnected_peer(nm, addr, true, peer_id).await;
+async fn handle_peer_disconnected(nm: &NetworkManager, addr: TransportAddr) {
+    clean_up_disconnected_peer(nm, addr, true).await;
 }
 
 /// Close `addr` at the operator's request and run the full disconnect cleanup.
 /// Returns false when no open connection has that address.
 pub(crate) async fn disconnect_on_request(nm: &Arc<NetworkManager>, addr: SocketAddr) -> bool {
-    let (transport, peer_id) = {
+    let transport = {
         let mut pm = nm.peer_manager_mutex().lock().await;
         let Some(transport) = pm.find_transport_addr_by_socket(addr) else {
             return false;
@@ -461,15 +458,13 @@ pub(crate) async fn disconnect_on_request(nm: &Arc<NetworkManager>, addr: Socket
         // Closing under the lock claims the connection for this caller.
         let peer_id = peer.id();
         peer.shutdown_connection();
-        nm.note_closed_on_request(addr);
-        (transport, peer_id)
+        nm.note_closed_on_request(addr, peer_id);
+        transport
     };
     // A dropped or timed-out RPC must not stop the cleanup halfway.
     let nm = Arc::clone(nm);
-    if let Err(e) = tokio::spawn(async move {
-        clean_up_disconnected_peer(&nm, transport, false, Some(peer_id)).await
-    })
-    .await
+    if let Err(e) =
+        tokio::spawn(async move { clean_up_disconnected_peer(&nm, transport, false).await }).await
     {
         warn!("Cleanup after disconnecting {addr} failed: {e}");
     }
@@ -481,38 +476,30 @@ pub(crate) async fn clean_up_disconnected_peer(
     nm: &NetworkManager,
     addr: TransportAddr,
     penalize: bool,
-    disconnect_id: Option<u64>,
 ) {
     info!("Peer disconnected: {:?}", addr);
 
-    // A replacement connection already owns this address. Ignore the stale event
-    // before it can shut down the live peer or release that peer's slot.
-    {
-        let hold = nm.inbound_ip_holds().lock().await.get(&addr).cloned();
-        let live_peer_id = nm
-            .peer_manager_mutex()
-            .lock()
-            .await
-            .get_peer(&addr)
-            .map(|peer| peer.id());
-        if let Some(disconnect_id) = disconnect_id {
-            if live_peer_id.is_some_and(|live| live != disconnect_id) {
-                return;
-            }
-            if hold
-                .as_ref()
-                .and_then(|hold| hold.peer_id)
-                .is_some_and(|bound| bound != disconnect_id)
-            {
-                return;
-            }
-        } else if live_peer_id.is_some() {
-            // An address-only event cannot name the connection that closed.
-            // Leave a live peer in place. Leftover cleanup still runs when
-            // that peer is already gone.
+    // Check and remove under one lock. A live peer at this address belongs to a
+    // newer connection; leave it and its inbound slot alone. Removing a closing
+    // peer drops its `InboundIpSlot` exactly once.
+    const SHORT_LIVED_OUTBOUND_SECS: u64 = 30;
+    let (handshake_done, short_lived_outbound, outbound) = {
+        let mut pm = nm.peer_manager_mutex().lock().await;
+        if pm.get_peer(&addr).is_some_and(|peer| peer.is_connected()) {
             return;
         }
-    }
+        match pm.remove_peer(&addr) {
+            Some(mut peer) => {
+                let age = crate::utils::current_timestamp().saturating_sub(peer.conntime());
+                let handshake_done = peer.version() > 0;
+                let outbound = peer.is_outbound();
+                let short_lived_outbound = outbound && age < SHORT_LIVED_OUTBOUND_SECS;
+                peer.shutdown_connection();
+                (handshake_done, short_lived_outbound, outbound)
+            }
+            None => (false, false, false),
+        }
+    };
 
     let sock_opt: Option<std::net::SocketAddr> = match &addr {
         TransportAddr::Tcp(s) => Some(*s),
@@ -521,17 +508,6 @@ pub(crate) async fn clean_up_disconnected_peer(
         #[cfg(feature = "iroh")]
         TransportAddr::Iroh(_) => None,
     };
-    const SHORT_LIVED_OUTBOUND_SECS: u64 = 30;
-    let (handshake_done, short_lived_outbound) = {
-        let pm = nm.peer_manager_mutex().lock().await;
-        pm.get_peer(&addr).map_or((false, false), |peer| {
-            let age = crate::utils::current_timestamp().saturating_sub(peer.conntime());
-            (
-                peer.version() > 0,
-                peer.is_outbound() && age < SHORT_LIVED_OUTBOUND_SECS,
-            )
-        })
-    };
 
     nm.clear_companion_udp_peer_on_disconnect(&addr).await;
 
@@ -539,13 +515,6 @@ pub(crate) async fn clean_up_disconnected_peer(
         nm.revoke_high_bandwidth_peer(sock).await;
     }
 
-    let mut pm = nm.peer_manager_mutex().lock().await;
-    let outbound = pm.get_peer(&addr).is_some_and(|peer| peer.is_outbound());
-    if let Some(peer) = pm.get_peer_mut(&addr) {
-        peer.shutdown_connection();
-    }
-    pm.remove_peer(&addr);
-    drop(pm);
     #[cfg(feature = "iroh")]
     nm.forget_iroh_connection(&addr).await;
 
@@ -592,9 +561,6 @@ pub(crate) async fn clean_up_disconnected_peer(
         if outbound {
             nm.remove_peer_diversity_async(sock.ip()).await;
         }
-
-        // Release the inbound reservation once. A duplicate disconnect finds none.
-        let _ = nm.release_inbound_ip_slot(&addr).await;
     }
 
     // Enqueue TCP persistent peers for automatic reconnect (see `start_peer_reconnection_task`).
@@ -870,15 +836,17 @@ mod tests {
             .unwrap();
         let (local, addr) = listener.accept().await.unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let peer = crate::network::peer::Peer::from_tcp_stream_split(local, addr, tx, 4_000_000);
+        let mut peer =
+            crate::network::peer::Peer::from_tcp_stream_split(local, addr, tx, 4_000_000);
+        let slot =
+            crate::network::startup::InboundIpSlot::reserve(nm.connections_per_ip(), addr.ip())
+                .unwrap();
+        peer.set_inbound_slot(slot);
         nm.peer_manager_mutex()
             .lock()
             .await
             .add_peer(TransportAddr::Tcp(addr), peer)
             .unwrap();
-        nm.connections_per_ip().lock().await.insert(addr.ip(), 1);
-        nm.hold_inbound_ip_slot(TransportAddr::Tcp(addr), addr.ip())
-            .await;
         nm.peer_states()
             .write()
             .await
@@ -897,7 +865,7 @@ mod tests {
         .expect("the remote side sees the close");
         assert_eq!(read.unwrap(), 0);
         assert_eq!(nm.peer_manager_mutex().lock().await.peer_count(), 0);
-        assert!(nm.connections_per_ip().lock().await.is_empty());
+        assert!(nm.connections_per_ip().lock().unwrap().is_empty());
         assert!(nm.peer_states().read().await.is_empty());
         assert!(
             nm.peer_reconnection_queue()
@@ -928,8 +896,9 @@ mod tests {
         // While cleanup is under way the closed entry is still in the table.
         let closing: SocketAddr = "198.51.100.63:8333".parse().unwrap();
         let (mut peer, _closing_rx) = Peer::pair_for_testing(closing);
+        let closing_id = peer.id();
         peer.shutdown_connection();
-        nm.note_closed_on_request(closing);
+        nm.note_closed_on_request(closing, closing_id);
         nm.peer_manager_mutex()
             .lock()
             .await
@@ -958,18 +927,12 @@ mod tests {
 
         // A new connection at the same address is handled normally.
         let (peer, _rx) = Peer::pair_for_testing(addr);
-        let peer_id = peer.id();
         nm.peer_manager_mutex()
             .lock()
             .await
             .add_peer(transport.clone(), peer)
             .unwrap();
-        nm.peer_tx()
-            .send(NetworkMessage::PeerDisconnectedConn {
-                addr: transport.clone(),
-                peer_id,
-            })
-            .unwrap();
+        nm.queue_disconnect(transport.clone()).await;
         nm.process_pending_messages().await.unwrap();
         assert!(
             nm.peer_manager_mutex()
@@ -985,18 +948,19 @@ mod tests {
     async fn requested_disconnect_closes_a_quic_peer() {
         let nm = Arc::new(manager());
         let addr: SocketAddr = "198.51.100.62:8333".parse().unwrap();
-        let (peer, _rx) = crate::network::peer::Peer::pair_for_testing(addr);
+        let (mut peer, _rx) = crate::network::peer::Peer::pair_for_testing(addr);
+        let slot =
+            crate::network::startup::InboundIpSlot::reserve(nm.connections_per_ip(), addr.ip())
+                .unwrap();
+        peer.set_inbound_slot(slot);
         nm.peer_manager_mutex()
             .lock()
             .await
             .add_peer(TransportAddr::Quinn(addr), peer)
             .unwrap();
-        nm.connections_per_ip().lock().await.insert(addr.ip(), 1);
-        nm.hold_inbound_ip_slot(TransportAddr::Quinn(addr), addr.ip())
-            .await;
         assert!(nm.disconnect_peer(addr).await);
         assert_eq!(nm.peer_manager_mutex().lock().await.peer_count(), 0);
-        assert!(nm.connections_per_ip().lock().await.is_empty());
+        assert!(nm.connections_per_ip().lock().unwrap().is_empty());
     }
 
     async fn add_test_peer(
@@ -1119,17 +1083,30 @@ mod tests {
         let other: SocketAddr = "198.51.100.69:8334".parse().unwrap();
         assert!(!nm.disconnect_peer(addr).await);
 
-        let _rx = add_test_peer(&nm, addr).await;
-        let _other_rx = add_test_peer(&nm, other).await;
-        nm.connections_per_ip().lock().await.insert(addr.ip(), 2);
-        nm.hold_inbound_ip_slot(TransportAddr::Tcp(addr), addr.ip())
-            .await;
-        nm.hold_inbound_ip_slot(TransportAddr::Tcp(other), other.ip())
-            .await;
+        let (mut peer, _rx) = crate::network::peer::Peer::pair_for_testing(addr);
+        peer.set_inbound_slot(
+            crate::network::startup::InboundIpSlot::reserve(nm.connections_per_ip(), addr.ip())
+                .unwrap(),
+        );
+        nm.peer_manager_mutex()
+            .lock()
+            .await
+            .add_peer(TransportAddr::Tcp(addr), peer)
+            .unwrap();
+        let (mut other_peer, _other_rx) = crate::network::peer::Peer::pair_for_testing(other);
+        other_peer.set_inbound_slot(
+            crate::network::startup::InboundIpSlot::reserve(nm.connections_per_ip(), other.ip())
+                .unwrap(),
+        );
+        nm.peer_manager_mutex()
+            .lock()
+            .await
+            .add_peer(TransportAddr::Tcp(other), other_peer)
+            .unwrap();
         let (a, b) = tokio::join!(nm.disconnect_peer(addr), nm.disconnect_peer(addr));
         assert!(a != b);
         assert_eq!(
-            nm.connections_per_ip().lock().await.get(&addr.ip()),
+            nm.connections_per_ip().lock().unwrap().get(&addr.ip()),
             Some(&1)
         );
         assert!(nm.is_peer_connected(other).await);
@@ -1142,45 +1119,35 @@ mod tests {
         let nm = Arc::new(manager());
         let addr: SocketAddr = "198.51.100.80:8333".parse().unwrap();
         let other: SocketAddr = "198.51.100.80:8334".parse().unwrap();
-        let (peer, _rx) = crate::network::peer::Peer::pair_for_testing(addr);
+        let (mut peer, _rx) = crate::network::peer::Peer::pair_for_testing(addr);
+        peer.set_inbound_slot(
+            crate::network::startup::InboundIpSlot::reserve(nm.connections_per_ip(), addr.ip())
+                .unwrap(),
+        );
+        peer.shutdown_connection();
         nm.peer_manager_mutex()
             .lock()
             .await
             .add_peer(TransportAddr::Tcp(addr), peer)
             .unwrap();
-        nm.connections_per_ip().lock().await.insert(addr.ip(), 2);
-        nm.hold_inbound_ip_slot(TransportAddr::Tcp(addr), addr.ip())
-            .await;
-        nm.hold_inbound_ip_slot(TransportAddr::Tcp(other), other.ip())
-            .await;
+        let _other_slot =
+            crate::network::startup::InboundIpSlot::reserve(nm.connections_per_ip(), other.ip())
+                .unwrap();
 
-        let peer_id = nm
-            .peer_manager_mutex()
-            .lock()
-            .await
-            .get_peer(&TransportAddr::Tcp(addr))
-            .unwrap()
-            .id();
         handle_network_message(
             &nm,
-            NetworkMessage::PeerDisconnectedConn {
-                addr: TransportAddr::Tcp(addr),
-                peer_id,
-            },
+            NetworkMessage::PeerDisconnected(TransportAddr::Tcp(addr)),
         )
         .await
         .unwrap();
         handle_network_message(
             &nm,
-            NetworkMessage::PeerDisconnectedConn {
-                addr: TransportAddr::Tcp(addr),
-                peer_id,
-            },
+            NetworkMessage::PeerDisconnected(TransportAddr::Tcp(addr)),
         )
         .await
         .unwrap();
         assert_eq!(
-            nm.connections_per_ip().lock().await.get(&addr.ip()),
+            nm.connections_per_ip().lock().unwrap().get(&addr.ip()),
             Some(&1)
         );
     }
@@ -1190,77 +1157,31 @@ mod tests {
         let nm = Arc::new(manager());
         let addr: SocketAddr = "198.51.100.82:8333".parse().unwrap();
         let transport = TransportAddr::Tcp(addr);
-        let (old_peer, _old_rx) = crate::network::peer::Peer::pair_for_testing(addr);
+        let (mut old_peer, _old_rx) = crate::network::peer::Peer::pair_for_testing(addr);
         let old_id = old_peer.id();
+        old_peer.set_inbound_slot(
+            crate::network::startup::InboundIpSlot::reserve(nm.connections_per_ip(), addr.ip())
+                .unwrap(),
+        );
         nm.peer_manager_mutex()
             .lock()
             .await
             .add_peer(transport.clone(), old_peer)
             .unwrap();
-        nm.connections_per_ip().lock().await.insert(addr.ip(), 1);
-        nm.hold_inbound_ip_slot(transport.clone(), addr.ip()).await;
 
         nm.peer_manager_mutex().lock().await.remove_peer(&transport);
-        let (new_peer, _new_rx) = crate::network::peer::Peer::pair_for_testing(addr);
+        let (mut new_peer, _new_rx) = crate::network::peer::Peer::pair_for_testing(addr);
         let new_id = new_peer.id();
         assert_ne!(old_id, new_id);
+        new_peer.set_inbound_slot(
+            crate::network::startup::InboundIpSlot::reserve(nm.connections_per_ip(), addr.ip())
+                .unwrap(),
+        );
         nm.peer_manager_mutex()
             .lock()
             .await
             .add_peer(transport.clone(), new_peer)
             .unwrap();
-        if let Some(hold) = nm.inbound_ip_holds().lock().await.get_mut(&transport) {
-            hold.peer_id = Some(new_id);
-        }
-
-        handle_network_message(
-            &nm,
-            NetworkMessage::PeerDisconnectedConn {
-                addr: transport.clone(),
-                peer_id: old_id,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            nm.peer_manager_mutex()
-                .lock()
-                .await
-                .get_peer(&transport)
-                .map(|peer| peer.id()),
-            Some(new_id)
-        );
-        assert_eq!(
-            nm.connections_per_ip().lock().await.get(&addr.ip()),
-            Some(&1)
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_stale_address_only_disconnect_does_not_drop_the_replacement_peer() {
-        let nm = Arc::new(manager());
-        let addr: SocketAddr = "198.51.100.83:8333".parse().unwrap();
-        let transport = TransportAddr::Tcp(addr);
-        let (old_peer, _old_rx) = crate::network::peer::Peer::pair_for_testing(addr);
-        nm.peer_manager_mutex()
-            .lock()
-            .await
-            .add_peer(transport.clone(), old_peer)
-            .unwrap();
-        nm.connections_per_ip().lock().await.insert(addr.ip(), 1);
-        nm.hold_inbound_ip_slot(transport.clone(), addr.ip()).await;
-
-        nm.peer_manager_mutex().lock().await.remove_peer(&transport);
-        let (new_peer, _new_rx) = crate::network::peer::Peer::pair_for_testing(addr);
-        let new_id = new_peer.id();
-        nm.peer_manager_mutex()
-            .lock()
-            .await
-            .add_peer(transport.clone(), new_peer)
-            .unwrap();
-        if let Some(hold) = nm.inbound_ip_holds().lock().await.get_mut(&transport) {
-            hold.peer_id = Some(new_id);
-        }
 
         handle_network_message(&nm, NetworkMessage::PeerDisconnected(transport.clone()))
             .await
@@ -1274,7 +1195,7 @@ mod tests {
             Some(new_id)
         );
         assert_eq!(
-            nm.connections_per_ip().lock().await.get(&addr.ip()),
+            nm.connections_per_ip().lock().unwrap().get(&addr.ip()),
             Some(&1)
         );
     }
@@ -1286,29 +1207,21 @@ mod tests {
         let inbound: SocketAddr = "198.51.100.91:8333".parse().unwrap();
         let _rx = add_test_peer(&nm, outbound).await;
         nm.add_peer_diversity(outbound.ip()).await;
-        let (peer, _inbound_rx) = crate::network::peer::Peer::pair_for_testing(inbound);
+        let (mut peer, _inbound_rx) = crate::network::peer::Peer::pair_for_testing(inbound);
+        peer.set_inbound_slot(
+            crate::network::startup::InboundIpSlot::reserve(nm.connections_per_ip(), inbound.ip())
+                .unwrap(),
+        );
+        peer.shutdown_connection();
         nm.peer_manager_mutex()
             .lock()
             .await
             .add_peer(TransportAddr::Tcp(inbound), peer)
             .unwrap();
-        nm.connections_per_ip().lock().await.insert(inbound.ip(), 1);
-        nm.hold_inbound_ip_slot(TransportAddr::Tcp(inbound), inbound.ip())
-            .await;
 
-        let inbound_id = nm
-            .peer_manager_mutex()
-            .lock()
-            .await
-            .get_peer(&TransportAddr::Tcp(inbound))
-            .unwrap()
-            .id();
         handle_network_message(
             &nm,
-            NetworkMessage::PeerDisconnectedConn {
-                addr: TransportAddr::Tcp(inbound),
-                peer_id: inbound_id,
-            },
+            NetworkMessage::PeerDisconnected(TransportAddr::Tcp(inbound)),
         )
         .await
         .unwrap();
@@ -1322,27 +1235,9 @@ mod tests {
         assert!(
             nm.connections_per_ip()
                 .lock()
-                .await
+                .unwrap()
                 .get(&inbound.ip())
                 .is_none()
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn releasing_an_inbound_hold_twice_does_not_undercount() {
-        let nm = manager();
-        let addr: SocketAddr = "198.51.100.84:8333".parse().unwrap();
-        let other: SocketAddr = "198.51.100.84:8334".parse().unwrap();
-        nm.connections_per_ip().lock().await.insert(addr.ip(), 2);
-        nm.hold_inbound_ip_slot(TransportAddr::Tcp(addr), addr.ip())
-            .await;
-        nm.hold_inbound_ip_slot(TransportAddr::Tcp(other), other.ip())
-            .await;
-        assert!(nm.release_inbound_ip_slot(&TransportAddr::Tcp(addr)).await);
-        assert!(!nm.release_inbound_ip_slot(&TransportAddr::Tcp(addr)).await);
-        assert_eq!(
-            nm.connections_per_ip().lock().await.get(&addr.ip()),
-            Some(&1)
         );
     }
 
@@ -1351,14 +1246,14 @@ mod tests {
         let nm = Arc::new(manager());
         let inbound: SocketAddr = "198.51.100.81:8333".parse().unwrap();
         let outbound: SocketAddr = "198.51.100.81:8334".parse().unwrap();
-        nm.connections_per_ip().lock().await.insert(inbound.ip(), 1);
-        nm.hold_inbound_ip_slot(TransportAddr::Tcp(inbound), inbound.ip())
-            .await;
+        let _inbound_slot =
+            crate::network::startup::InboundIpSlot::reserve(nm.connections_per_ip(), inbound.ip())
+                .unwrap();
         let _rx = add_test_peer(&nm, outbound).await;
 
         assert!(nm.disconnect_peer(outbound).await);
         assert_eq!(
-            nm.connections_per_ip().lock().await.get(&inbound.ip()),
+            nm.connections_per_ip().lock().unwrap().get(&inbound.ip()),
             Some(&1)
         );
     }
@@ -1367,7 +1262,7 @@ mod tests {
     async fn many_requested_disconnects_keep_the_latest_suppressed() {
         let nm = Arc::new(manager());
         for port in 0..300u16 {
-            nm.note_closed_on_request(SocketAddr::from(([198, 51, 100, 70], port)));
+            nm.note_closed_on_request(SocketAddr::from(([198, 51, 100, 70], port)), port as u64);
         }
         let latest = SocketAddr::from(([198, 51, 100, 70], 299));
         nm.peer_tx()
@@ -1411,22 +1306,19 @@ mod tests {
                 .insert(sock, blvm_protocol::network::PeerState::new());
             nm.getaddr_responded.lock().unwrap().insert(sock);
 
-            let peer_id = nm
-                .peer_manager_mutex()
-                .lock()
-                .await
-                .get_peer(&transport)
-                .unwrap()
-                .id();
-            let event = NetworkMessage::PeerDisconnectedConn {
-                addr: transport,
-                peer_id,
-            };
             if pending {
-                nm.peer_tx().send(event).unwrap();
+                nm.queue_disconnect(transport).await;
                 nm.process_pending_messages().await.unwrap();
             } else {
-                handle_network_message(&nm, event).await.unwrap();
+                nm.peer_manager_mutex()
+                    .lock()
+                    .await
+                    .get_peer_mut(&transport)
+                    .unwrap()
+                    .shutdown_connection();
+                handle_network_message(&nm, NetworkMessage::PeerDisconnected(transport))
+                    .await
+                    .unwrap();
             }
             assert!(!nm.handshake_known(&id).await);
             assert_eq!(nm.identity_rate_entries(&id, &id).await, 0);

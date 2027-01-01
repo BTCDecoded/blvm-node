@@ -84,7 +84,6 @@ pub(crate) async fn start_tcp_listener(nm: &NetworkManager, listen_addr: SocketA
     let max_message_length = nm.protocol_limits().max_protocol_message_length;
     let ping_timeout_secs = nm.background_task_config().ping_timeout_secs;
     let inbound_slots = Arc::clone(nm.connections_per_ip());
-    let inbound_holds = Arc::clone(nm.inbound_ip_holds());
 
     tokio::spawn(async move {
         loop {
@@ -129,19 +128,15 @@ pub(crate) async fn start_tcp_listener(nm: &NetworkManager, listen_addr: SocketA
                         continue;
                     }
 
-                    if !reserve_inbound_ip(&inbound_slots, ip).await {
+                    let Some(inbound_slot) = InboundIpSlot::reserve(&inbound_slots, ip) else {
                         warn!(
                             "Per-IP inbound cap reached for {}, rejecting connection",
                             ip
                         );
                         drop(stream);
                         continue;
-                    }
+                    };
                     let transport_addr_tcp = TransportAddr::Tcp(socket_addr);
-                    inbound_holds.lock().await.insert(
-                        transport_addr_tcp.clone(),
-                        crate::network::network_manager::InboundIpHold { ip, peer_id: None },
-                    );
 
                     let (current_connections, inbound_allowed, evicted_victim) = {
                         let mut pm = peer_manager_clone.lock().await;
@@ -149,22 +144,21 @@ pub(crate) async fn start_tcp_listener(nm: &NetworkManager, listen_addr: SocketA
                         if pm.can_accept_inbound() {
                             (count, true, None)
                         } else if let Some(victim) = pm.select_inbound_eviction_candidate() {
-                            let victim_id = pm.get_peer(&victim).map(|peer| peer.id());
                             if let Some(peer) = pm.get_peer_mut(&victim) {
                                 peer.shutdown_connection();
                             }
                             pm.remove_peer(&victim);
-                            (pm.peer_count(), true, Some((victim, victim_id)))
+                            (pm.peer_count(), true, Some(victim))
                         } else {
                             (count, false, None)
                         }
                     };
-                    if let Some((victim, victim_id)) = evicted_victim {
+                    if let Some(victim) = evicted_victim {
                         info!(
                             "Inbound table full: evicted inbound peer {:?} to accept {}",
                             victim, socket_addr
                         );
-                        let _ = peer_tx.send(peer::disconnect_notice(&victim, victim_id));
+                        let _ = peer_tx.send(NetworkMessage::PeerDisconnected(victim));
                     }
                     if !inbound_allowed
                         || !dos_protection
@@ -175,8 +169,6 @@ pub(crate) async fn start_tcp_listener(nm: &NetworkManager, listen_addr: SocketA
                             "Inbound connection limit reached (active: {}), rejecting connection from {}",
                             current_connections, socket_addr
                         );
-                        release_inbound_hold(&inbound_holds, &inbound_slots, &transport_addr_tcp)
-                            .await;
                         drop(stream);
                         continue;
                     }
@@ -184,9 +176,9 @@ pub(crate) async fn start_tcp_listener(nm: &NetworkManager, listen_addr: SocketA
 
                     let peer_tx_clone = peer_tx.clone();
                     let peer_manager_for_peer = Arc::clone(&peer_manager_clone);
-                    let inbound_holds_for_peer = Arc::clone(&inbound_holds);
                     let transport_addr_for_peer = transport_addr_tcp;
                     tokio::spawn(async move {
+                        let inbound_slot = inbound_slot;
                         #[cfg(feature = "bip324")]
                         let mut stream = stream;
                         #[cfg(feature = "bip324")]
@@ -210,29 +202,20 @@ pub(crate) async fn start_tcp_listener(nm: &NetworkManager, listen_addr: SocketA
                                     session,
                                 );
                                 peer.set_ping_timeout_seconds(ping_timeout_secs);
-                                let peer_id = peer.id();
-                                let added = {
-                                    let mut pm = peer_manager_for_peer.lock().await;
-                                    pm.add_peer(transport_addr_for_peer.clone(), peer)
-                                };
-                                if let Err(e) = added {
+                                peer.set_inbound_slot(inbound_slot);
+                                let mut pm = peer_manager_for_peer.lock().await;
+                                if let Err(e) = pm.add_peer(transport_addr_for_peer.clone(), peer) {
                                     warn!("Failed to add peer {}: {}", socket_addr, e);
-                                    let _ = peer_tx_clone.send(peer::disconnect_notice(
-                                        &transport_addr_for_peer,
-                                        Some(peer_id),
+                                    let _ = peer_tx_clone.send(NetworkMessage::PeerDisconnected(
+                                        transport_addr_for_peer.clone(),
                                     ));
-                                } else if let Some(hold) = inbound_holds_for_peer
-                                    .lock()
-                                    .await
-                                    .get_mut(&transport_addr_for_peer)
-                                {
-                                    hold.peer_id = Some(peer_id);
                                 }
                                 return;
                             }
                             Ok(None) => {}
                             Err(e) => {
                                 warn!("v2 handshake failed for {}: {}", socket_addr, e);
+                                drop(inbound_slot);
                                 let _ = peer_tx_clone.send(NetworkMessage::PeerDisconnected(
                                     transport_addr_for_peer.clone(),
                                 ));
@@ -246,31 +229,21 @@ pub(crate) async fn start_tcp_listener(nm: &NetworkManager, listen_addr: SocketA
                             max_message_length,
                         );
                         peer.set_ping_timeout_seconds(ping_timeout_secs);
+                        peer.set_inbound_slot(inbound_slot);
 
-                        let peer_id = peer.id();
-                        let added = {
-                            let mut pm = peer_manager_for_peer.lock().await;
-                            pm.add_peer(transport_addr_for_peer.clone(), peer)
-                        };
-                        if let Err(e) = added {
+                        let mut pm = peer_manager_for_peer.lock().await;
+                        if let Err(e) = pm.add_peer(transport_addr_for_peer.clone(), peer) {
                             warn!("Failed to add peer {}: {}", socket_addr, e);
-                            let _ = peer_tx_clone.send(peer::disconnect_notice(
-                                &transport_addr_for_peer,
-                                Some(peer_id),
+                            let _ = peer_tx_clone.send(NetworkMessage::PeerDisconnected(
+                                transport_addr_for_peer.clone(),
                             ));
                             return;
-                        }
-                        if let Some(hold) = inbound_holds_for_peer
-                            .lock()
-                            .await
-                            .get_mut(&transport_addr_for_peer)
-                        {
-                            hold.peer_id = Some(peer_id);
                         }
                         info!(
                             "Successfully added peer {} (transport: {:?})",
                             socket_addr, transport_addr_for_peer
                         );
+                        drop(pm);
                     });
                 }
                 Err(e) => {
@@ -307,7 +280,6 @@ pub(crate) async fn start_quinn_listener(
             let dos_protection = Arc::clone(nm.dos_protection());
             let ban_list = Arc::clone(nm.ban_list());
             let inbound_slots = Arc::clone(nm.connections_per_ip());
-            let inbound_holds = Arc::clone(nm.inbound_ip_holds());
 
             tokio::spawn(async move {
                 loop {
@@ -361,22 +333,16 @@ pub(crate) async fn start_quinn_listener(
                                 continue;
                             }
 
-                            if !reserve_inbound_ip(&inbound_slots, ip).await {
+                            let Some(inbound_slot) = InboundIpSlot::reserve(&inbound_slots, ip)
+                            else {
                                 warn!(
                                     "Per-IP inbound cap reached for {}, rejecting Quinn connection",
                                     ip
                                 );
                                 drop(conn);
                                 continue;
-                            }
+                            };
                             let quinn_transport_addr = TransportAddr::Quinn(socket_addr);
-                            inbound_holds.lock().await.insert(
-                                quinn_transport_addr.clone(),
-                                crate::network::network_manager::InboundIpHold {
-                                    ip,
-                                    peer_id: None,
-                                },
-                            );
 
                             let current_connections = {
                                 let pm = peer_manager.lock().await;
@@ -390,12 +356,6 @@ pub(crate) async fn start_quinn_listener(
                                     "Active connection limit exceeded, rejecting Quinn connection from {}",
                                     socket_addr
                                 );
-                                release_inbound_hold(
-                                    &inbound_holds,
-                                    &inbound_slots,
-                                    &quinn_transport_addr,
-                                )
-                                .await;
                                 drop(conn);
                                 continue;
                             }
@@ -404,38 +364,27 @@ pub(crate) async fn start_quinn_listener(
 
                             let peer_tx_clone = peer_tx.clone();
                             let peer_manager_clone = Arc::clone(&peer_manager);
-                            let inbound_holds_for_peer = Arc::clone(&inbound_holds);
                             tokio::spawn(async move {
                                 let quinn_addr = TransportAddr::Quinn(socket_addr);
                                 let quinn_addr_clone = quinn_addr.clone();
-                                let peer = peer::Peer::from_transport_connection(
+                                let mut peer = peer::Peer::from_transport_connection(
                                     conn,
                                     socket_addr,
                                     quinn_addr,
                                     peer_tx_clone.clone(),
                                 );
+                                peer.set_inbound_slot(inbound_slot);
 
-                                let peer_id = peer.id();
-                                let added = {
-                                    let mut pm = peer_manager_clone.lock().await;
-                                    pm.add_peer(quinn_addr_clone.clone(), peer)
-                                };
-                                if let Err(e) = added {
+                                let mut pm = peer_manager_clone.lock().await;
+                                if let Err(e) = pm.add_peer(quinn_addr_clone.clone(), peer) {
                                     warn!("Failed to add Quinn peer {}: {}", socket_addr, e);
-                                    let _ = peer_tx_clone.send(peer::disconnect_notice(
-                                        &quinn_addr_clone,
-                                        Some(peer_id),
+                                    let _ = peer_tx_clone.send(NetworkMessage::PeerDisconnected(
+                                        quinn_addr_clone.clone(),
                                     ));
                                     return;
                                 }
-                                if let Some(hold) = inbound_holds_for_peer
-                                    .lock()
-                                    .await
-                                    .get_mut(&quinn_addr_clone)
-                                {
-                                    hold.peer_id = Some(peer_id);
-                                }
                                 info!("Successfully added Quinn peer {}", socket_addr);
+                                drop(pm);
                             });
                         }
                         Err(e) => {
@@ -595,12 +544,11 @@ pub(crate) async fn start_iroh_listener(
                             peer_tx_clone.clone(),
                         );
 
-                        let peer_id = peer.id();
                         let mut pm = peer_manager_clone.lock().await;
                         if let Err(e) = pm.add_iroh_inbound(iroh_addr_clone.clone(), peer, slot) {
                             warn!("Failed to add Iroh peer: {}", e);
                             let _ = peer_tx_clone
-                                .send(peer::disconnect_notice(&iroh_addr_clone, Some(peer_id)));
+                                .send(NetworkMessage::PeerDisconnected(iroh_addr_clone.clone()));
                             return;
                         }
                         drop(pm);
@@ -643,44 +591,40 @@ pub(crate) async fn start_iroh_listener(
 
 const INBOUND_CONNECTIONS_PER_IP: usize = 3;
 
-/// Drop an inbound reservation that never became a live peer.
-async fn release_inbound_hold(
-    holds: &Arc<
-        tokio::sync::Mutex<
-            std::collections::HashMap<
-                TransportAddr,
-                crate::network::network_manager::InboundIpHold,
-            >,
-        >,
-    >,
-    slots: &Arc<tokio::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
-    addr: &TransportAddr,
-) {
-    let Some(hold) = holds.lock().await.remove(addr) else {
-        return;
-    };
-    let mut per_ip = slots.lock().await;
-    if let Some(count) = per_ip.get_mut(&hold.ip) {
-        if *count <= 1 {
-            per_ip.remove(&hold.ip);
-        } else {
-            *count -= 1;
+pub(crate) type InboundSlotCounts =
+    Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>;
+
+/// One inbound connection's share of its IP cap, returned on drop.
+pub(crate) struct InboundIpSlot {
+    counts: InboundSlotCounts,
+    ip: std::net::IpAddr,
+}
+
+impl InboundIpSlot {
+    pub(crate) fn reserve(counts: &InboundSlotCounts, ip: std::net::IpAddr) -> Option<Self> {
+        let mut held = counts.lock().unwrap_or_else(|e| e.into_inner());
+        let count = held.entry(ip).or_insert(0);
+        if *count >= INBOUND_CONNECTIONS_PER_IP {
+            return None;
         }
+        *count += 1;
+        Some(Self {
+            counts: Arc::clone(counts),
+            ip,
+        })
     }
 }
 
-/// TCP inbound accept reserves a slot for this exact IP. A count of 3 refuses.
-async fn reserve_inbound_ip(
-    slots: &Arc<tokio::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
-    ip: std::net::IpAddr,
-) -> bool {
-    let mut per_ip = slots.lock().await;
-    let count = per_ip.get(&ip).copied().unwrap_or(0);
-    if count >= INBOUND_CONNECTIONS_PER_IP {
-        return false;
+impl Drop for InboundIpSlot {
+    fn drop(&mut self) {
+        let mut held = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = held.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.ip);
+            }
+        }
     }
-    *per_ip.entry(ip).or_insert(0) += 1;
-    true
 }
 
 #[cfg(feature = "iroh")]
@@ -724,6 +668,29 @@ impl Drop for IrohInboundSlot {
 
 #[cfg(test)]
 mod inbound_accept_order_tests {
+    use super::{INBOUND_CONNECTIONS_PER_IP, InboundIpSlot, InboundSlotCounts};
+    use std::collections::HashMap;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn inbound_slot_caps_per_ip_and_releases_once_on_drop() {
+        let counts: InboundSlotCounts = Arc::new(Mutex::new(HashMap::new()));
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let mut slots = Vec::new();
+        for _ in 0..INBOUND_CONNECTIONS_PER_IP {
+            slots.push(InboundIpSlot::reserve(&counts, ip).expect("slot under cap"));
+        }
+        assert!(InboundIpSlot::reserve(&counts, ip).is_none());
+        drop(slots.pop());
+        assert_eq!(
+            counts.lock().unwrap().get(&ip),
+            Some(&(INBOUND_CONNECTIONS_PER_IP - 1))
+        );
+        slots.clear();
+        assert!(counts.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn tcp_accept_reserves_the_ip_slot_before_evicting() {
         let src = include_str!("startup.rs");
@@ -736,7 +703,7 @@ mod inbound_accept_order_tests {
             .next()
             .unwrap();
         let reserve = body
-            .find("reserve_inbound_ip")
+            .find("InboundIpSlot::reserve")
             .expect("TCP accept must reserve the per-IP slot");
         let evict = body
             .find("select_inbound_eviction_candidate")
@@ -745,23 +712,11 @@ mod inbound_accept_order_tests {
             reserve < evict,
             "per-IP cap must be checked before an inbound peer is evicted"
         );
-        let hold = body
-            .find("peer_id: None")
-            .expect("TCP accept must insert an unbound inbound hold");
-        let reject = body
-            .find("release_inbound_hold")
-            .expect("TCP accept must release the hold on a later reject");
-        assert!(reserve < hold, "the hold must be inserted at reserve time");
-        assert!(hold < evict, "the hold must exist before eviction");
-        assert!(
-            evict < reject,
-            "a later reject must release the reserved hold"
-        );
     }
 
     #[cfg(feature = "quinn")]
     #[test]
-    fn quinn_accept_reserves_the_ip_slot_before_a_later_reject() {
+    fn quinn_accept_reserves_the_ip_slot_before_checking_active_limit() {
         let src = include_str!("startup.rs");
         let body = src
             .split("pub(crate) async fn start_quinn_listener")
@@ -772,18 +727,14 @@ mod inbound_accept_order_tests {
             .next()
             .unwrap_or(body);
         let reserve = body
-            .find("reserve_inbound_ip")
+            .find("InboundIpSlot::reserve")
             .expect("Quinn accept must reserve the per-IP slot");
-        let hold = body
-            .find("peer_id: None")
-            .expect("Quinn accept must insert an unbound inbound hold");
-        let reject = body
-            .find("release_inbound_hold")
-            .expect("Quinn accept must release the hold on a later reject");
-        assert!(reserve < hold, "the hold must be inserted at reserve time");
+        let active = body
+            .find("check_active_connections")
+            .expect("Quinn accept checks active connections");
         assert!(
-            hold < reject,
-            "a later reject must release the reserved hold"
+            reserve < active,
+            "per-IP cap must be checked before active connection checks"
         );
     }
 }

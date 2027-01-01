@@ -309,9 +309,9 @@ impl NetworkManager {
                     .load(std::sync::atomic::Ordering::Acquire);
 
                 let mut pm = peer_manager.lock().await;
-                let mut peers_to_disconnect: Vec<(TransportAddr, u64)> = Vec::new();
+                let mut peers_to_disconnect: Vec<TransportAddr> = Vec::new();
 
-                for (addr, peer) in pm.peers().iter() {
+                for (addr, peer) in pm.peers_mut().iter_mut() {
                     if outbound_chain_sync_disconnect(
                         peer,
                         now,
@@ -326,18 +326,19 @@ impl NetworkManager {
                             peer.chainwork().unwrap_or(0),
                             our_chainwork
                         );
-                        peers_to_disconnect.push((addr.clone(), peer.id()));
+                        peer.shutdown_connection();
+                        peers_to_disconnect.push(addr.clone());
                     }
                 }
 
                 drop(pm);
 
-                for (addr, peer_id) in peers_to_disconnect {
+                for addr in peers_to_disconnect {
                     if let TransportAddr::Tcp(sock) = &addr {
                         let mut q = reconnection_queue.lock().await;
                         q.entry(*sock).or_insert((0, 0, 1.0));
                     }
-                    let _ = peer_tx.send(crate::network::peer::peer_disconnect(&addr, peer_id));
+                    let _ = peer_tx.send(NetworkMessage::PeerDisconnected(addr));
                 }
             }
         });
@@ -364,13 +365,12 @@ impl NetworkManager {
                 }
 
                 let now = current_timestamp();
-                let pm = peer_manager.lock().await;
+                let mut pm = peer_manager.lock().await;
 
                 let outbound_peers: Vec<(
                     TransportAddr,
                     Option<crate::network::peer::OutboundRole>,
                     Option<u64>,
-                    u64,
                     u64,
                 )> = pm
                     .peers()
@@ -382,24 +382,28 @@ impl NetworkManager {
                             peer.outbound_role(),
                             peer.last_block_announcement(),
                             now.saturating_sub(peer.conntime()),
-                            peer.id(),
                         )
                     })
                     .collect();
 
                 let summary: Vec<_> = outbound_peers
                     .iter()
-                    .map(|&(_, role, ann, age, _)| (role, ann, age))
+                    .map(|&(_, role, ann, age)| (role, ann, age))
                     .collect();
                 let victims = select_steady_state_outbound_evictions(&summary);
                 let peers_to_disconnect: Vec<_> = victims
                     .into_iter()
-                    .filter_map(|index| outbound_peers.get(index).map(|p| (p.0.clone(), p.2, p.4)))
+                    .filter_map(|index| outbound_peers.get(index).map(|p| (p.0.clone(), p.2)))
                     .collect();
+                for (addr, _) in &peers_to_disconnect {
+                    if let Some(peer) = pm.get_peer_mut(addr) {
+                        peer.shutdown_connection();
+                    }
+                }
 
                 drop(pm);
 
-                for (addr, last_announce, peer_id) in peers_to_disconnect {
+                for (addr, last_announce) in peers_to_disconnect {
                     let last = last_announce.unwrap_or(0);
                     warn!(
                         "Evicting extra/stale outbound peer {:?} (last block announcement: {} seconds ago)",
@@ -410,7 +414,7 @@ impl NetworkManager {
                             0
                         }
                     );
-                    let _ = peer_tx.send(crate::network::peer::peer_disconnect(&addr, peer_id));
+                    let _ = peer_tx.send(NetworkMessage::PeerDisconnected(addr));
                 }
             }
         });
@@ -431,19 +435,20 @@ impl NetworkManager {
                 interval.tick().await;
 
                 let mut pm = peer_manager.lock().await;
-                let mut peers_to_disconnect: Vec<(TransportAddr, u64)> = Vec::new();
+                let mut peers_to_disconnect: Vec<TransportAddr> = Vec::new();
 
-                for (addr, peer) in pm.peers().iter() {
+                for (addr, peer) in pm.peers_mut().iter_mut() {
                     if peer.is_ping_timed_out() {
                         warn!("Ping timeout for peer {:?}, disconnecting", addr);
-                        peers_to_disconnect.push((addr.clone(), peer.id()));
+                        peer.shutdown_connection();
+                        peers_to_disconnect.push(addr.clone());
                     }
                 }
 
                 drop(pm);
 
-                for (addr, peer_id) in peers_to_disconnect {
-                    let _ = peer_tx.send(crate::network::peer::peer_disconnect(&addr, peer_id));
+                for addr in peers_to_disconnect {
+                    let _ = peer_tx.send(NetworkMessage::PeerDisconnected(addr));
                 }
             }
         });
@@ -669,7 +674,6 @@ impl NetworkManager {
                                 );
                                 peer.set_is_outbound(true);
                                 peer.set_ping_timeout_seconds(ping_timeout);
-                                let peer_id = peer.id();
 
                                 let add_res = {
                                     let mut pm = peer_manager_clone.lock().await;
@@ -689,11 +693,9 @@ impl NetworkManager {
                                 };
                                 if let Err(e) = add_res {
                                     warn!("Failed to add reconnected peer {}: {}", addr_clone, e);
-                                    let _ =
-                                        peer_tx_clone.send(crate::network::peer::peer_disconnect(
-                                            &TransportAddr::Tcp(addr_clone),
-                                            peer_id,
-                                        ));
+                                    let _ = peer_tx_clone.send(NetworkMessage::PeerDisconnected(
+                                        TransportAddr::Tcp(addr_clone),
+                                    ));
                                 } else {
                                     let _ = peer_tx_clone.send(NetworkMessage::PeerConnected(
                                         TransportAddr::Tcp(addr_clone),

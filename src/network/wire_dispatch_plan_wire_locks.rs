@@ -4066,20 +4066,16 @@ async fn disconnect_clears_the_in_flight_mempool_reply() {
         .lock()
         .unwrap()
         .extend([node.peer, other]);
-    let peer_id = node
-        .manager
+    node.manager
         .peer_manager_mutex()
         .lock()
         .await
-        .get_peer(&TransportAddr::Tcp(node.peer))
+        .get_peer_mut(&TransportAddr::Tcp(node.peer))
         .unwrap()
-        .id();
+        .shutdown_connection();
     crate::network::network_message_dispatch::handle_network_message(
         &node.manager,
-        crate::network::NetworkMessage::PeerDisconnectedConn {
-            addr: TransportAddr::Tcp(node.peer),
-            peer_id,
-        },
+        crate::network::NetworkMessage::PeerDisconnected(TransportAddr::Tcp(node.peer)),
     )
     .await
     .unwrap();
@@ -4468,20 +4464,16 @@ async fn a_departed_cmpctblock_owner_hands_off_to_another_announcer() {
         .await
         .unwrap();
 
-    let peer_id = node
-        .manager
+    node.manager
         .peer_manager_mutex()
         .lock()
         .await
-        .get_peer(&TransportAddr::Tcp(node.peer))
+        .get_peer_mut(&TransportAddr::Tcp(node.peer))
         .unwrap()
-        .id();
+        .shutdown_connection();
     crate::network::network_message_dispatch::handle_network_message(
         &node.manager,
-        NetworkMessage::PeerDisconnectedConn {
-            addr: TransportAddr::Tcp(node.peer),
-            peer_id,
-        },
+        NetworkMessage::PeerDisconnected(TransportAddr::Tcp(node.peer)),
     )
     .await
     .unwrap();
