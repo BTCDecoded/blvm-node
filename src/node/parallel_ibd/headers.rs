@@ -350,6 +350,87 @@ pub(crate) fn release_skipped_without_chainwork(
 /// is the dirty-resume `folio_wait` hang.
 const HEADER_LINK_DENSE_MAX: u64 = 8192;
 
+/// True when a stored header prefix may be trusted for IBD skip or unsolicited persist.
+///
+/// A parent-linked prefix is not enough. Below `nMinimumChainWork` the prefix must
+/// already meet the same floor PRESYNC uses, including the mainnet assume-valid
+/// checkpoint when no chainwork row exists. Regtest has a zero floor, so any
+/// linked prefix is trusted there.
+pub(crate) fn stored_prefix_may_resume(
+    blockstore: &BlockStore,
+    storage: Option<&crate::storage::Storage>,
+    network: &str,
+    start_height: u64,
+    tip: u64,
+) -> Result<bool> {
+    let floor = crate::config::minimum_chain_work_for_network(network);
+    if floor == 0 {
+        return Ok(true);
+    }
+    if stored_prefix_meets_presync_floor(blockstore, network, tip)? {
+        return Ok(true);
+    }
+    if let Some(hash) = blockstore.get_hash_by_height(tip)?
+        && let Some(storage) = storage
+        && let Some(work) = storage.chain().get_chainwork(&hash)?
+        && work >= blvm_consensus::pow::U256::from_u128(floor)
+    {
+        return Ok(true);
+    }
+    if network == "mainnet" || network == "bitcoinv1" {
+        return Ok(false);
+    }
+    let work = skipped_prefix_work(blockstore, start_height, tip)?;
+    Ok(work >= blvm_consensus::pow::U256::from_u128(floor))
+}
+
+/// Drop header-only height claims above `block_tip` when that prefix is below the
+/// PRESYNC floor. Honest REDOWNLOAD writes resume once the floor is met; a
+/// below-floor header-only prefix is either poison or an incomplete redownload
+/// that can be fetched again.
+pub(crate) fn network_key_for_storage(
+    storage: &crate::storage::Storage,
+    fallback: blvm_protocol::types::Network,
+) -> &'static str {
+    super::headers_presync::network_key(storage.chain().consensus_network().unwrap_or(fallback))
+}
+
+pub(crate) fn clear_untrusted_header_prefix(
+    blockstore: &BlockStore,
+    storage: Option<&crate::storage::Storage>,
+    network: &str,
+    block_tip: u64,
+) -> Result<u64> {
+    let Some(header_tip) = blockstore.highest_stored_height()? else {
+        return Ok(0);
+    };
+    if header_tip <= block_tip {
+        return Ok(0);
+    }
+    if stored_prefix_may_resume(
+        blockstore,
+        storage,
+        network,
+        block_tip.saturating_add(1),
+        header_tip,
+    )? {
+        return Ok(0);
+    }
+    let mut cleared = 0u64;
+    for height in (block_tip.saturating_add(1))..=header_tip {
+        let Some(hash) = blockstore.get_hash_by_height(height)? else {
+            continue;
+        };
+        if blockstore.has_block_body(&hash)? {
+            continue;
+        }
+        blockstore.clear_height_index(height)?;
+        blockstore.clear_hash_to_height(&hash)?;
+        cleared = cleared.saturating_add(1);
+    }
+    Ok(cleared)
+}
+
 /// Contiguous linked tip in `[start_height, end_height]`, if any.
 ///
 /// [`BlockStore::highest_stored_height`] doubles over holes.
@@ -891,6 +972,29 @@ pub(crate) async fn download_headers(
         }
     };
 
+    let block_tip = network
+        .storage()
+        .as_ref()
+        .and_then(|storage| storage.chain().get_height().ok().flatten())
+        .unwrap_or(0);
+    let cleared = clear_untrusted_header_prefix(
+        blockstore,
+        network.storage().as_ref().map(|storage| storage.as_ref()),
+        super::headers_presync::network_key(
+            network
+                .storage()
+                .as_ref()
+                .and_then(|storage| storage.chain().consensus_network().ok())
+                .unwrap_or(blvm_protocol::types::Network::Mainnet),
+        ),
+        block_tip,
+    )?;
+    if cleared > 0 {
+        warn!(
+            "IBD header sync: dropped {cleared} below-floor header-only height claims above block tip {block_tip}"
+        );
+    }
+
     // Zero-peer / synthetic WAN: headers already contiguous on disk — skip network.
     if peer_ids.is_empty() {
         if !super::synthetic_wan::allow_zero_real_peers() {
@@ -898,12 +1002,30 @@ pub(crate) async fn download_headers(
         }
         if let Some((tip, _)) = contiguous_stored_header_tip(blockstore, start_height, end_height)?
         {
-            info!(
-                "IBD header sync: zero-peer local-replay — using {} already-stored headers (tip={})",
-                tip.saturating_sub(start_height).saturating_add(1),
-                tip
+            let network_name = super::headers_presync::network_key(
+                network
+                    .storage()
+                    .as_ref()
+                    .and_then(|storage| storage.chain().consensus_network().ok())
+                    .unwrap_or(blvm_protocol::types::Network::Mainnet),
             );
-            return Ok(HeaderSyncResult::at_height(tip));
+            if stored_prefix_may_resume(
+                blockstore,
+                network.storage().as_ref().map(|storage| storage.as_ref()),
+                network_name,
+                start_height,
+                tip,
+            )? {
+                info!(
+                    "IBD header sync: zero-peer local-replay — using {} already-stored headers (tip={})",
+                    tip.saturating_sub(start_height).saturating_add(1),
+                    tip
+                );
+                return Ok(HeaderSyncResult::at_height(tip));
+            }
+            warn!(
+                "IBD header sync: zero-peer stored prefix through {tip} is below minimum chain work"
+            );
         }
         return Err(anyhow::anyhow!(
             "No peers and no stored headers from {start_height} (synthetic WAN / ALLOW_ZERO_PEERS)"
@@ -951,6 +1073,22 @@ pub(crate) async fn download_headers(
             .and_then(|engine| engine.get_network_params().signet_challenge.as_deref()),
     );
     let mut header_presync = super::headers_presync::HeadersPresync::new(presync_network);
+    let block_tip = network
+        .storage()
+        .as_ref()
+        .and_then(|storage| storage.chain().get_height().ok().flatten())
+        .unwrap_or(0);
+    let cleared = clear_untrusted_header_prefix(
+        blockstore,
+        network.storage().as_ref().map(|storage| storage.as_ref()),
+        super::headers_presync::network_key(consensus_network),
+        block_tip,
+    )?;
+    if cleared > 0 {
+        warn!(
+            "IBD header sync: dropped {cleared} below-floor header-only height claims above block tip {block_tip}"
+        );
+    }
 
     // `sync_parallel` passes the next block height to fetch. When resuming (start_height > 0),
     // we must anchor GetHeaders to the stored parent hash — not genesis — or peers return
@@ -1026,6 +1164,13 @@ pub(crate) async fn download_headers(
     // with a near-tip header index hung 20+ min in folio_wait under swap pressure).
     if let Some((tip, tip_hash)) =
         contiguous_stored_header_tip(blockstore, current_height, end_height)?
+        && stored_prefix_may_resume(
+            blockstore,
+            network.storage().as_ref().map(|storage| storage.as_ref()),
+            super::headers_presync::network_key(consensus_network),
+            current_height,
+            tip,
+        )?
     {
         let skip_count = tip.saturating_sub(current_height).saturating_add(1);
         last_hash = tip_hash;
@@ -1807,6 +1952,120 @@ mod n13_tests {
             .unwrap()
             .expect("prefix before the hole");
         assert_eq!(tip, 4, "doubling search returns 9 and skips the hole");
+    }
+
+    #[test]
+    fn mainnet_below_floor_header_only_claims_are_cleared() {
+        let store = temp_store();
+        let genesis = put_header(&store, 0, [0u8; 32], 0);
+        let fake = put_header(&store, 1, genesis, 1);
+        assert!(!stored_prefix_may_resume(&store, None, "mainnet", 1, 1).unwrap());
+        let cleared = clear_untrusted_header_prefix(&store, None, "mainnet", 0).unwrap();
+        assert_eq!(cleared, 1);
+        assert_eq!(store.get_hash_by_height(1).unwrap(), None);
+        assert_eq!(store.get_height_by_hash(&fake).unwrap(), None);
+        assert_eq!(store.get_hash_by_height(0).unwrap(), Some(genesis));
+    }
+
+    #[test]
+    fn mainnet_clear_keeps_a_body_backed_height_above_the_block_tip() {
+        let store = temp_store();
+        let genesis = put_header(&store, 0, [0u8; 32], 0);
+        let header = BlockHeader {
+            version: 1,
+            prev_block_hash: genesis,
+            merkle_root: [0u8; 32],
+            timestamp: 1_600_000_000,
+            bits: 0x1d00ffff,
+            nonce: 1,
+        };
+        let hash = blvm_consensus::block::block_header_hash(&header);
+        store.store_header(&hash, &header).unwrap();
+        store.store_height(1, &hash).unwrap();
+        store
+            .store_block(&blvm_protocol::Block {
+                header: header.clone(),
+                transactions: Vec::new().into(),
+            })
+            .unwrap();
+        assert!(store.has_block_body(&hash).unwrap());
+        assert_eq!(
+            clear_untrusted_header_prefix(&store, None, "mainnet", 0).unwrap(),
+            0
+        );
+        assert_eq!(store.get_hash_by_height(1).unwrap(), Some(hash));
+    }
+
+    #[tokio::test]
+    async fn zero_peer_replay_refuses_a_mainnet_prefix_below_the_work_floor() {
+        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _lock = ENV_LOCK.lock().await;
+        let previous = std::env::var_os("BLVM_IBD_ALLOW_ZERO_PEERS");
+        // SAFETY: this test holds ENV_LOCK and restores the previous value.
+        unsafe { std::env::set_var("BLVM_IBD_ALLOW_ZERO_PEERS", "1") };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = std::sync::Arc::new(crate::storage::Storage::new(dir.path()).unwrap());
+        let genesis = BlockHeader {
+            version: 1,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [0u8; 32],
+            timestamp: 1_600_000_000,
+            bits: 0x1d00ffff,
+            nonce: 0,
+        };
+        storage.chain().initialize(&genesis).unwrap();
+        let genesis_hash = blvm_consensus::block::block_header_hash(&genesis);
+        storage
+            .blocks()
+            .store_header(&genesis_hash, &genesis)
+            .unwrap();
+        storage.blocks().store_height(0, &genesis_hash).unwrap();
+        let fake = put_header(storage.blocks().as_ref(), 1, genesis_hash, 1);
+        let manager = std::sync::Arc::new(
+            crate::network::NetworkManager::new("127.0.0.1:0".parse().unwrap()).with_dependencies(
+                std::sync::Arc::new(
+                    blvm_protocol::BitcoinProtocolEngine::new(
+                        blvm_protocol::ProtocolVersion::BitcoinV1,
+                    )
+                    .unwrap(),
+                ),
+                std::sync::Arc::clone(&storage),
+                std::sync::Arc::new(crate::node::mempool::MempoolManager::new()),
+            ),
+        );
+        let result = download_headers(
+            std::sync::Arc::new(crate::network::peer_scoring::PeerScorer::new()),
+            1,
+            1,
+            &[],
+            storage.blocks().as_ref(),
+            Some(manager),
+            1,
+            1,
+            None,
+        )
+        .await;
+        match previous {
+            Some(value) => unsafe { std::env::set_var("BLVM_IBD_ALLOW_ZERO_PEERS", value) },
+            None => unsafe { std::env::remove_var("BLVM_IBD_ALLOW_ZERO_PEERS") },
+        }
+        assert!(result.is_err(), "below-floor zero-peer replay must fail");
+        assert_eq!(storage.blocks().get_hash_by_height(1).unwrap(), None);
+        assert_eq!(storage.blocks().get_height_by_hash(&fake).unwrap(), None);
+    }
+
+    #[test]
+    fn regtest_header_prefix_is_trusted_without_a_work_floor() {
+        let store = temp_store();
+        let genesis = put_header(&store, 0, [0u8; 32], 0);
+        put_header(&store, 1, genesis, 1);
+        assert!(stored_prefix_may_resume(&store, None, "regtest", 1, 1).unwrap());
+        assert_eq!(
+            clear_untrusted_header_prefix(&store, None, "regtest", 0).unwrap(),
+            0
+        );
+        assert!(store.get_hash_by_height(1).unwrap().is_some());
     }
 
     #[test]

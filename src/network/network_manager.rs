@@ -273,6 +273,8 @@ pub struct NetworkManager {
     ban_store_dir: Option<std::path::PathBuf>,
     /// Per-IP connection count (to prevent Sybil attacks)
     connections_per_ip: Arc<Mutex<HashMap<std::net::IpAddr, usize>>>,
+    /// Inbound reservations held until that connection is cleaned up once.
+    inbound_ip_holds: Arc<Mutex<HashMap<TransportAddr, InboundIpHold>>>,
     /// Per-peer message rate limiting (token bucket)
     peer_message_rates: Arc<Mutex<HashMap<SocketAddr, PeerRateLimiter>>>,
     /// Always-on pre-handshake message budget (independent of `[peer_rate_limiting]`).
@@ -467,6 +469,15 @@ impl PendingRequest {
     pub(crate) fn send_response(self, data: Vec<u8>) {
         let _ = self.sender.send(data);
     }
+}
+
+/// One inbound connection's claim on the per-IP cap.
+#[derive(Debug, Clone)]
+pub(crate) struct InboundIpHold {
+    pub ip: std::net::IpAddr,
+    /// Set once the peer is in the manager. A later disconnect for a different
+    /// connection at the same address must not release this hold.
+    pub peer_id: Option<u64>,
 }
 
 /// Whether a reconnect may dial this ban record.
@@ -715,6 +726,7 @@ impl NetworkManager {
             ban_list: Arc::new(RwLock::new(loaded_bans)),
             ban_store_dir,
             connections_per_ip: Arc::new(Mutex::new(HashMap::new())),
+            inbound_ip_holds: Arc::new(Mutex::new(HashMap::new())),
             peer_message_rates: Arc::new(Mutex::new(HashMap::new())),
             pre_handshake_rates: Arc::new(Mutex::new(HashMap::new())),
             pre_handshake_ignores: Arc::new(Mutex::new(HashMap::new())),
@@ -1005,9 +1017,7 @@ impl NetworkManager {
                     peer.shutdown_connection();
                 }
             }
-            let _ = self
-                .peer_tx
-                .send(NetworkMessage::PeerDisconnected(transport));
+            self.queue_disconnect(transport).await;
             Err(anyhow::anyhow!("{violation_msg}"))
         } else {
             warn!(
@@ -1189,7 +1199,7 @@ impl NetworkManager {
                     peer.shutdown_connection();
                 }
             }
-            let _ = self.peer_tx.send(NetworkMessage::PeerDisconnected(addr));
+            self.queue_disconnect(addr).await;
         }
     }
 
@@ -2092,22 +2102,32 @@ impl NetworkManager {
             .collect()
     }
 
+    /// Queue a disconnect for `addr`. A live peer is named by connection id so a
+    /// late event cannot tear down a newer connection at the same address.
+    pub(crate) async fn queue_disconnect(&self, addr: TransportAddr) {
+        let peer_id = self
+            .peer_manager
+            .lock()
+            .await
+            .get_peer(&addr)
+            .map(|peer| peer.id());
+        let _ = self
+            .peer_tx
+            .send(crate::network::peer::disconnect_notice(&addr, peer_id));
+    }
+
     /// Non-blocking disconnect of a single slow temporary IBD helper peer (`BlockRelayOnly`).
     ///
     /// Marks its IP session-evicted so it is not immediately redialed during this IBD session,
     /// triggers `PeerDisconnected` (cancelling pending block requests), and lets the caller or
     /// roster top-up dial a replacement asynchronously. Never called on permanent peers.
-    pub(crate) fn disconnect_ibd_helper_peer(&self, peer_addr: SocketAddr) {
+    pub(crate) async fn disconnect_ibd_helper_peer(&self, peer_addr: SocketAddr) {
         if !crate::network::ibd_peers_pinned()
             && let Ok(mut evicted) = self.ibd_evicted_ips.write()
         {
             evicted.insert(peer_addr.ip());
         }
-        let _ = self
-            .peer_tx
-            .send(NetworkMessage::PeerDisconnected(TransportAddr::Tcp(
-                peer_addr,
-            )));
+        self.queue_disconnect(TransportAddr::Tcp(peer_addr)).await;
     }
 
     /// Close temporary `BlockRelayOnly` IBD helper peers above the steady-state
@@ -2189,9 +2209,7 @@ impl NetworkManager {
             }
         }
         for &sa in &excess {
-            let _ = self
-                .peer_tx
-                .send(NetworkMessage::PeerDisconnected(TransportAddr::Tcp(sa)));
+            self.queue_disconnect(TransportAddr::Tcp(sa)).await;
         }
         excess.len()
     }
@@ -2373,9 +2391,7 @@ impl NetworkManager {
                         "IBD: pinned set — disconnect {} and reconnect from BLVM_IBD_PIN_PEERS (no DNS)",
                         peer_addr
                     );
-                    let _ = self.peer_tx.send(NetworkMessage::PeerDisconnected(
-                        TransportAddr::Tcp(peer_addr),
-                    ));
+                    self.queue_disconnect(TransportAddr::Tcp(peer_addr)).await;
                     tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
                     for addr in crate::network::ibd_pin_peers() {
                         let current: Vec<SocketAddr> = {
@@ -2399,9 +2415,7 @@ impl NetworkManager {
                     evicted.insert(peer_addr.ip());
                 }
                 // 3. Disconnect the peer (fires PeerDisconnected → cancel pending block reqs).
-                let _ = self.peer_tx.send(NetworkMessage::PeerDisconnected(
-                    TransportAddr::Tcp(peer_addr),
-                ));
+                self.queue_disconnect(TransportAddr::Tcp(peer_addr)).await;
                 warn!(
                     "IBD: evicted peer {} for this download session (slot freed for replacement)",
                     peer_addr
@@ -2744,7 +2758,7 @@ impl NetworkManager {
 
             if let Some(peer_socket_addr) = peer_socket_addr_opt {
                 // Record bandwidth for IBD-serving messages
-                if command == cmd::HEADERS || command == cmd::BLOCK {
+                if command == cmd::HEADERS || command == cmd::BLOCK || command == cmd::BLOCKTXN {
                     // Record bandwidth for IBD protection
                     self.ibd_protection
                         .record_bandwidth(peer_socket_addr, message_len as u64)
@@ -2891,6 +2905,9 @@ impl NetworkManager {
                                     format!("PeerConnected({addr:?})"),
                                 NetworkMessage::PeerDisconnected(addr) =>
                                     format!("PeerDisconnected({addr:?})"),
+                                NetworkMessage::PeerDisconnectedConn { addr, peer_id } => {
+                                    format!("PeerDisconnectedConn({addr:?}, {peer_id})")
+                                }
                                 NetworkMessage::RawMessageReceived(data, addr) => format!(
                                     "RawMessageReceived({} bytes from {})",
                                     data.len(),
@@ -3040,45 +3057,21 @@ impl NetworkManager {
             }
             NetworkMessage::PeerDisconnected(addr) => {
                 info!("Peer disconnected (during pending processing): {:?}", addr);
-                let handshake_done = {
-                    let pm = self.peer_manager.lock().await;
-                    pm.get_peer(&addr).is_some_and(|peer| peer.version() > 0)
-                };
-                if let TransportAddr::Tcp(sa) = addr {
-                    if !handshake_done {
-                        crate::network::peer_connections::note_dial_failure(sa);
-                        self.address_database.write().await.note_dial_failure(sa);
-                    }
-                    self.peer_states.write().await.remove(&sa);
-                    crate::node::parallel_ibd::ibd_peer_gone(&sa.to_string());
-                }
-                self.clear_companion_udp_peer_on_disconnect(&addr).await;
-                let mut pm = self.peer_manager.lock().await;
-                pm.remove_peer(&addr);
-                drop(pm);
-                #[cfg(feature = "iroh")]
-                self.forget_iroh_connection(&addr).await;
-
-                // Cancel all in-flight block requests for this peer so their
-                // oneshot receivers resolve immediately with RecvError rather
-                // than waiting for the 30 s download timeout.  Each 30 s wait
-                // blocks the ordered pipeline; at ~13 disconnects/minute this
-                // was wasting ~6× as much wall-clock time as real block work.
-                if let TransportAddr::Tcp(sa) = addr {
-                    self.cancel_pending_block_requests_for_disconnected_peer(sa)
-                        .await;
-                }
-
-                let event_publisher_guard = self.event_publisher.lock().await;
-                if let Some(ref event_publisher) = *event_publisher_guard {
-                    let addr_str = addr.to_string();
-                    let event_pub_clone = Arc::clone(event_publisher);
-                    tokio::spawn(async move {
-                        event_pub_clone
-                            .publish_peer_disconnected(&addr_str, "disconnected")
-                            .await;
-                    });
-                }
+                super::network_message_dispatch::clean_up_disconnected_peer(self, addr, true, None)
+                    .await;
+            }
+            NetworkMessage::PeerDisconnectedConn { addr, peer_id } => {
+                info!(
+                    "Peer disconnected (during pending processing): {:?} id {}",
+                    addr, peer_id
+                );
+                super::network_message_dispatch::clean_up_disconnected_peer(
+                    self,
+                    addr,
+                    true,
+                    Some(peer_id),
+                )
+                .await;
             }
             NetworkMessage::RawMessageReceived(data, peer) => {
                 // Process raw message - this will handle Version messages and send VerAck
@@ -3378,9 +3371,7 @@ impl NetworkManager {
                         let flat = match blvm_primitives::FlatBlock::parse(Arc::from(payload)) {
                             Ok(f) => Arc::new(f),
                             Err(err) => {
-                                let _ = self.peer_tx().send(NetworkMessage::PeerDisconnected(
-                                    TransportAddr::Tcp(peer_addr),
-                                ));
+                                self.queue_disconnect(TransportAddr::Tcp(peer_addr)).await;
                                 return Err(anyhow::anyhow!(
                                     "Failed to parse FlatBlock from {peer_addr}: {err}"
                                 ));
@@ -3432,11 +3423,7 @@ impl NetworkManager {
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    let _ =
-                        self.peer_tx()
-                            .send(NetworkMessage::PeerDisconnected(TransportAddr::Tcp(
-                                peer_addr,
-                            )));
+                    let _ = self.queue_disconnect(TransportAddr::Tcp(peer_addr)).await;
                     return Err(err);
                 }
             }
@@ -3444,23 +3431,20 @@ impl NetworkManager {
 
         let parsed = {
             let t0 = std::time::Instant::now();
-            let parsed =
-                match ProtocolParser::parse_message(&data) {
-                    Ok(parsed) => parsed,
-                    Err(err) => {
-                        // An unrecognized command is ignored. Disconnecting here
-                        // drops a peer that sent version and verack, then a command
-                        // this node does not parse.
-                        if !Self::disconnect_on_unrecognized_command(&err) {
-                            info!("ignoring unrecognized message from {peer_addr}: {err:#}");
-                            return Ok(());
-                        }
-                        let _ = self.peer_tx().send(NetworkMessage::PeerDisconnected(
-                            TransportAddr::Tcp(peer_addr),
-                        ));
-                        return Err(err);
+            let parsed = match ProtocolParser::parse_message(&data) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    // An unrecognized command is ignored. Disconnecting here
+                    // drops a peer that sent version and verack, then a command
+                    // this node does not parse.
+                    if !Self::disconnect_on_unrecognized_command(&err) {
+                        info!("ignoring unrecognized message from {peer_addr}: {err:#}");
+                        return Ok(());
                     }
-                };
+                    self.queue_disconnect(TransportAddr::Tcp(peer_addr)).await;
+                    return Err(err);
+                }
+            };
             if matches!(parsed, ProtocolMessage::Block(_)) {
                 crate::node::parallel_ibd::note_block_parse(t0.elapsed().as_millis() as u64, false);
             }
@@ -3820,7 +3804,8 @@ impl NetworkManager {
                 self.forget_closed_on_request(addr);
                 return false;
             }
-            NetworkMessage::PeerDisconnected(addr) => transport_socket(addr),
+            NetworkMessage::PeerDisconnected(addr)
+            | NetworkMessage::PeerDisconnectedConn { addr, .. } => transport_socket(addr),
             NetworkMessage::RawMessageReceived(_, super::transport::PeerIdentity::Socket(sock)) => {
                 Some(*sock)
             }
@@ -3873,9 +3858,10 @@ impl NetworkManager {
         if peer.is_connected() {
             info!("Disconnecting banned peer {addr:?}");
             peer.shutdown_connection();
+            let peer_id = peer.id();
             let _ = self
                 .peer_tx
-                .send(NetworkMessage::PeerDisconnected(addr.clone()));
+                .send(crate::network::peer::peer_disconnect(addr, peer_id));
         }
     }
 
@@ -4535,6 +4521,34 @@ impl NetworkManager {
         &self.connections_per_ip
     }
 
+    pub(crate) fn inbound_ip_holds(&self) -> &Arc<Mutex<HashMap<TransportAddr, InboundIpHold>>> {
+        &self.inbound_ip_holds
+    }
+
+    /// Record an inbound reservation taken by the accept path.
+    pub(crate) async fn hold_inbound_ip_slot(&self, addr: TransportAddr, ip: std::net::IpAddr) {
+        self.inbound_ip_holds
+            .lock()
+            .await
+            .insert(addr, InboundIpHold { ip, peer_id: None });
+    }
+
+    /// Release one inbound reservation. Returns false when this address holds none.
+    pub(crate) async fn release_inbound_ip_slot(&self, addr: &TransportAddr) -> bool {
+        let Some(hold) = self.inbound_ip_holds.lock().await.remove(addr) else {
+            return false;
+        };
+        let mut per_ip = self.connections_per_ip.lock().await;
+        if let Some(count) = per_ip.get_mut(&hold.ip) {
+            if *count <= 1 {
+                per_ip.remove(&hold.ip);
+            } else {
+                *count -= 1;
+            }
+        }
+        true
+    }
+
     pub(crate) fn peer_message_rates(&self) -> &Arc<Mutex<HashMap<SocketAddr, PeerRateLimiter>>> {
         &self.peer_message_rates
     }
@@ -4707,9 +4721,15 @@ impl NetworkManager {
     }
 
     async fn disconnect_pre_handshake_peer(&self, addr: &TransportAddr) {
-        let _ = self
-            .peer_tx()
-            .send(NetworkMessage::PeerDisconnected(addr.clone()));
+        let _ = self.peer_tx().send({
+            let peer_id = self
+                .peer_manager
+                .lock()
+                .await
+                .get_peer(addr)
+                .map(|peer| peer.id());
+            crate::network::peer::disconnect_notice(addr, peer_id)
+        });
     }
 
     pub(crate) fn pre_handshake_rates(&self) -> &Arc<Mutex<HashMap<SocketAddr, PeerRateLimiter>>> {
@@ -5308,7 +5328,11 @@ mod ban_reload_tests {
             .await
             .into_iter()
             .filter_map(|msg| match msg {
-                super::NetworkMessage::PeerDisconnected(super::TransportAddr::Tcp(a)) => Some(a),
+                super::NetworkMessage::PeerDisconnected(super::TransportAddr::Tcp(a))
+                | super::NetworkMessage::PeerDisconnectedConn {
+                    addr: super::TransportAddr::Tcp(a),
+                    ..
+                } => Some(a),
                 _ => None,
             })
             .collect();
@@ -5362,7 +5386,8 @@ mod ban_reload_tests {
             .await
             .into_iter()
             .filter_map(|msg| match msg {
-                super::NetworkMessage::PeerDisconnected(Quinn(a)) => Some(a),
+                super::NetworkMessage::PeerDisconnected(Quinn(a))
+                | super::NetworkMessage::PeerDisconnectedConn { addr: Quinn(a), .. } => Some(a),
                 _ => None,
             })
             .collect();

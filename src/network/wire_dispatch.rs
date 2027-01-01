@@ -62,6 +62,21 @@ pub(crate) fn block_getdata_is_historical_download(block_count: usize) -> bool {
     block_count > crate::network::block_announced_sync::MAX_BLOCK_REQUESTS_PER_INV
 }
 
+/// True when any known requested block sits more than one tip-follow window below `tip_height`.
+/// Unknown hashes stay non-historical: the serve path answers those with `notfound`.
+pub(crate) fn block_getdata_requests_historical_heights(
+    tip_height: u64,
+    requested_heights: impl IntoIterator<Item = Option<u64>>,
+) -> bool {
+    requested_heights.into_iter().flatten().any(|height| {
+        tip_height.saturating_sub(height)
+            > crate::network::block_announced_sync::MAX_BLOCK_REQUESTS_PER_INV as u64
+    })
+}
+
+/// Core serves `getblocktxn` only this far below the tip.
+pub(crate) const MAX_BLOCKTXN_DEPTH: u64 = 10;
+
 /// Blocks refused by IBD protection, and the other inventory items that are still served.
 pub(crate) fn split_ibd_refused_inventory(
     inventory: &[crate::network::protocol::InventoryVector],
@@ -638,16 +653,69 @@ impl NetworkManager {
         }
     }
 
+    /// Unsolicited headers may extend a chain that already finished initial sync.
+    /// Below that point IBD owns header storage, including on zero-floor networks
+    /// while a parallel IBD session is active.
+    fn unsolicited_headers_may_persist(&self) -> bool {
+        if !crate::node::parallel_ibd::UNSOLICITED_HEADERS_OPEN
+            .load(std::sync::atomic::Ordering::Acquire)
+            || crate::node::parallel_ibd::PARALLEL_IBD_SESSION_ACTIVE
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        let Some(storage) = self.storage().as_ref() else {
+            return false;
+        };
+        let network = crate::network::header_work::network_for_header_work(
+            self.protocol_engine()
+                .map(|engine| engine.get_protocol_version()),
+            storage
+                .chain()
+                .consensus_network()
+                .unwrap_or(blvm_protocol::types::Network::Mainnet),
+        );
+        let network_name = match network {
+            blvm_protocol::types::Network::Mainnet => "mainnet",
+            blvm_protocol::types::Network::Testnet => "testnet3",
+            blvm_protocol::types::Network::Testnet4 => "testnet4",
+            blvm_protocol::types::Network::Signet => "signet",
+            blvm_protocol::types::Network::Regtest => "regtest",
+        };
+        let floor = crate::config::minimum_chain_work_for_network(network_name);
+        if floor == 0 {
+            return true;
+        }
+        let block_tip = storage.chain().get_height().ok().flatten().unwrap_or(0);
+        let header_tip = storage
+            .blocks()
+            .highest_stored_height()
+            .ok()
+            .flatten()
+            .unwrap_or(block_tip);
+        crate::node::parallel_ibd::headers::stored_prefix_may_resume(
+            storage.blocks().as_ref(),
+            Some(storage.as_ref()),
+            network_name,
+            1,
+            header_tip.max(block_tip),
+        )
+        .unwrap_or(false)
+    }
+
     /// Answer `getblocktxn`. An index past the block is an error and sends nothing.
     pub(crate) async fn handle_getblocktxn(
         &self,
         peer_addr: SocketAddr,
         msg: &crate::network::protocol::GetBlockTxnMessage,
     ) -> Result<()> {
+        if msg.indices.is_empty() {
+            anyhow::bail!("getblocktxn with no transaction indexes");
+        }
         if self.block_serve_maintenance_mode() || self.is_block_serve_denied(&msg.block_hash) {
             return Ok(());
         }
-        let Some(storage) = self.storage() else {
+        let Some(storage) = self.storage().as_ref() else {
             return Ok(());
         };
         let blockstore = storage.blocks();
@@ -663,6 +731,35 @@ impl NetworkManager {
             return Ok(());
         };
         let height = loaded.1;
+        let tip_height = storage.chain().get_height().ok().flatten().unwrap_or(0);
+        if height.is_some_and(|stored| tip_height.saturating_sub(stored) > MAX_BLOCKTXN_DEPTH) {
+            // Too deep for compact reconstruction. Fall back to a full block, and
+            // apply IBD protection because this is no longer a tip reply.
+            match self.ibd_protection().can_serve_ibd(peer_addr).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    debug!("IBD protection: refusing deep getblocktxn from {peer_addr}");
+                    return Ok(());
+                }
+                Err(e) => {
+                    warn!("IBD protection check failed for {peer_addr}: {e}");
+                    return Ok(());
+                }
+            }
+            let protocol_version = self
+                .protocol_engine()
+                .map(|e| e.get_protocol_version())
+                .unwrap_or(ProtocolVersion::BitcoinV1);
+            let fallback = crate::network::protocol::GetDataMessage {
+                inventory: vec![crate::network::protocol::InventoryVector {
+                    inv_type: crate::network::inventory::MSG_WITNESS_BLOCK,
+                    hash: msg.block_hash,
+                }],
+            };
+            return self
+                .serve_getdata_request(peer_addr, &fallback, protocol_version)
+                .await;
+        }
         if msg
             .indices
             .iter()
@@ -1022,10 +1119,30 @@ impl NetworkManager {
                     .iter()
                     .filter(|inv| inv.inv_type == MSG_BLOCK || inv.inv_type == MSG_WITNESS_BLOCK)
                     .count();
+                let historical = if let Some(storage) = self.storage().as_ref() {
+                    let tip_height = storage.chain().get_height().ok().flatten().unwrap_or(0);
+                    let heights = getdata.inventory.iter().filter_map(|inv| {
+                        if inv.inv_type == MSG_BLOCK || inv.inv_type == MSG_WITNESS_BLOCK {
+                            Some(
+                                storage
+                                    .blocks()
+                                    .get_height_by_hash(&inv.hash)
+                                    .ok()
+                                    .flatten(),
+                            )
+                        } else {
+                            None
+                        }
+                    });
+                    block_getdata_is_historical_download(block_count)
+                        || block_getdata_requests_historical_heights(tip_height, heights)
+                } else {
+                    block_getdata_is_historical_download(block_count)
+                };
 
                 let mut refused_blocks_only = None;
                 let mut started_ibd_serving = false;
-                if block_getdata_is_historical_download(block_count) {
+                if historical {
                     match self.ibd_protection().can_serve_ibd(peer_addr).await {
                         Ok(true) => {
                             self.ibd_protection().start_ibd_serving(peer_addr).await;
@@ -1250,6 +1367,14 @@ impl NetworkManager {
                     );
                     return Ok(());
                 }
+                // Unsolicited headers must not claim height_index until initial
+                // header sync has met nMinimumChainWork. PRESYNC owns that walk.
+                if !self.unsolicited_headers_may_persist() {
+                    debug!(
+                        "Ignoring unsolicited headers from {peer_addr}: initial header sync is unfinished"
+                    );
+                    return Ok(());
+                }
                 // No outstanding getheaders. A header that connects to the header tip
                 // extends the header chain. A gap is left for the next locator request.
                 if let Some(storage) = self.storage().as_ref() {
@@ -1383,6 +1508,16 @@ impl NetworkManager {
                 return Ok(());
             }
             ProtocolMessage::GetBlockTxn(getblocktxn_msg) => {
+                if getblocktxn_msg.indices.is_empty() {
+                    warn!("GetBlockTxn with no indices from {}", peer_addr);
+                    return self
+                        .disconnect_for_protocol_violation(
+                            peer_addr,
+                            "getblocktxn has no indices",
+                            true,
+                        )
+                        .await;
+                }
                 if getblocktxn_msg.indices.len() > MAX_COMPACT_RELAY_ITEMS {
                     warn!(
                         "GetBlockTxn with too many indices ({}) from {}",
@@ -1407,11 +1542,7 @@ impl NetworkManager {
                         blocktxn_msg.transactions.len(),
                         peer_addr
                     );
-                    let _ =
-                        self.peer_tx()
-                            .send(NetworkMessage::PeerDisconnected(TransportAddr::Tcp(
-                                peer_addr,
-                            )));
+                    self.queue_disconnect(TransportAddr::Tcp(peer_addr)).await;
                     return Err(anyhow::anyhow!("BlockTxn with too many transactions"));
                 }
                 self.handle_blocktxn_fill(peer_addr, blocktxn_msg).await?;
@@ -1637,9 +1768,7 @@ impl NetworkManager {
                             peer.shutdown_connection();
                         }
                     }
-                    let _ = self
-                        .peer_tx()
-                        .send(NetworkMessage::PeerDisconnected(transport_addr));
+                    self.queue_disconnect(transport_addr).await;
                     return Ok(());
                 }
 
@@ -1808,6 +1937,22 @@ mod ibd_refusal_tests {
         assert!(!super::block_getdata_is_historical_download(1));
         assert!(!super::block_getdata_is_historical_download(16));
         assert!(super::block_getdata_is_historical_download(17));
+    }
+
+    #[test]
+    fn one_block_more_than_sixteen_below_the_tip_is_historical() {
+        assert!(!super::block_getdata_requests_historical_heights(
+            100,
+            [Some(84)]
+        ));
+        assert!(super::block_getdata_requests_historical_heights(
+            100,
+            [Some(83)]
+        ));
+        assert!(!super::block_getdata_requests_historical_heights(
+            100,
+            [None]
+        ));
     }
 }
 

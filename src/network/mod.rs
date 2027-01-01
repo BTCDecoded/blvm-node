@@ -87,6 +87,12 @@ pub use transport::{TransportAddr, TransportPreference};
 pub enum NetworkMessage {
     PeerConnected(TransportAddr),
     PeerDisconnected(TransportAddr),
+    /// Disconnect from one connection. A late event must not tear down a newer
+    /// peer that reused the same address.
+    PeerDisconnectedConn {
+        addr: TransportAddr,
+        peer_id: u64,
+    },
     BlockReceived(Vec<u8>),
     TransactionReceived(Vec<u8>),
     InventoryReceived(Vec<u8>, SocketAddr),

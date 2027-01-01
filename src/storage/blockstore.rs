@@ -3117,6 +3117,12 @@ impl BlockStore {
         Ok(())
     }
 
+    /// Drop the reverse height row for `hash`. The header body stays.
+    pub fn clear_hash_to_height(&self, hash: &Hash) -> Result<()> {
+        self.hash_to_height.remove(hash.as_slice())?;
+        Ok(())
+    }
+
     /// Remove the body at `height`. The header and the undo row stay.
     pub fn remove_block_by_height(&self, height: u64) -> Result<()> {
         if let Some(hash) = self.get_hash_by_height(height)? {
