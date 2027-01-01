@@ -732,6 +732,10 @@ impl Node {
             warn!("Failed to load UTXO snapshot for mempool checks: {}", e);
         }
 
+        // Listeners and handshake processing start before IBD. Keep unsolicited
+        // headers off the height index until this node is known to be synced.
+        crate::node::parallel_ibd::set_unsolicited_headers_open(false);
+
         // Start network manager
         info!(
             "[START_COMPONENTS] About to call network.start() on {:?}",
@@ -1082,6 +1086,22 @@ impl Node {
         // Existing DB: effective_tip = min(chain_tip, watermark), except watermark > chain_tip
         // uses watermark (UTXO durable through that height; blocks assumed on disk).
         let (synced_tip, ibd_first_block_height) = self.ibd_resume_heights()?;
+        let resume_network = crate::node::parallel_ibd::headers::network_key_for_storage(
+            self.storage.as_ref(),
+            self.protocol.get_protocol_version().consensus_network(),
+        );
+        match crate::node::parallel_ibd::headers::clear_untrusted_header_prefix(
+            self.storage.blocks().as_ref(),
+            Some(self.storage.as_ref()),
+            resume_network,
+            synced_tip,
+        ) {
+            Ok(0) => {}
+            Ok(cleared) => warn!(
+                "[IBD_RESUME] dropped {cleared} below-floor header-only height claims above {synced_tip}"
+            ),
+            Err(e) => warn!("[IBD_RESUME] could not clear untrusted header prefix: {e:#}"),
+        }
 
         // One-line resume summary (post-reconcile reads reflect disk). Helps verify we are not
         // accidentally treating an existing chain as genesis (e.g. wrong --data-dir or BLVM_CLEAN).
@@ -1348,6 +1368,9 @@ impl Node {
                 "[START_COMPONENTS] Not in IBD (synced_tip={}), skipping IBD",
                 synced_tip
             );
+        }
+        if serve_only || !is_ibd || ibd_completed {
+            crate::node::parallel_ibd::set_unsolicited_headers_open(true);
         }
 
         // Recovery and download are done. Every node repairs gaps it can fill
@@ -2364,6 +2387,18 @@ impl Node {
         }
 
         let (synced_tip, ibd_first_block_height) = self.ibd_resume_heights()?;
+        let resume_network = crate::node::parallel_ibd::headers::network_key_for_storage(
+            self.storage.as_ref(),
+            self.protocol.get_protocol_version().consensus_network(),
+        );
+        if let Err(e) = crate::node::parallel_ibd::headers::clear_untrusted_header_prefix(
+            self.storage.blocks().as_ref(),
+            Some(self.storage.as_ref()),
+            resume_network,
+            synced_tip,
+        ) {
+            warn!("[CATCH_UP] could not clear untrusted header prefix: {e:#}");
+        }
         let chain_tip = self.storage.chain().get_height()?.unwrap_or(0);
         let mut peer_height = match self.network.get_highest_peer_start_height_async().await {
             Some(h) => h,
@@ -2736,6 +2771,7 @@ impl Node {
                 }
                 let new_height = self.storage.chain().get_height()?.unwrap_or(0);
                 info!("[CATCH_UP] Completed — chain height now {}", new_height);
+                crate::node::parallel_ibd::set_unsolicited_headers_open(true);
             }
             Ok(false) => {
                 debug!(

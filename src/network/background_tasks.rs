@@ -311,7 +311,7 @@ impl NetworkManager {
                 let mut pm = peer_manager.lock().await;
                 let mut peers_to_disconnect: Vec<TransportAddr> = Vec::new();
 
-                for (addr, peer) in pm.peers().iter() {
+                for (addr, peer) in pm.peers_mut().iter_mut() {
                     if outbound_chain_sync_disconnect(
                         peer,
                         now,
@@ -326,6 +326,7 @@ impl NetworkManager {
                             peer.chainwork().unwrap_or(0),
                             our_chainwork
                         );
+                        peer.shutdown_connection();
                         peers_to_disconnect.push(addr.clone());
                     }
                 }
@@ -364,7 +365,7 @@ impl NetworkManager {
                 }
 
                 let now = current_timestamp();
-                let pm = peer_manager.lock().await;
+                let mut pm = peer_manager.lock().await;
 
                 let outbound_peers: Vec<(
                     TransportAddr,
@@ -394,6 +395,11 @@ impl NetworkManager {
                     .into_iter()
                     .filter_map(|index| outbound_peers.get(index).map(|p| (p.0.clone(), p.2)))
                     .collect();
+                for (addr, _) in &peers_to_disconnect {
+                    if let Some(peer) = pm.get_peer_mut(addr) {
+                        peer.shutdown_connection();
+                    }
+                }
 
                 drop(pm);
 
@@ -431,9 +437,10 @@ impl NetworkManager {
                 let mut pm = peer_manager.lock().await;
                 let mut peers_to_disconnect: Vec<TransportAddr> = Vec::new();
 
-                for (addr, peer) in pm.peers().iter() {
+                for (addr, peer) in pm.peers_mut().iter_mut() {
                     if peer.is_ping_timed_out() {
                         warn!("Ping timeout for peer {:?}, disconnecting", addr);
+                        peer.shutdown_connection();
                         peers_to_disconnect.push(addr.clone());
                     }
                 }

@@ -855,7 +855,7 @@ async fn dispatch_actions(
                     ep.addr
                 );
                 sched.on_peer_disconnected(peer, now_ms);
-                net.disconnect_ibd_helper_peer(ep.addr);
+                net.disconnect_ibd_helper_peer(ep.addr).await;
 
                 // Spawn non-blocking helper replacement dial (4-at-a-time concurrency in peer_connections).
                 let net_clone = Arc::clone(net);

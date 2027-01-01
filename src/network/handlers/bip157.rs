@@ -78,11 +78,7 @@ impl NetworkManager {
             drop(pm);
 
             if should_disconnect {
-                let _ = self
-                    .peer_tx()
-                    .send(NetworkMessage::PeerDisconnected(TransportAddr::Tcp(
-                        peer_addr,
-                    )));
+                self.queue_disconnect(TransportAddr::Tcp(peer_addr)).await;
                 return Err(anyhow::anyhow!(
                     "Filter service CPU time limit exceeded: {cpu_time_ms}ms"
                 ));

@@ -102,6 +102,14 @@ pub static IBD_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// True while `ParallelIBD::sync_parallel` is running (startup IBD or run-loop catch-up).
 pub static PARALLEL_IBD_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// False from listener start until the node is synced or initial IBD finishes.
+/// Unit tests that never start a node leave this true.
+pub static UNSOLICITED_HEADERS_OPEN: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn set_unsolicited_headers_open(open: bool) {
+    UNSOLICITED_HEADERS_OPEN.store(open, Ordering::Release);
+}
+
 /// When false, `sync_parallel` does not mark the live IBD session.
 pub static PARALLEL_IBD_MARK_LIVE: AtomicBool = AtomicBool::new(true);
 
@@ -3637,11 +3645,8 @@ async fn run_ibd_download_worker(ctx: IbdWorkerCtx) -> anyhow::Result<()> {
                 if let Some(net) = network_clone.clone()
                     && let Ok(peer_sa) = peer_id.parse::<std::net::SocketAddr>()
                 {
-                    let _ = net
-                        .peer_tx()
-                        .send(crate::network::NetworkMessage::PeerDisconnected(
-                            crate::network::TransportAddr::Tcp(peer_sa),
-                        ));
+                    net.queue_disconnect(crate::network::TransportAddr::Tcp(peer_sa))
+                        .await;
                     warn!(
                         "[IBD] safety-net closed {peer_sa} for redial (not NODE_NETWORK_LIMITED)"
                     );

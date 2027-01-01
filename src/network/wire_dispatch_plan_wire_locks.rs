@@ -58,6 +58,38 @@ struct Wired {
     _dir: tempfile::TempDir,
 }
 
+static HEADER_GATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct HeaderGateGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl HeaderGateGuard {
+    async fn open() -> Self {
+        let lock = HEADER_GATE_LOCK.lock().await;
+        crate::node::parallel_ibd::set_unsolicited_headers_open(true);
+        crate::node::parallel_ibd::PARALLEL_IBD_SESSION_ACTIVE
+            .store(false, std::sync::atomic::Ordering::Release);
+        Self { _lock: lock }
+    }
+
+    async fn closed() -> Self {
+        let lock = HEADER_GATE_LOCK.lock().await;
+        crate::node::parallel_ibd::set_unsolicited_headers_open(false);
+        crate::node::parallel_ibd::PARALLEL_IBD_SESSION_ACTIVE
+            .store(false, std::sync::atomic::Ordering::Release);
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for HeaderGateGuard {
+    fn drop(&mut self) {
+        crate::node::parallel_ibd::set_unsolicited_headers_open(true);
+        crate::node::parallel_ibd::PARALLEL_IBD_SESSION_ACTIVE
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 async fn wired() -> Wired {
     let dir = tempfile::TempDir::new().unwrap();
     let storage = Arc::new(Storage::new(dir.path()).unwrap());
@@ -629,6 +661,7 @@ async fn a_transaction_and_a_block_notfound_do_not_share_the_set() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsolicited_header_on_the_tip_extends_the_header_chain() {
+    let _gate = HeaderGateGuard::open().await;
     let node = wired().await;
     let genesis = BlockHeader {
         version: 4,
@@ -670,6 +703,398 @@ async fn unsolicited_header_on_the_tip_extends_the_header_chain() {
         .unwrap();
     let states = node.manager.peer_states().read().await;
     assert!(states.get(&node.peer).unwrap().prefer_headers);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mainnet_unsolicited_headers_do_not_persist_before_the_work_floor() {
+    let _gate = HeaderGateGuard::open().await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(Storage::new(dir.path()).unwrap());
+    let mempool = Arc::new(MempoolManager::new());
+    let protocol = Arc::new(BitcoinProtocolEngine::new(ProtocolVersion::BitcoinV1).unwrap());
+    let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let manager = crate::network::NetworkManager::new(listen).with_dependencies(
+        protocol,
+        Arc::clone(&storage),
+        mempool,
+    );
+    let genesis = BlockHeader {
+        version: 4,
+        prev_block_hash: [0u8; 32],
+        merkle_root: [2u8; 32],
+        timestamp: 1_500_000_000,
+        bits: 0x207fffff,
+        nonce: 0,
+    };
+    storage.chain().initialize(&genesis).unwrap();
+    let tip = storage.chain().get_tip_hash().unwrap().unwrap();
+    storage.blocks().store_header(&tip, &genesis).unwrap();
+    storage.blocks().store_height(0, &tip).unwrap();
+    assert!(!manager.unsolicited_headers_may_persist());
+
+    let peer: SocketAddr = "127.0.0.1:18445".parse().unwrap();
+    let (peer_conn, _incoming) = Peer::pair_for_testing(peer);
+    manager
+        .peer_manager_mutex()
+        .lock()
+        .await
+        .add_peer(TransportAddr::Tcp(peer), peer_conn)
+        .unwrap();
+    let mut state = PeerState::new();
+    state.version = 70015;
+    state.handshake_complete = true;
+    manager.peer_states().write().await.insert(peer, state);
+    let child = BlockHeader {
+        version: 4,
+        prev_block_hash: tip,
+        merkle_root: [3u8; 32],
+        timestamp: 1_500_000_001,
+        bits: 0x207fffff,
+        nonce: 1,
+    };
+    manager
+        .dispatch_protocol_message(
+            peer,
+            &ProtocolMessage::Headers(HeadersMessage {
+                headers: vec![child],
+            }),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(storage.blocks().highest_stored_height().unwrap(), Some(0));
+    assert_eq!(storage.blocks().get_hash_by_height(1).unwrap(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_historical_one_block_getdata_is_refused_when_ibd_serving_is_exhausted() {
+    use crate::network::inventory::MSG_BLOCK;
+    let mut node = wired().await;
+    let block = serve_fixture_block(vec![fixture_spend(4)]);
+    let hash = node.storage.blocks().get_block_hash(&block);
+    node.storage.blocks().store_block(&block).unwrap();
+    node.storage.blocks().store_height(1, &hash).unwrap();
+    node.storage.blocks().store_witness(&hash, &[]).unwrap();
+    node.storage
+        .chain()
+        .cache_block_chainwork(&block.header.prev_block_hash, &block.header, 0)
+        .unwrap();
+    node.storage
+        .chain()
+        .update_tip(&hash, &block.header, 20)
+        .unwrap();
+    node.manager
+        .ibd_protection()
+        .record_bandwidth(node.peer, 50 * 1024 * 1024 * 1024)
+        .await;
+    node.manager
+        .dispatch_protocol_message(
+            node.peer,
+            &ProtocolMessage::GetData(GetDataMessage {
+                inventory: vec![InventoryVector {
+                    inv_type: MSG_BLOCK,
+                    hash,
+                }],
+            }),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let bytes = node.incoming.recv().await.unwrap();
+    match ProtocolParser::parse_message(&bytes).unwrap() {
+        ProtocolMessage::NotFound(_) => {}
+        other => panic!("expected notfound for historical getdata, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deep_getblocktxn_fallback_is_refused_when_ibd_serving_is_exhausted() {
+    let mut node = wired().await;
+    let block = serve_fixture_block(vec![fixture_spend(5)]);
+    let hash = node.storage.blocks().get_block_hash(&block);
+    node.storage.blocks().store_block(&block).unwrap();
+    node.storage.blocks().store_height(1, &hash).unwrap();
+    node.storage
+        .chain()
+        .cache_block_chainwork(&block.header.prev_block_hash, &block.header, 0)
+        .unwrap();
+    node.storage
+        .chain()
+        .update_tip(&hash, &block.header, 20)
+        .unwrap();
+    node.manager
+        .ibd_protection()
+        .record_bandwidth(node.peer, 50 * 1024 * 1024 * 1024)
+        .await;
+    node.manager
+        .handle_getblocktxn(
+            node.peer,
+            &crate::network::protocol::GetBlockTxnMessage {
+                block_hash: hash,
+                indices: vec![0],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(node.incoming.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_getblocktxn_disconnects_the_peer() {
+    let node = wired().await;
+    let err = node
+        .manager
+        .dispatch_protocol_message(
+            node.peer,
+            &ProtocolMessage::GetBlockTxn(crate::network::protocol::GetBlockTxnMessage {
+                block_hash: [7u8; 32],
+                indices: vec![],
+            }),
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no indices"), "{err}");
+    node.manager.process_pending_messages().await.unwrap();
+    assert!(
+        node.manager
+            .peer_manager_mutex()
+            .lock()
+            .await
+            .get_peer(&TransportAddr::Tcp(node.peer))
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closed_header_window_refuses_a_regtest_header_that_would_otherwise_persist() {
+    let _gate = HeaderGateGuard::closed().await;
+    let (node, tip, _) = unsolicited_genesis().await;
+    let child = BlockHeader {
+        version: 4,
+        prev_block_hash: tip,
+        merkle_root: [3u8; 32],
+        timestamp: 1_500_000_001,
+        bits: 0x207fffff,
+        nonce: 1,
+    };
+    assert!(!node.manager.unsolicited_headers_may_persist());
+    node.manager
+        .dispatch_protocol_message(
+            node.peer,
+            &ProtocolMessage::Headers(HeadersMessage {
+                headers: vec![child],
+            }),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        node.storage.blocks().highest_stored_height().unwrap(),
+        Some(0)
+    );
+    assert_eq!(node.storage.blocks().get_hash_by_height(1).unwrap(), None);
+}
+
+#[test]
+fn persist_gate_refuses_while_a_parallel_ibd_session_is_active() {
+    let src = include_str!("wire_dispatch.rs");
+    let body = src
+        .split("fn unsolicited_headers_may_persist")
+        .nth(1)
+        .expect("unsolicited_headers_may_persist");
+    let body = body
+        .split("pub(crate) async fn handle_getblocktxn")
+        .next()
+        .unwrap();
+    assert!(
+        body.contains("PARALLEL_IBD_SESSION_ACTIVE"),
+        "unsolicited persist must stay closed while IBD owns header storage"
+    );
+    assert!(
+        body.contains("UNSOLICITED_HEADERS_OPEN"),
+        "unsolicited persist must stay closed until the startup window opens"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tip_block_getdata_is_still_served_when_ibd_serving_is_exhausted() {
+    use crate::network::inventory::MSG_BLOCK;
+    let mut node = wired().await;
+    let block = serve_fixture_block(vec![fixture_spend(6)]);
+    let hash = node.storage.blocks().get_block_hash(&block);
+    node.storage.blocks().store_block(&block).unwrap();
+    node.storage.blocks().store_height(20, &hash).unwrap();
+    node.storage.blocks().store_witness(&hash, &[]).unwrap();
+    node.storage
+        .chain()
+        .cache_block_chainwork(&block.header.prev_block_hash, &block.header, 0)
+        .unwrap();
+    node.storage
+        .chain()
+        .update_tip(&hash, &block.header, 20)
+        .unwrap();
+    node.manager
+        .ibd_protection()
+        .record_bandwidth(node.peer, 50 * 1024 * 1024 * 1024)
+        .await;
+    node.manager
+        .dispatch_protocol_message(
+            node.peer,
+            &ProtocolMessage::GetData(GetDataMessage {
+                inventory: vec![InventoryVector {
+                    inv_type: MSG_BLOCK,
+                    hash,
+                }],
+            }),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let bytes = node.incoming.recv().await.unwrap();
+    match ProtocolParser::parse_message(&bytes).unwrap() {
+        ProtocolMessage::Block(_) => {}
+        other => panic!("expected tip block, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn getblocktxn_at_depth_ten_is_served_when_ibd_serving_is_exhausted() {
+    let mut node = wired().await;
+    let block = serve_fixture_block(vec![fixture_spend(7)]);
+    let hash = node.storage.blocks().get_block_hash(&block);
+    node.storage.blocks().store_block(&block).unwrap();
+    node.storage.blocks().store_height(10, &hash).unwrap();
+    node.storage
+        .blocks()
+        .store_witness(&hash, &[vec![vec![vec![0x09]]]])
+        .unwrap();
+    node.storage
+        .chain()
+        .cache_block_chainwork(&block.header.prev_block_hash, &block.header, 0)
+        .unwrap();
+    node.storage
+        .chain()
+        .update_tip(&hash, &block.header, 20)
+        .unwrap();
+    node.manager
+        .ibd_protection()
+        .record_bandwidth(node.peer, 50 * 1024 * 1024 * 1024)
+        .await;
+    node.manager
+        .dispatch_protocol_message(
+            node.peer,
+            &ProtocolMessage::GetBlockTxn(crate::network::protocol::GetBlockTxnMessage {
+                block_hash: hash,
+                indices: vec![0],
+            }),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let bytes = node.incoming.recv().await.unwrap();
+    match ProtocolParser::parse_message(&bytes).unwrap() {
+        ProtocolMessage::BlockTxn(_) => {}
+        other => panic!("expected blocktxn at depth 10, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn getblocktxn_at_depth_eleven_is_refused_when_ibd_serving_is_exhausted() {
+    let mut node = wired().await;
+    let block = serve_fixture_block(vec![fixture_spend(8)]);
+    let hash = node.storage.blocks().get_block_hash(&block);
+    node.storage.blocks().store_block(&block).unwrap();
+    node.storage.blocks().store_height(9, &hash).unwrap();
+    node.storage
+        .blocks()
+        .store_witness(&hash, &[vec![vec![vec![0x09]]]])
+        .unwrap();
+    node.storage
+        .chain()
+        .cache_block_chainwork(&block.header.prev_block_hash, &block.header, 0)
+        .unwrap();
+    node.storage
+        .chain()
+        .update_tip(&hash, &block.header, 20)
+        .unwrap();
+    node.manager
+        .ibd_protection()
+        .record_bandwidth(node.peer, 50 * 1024 * 1024 * 1024)
+        .await;
+    node.manager
+        .dispatch_protocol_message(
+            node.peer,
+            &ProtocolMessage::GetBlockTxn(crate::network::protocol::GetBlockTxnMessage {
+                block_hash: hash,
+                indices: vec![0],
+            }),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert!(node.incoming.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_blocktxn_counts_against_ibd_bandwidth() {
+    let mut node = wired().await;
+    let block = serve_fixture_block(vec![fixture_spend(9)]);
+    let hash = node.storage.blocks().get_block_hash(&block);
+    node.storage.blocks().store_block(&block).unwrap();
+    node.storage.blocks().store_height(20, &hash).unwrap();
+    node.storage
+        .blocks()
+        .store_witness(&hash, &[vec![vec![vec![0x09]]]])
+        .unwrap();
+    node.storage
+        .chain()
+        .cache_block_chainwork(&block.header.prev_block_hash, &block.header, 0)
+        .unwrap();
+    node.storage
+        .chain()
+        .update_tip(&hash, &block.header, 20)
+        .unwrap();
+    let hourly = node
+        .manager
+        .ibd_protection()
+        .get_config()
+        .max_bandwidth_per_peer_per_hour;
+    node.manager
+        .ibd_protection()
+        .record_bandwidth(node.peer, hourly - 1)
+        .await;
+    assert!(
+        node.manager
+            .ibd_protection()
+            .can_serve_ibd(node.peer)
+            .await
+            .unwrap()
+    );
+    node.manager
+        .dispatch_protocol_message(
+            node.peer,
+            &ProtocolMessage::GetBlockTxn(crate::network::protocol::GetBlockTxnMessage {
+                block_hash: hash,
+                indices: vec![0],
+            }),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let bytes = node.incoming.recv().await.unwrap();
+    match ProtocolParser::parse_message(&bytes).unwrap() {
+        ProtocolMessage::BlockTxn(_) => {}
+        other => panic!("expected blocktxn, got {other:?}"),
+    }
+    assert!(
+        !node
+            .manager
+            .ibd_protection()
+            .can_serve_ibd(node.peer)
+            .await
+            .unwrap()
+    );
 }
 
 async fn unsolicited_genesis() -> (Wired, [u8; 32], BlockHeader) {
@@ -746,6 +1171,7 @@ async fn unsolicited_header_rejects_timestamp_at_or_before_parent_mtp() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsolicited_pending_parent_timestamp_feeds_the_median() {
+    let _gate = HeaderGateGuard::open().await;
     let (node, tip, _) = unsolicited_genesis().await;
     let first = BlockHeader {
         version: 4,
@@ -1480,6 +1906,7 @@ async fn empty_locator_getheaders_does_not_take_an_ibd_slot() {
 async fn unsolicited_header_without_proof_is_not_stored() {
     use crate::network::protocol::HeadersMessage;
 
+    let _gate = HeaderGateGuard::open().await;
     let node = wired().await;
     let tip_hash = [4u8; 32];
     let tip = BlockHeader {
@@ -3639,6 +4066,13 @@ async fn disconnect_clears_the_in_flight_mempool_reply() {
         .lock()
         .unwrap()
         .extend([node.peer, other]);
+    node.manager
+        .peer_manager_mutex()
+        .lock()
+        .await
+        .get_peer_mut(&TransportAddr::Tcp(node.peer))
+        .unwrap()
+        .shutdown_connection();
     crate::network::network_message_dispatch::handle_network_message(
         &node.manager,
         crate::network::NetworkMessage::PeerDisconnected(TransportAddr::Tcp(node.peer)),
@@ -4030,6 +4464,13 @@ async fn a_departed_cmpctblock_owner_hands_off_to_another_announcer() {
         .await
         .unwrap();
 
+    node.manager
+        .peer_manager_mutex()
+        .lock()
+        .await
+        .get_peer_mut(&TransportAddr::Tcp(node.peer))
+        .unwrap()
+        .shutdown_connection();
     crate::network::network_message_dispatch::handle_network_message(
         &node.manager,
         NetworkMessage::PeerDisconnected(TransportAddr::Tcp(node.peer)),

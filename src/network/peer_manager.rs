@@ -99,13 +99,16 @@ impl PeerManager {
         Ok(())
     }
 
-    pub fn add_peer(&mut self, addr: TransportAddr, peer: peer::Peer) -> Result<()> {
-        if self.peers.len() >= self.max_peers {
+    pub fn add_peer(&mut self, addr: TransportAddr, mut peer: peer::Peer) -> Result<()> {
+        if self.peers.len() >= self.max_peers && !self.peers.contains_key(&addr) {
+            peer.shutdown_connection();
             return Err(anyhow::anyhow!("Maximum peer limit reached"));
         }
         #[cfg(feature = "iroh")]
         self.iroh_slots.remove(&addr);
-        self.peers.insert(addr, peer);
+        if let Some(mut old) = self.peers.insert(addr, peer) {
+            old.shutdown_connection();
+        }
         Ok(())
     }
 
