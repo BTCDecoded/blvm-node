@@ -2128,7 +2128,6 @@ mod module_dispatch_tests {
             ipc.issue_module_id_with_protocol_and_name(&id, 0, "e2e");
             ipc.record_module_pid(&id, std::process::id());
             let hub = manager.api_hub_arc().unwrap();
-            let mut hub = hub.lock().await;
             let mut permissions = PermissionSet::new();
             permissions.add(Permission::RegisterRpcEndpoint);
             hub.register_module_permissions(id.clone(), permissions);

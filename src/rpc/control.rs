@@ -453,7 +453,7 @@ impl ControlRpc {
                 );
                 let fetch_result: Result<Vec<u8>, crate::module::traits::ModuleError> =
                     if let Some(hub) = hub_arc {
-                        let node_api = hub.lock().await.node_api();
+                        let node_api = hub.node_api();
                         node_api
                             .call_module(
                                 Some("blvm-marketplace"),
@@ -601,7 +601,7 @@ impl ControlRpc {
         let Some(hub) = manager.api_hub_arc() else {
             return Ok(json!([]));
         };
-        let entries = hub.lock().await.get_audit_log(limit);
+        let entries = hub.get_audit_log(limit);
         Ok(json!(entries))
     }
 

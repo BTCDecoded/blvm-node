@@ -72,6 +72,8 @@ use super::transport::TransportAddr;
 pub struct PeerManager {
     peers: HashMap<TransportAddr, peer::Peer>,
     max_peers: usize,
+    /// Inbound handshakes that have reserved a slot but are not in `peers` yet.
+    pending_inbound: usize,
     /// Inbound Iroh slots, held for as long as their connection is in `peers`.
     #[cfg(feature = "iroh")]
     iroh_slots: HashMap<TransportAddr, super::startup::IrohInboundSlot>,
@@ -82,6 +84,7 @@ impl PeerManager {
         Self {
             peers: HashMap::new(),
             max_peers,
+            pending_inbound: 0,
             #[cfg(feature = "iroh")]
             iroh_slots: HashMap::new(),
         }
@@ -94,9 +97,60 @@ impl PeerManager {
         peer: peer::Peer,
         slot: super::startup::IrohInboundSlot,
     ) -> Result<()> {
-        self.add_peer(addr.clone(), peer)?;
+        self.add_inbound_peer(addr.clone(), peer)?;
         self.iroh_slots.insert(addr, slot);
         Ok(())
+    }
+
+    /// Insert an inbound peer that already holds a reservation from [`Self::admit_inbound`].
+    pub(crate) fn add_inbound_peer(
+        &mut self,
+        addr: TransportAddr,
+        mut peer: peer::Peer,
+    ) -> Result<()> {
+        if self.pending_inbound == 0 {
+            peer.shutdown_connection();
+            return Err(anyhow::anyhow!("Inbound peer slot was not reserved"));
+        }
+        self.add_peer(addr, peer)?;
+        self.pending_inbound -= 1;
+        Ok(())
+    }
+
+    /// Reserve one inbound slot, evicting an inbound peer when the inbound table is full.
+    ///
+    /// Pending handshakes count against both `max_peers` and `max_inbound_peers`.
+    pub(crate) fn admit_inbound(&mut self) -> (bool, Option<TransportAddr>) {
+        if self.try_reserve_inbound() {
+            return (true, None);
+        }
+        let Some(victim) = self.select_inbound_eviction_candidate() else {
+            return (false, None);
+        };
+        if let Some(peer) = self.get_peer_mut(&victim) {
+            peer.shutdown_connection();
+        }
+        self.remove_peer(&victim);
+        if self.try_reserve_inbound() {
+            (true, Some(victim))
+        } else {
+            (false, Some(victim))
+        }
+    }
+
+    fn try_reserve_inbound(&mut self) -> bool {
+        if self.peers.len() + self.pending_inbound >= self.max_peers {
+            return false;
+        }
+        if self.inbound_count() + self.pending_inbound >= self.max_inbound_peers() {
+            return false;
+        }
+        self.pending_inbound += 1;
+        true
+    }
+
+    pub(crate) fn release_inbound_reservation(&mut self) {
+        self.pending_inbound = self.pending_inbound.saturating_sub(1);
     }
 
     pub fn add_peer(&mut self, addr: TransportAddr, mut peer: peer::Peer) -> Result<()> {
@@ -274,7 +328,8 @@ impl PeerManager {
 
     /// True if a new inbound peer can be accepted without intruding on reserved outbound slots.
     pub(crate) fn can_accept_inbound(&self) -> bool {
-        self.peers.len() < self.max_peers && self.inbound_count() < self.max_inbound_peers()
+        self.peers.len() + self.pending_inbound < self.max_peers
+            && self.inbound_count() + self.pending_inbound < self.max_inbound_peers()
     }
 
     /// Select one inbound peer to evict when the inbound table is full.
@@ -655,5 +710,51 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(198, 51, 0, 1)),
             "recent block announcer must be protected"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_inbound_reservations_count_against_the_inbound_cap() {
+        let mut pm = PeerManager::new(16);
+        assert_eq!(pm.max_inbound_peers(), 8);
+        for _ in 0..8 {
+            assert!(pm.admit_inbound().0);
+        }
+        assert!(!pm.can_accept_inbound());
+        assert!(!pm.admit_inbound().0);
+
+        let outbound = test_peer(1, true).await;
+        pm.add_peer(
+            TransportAddr::Tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8333)),
+            outbound,
+        )
+        .expect("outbound insert must not need an inbound reservation");
+
+        pm.release_inbound_reservation();
+        assert!(pm.can_accept_inbound());
+        assert!(pm.admit_inbound().0);
+
+        let inbound = test_peer(2, false).await;
+        pm.add_inbound_peer(
+            TransportAddr::Tcp(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
+                8334,
+            )),
+            inbound,
+        )
+        .unwrap();
+        assert_eq!(pm.pending_inbound, 7);
+
+        let mut fresh = PeerManager::new(16);
+        let unreserved = test_peer(3, false).await;
+        let err = fresh
+            .add_inbound_peer(
+                TransportAddr::Tcp(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+                    8335,
+                )),
+                unreserved,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("not reserved"));
     }
 }

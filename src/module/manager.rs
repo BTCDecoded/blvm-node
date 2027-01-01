@@ -55,7 +55,7 @@ pub struct ModuleManager {
     /// Event manager for module event subscriptions
     event_manager: Arc<EventManager>,
     /// API hub for request routing
-    api_hub: Option<Arc<tokio::sync::Mutex<crate::module::api::hub::ModuleApiHub>>>,
+    api_hub: Option<Arc<crate::module::api::hub::ModuleApiHub>>,
     /// Module registry for fetching modules via P2P
     module_registry: Option<Arc<crate::module::registry::client::ModuleRegistry>>,
     /// WASM loader (injected by binary; e.g. from blvm-sdk)
@@ -198,7 +198,7 @@ impl WasmInvoker for ManagerWasmInvoker {
 
 #[cfg(feature = "wasm-modules")]
 fn wasm_host_node_call_blocking(
-    hub: &Arc<tokio::sync::Mutex<ModuleApiHub>>,
+    hub: &Arc<ModuleApiHub>,
     module_name: &str,
     method: &str,
     args: &str,
@@ -211,7 +211,6 @@ fn wasm_host_node_call_blocking(
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result = runtime.block_on(async move {
-            let hub = hub.lock().await;
             match method.as_str() {
                 "get_block_height" => hub
                     .wasm_host_get_block_height(&module_name)
@@ -640,6 +639,29 @@ impl ModuleManager {
         merged
     }
 
+    /// Host sandbox keys. Module manifests and `config.toml` cannot set these.
+    fn apply_operator_wasm_limits(&self, module_name: &str, config: &mut HashMap<String, String>) {
+        const WASM_LIMIT_KEYS: [&str; 5] = [
+            "wasm_max_linear_memory_bytes",
+            "wasm_fuel_per_invocation",
+            "wasm_max_instances",
+            "wasm_max_tables",
+            "wasm_max_memories",
+        ];
+        for key in WASM_LIMIT_KEYS {
+            config.remove(key);
+        }
+        if let Ok(guard) = self.module_config_overrides.read()
+            && let Some(overrides) = guard.get(module_name)
+        {
+            for key in WASM_LIMIT_KEYS {
+                if let Some(value) = overrides.get(key) {
+                    config.insert(key.to_string(), value.clone());
+                }
+            }
+        }
+    }
+
     /// Set module registry for fetching modules via P2P
     pub fn with_module_registry(
         mut self,
@@ -745,13 +767,11 @@ impl ModuleManager {
     ///     manager.api_hub_arc()
     /// }; // mgr lock released here
     /// if let Some(hub) = hub_arc {
-    ///     let node_api = hub.lock().await.node_api();
+    ///     let node_api = hub.node_api();
     ///     let resp = node_api.call_module(Some(target), method, params).await?;
     /// }
     /// ```
-    pub fn api_hub_arc(
-        &self,
-    ) -> Option<Arc<tokio::sync::Mutex<crate::module::api::hub::ModuleApiHub>>> {
+    pub fn api_hub_arc(&self) -> Option<Arc<crate::module::api::hub::ModuleApiHub>> {
         self.api_hub.clone()
     }
 
@@ -767,14 +787,9 @@ impl ModuleManager {
         info!("Starting module manager");
 
         // Create API hub
-        let api_hub = Arc::new(tokio::sync::Mutex::new(ModuleApiHub::new(Arc::clone(
-            &node_api,
-        ))));
-        {
-            let mut hub = api_hub.lock().await;
-            hub.set_http_policy(self.http_policy.clone());
-            hub.set_service_host(self.service_host.clone());
-        }
+        let api_hub = Arc::new(ModuleApiHub::new(Arc::clone(&node_api)));
+        api_hub.set_http_policy(self.http_policy.clone());
+        api_hub.set_service_host(self.service_host.clone());
         self.api_hub = Some(Arc::clone(&api_hub));
 
         // Start IPC server in background task (Unix only: domain sockets)
@@ -892,16 +907,15 @@ impl ModuleManager {
                         rpc_server.unregister_all_for_module(module_id).await;
                     }
                     if let Some(ref hub) = api_hub {
-                        let mut h = hub.lock().await;
-                        if let Err(e) = h.clear_module_service_bits(&module_name).await {
+                        if let Err(e) = hub.clear_module_service_bits(&module_name).await {
                             warn!(
                                 "Failed to clear service bits for crashed module {}: {}",
                                 module_name, e
                             );
                         }
-                        h.unregister_module(&module_name).await;
+                        hub.unregister_module(&module_name).await;
                         if let Some(module_id) = crashed_module_id.as_deref() {
-                            h.unregister_module(module_id).await;
+                            hub.unregister_module(module_id).await;
                         }
                     }
 
@@ -1017,9 +1031,8 @@ impl ModuleManager {
                                 rpc_server.unregister_all_for_module(&module_id).await;
                             }
                             if let Some(ref hub) = api_hub {
-                                let mut h = hub.lock().await;
-                                h.unregister_module(&dependent).await;
-                                h.unregister_module(&module_id).await;
+                                hub.unregister_module(&dependent).await;
+                                hub.unregister_module(&module_id).await;
                             }
                         }
                     }
@@ -1125,6 +1138,7 @@ impl ModuleManager {
         let mut merged_config = self.merge_module_config(module_name, config);
         self.apply_node_p2p_listen_to_module_config(&mut merged_config);
         merged_config.insert("version".to_string(), metadata.version.clone());
+        self.apply_operator_wasm_limits(module_name, &mut merged_config);
         let config_for_wasm = merged_config.clone();
         let context = ModuleContext::new(
             module_id.clone(),
@@ -1168,10 +1182,8 @@ impl ModuleManager {
 
                 if let Some(ref api_hub) = self.api_hub {
                     let permissions = Self::parse_permissions_from_metadata(&metadata);
-                    let mut hub_guard = api_hub.lock().await;
-                    hub_guard.register_module_permissions(module_name.to_string(), permissions);
-                    hub_guard.register_rpc_overrides(module_name, metadata.rpc_overrides.clone());
-                    drop(hub_guard);
+                    api_hub.register_module_permissions(module_name.to_string(), permissions);
+                    api_hub.register_rpc_overrides(module_name, metadata.rpc_overrides.clone());
                     let hub = Arc::clone(api_hub);
                     let call_name = module_name.to_string();
                     instance.set_host_node_call(std::sync::Arc::new(move |method, args| {
@@ -1270,10 +1282,7 @@ impl ModuleManager {
         // Store declared overrides before spawn. The child can handshake and
         // call RegisterCoreRpcOverride as soon as its session is up.
         if let Some(ref api_hub) = self.api_hub {
-            api_hub
-                .lock()
-                .await
-                .register_rpc_overrides(&module_id, metadata.rpc_overrides.clone());
+            api_hub.register_rpc_overrides(&module_id, metadata.rpc_overrides.clone());
         }
         #[cfg(unix)]
         if let Some(handle) = &self.ipc_handle {
@@ -1295,7 +1304,7 @@ impl ModuleManager {
                     handle.revoke_module_id(&module_id);
                 }
                 if let Some(ref api_hub) = self.api_hub {
-                    api_hub.lock().await.unregister_module(&module_id).await;
+                    api_hub.unregister_module(&module_id).await;
                 }
                 return Err(error);
             }
@@ -1331,7 +1340,7 @@ impl ModuleManager {
                 handle.revoke_module_id(&monitor_module_id);
             }
             if let Some(hub) = monitor_hub {
-                hub.lock().await.unregister_module(&monitor_module_id).await;
+                hub.unregister_module(&monitor_module_id).await;
             }
         });
 
@@ -1412,7 +1421,7 @@ impl ModuleManager {
                 ipc.revoke_module_id(&metrics_id);
             }
             if let Some(ref hub) = self.api_hub {
-                hub.lock().await.unregister_module(&metrics_id).await;
+                hub.unregister_module(&metrics_id).await;
             }
             self.service_host.forget(module_name).await;
             if let Some(estimator) = &self.fee_estimator {
@@ -1498,14 +1507,13 @@ impl ModuleManager {
 
             // Unregister permissions and rate limiters (API hub)
             if let Some(ref api_hub) = self.api_hub {
-                let mut hub = api_hub.lock().await;
-                if let Err(e) = hub.clear_module_service_bits(module_name).await {
+                if let Err(e) = api_hub.clear_module_service_bits(module_name).await {
                     warn!(
                         "Failed to clear service bits for unloaded module {}: {}",
                         module_name, e
                     );
                 }
-                hub.unregister_module(module_name).await;
+                api_hub.unregister_module(module_name).await;
             }
 
             // Publish ModuleUnloaded event for dependent modules to react
@@ -2508,9 +2516,7 @@ impl ModuleManager {
         let permissions = Self::parse_permissions_from_metadata(metadata);
         let chain_tip_heartbeat = permissions.has(&Permission::ReadChainState);
         if let Some(ref hub) = self.api_hub {
-            hub.lock()
-                .await
-                .register_module_permissions(module_id.to_owned(), permissions);
+            hub.register_module_permissions(module_id.to_owned(), permissions);
         }
         chain_tip_heartbeat
     }
@@ -2703,6 +2709,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn wasm_limit_keys_come_only_from_operator_overrides() {
+        let temp = std::env::temp_dir().join("blvm_module_wasm_limits");
+        std::fs::create_dir_all(&temp).unwrap();
+        let manager = ModuleManager::new(&temp, &temp, &temp);
+
+        let mut from_module = HashMap::new();
+        from_module.insert(
+            "wasm_max_linear_memory_bytes".to_string(),
+            "999999999".to_string(),
+        );
+        from_module.insert("wasm_fuel_per_invocation".to_string(), "1".to_string());
+        manager.apply_operator_wasm_limits("fees", &mut from_module);
+        assert!(!from_module.contains_key("wasm_max_linear_memory_bytes"));
+        assert!(!from_module.contains_key("wasm_fuel_per_invocation"));
+
+        let mut operator = HashMap::new();
+        operator.insert(
+            "wasm_max_linear_memory_bytes".to_string(),
+            "1048576".to_string(),
+        );
+        let mut overrides = HashMap::new();
+        overrides.insert("fees".to_string(), operator);
+        manager.set_module_config_overrides(overrides);
+
+        let mut merged = HashMap::new();
+        merged.insert(
+            "wasm_max_linear_memory_bytes".to_string(),
+            "999999999".to_string(),
+        );
+        merged.insert("wasm_max_instances".to_string(), "99".to_string());
+        manager.apply_operator_wasm_limits("fees", &mut merged);
+        assert_eq!(
+            merged.get("wasm_max_linear_memory_bytes"),
+            Some(&"1048576".to_string())
+        );
+        assert!(!merged.contains_key("wasm_max_instances"));
+    }
+
     /// When wasm-modules feature is disabled, loading a .wasm file must return a clear error.
     #[cfg(not(feature = "wasm-modules"))]
     #[tokio::test]
@@ -2816,7 +2861,7 @@ entry_point = "{name}"
             Some(Arc::new(MempoolManager::new())),
             None,
         );
-        let hub = Arc::new(Mutex::new(ModuleApiHub::new(Arc::new(node))));
+        let hub = Arc::new(ModuleApiHub::new(Arc::new(node)));
         manager.api_hub = Some(Arc::clone(&hub));
         let metadata = ModuleMetadata {
             name: "publisher".into(),
@@ -2837,23 +2882,13 @@ entry_point = "{name}"
             request_type: MessageType::GetMempoolTransaction,
             payload: RequestPayload::GetMempoolTransaction { tx_hash: [0; 32] },
         };
-        let response = hub
-            .lock()
-            .await
-            .handle_request(instance, read())
-            .await
-            .unwrap();
+        let response = hub.handle_request(instance, read()).await.unwrap();
         assert!(matches!(
             response.payload,
             Some(ResponsePayload::MempoolTransaction(None))
         ));
         let other = "publisher_fedcba9876543210fedcba9876543210";
-        let denied = hub
-            .lock()
-            .await
-            .handle_request(other, read())
-            .await
-            .unwrap_err();
+        let denied = hub.handle_request(other, read()).await.unwrap_err();
         assert!(denied.to_string().contains("ReadMempool"));
 
         manager.modules.lock().await.insert(
@@ -2870,12 +2905,7 @@ entry_point = "{name}"
             },
         );
         manager.unload_module("publisher").await.unwrap();
-        let denied = hub
-            .lock()
-            .await
-            .handle_request(instance, read())
-            .await
-            .unwrap_err();
+        let denied = hub.handle_request(instance, read()).await.unwrap_err();
         assert!(denied.to_string().contains("ReadMempool"));
     }
 

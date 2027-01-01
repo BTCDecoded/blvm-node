@@ -45,13 +45,15 @@ async fn getmoduleaudit_returns_hub_entries() {
     std::fs::create_dir_all(&socket_dir).unwrap();
     let mut manager = ModuleManager::new(&modules_dir, &data_dir, &socket_dir);
     manager
-        .start(temp.path().join("node.sock"), Arc::new(MockNodeAPI))
+        .start(
+            temp.path().join("node.sock"),
+            Arc::new(MockNodeAPI::default()),
+        )
         .await
         .unwrap();
 
     let hub = manager.api_hub_arc().expect("hub");
     {
-        let mut hub = hub.lock().await;
         let mut permissions = PermissionSet::new();
         permissions.add(Permission::ReadChainState);
         hub.register_module_permissions("test-module".to_string(), permissions);

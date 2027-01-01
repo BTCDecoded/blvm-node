@@ -23,7 +23,7 @@ pub struct ModuleApiHub {
     /// Request validator for consensus protection
     request_validator: RequestValidator,
     /// Request audit log (for security tracking) - bounded to last 1000 entries
-    audit_log: VecDeque<AuditEntry>,
+    audit_log: std::sync::Mutex<VecDeque<AuditEntry>>,
     /// Maximum audit log size
     max_audit_entries: usize,
     /// Per-module rate limiters (token bucket algorithm, same as RPC)
@@ -35,9 +35,9 @@ pub struct ModuleApiHub {
     /// Outbound HTTP broker. Default policy is deny.
     http_broker: crate::module::http::HttpBroker,
     /// Inbound listeners. `start` installs the manager's host.
-    service_host: crate::module::services::ServiceHost,
+    service_host: std::sync::RwLock<crate::module::services::ServiceHost>,
     /// Manifest `rpc_overrides` keyed by the id the hub sees on requests.
-    rpc_overrides: HashMap<String, Vec<String>>,
+    rpc_overrides: std::sync::Mutex<HashMap<String, Vec<String>>>,
 }
 
 /// Audit entry for tracking module API usage
@@ -112,30 +112,40 @@ impl ModuleApiHub {
             node_api,
             permission_checker: PermissionChecker::new(),
             request_validator: RequestValidator::new(),
-            audit_log: VecDeque::new(),
+            audit_log: std::sync::Mutex::new(VecDeque::new()),
             max_audit_entries: 1000,
             rate_limiters: Arc::new(Mutex::new(HashMap::new())),
             default_rate_limit_burst: 1000, // Higher than RPC (modules may make more calls)
             default_rate_limit_rate: 100,   // 100 req/sec per module
             http_broker: crate::module::http::HttpBroker::default(),
-            service_host: crate::module::services::ServiceHost::new(),
-            rpc_overrides: HashMap::new(),
+            service_host: std::sync::RwLock::new(crate::module::services::ServiceHost::new()),
+            rpc_overrides: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
+    fn service_host(&self) -> crate::module::services::ServiceHost {
+        self.service_host
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Record the core RPC methods this module declared in its manifest.
-    pub fn register_rpc_overrides(&mut self, module_id: &str, methods: Vec<String>) {
-        self.rpc_overrides.insert(module_id.to_string(), methods);
+    pub fn register_rpc_overrides(&self, module_id: &str, methods: Vec<String>) {
+        self.rpc_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(module_id.to_string(), methods);
     }
 
     /// Operator allow-list and optional proxy for the HTTP broker.
-    pub fn set_http_policy(&mut self, policy: crate::module::http::HttpPolicy) {
+    pub fn set_http_policy(&self, policy: crate::module::http::HttpPolicy) {
         self.http_broker.set_policy(policy);
     }
 
     /// Share the manager's listener table so `StreamSend` reaches the socket.
-    pub fn set_service_host(&mut self, host: crate::module::services::ServiceHost) {
-        self.service_host = host;
+    pub fn set_service_host(&self, host: crate::module::services::ServiceHost) {
+        *self.service_host.write().unwrap_or_else(|e| e.into_inner()) = host;
     }
 
     /// Create a new rate limiter (reuses same algorithm as RpcRateLimiter)
@@ -199,7 +209,7 @@ impl ModuleApiHub {
 
     /// Register a module's permissions
     pub fn register_module_permissions(
-        &mut self,
+        &self,
         module_id: String,
         permissions: crate::module::security::permissions::PermissionSet,
     ) {
@@ -208,10 +218,13 @@ impl ModuleApiHub {
     }
 
     /// Unregister a module (permissions + rate limiters) when it unloads.
-    pub async fn unregister_module(&mut self, module_name: &str) {
+    pub async fn unregister_module(&self, module_name: &str) {
         self.permission_checker
             .unregister_module_permissions(module_name);
-        self.rpc_overrides.remove(module_name);
+        self.rpc_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(module_name);
         let mut limiters = self.rate_limiters.lock().await;
         limiters.retain(|id, _| id != module_name && !id.starts_with(&format!("{module_name}_")));
     }
@@ -241,7 +254,7 @@ impl ModuleApiHub {
 
     /// Handle a request from a module
     pub async fn handle_request(
-        &mut self,
+        &self,
         module_id: &str,
         request: RequestMessage,
     ) -> Result<ResponseMessage, ModuleError> {
@@ -253,7 +266,7 @@ impl ModuleApiHub {
     }
 
     async fn handle_request_scoped(
-        &mut self,
+        &self,
         module_id: &str,
         request: RequestMessage,
     ) -> Result<ResponseMessage, ModuleError> {
@@ -740,6 +753,8 @@ impl ModuleApiHub {
             } => {
                 let declared = self
                     .rpc_overrides
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
                     .get(module_id)
                     .map(|methods| methods.iter().any(|declared| declared == method))
                     .unwrap_or(false);
@@ -914,7 +929,7 @@ impl ModuleApiHub {
             }
             RequestPayload::StreamSend { conn_id, bytes } => {
                 let name = crate::module::module_name_from_id(module_id);
-                match self.service_host.write(name, *conn_id, bytes).await {
+                match self.service_host().write(name, *conn_id, bytes).await {
                     Ok(()) => {
                         self.log_audit(
                             module_id.to_string(),
@@ -985,7 +1000,7 @@ impl ModuleApiHub {
             },
             RequestPayload::StreamClose { conn_id } => {
                 let name = crate::module::module_name_from_id(module_id);
-                match self.service_host.close(name, *conn_id).await {
+                match self.service_host().close(name, *conn_id).await {
                     Ok(()) => {
                         self.log_audit(
                             module_id.to_string(),
@@ -1138,7 +1153,7 @@ impl ModuleApiHub {
 
     /// Log an audit entry
     fn log_audit(
-        &mut self,
+        &self,
         module_id: String,
         api_call: String,
         success: bool,
@@ -1157,11 +1172,14 @@ impl ModuleApiHub {
         };
 
         // Store in-memory log (for programmatic access)
-        self.audit_log.push_back(entry.clone());
+        {
+            let mut audit_log = self.audit_log.lock().unwrap_or_else(|e| e.into_inner());
+            audit_log.push_back(entry.clone());
 
-        // Limit log size (keep last N entries)
-        while self.audit_log.len() > self.max_audit_entries {
-            self.audit_log.pop_front();
+            // Limit log size (keep last N entries)
+            while audit_log.len() > self.max_audit_entries {
+                audit_log.pop_front();
+            }
         }
 
         // Log to structured logging for monitoring
@@ -1187,7 +1205,8 @@ impl ModuleApiHub {
 
     /// Get audit log (for debugging/monitoring)
     pub fn get_audit_log(&self, limit: usize) -> Vec<AuditEntry> {
-        let start = self.audit_log.len().saturating_sub(limit);
-        self.audit_log.range(start..).cloned().collect()
+        let audit_log = self.audit_log.lock().unwrap_or_else(|e| e.into_inner());
+        let start = audit_log.len().saturating_sub(limit);
+        audit_log.range(start..).cloned().collect()
     }
 }

@@ -14,15 +14,15 @@ use stub_node_api::MockNodeAPI;
 
 #[tokio::test]
 async fn test_module_api_hub_new() {
-    let node_api = Arc::new(MockNodeAPI);
+    let node_api = Arc::new(MockNodeAPI::default());
     let hub = ModuleApiHub::new(node_api);
     // Hub should be created successfully
 }
 
 #[tokio::test]
 async fn test_module_api_hub_register_permissions() {
-    let node_api = Arc::new(MockNodeAPI);
-    let mut hub = ModuleApiHub::new(node_api);
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = ModuleApiHub::new(node_api);
 
     let mut permissions = PermissionSet::new();
     permissions.add(Permission::ReadBlockchain);
@@ -33,8 +33,8 @@ async fn test_module_api_hub_register_permissions() {
 
 #[tokio::test]
 async fn test_module_api_hub_handle_handshake() {
-    let node_api = Arc::new(MockNodeAPI);
-    let mut hub = ModuleApiHub::new(node_api);
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = ModuleApiHub::new(node_api);
 
     use blvm_node::module::ipc::protocol::MessageType;
     let request = RequestMessage {
@@ -63,8 +63,8 @@ async fn test_module_api_hub_handle_handshake() {
 
 #[tokio::test]
 async fn test_module_api_hub_handle_handshake_id_mismatch() {
-    let node_api = Arc::new(MockNodeAPI);
-    let mut hub = ModuleApiHub::new(node_api);
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = ModuleApiHub::new(node_api);
 
     use blvm_node::module::ipc::protocol::MessageType;
     let request = RequestMessage {
@@ -87,8 +87,8 @@ async fn test_module_api_hub_handle_handshake_id_mismatch() {
 
 #[tokio::test]
 async fn test_module_api_hub_handle_get_chain_tip() {
-    let node_api = Arc::new(MockNodeAPI);
-    let mut hub = ModuleApiHub::new(node_api);
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = ModuleApiHub::new(node_api);
 
     // Register permissions (GetChainTip requires ReadChainState)
     let mut permissions = PermissionSet::new();
@@ -118,8 +118,8 @@ async fn test_module_api_hub_handle_get_chain_tip() {
 
 #[tokio::test]
 async fn test_module_api_hub_handle_get_block() {
-    let node_api = Arc::new(MockNodeAPI);
-    let mut hub = ModuleApiHub::new(node_api);
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = ModuleApiHub::new(node_api);
 
     // Register permissions
     let mut permissions = PermissionSet::new();
@@ -151,8 +151,8 @@ async fn test_module_api_hub_handle_get_block() {
 
 #[tokio::test]
 async fn test_module_api_hub_handle_get_block_header() {
-    let node_api = Arc::new(MockNodeAPI);
-    let mut hub = ModuleApiHub::new(node_api);
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = ModuleApiHub::new(node_api);
 
     // Register permissions
     let mut permissions = PermissionSet::new();
@@ -184,8 +184,8 @@ async fn test_module_api_hub_handle_get_block_header() {
 
 #[tokio::test]
 async fn test_module_api_hub_handle_get_transaction() {
-    let node_api = Arc::new(MockNodeAPI);
-    let mut hub = ModuleApiHub::new(node_api);
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = ModuleApiHub::new(node_api);
 
     // Register permissions
     let mut permissions = PermissionSet::new();
@@ -217,8 +217,8 @@ async fn test_module_api_hub_handle_get_transaction() {
 
 #[tokio::test]
 async fn test_module_api_hub_handle_has_transaction() {
-    let node_api = Arc::new(MockNodeAPI);
-    let mut hub = ModuleApiHub::new(node_api);
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = ModuleApiHub::new(node_api);
 
     // Register permissions
     let mut permissions = PermissionSet::new();
@@ -250,8 +250,8 @@ async fn test_module_api_hub_handle_has_transaction() {
 
 #[tokio::test]
 async fn test_module_api_hub_handle_get_block_height() {
-    let node_api = Arc::new(MockNodeAPI);
-    let mut hub = ModuleApiHub::new(node_api);
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = ModuleApiHub::new(node_api);
 
     // Register permissions (GetBlockHeight requires ReadChainState)
     let mut permissions = PermissionSet::new();
@@ -281,8 +281,8 @@ async fn test_module_api_hub_handle_get_block_height() {
 
 #[tokio::test]
 async fn test_module_api_hub_handle_get_utxo() {
-    let node_api = Arc::new(MockNodeAPI);
-    let mut hub = ModuleApiHub::new(node_api);
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = ModuleApiHub::new(node_api);
 
     // Register permissions (GetUtxo requires ReadUTXO)
     let mut permissions = PermissionSet::new();
@@ -317,8 +317,8 @@ async fn test_module_api_hub_handle_get_utxo() {
 
 #[tokio::test]
 async fn test_module_api_hub_handle_subscribe_events() {
-    let node_api = Arc::new(MockNodeAPI);
-    let mut hub = ModuleApiHub::new(node_api);
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = ModuleApiHub::new(node_api);
 
     // Register permissions
     let mut permissions = PermissionSet::new();
@@ -350,8 +350,8 @@ async fn test_module_api_hub_handle_subscribe_events() {
 
 #[tokio::test]
 async fn test_module_api_hub_permission_denied() {
-    let node_api = Arc::new(MockNodeAPI);
-    let mut hub = ModuleApiHub::new(node_api);
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = ModuleApiHub::new(node_api);
 
     // Register empty permissions to override defaults and test permission denied
     let empty_permissions = PermissionSet::new();
@@ -378,8 +378,8 @@ async fn test_module_api_hub_permission_denied() {
 
 #[tokio::test]
 async fn test_module_api_hub_audit_log() {
-    let node_api = Arc::new(MockNodeAPI);
-    let mut hub = ModuleApiHub::new(node_api);
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = ModuleApiHub::new(node_api);
 
     // Register permissions (GetChainTip requires ReadChainState)
     let mut permissions = PermissionSet::new();
@@ -406,8 +406,8 @@ async fn test_module_api_hub_audit_log() {
 
 #[tokio::test]
 async fn test_module_api_hub_audit_log_limit() {
-    let node_api = Arc::new(MockNodeAPI);
-    let mut hub = ModuleApiHub::new(node_api);
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = ModuleApiHub::new(node_api);
 
     // Register permissions
     let mut permissions = PermissionSet::new();
@@ -432,8 +432,8 @@ async fn test_module_api_hub_audit_log_limit() {
 
 #[tokio::test]
 async fn hub_rejects_core_rpc_override_missing_from_manifest() {
-    let node_api = Arc::new(MockNodeAPI);
-    let mut hub = ModuleApiHub::new(node_api);
+    let node_api = Arc::new(MockNodeAPI::default());
+    let hub = ModuleApiHub::new(node_api);
 
     let mut permissions = PermissionSet::new();
     permissions.add(Permission::RegisterRpcEndpoint);
@@ -466,4 +466,51 @@ async fn hub_rejects_core_rpc_override_missing_from_manifest() {
     hub.register_rpc_overrides("test-module", vec!["analyzepsbt".to_string()]);
     let declared = hub.handle_request("test-module", request).await.unwrap();
     assert!(declared.success, "{declared:?}");
+}
+
+#[tokio::test]
+async fn slow_hub_request_does_not_block_a_second_request() {
+    let node_api = Arc::new(MockNodeAPI::default());
+    node_api.set_height_delay_ms(400);
+    let hub = Arc::new(ModuleApiHub::new(Arc::clone(&node_api)));
+
+    let mut permissions = PermissionSet::new();
+    permissions.add(Permission::ReadChainState);
+    hub.register_module_permissions("slow-mod".to_string(), permissions.clone());
+    hub.register_module_permissions("fast-mod".to_string(), permissions);
+
+    use blvm_node::module::ipc::protocol::MessageType;
+    let slow = {
+        let hub = Arc::clone(&hub);
+        tokio::spawn(async move {
+            hub.handle_request(
+                "slow-mod",
+                RequestMessage {
+                    correlation_id: 1,
+                    request_type: MessageType::GetBlockHeight,
+                    payload: RequestPayload::GetBlockHeight,
+                },
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let started = std::time::Instant::now();
+    let fast = hub
+        .handle_request(
+            "fast-mod",
+            RequestMessage {
+                correlation_id: 2,
+                request_type: MessageType::GetChainTip,
+                payload: RequestPayload::GetChainTip,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(fast.success);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(250),
+        "second hub request waited on the slow call"
+    );
+    assert!(slow.await.unwrap().unwrap().success);
 }

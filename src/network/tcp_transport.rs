@@ -238,7 +238,8 @@ impl TransportConnection for TcpConnection {
         // - Payload (variable)
         // Header total: 24 bytes
 
-        // Read header (24 bytes)
+        // Read header (24 bytes). Idle peers may wait here between messages, so
+        // the 60s stall timeout applies only after a payload length is known.
         let mut header = [0u8; 24];
         match reader.read_exact(&mut header).await {
             Ok(_) => {}
@@ -263,6 +264,11 @@ impl TransportConnection for TcpConnection {
             if !crate::network::protocol::wire_checksum_ok(&header, &[]) {
                 return Err(anyhow::anyhow!("Invalid checksum"));
             }
+            if !crate::network::peer::reserve_transport_frame(header.len(), false).await {
+                return Err(anyhow::anyhow!("receive queue is full"));
+            }
+            let mut budget = crate::network::peer::RxBudgetGuard::new(header.len());
+            budget.disarm();
             return Ok(header.to_vec());
         }
 
@@ -274,9 +280,23 @@ impl TransportConnection for TcpConnection {
             ));
         }
 
+        let frame_len = 24 + payload_len;
+        let is_block = crate::network::parse_offload::is_block_frame(&header);
+        if !crate::network::peer::reserve_transport_frame(frame_len, is_block).await {
+            return Err(anyhow::anyhow!("receive queue is full"));
+        }
+        let mut budget = crate::network::peer::RxBudgetGuard::new(frame_len);
+
         // Read payload
         let mut payload = vec![0u8; payload_len];
-        reader.read_exact(&mut payload).await?;
+        let read = tokio::time::timeout(
+            crate::network::peer::FRAME_READ_TIMEOUT,
+            reader.read_exact(&mut payload),
+        )
+        .await;
+        if !matches!(read, Ok(Ok(_))) {
+            return Err(anyhow::anyhow!("payload read timed out or failed"));
+        }
 
         if !crate::network::protocol::wire_checksum_ok(&header, &payload) {
             return Err(anyhow::anyhow!("Invalid checksum"));
@@ -285,6 +305,7 @@ impl TransportConnection for TcpConnection {
         let mut message = header.to_vec();
         message.extend_from_slice(&payload);
 
+        budget.disarm();
         Ok(message)
     }
 
@@ -318,6 +339,10 @@ impl TransportConnection for TcpConnection {
             connected: std::sync::Arc::clone(&self.connected),
             max_message_length: self.max_message_length,
         }))
+    }
+
+    fn recv_accounts_rx(&self) -> bool {
+        true
     }
 }
 
@@ -359,6 +384,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(peer_rx)]
     async fn tcp_connection_clone_sends_while_recv_blocks() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -383,5 +409,81 @@ mod tests {
         write_half.close().await.unwrap();
         assert!(!write_half.is_connected());
         let _ = recv_task.await;
+    }
+
+    async fn wait_for_rx(pred: impl Fn(usize) -> bool, timeout: std::time::Duration) -> usize {
+        let start = std::time::Instant::now();
+        loop {
+            let now = crate::network::parse_offload::peer_rx_bytes();
+            if pred(now) {
+                return now;
+            }
+            if start.elapsed() > timeout {
+                panic!("peer RX bytes stayed at {now}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(peer_rx)]
+    async fn recv_reserves_rx_budget_before_returning_the_frame() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let frame = crate::network::protocol::ProtocolParser::serialize_command_payload(
+            "ping",
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+        )
+        .unwrap();
+        let frame_for_server = frame.clone();
+        tokio::spawn(async move {
+            let (mut server, _) = listener.accept().await.unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut server, &frame_for_server)
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut conn = TcpConnection::new(client, TransportAddr::Tcp(addr), 1024 * 1024);
+        assert!(conn.recv_accounts_rx());
+        let before = crate::network::parse_offload::peer_rx_bytes();
+        let got = conn.recv().await.unwrap();
+        assert_eq!(got, frame);
+        assert_eq!(
+            crate::network::parse_offload::peer_rx_bytes(),
+            before + frame.len()
+        );
+        crate::network::peer::release_frame_budget(frame.len());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(peer_rx)]
+    async fn aborted_payload_read_releases_rx_budget() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let frame =
+            crate::network::protocol::ProtocolParser::serialize_command_payload("ping", &[3u8; 16])
+                .unwrap();
+        let header = frame[..24].to_vec();
+        tokio::spawn(async move {
+            let (mut server, _) = listener.accept().await.unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut server, &header)
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut conn = TcpConnection::new(client, TransportAddr::Tcp(addr), 1024 * 1024);
+        let before = crate::network::parse_offload::peer_rx_bytes();
+        let read = tokio::spawn(async move { conn.recv().await });
+        wait_for_rx(
+            |now| now >= before + frame.len(),
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+        read.abort();
+        let _ = read.await;
+        wait_for_rx(|now| now <= before, std::time::Duration::from_secs(2)).await;
+        assert_eq!(crate::network::parse_offload::peer_rx_bytes(), before);
     }
 }

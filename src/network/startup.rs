@@ -138,20 +138,13 @@ pub(crate) async fn start_tcp_listener(nm: &NetworkManager, listen_addr: SocketA
                     };
                     let transport_addr_tcp = TransportAddr::Tcp(socket_addr);
 
-                    let (current_connections, inbound_allowed, evicted_victim) = {
+                    let (current_connections, inbound_allowed, evicted_victim, peer_slot) = {
                         let mut pm = peer_manager_clone.lock().await;
                         let count = pm.peer_count();
-                        if pm.can_accept_inbound() {
-                            (count, true, None)
-                        } else if let Some(victim) = pm.select_inbound_eviction_candidate() {
-                            if let Some(peer) = pm.get_peer_mut(&victim) {
-                                peer.shutdown_connection();
-                            }
-                            pm.remove_peer(&victim);
-                            (pm.peer_count(), true, Some(victim))
-                        } else {
-                            (count, false, None)
-                        }
+                        let (allowed, victim) = pm.admit_inbound();
+                        let slot =
+                            allowed.then(|| InboundPeerSlot::hold(Arc::clone(&peer_manager_clone)));
+                        (count, allowed, victim, slot)
                     };
                     if let Some(victim) = evicted_victim {
                         info!(
@@ -169,9 +162,14 @@ pub(crate) async fn start_tcp_listener(nm: &NetworkManager, listen_addr: SocketA
                             "Inbound connection limit reached (active: {}), rejecting connection from {}",
                             current_connections, socket_addr
                         );
+                        drop(peer_slot);
                         drop(stream);
                         continue;
                     }
+                    let Some(peer_slot) = peer_slot else {
+                        drop(stream);
+                        continue;
+                    };
                     let _ = peer_tx.send(NetworkMessage::PeerConnected(transport_addr_tcp.clone()));
 
                     let peer_tx_clone = peer_tx.clone();
@@ -179,6 +177,7 @@ pub(crate) async fn start_tcp_listener(nm: &NetworkManager, listen_addr: SocketA
                     let transport_addr_for_peer = transport_addr_tcp;
                     tokio::spawn(async move {
                         let inbound_slot = inbound_slot;
+                        let peer_slot = peer_slot;
                         #[cfg(feature = "bip324")]
                         let mut stream = stream;
                         #[cfg(feature = "bip324")]
@@ -204,11 +203,15 @@ pub(crate) async fn start_tcp_listener(nm: &NetworkManager, listen_addr: SocketA
                                 peer.set_ping_timeout_seconds(ping_timeout_secs);
                                 peer.set_inbound_slot(inbound_slot);
                                 let mut pm = peer_manager_for_peer.lock().await;
-                                if let Err(e) = pm.add_peer(transport_addr_for_peer.clone(), peer) {
+                                if let Err(e) =
+                                    pm.add_inbound_peer(transport_addr_for_peer.clone(), peer)
+                                {
                                     warn!("Failed to add peer {}: {}", socket_addr, e);
                                     let _ = peer_tx_clone.send(NetworkMessage::PeerDisconnected(
                                         transport_addr_for_peer.clone(),
                                     ));
+                                } else {
+                                    peer_slot.consume();
                                 }
                                 return;
                             }
@@ -232,13 +235,14 @@ pub(crate) async fn start_tcp_listener(nm: &NetworkManager, listen_addr: SocketA
                         peer.set_inbound_slot(inbound_slot);
 
                         let mut pm = peer_manager_for_peer.lock().await;
-                        if let Err(e) = pm.add_peer(transport_addr_for_peer.clone(), peer) {
+                        if let Err(e) = pm.add_inbound_peer(transport_addr_for_peer.clone(), peer) {
                             warn!("Failed to add peer {}: {}", socket_addr, e);
                             let _ = peer_tx_clone.send(NetworkMessage::PeerDisconnected(
                                 transport_addr_for_peer.clone(),
                             ));
                             return;
                         }
+                        peer_slot.consume();
                         info!(
                             "Successfully added peer {} (transport: {:?})",
                             socket_addr, transport_addr_for_peer
@@ -344,27 +348,45 @@ pub(crate) async fn start_quinn_listener(
                             };
                             let quinn_transport_addr = TransportAddr::Quinn(socket_addr);
 
-                            let current_connections = {
-                                let pm = peer_manager.lock().await;
-                                pm.peer_count()
+                            let (current_connections, inbound_allowed, evicted_victim, peer_slot) = {
+                                let mut pm = peer_manager.lock().await;
+                                let count = pm.peer_count();
+                                let (allowed, victim) = pm.admit_inbound();
+                                let slot = allowed
+                                    .then(|| InboundPeerSlot::hold(Arc::clone(&peer_manager)));
+                                (count, allowed, victim, slot)
                             };
-                            if !dos_protection
-                                .check_active_connections(current_connections)
-                                .await
+                            if let Some(victim) = evicted_victim {
+                                info!(
+                                    "Inbound table full: evicted inbound peer {:?} to accept Quinn {}",
+                                    victim, socket_addr
+                                );
+                                let _ = peer_tx.send(NetworkMessage::PeerDisconnected(victim));
+                            }
+                            if !inbound_allowed
+                                || !dos_protection
+                                    .check_active_connections(current_connections)
+                                    .await
                             {
                                 warn!(
                                     "Active connection limit exceeded, rejecting Quinn connection from {}",
                                     socket_addr
                                 );
+                                drop(peer_slot);
                                 drop(conn);
                                 continue;
                             }
+                            let Some(peer_slot) = peer_slot else {
+                                drop(conn);
+                                continue;
+                            };
                             let _ = peer_tx
                                 .send(NetworkMessage::PeerConnected(quinn_transport_addr.clone()));
 
                             let peer_tx_clone = peer_tx.clone();
                             let peer_manager_clone = Arc::clone(&peer_manager);
                             tokio::spawn(async move {
+                                let peer_slot = peer_slot;
                                 let quinn_addr = TransportAddr::Quinn(socket_addr);
                                 let quinn_addr_clone = quinn_addr.clone();
                                 let mut peer = peer::Peer::from_transport_connection(
@@ -376,13 +398,15 @@ pub(crate) async fn start_quinn_listener(
                                 peer.set_inbound_slot(inbound_slot);
 
                                 let mut pm = peer_manager_clone.lock().await;
-                                if let Err(e) = pm.add_peer(quinn_addr_clone.clone(), peer) {
+                                if let Err(e) = pm.add_inbound_peer(quinn_addr_clone.clone(), peer)
+                                {
                                     warn!("Failed to add Quinn peer {}: {}", socket_addr, e);
                                     let _ = peer_tx_clone.send(NetworkMessage::PeerDisconnected(
                                         quinn_addr_clone.clone(),
                                     ));
                                     return;
                                 }
+                                peer_slot.consume();
                                 info!("Successfully added Quinn peer {}", socket_addr);
                                 drop(pm);
                             });
@@ -441,6 +465,8 @@ pub(crate) async fn start_iroh_listener(
     let address_database = Arc::clone(nm.address_database());
     let socket_to_transport = Arc::clone(nm.socket_to_transport());
     let inbound_slots = IrohSlotCounts::default();
+    let iroh_global_admit = IrohGlobalAdmit::new();
+    let iroh_identity_admit = IrohIdentityAdmit::new();
     #[cfg(feature = "iroh")]
     let iroh_bans = Arc::clone(nm.iroh_bans());
 
@@ -472,42 +498,61 @@ pub(crate) async fn start_iroh_listener(
                         }
                     }
 
-                    let (current_connections, inbound_allowed) = {
-                        let pm = peer_manager.lock().await;
-                        (pm.peer_count(), pm.can_accept_inbound())
+                    let (current_connections, inbound_allowed, evicted_victim, peer_slot) = {
+                        let mut pm = peer_manager.lock().await;
+                        let count = pm.peer_count();
+                        let (allowed, victim) = pm.admit_inbound();
+                        let slot =
+                            allowed.then(|| InboundPeerSlot::hold(Arc::clone(&peer_manager)));
+                        (count, allowed, victim, slot)
                     };
+                    if let Some(victim) = evicted_victim {
+                        info!(
+                            "Inbound table full: evicted inbound peer {:?} to accept Iroh",
+                            victim
+                        );
+                        let _ = peer_tx.send(NetworkMessage::PeerDisconnected(victim));
+                    }
                     if !inbound_allowed
                         || !dos_protection
                             .check_active_connections(current_connections)
                             .await
                     {
                         warn!("Active connection limit exceeded, rejecting Iroh connection");
+                        drop(peer_slot);
                         drop(conn);
                         continue;
                     }
-
-                    // Per-node-ID rate limit for Iroh (no real IP; derive a synthetic
-                    // IP from the leading key bytes — same approach as the placeholder addr).
-                    let iroh_synthetic_ip: std::net::IpAddr = match &iroh_addr {
-                        TransportAddr::Iroh(key) if key.len() >= 4 => std::net::IpAddr::V4(
-                            std::net::Ipv4Addr::new(key[0], key[1], key[2], key[3]),
-                        ),
-                        _ => std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                    let Some(peer_slot) = peer_slot else {
+                        drop(conn);
+                        continue;
                     };
-                    if !dos_protection.check_connection(iroh_synthetic_ip).await {
+
+                    if !iroh_global_admit.allow() {
+                        warn!("Iroh inbound admission rate limit exceeded");
+                        drop(peer_slot);
+                        drop(conn);
+                        continue;
+                    }
+                    let node_id = match &iroh_addr {
+                        TransportAddr::Iroh(key) => key.clone(),
+                        _ => Vec::new(),
+                    };
+                    if !iroh_identity_admit.allow(&node_id) {
                         warn!(
                             "Iroh connection rate limit exceeded for node {:?}",
                             iroh_addr
                         );
+                        drop(peer_slot);
                         drop(conn);
                         continue;
                     }
-                    let Some(slot) = IrohInboundSlot::reserve(&inbound_slots, iroh_synthetic_ip)
-                    else {
+                    let Some(slot) = IrohInboundSlot::reserve(&inbound_slots, node_id) else {
                         warn!(
                             "Per-identity inbound cap reached for {:?}, rejecting Iroh connection",
                             iroh_addr
                         );
+                        drop(peer_slot);
                         drop(conn);
                         continue;
                     };
@@ -520,6 +565,7 @@ pub(crate) async fn start_iroh_listener(
                     let socket_to_transport_clone = Arc::clone(&socket_to_transport);
                     let address_database_clone = Arc::clone(&address_database);
                     tokio::spawn(async move {
+                        let peer_slot = peer_slot;
                         let placeholder_socket =
                             if let TransportAddr::Iroh(ref key) = iroh_addr_clone {
                                 let ip_bytes = if key.len() >= 4 {
@@ -551,6 +597,7 @@ pub(crate) async fn start_iroh_listener(
                                 .send(NetworkMessage::PeerDisconnected(iroh_addr_clone.clone()));
                             return;
                         }
+                        peer_slot.consume();
                         drop(pm);
 
                         socket_to_transport_clone
@@ -590,6 +637,113 @@ pub(crate) async fn start_iroh_listener(
 }
 
 const INBOUND_CONNECTIONS_PER_IP: usize = 3;
+/// Global Iroh inbound accepts allowed in [`IROH_ADMIT_WINDOW`]. Independent of node id.
+#[cfg(feature = "iroh")]
+const IROH_GLOBAL_INBOUND_PER_WINDOW: usize = 30;
+#[cfg(feature = "iroh")]
+const IROH_IDENTITY_INBOUND_PER_WINDOW: usize = 10;
+#[cfg(feature = "iroh")]
+const IROH_ADMIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Reservation held from accept until the inbound peer is inserted or the handshake fails.
+struct InboundPeerSlot {
+    peer_manager: Arc<tokio::sync::Mutex<crate::network::peer_manager::PeerManager>>,
+    held: std::sync::atomic::AtomicBool,
+}
+
+impl InboundPeerSlot {
+    fn hold(
+        peer_manager: Arc<tokio::sync::Mutex<crate::network::peer_manager::PeerManager>>,
+    ) -> Self {
+        Self {
+            peer_manager,
+            held: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+
+    fn consume(&self) {
+        self.held.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for InboundPeerSlot {
+    fn drop(&mut self) {
+        if !self.held.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let peer_manager = Arc::clone(&self.peer_manager);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                peer_manager.lock().await.release_inbound_reservation();
+            });
+        } else if let Ok(mut guard) = peer_manager.try_lock() {
+            guard.release_inbound_reservation();
+        }
+    }
+}
+
+#[cfg(feature = "iroh")]
+struct IrohGlobalAdmit {
+    stamps: std::sync::Mutex<std::collections::VecDeque<std::time::Instant>>,
+}
+
+#[cfg(feature = "iroh")]
+impl IrohGlobalAdmit {
+    fn new() -> Self {
+        Self {
+            stamps: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        }
+    }
+
+    fn allow(&self) -> bool {
+        let mut stamps = self.stamps.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        while stamps
+            .front()
+            .is_some_and(|stamp| now.duration_since(*stamp) >= IROH_ADMIT_WINDOW)
+        {
+            stamps.pop_front();
+        }
+        if stamps.len() >= IROH_GLOBAL_INBOUND_PER_WINDOW {
+            return false;
+        }
+        stamps.push_back(now);
+        true
+    }
+}
+
+#[cfg(feature = "iroh")]
+struct IrohIdentityAdmit {
+    stamps: std::sync::Mutex<
+        std::collections::HashMap<Vec<u8>, std::collections::VecDeque<std::time::Instant>>,
+    >,
+}
+
+#[cfg(feature = "iroh")]
+impl IrohIdentityAdmit {
+    fn new() -> Self {
+        Self {
+            stamps: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn allow(&self, node_id: &[u8]) -> bool {
+        let mut stamps = self.stamps.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let entry = stamps.entry(node_id.to_vec()).or_default();
+        while entry
+            .front()
+            .is_some_and(|stamp| now.duration_since(*stamp) >= IROH_ADMIT_WINDOW)
+        {
+            entry.pop_front();
+        }
+        if entry.len() >= IROH_IDENTITY_INBOUND_PER_WINDOW {
+            return false;
+        }
+        entry.push_back(now);
+        true
+    }
+}
 
 pub(crate) type InboundSlotCounts =
     Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>;
@@ -628,20 +782,20 @@ impl Drop for InboundIpSlot {
 }
 
 #[cfg(feature = "iroh")]
-type IrohSlotCounts = Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>;
+type IrohSlotCounts = Arc<std::sync::Mutex<std::collections::HashMap<Vec<u8>, usize>>>;
 
 /// One inbound Iroh connection's share of its identity's cap, returned on drop.
 #[cfg(feature = "iroh")]
 pub(crate) struct IrohInboundSlot {
     counts: IrohSlotCounts,
-    key: std::net::IpAddr,
+    key: Vec<u8>,
 }
 
 #[cfg(feature = "iroh")]
 impl IrohInboundSlot {
-    fn reserve(counts: &IrohSlotCounts, key: std::net::IpAddr) -> Option<Self> {
+    fn reserve(counts: &IrohSlotCounts, key: Vec<u8>) -> Option<Self> {
         let mut held = counts.lock().unwrap_or_else(|e| e.into_inner());
-        let count = held.entry(key).or_insert(0);
+        let count = held.entry(key.clone()).or_insert(0);
         if *count >= INBOUND_CONNECTIONS_PER_IP {
             return None;
         }
@@ -705,12 +859,12 @@ mod inbound_accept_order_tests {
         let reserve = body
             .find("InboundIpSlot::reserve")
             .expect("TCP accept must reserve the per-IP slot");
-        let evict = body
-            .find("select_inbound_eviction_candidate")
-            .expect("TCP accept still evicts when the table is full");
+        let admit = body
+            .find("admit_inbound")
+            .expect("TCP accept still admits inbound peers, including eviction");
         assert!(
-            reserve < evict,
-            "per-IP cap must be checked before an inbound peer is evicted"
+            reserve < admit,
+            "per-IP cap must be checked before an inbound peer is admitted or evicted"
         );
     }
 
@@ -755,10 +909,11 @@ mod tests {
     #[tokio::test]
     async fn an_iroh_slot_is_returned_with_its_connection() {
         let counts = IrohSlotCounts::default();
-        let key = std::net::IpAddr::from([1, 2, 3, 4]);
+        let key = vec![1, 2, 3, 4];
         let mut pm = PeerManager::new(10);
         for _ in 0..10 {
-            let slot = IrohInboundSlot::reserve(&counts, key).unwrap();
+            assert!(pm.admit_inbound().0);
+            let slot = IrohInboundSlot::reserve(&counts, key.clone()).unwrap();
             pm.add_iroh_inbound(iroh(1), conn(), slot).unwrap();
             pm.remove_peer(&iroh(1));
             assert!(counts.lock().unwrap().is_empty());
@@ -766,10 +921,12 @@ mod tests {
 
         // A replaced connection returns its slot.
         for _ in 0..5 {
-            let slot = IrohInboundSlot::reserve(&counts, key).unwrap();
+            assert!(pm.admit_inbound().0);
+            let slot = IrohInboundSlot::reserve(&counts, key.clone()).unwrap();
             pm.add_iroh_inbound(iroh(1), conn(), slot).unwrap();
         }
-        let slot = IrohInboundSlot::reserve(&counts, key).unwrap();
+        assert!(pm.admit_inbound().0);
+        let slot = IrohInboundSlot::reserve(&counts, key.clone()).unwrap();
         pm.add_iroh_inbound(iroh(2), conn(), slot).unwrap();
         pm.add_peer(iroh(1), conn()).unwrap();
         // Removing an outbound peer or a second removal frees nothing else.
@@ -779,10 +936,10 @@ mod tests {
         assert!(counts.lock().unwrap().is_empty());
 
         let held: Vec<_> = (0..INBOUND_CONNECTIONS_PER_IP)
-            .map(|_| IrohInboundSlot::reserve(&counts, key).unwrap())
+            .map(|_| IrohInboundSlot::reserve(&counts, key.clone()).unwrap())
             .collect();
-        assert!(IrohInboundSlot::reserve(&counts, key).is_none());
-        assert!(IrohInboundSlot::reserve(&counts, [5, 6, 7, 8].into()).is_some());
+        assert!(IrohInboundSlot::reserve(&counts, key.clone()).is_none());
+        assert!(IrohInboundSlot::reserve(&counts, vec![5, 6, 7, 8]).is_some());
         drop(held);
 
         let mut full = PeerManager::new(0);

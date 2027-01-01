@@ -56,7 +56,7 @@ fn test_permission_checker_check_api_call() {
 
 #[test]
 fn test_permission_checker_deny_missing_permission() {
-    let mut checker = PermissionChecker::new();
+    let checker = PermissionChecker::new();
     let empty_perms = PermissionSet::new(); // No permissions
 
     // Register module with no permissions

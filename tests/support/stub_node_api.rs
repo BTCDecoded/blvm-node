@@ -16,7 +16,25 @@ use blvm_node::module::traits::{
 };
 use blvm_node::{Block, BlockHeader, Hash, OutPoint, Transaction, UTXO};
 
-pub struct MockNodeAPI;
+pub struct MockNodeAPI {
+    height_delay_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Default for MockNodeAPI {
+    fn default() -> Self {
+        Self {
+            height_delay_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl MockNodeAPI {
+    #[allow(dead_code)]
+    pub fn set_height_delay_ms(&self, delay_ms: u64) {
+        self.height_delay_ms
+            .store(delay_ms, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 #[async_trait]
 impl NodeAPI for MockNodeAPI {
@@ -64,6 +82,12 @@ impl NodeAPI for MockNodeAPI {
     }
 
     async fn get_block_height(&self) -> Result<u64, ModuleError> {
+        let delay_ms = self
+            .height_delay_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
         Ok(100)
     }
 

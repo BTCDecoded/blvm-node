@@ -293,7 +293,16 @@ impl TransportConnection for QuinnConnection {
 
         // Read length prefix (4 bytes)
         let mut len_bytes = [0u8; 4];
-        stream.read_exact(&mut len_bytes).await?;
+        match tokio::time::timeout(
+            crate::network::peer::FRAME_READ_TIMEOUT,
+            stream.read_exact(&mut len_bytes),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Err(anyhow::anyhow!("length read timed out")),
+        }
         let len = u32::from_be_bytes(len_bytes) as usize;
 
         if len == 0 {
@@ -311,10 +320,24 @@ impl TransportConnection for QuinnConnection {
             ));
         }
 
+        // Command is unknown until the payload is read, so use the non-block budget.
+        if !crate::network::peer::reserve_transport_frame(len, false).await {
+            return Err(anyhow::anyhow!("receive queue is full"));
+        }
+        let mut budget = crate::network::peer::RxBudgetGuard::new(len);
+
         // Read data
         let mut buffer = vec![0u8; len];
-        stream.read_exact(&mut buffer).await?;
+        let read = tokio::time::timeout(
+            crate::network::peer::FRAME_READ_TIMEOUT,
+            stream.read_exact(&mut buffer),
+        )
+        .await;
+        if !matches!(read, Ok(Ok(_))) {
+            return Err(anyhow::anyhow!("payload read timed out or failed"));
+        }
 
+        budget.disarm();
         Ok(buffer)
     }
 
@@ -343,6 +366,10 @@ impl TransportConnection for QuinnConnection {
             connected: std::sync::Arc::clone(&self.connected),
             max_message_length: self.max_message_length,
         }))
+    }
+
+    fn recv_accounts_rx(&self) -> bool {
+        true
     }
 }
 
