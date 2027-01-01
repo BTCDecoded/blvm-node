@@ -712,6 +712,13 @@ pub(crate) mod redb_impl {
         TableDefinition::new("network_hashrate_cache");
     static UTXO_COMMITMENTS_TABLE: TableDefinition<&[u8], &[u8]> =
         TableDefinition::new("utxo_commitments");
+    static TIP_SMT_BRANCHES_TABLE: TableDefinition<&[u8], &[u8]> =
+        TableDefinition::new("tip_smt_branches");
+    static TIP_SMT_LEAVES_TABLE: TableDefinition<&[u8], &[u8]> =
+        TableDefinition::new("tip_smt_leaves");
+    static TIP_SMT_META_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tip_smt_meta");
+    static COIN_SKIP_INDEX_TABLE: TableDefinition<&[u8], &[u8]> =
+        TableDefinition::new("coin_skip_index");
     static UTXO_COMMITMENT_SNAPSHOT_TABLE: TableDefinition<&[u8], &[u8]> =
         TableDefinition::new("utxo_commitment_snapshot");
     static COMMITMENT_HEIGHT_INDEX_TABLE: TableDefinition<&[u8], &[u8]> =
@@ -860,6 +867,10 @@ pub(crate) mod redb_impl {
                             let _ = write_txn.open_table(UTXO_STATS_CACHE_TABLE)?;
                             let _ = write_txn.open_table(NETWORK_HASHRATE_CACHE_TABLE)?;
                             let _ = write_txn.open_table(UTXO_COMMITMENTS_TABLE)?;
+                            let _ = write_txn.open_table(TIP_SMT_BRANCHES_TABLE)?;
+                            let _ = write_txn.open_table(TIP_SMT_LEAVES_TABLE)?;
+                            let _ = write_txn.open_table(TIP_SMT_META_TABLE)?;
+                            let _ = write_txn.open_table(COIN_SKIP_INDEX_TABLE)?;
                             let _ = write_txn.open_table(UTXO_COMMITMENT_SNAPSHOT_TABLE)?;
                             let _ = write_txn.open_table(COMMITMENT_HEIGHT_INDEX_TABLE)?;
                             let _ = write_txn.open_table(PRUNE_UTXO_SNAPSHOT_TABLE)?;
@@ -925,6 +936,10 @@ pub(crate) mod redb_impl {
                 let _ = write_txn.open_table(UTXO_STATS_CACHE_TABLE)?;
                 let _ = write_txn.open_table(NETWORK_HASHRATE_CACHE_TABLE)?;
                 let _ = write_txn.open_table(UTXO_COMMITMENTS_TABLE)?;
+                let _ = write_txn.open_table(TIP_SMT_BRANCHES_TABLE)?;
+                let _ = write_txn.open_table(TIP_SMT_LEAVES_TABLE)?;
+                let _ = write_txn.open_table(TIP_SMT_META_TABLE)?;
+                let _ = write_txn.open_table(COIN_SKIP_INDEX_TABLE)?;
                 let _ = write_txn.open_table(UTXO_COMMITMENT_SNAPSHOT_TABLE)?;
                 let _ = write_txn.open_table(COMMITMENT_HEIGHT_INDEX_TABLE)?;
                 let _ = write_txn.open_table(PRUNE_UTXO_SNAPSHOT_TABLE)?;
@@ -977,6 +992,10 @@ pub(crate) mod redb_impl {
                 "utxo_stats_cache" => Some(&UTXO_STATS_CACHE_TABLE),
                 "network_hashrate_cache" => Some(&NETWORK_HASHRATE_CACHE_TABLE),
                 "utxo_commitments" => Some(&UTXO_COMMITMENTS_TABLE),
+                "tip_smt_branches" => Some(&TIP_SMT_BRANCHES_TABLE),
+                "tip_smt_leaves" => Some(&TIP_SMT_LEAVES_TABLE),
+                "tip_smt_meta" => Some(&TIP_SMT_META_TABLE),
+                "coin_skip_index" => Some(&COIN_SKIP_INDEX_TABLE),
                 "utxo_commitment_snapshot" => Some(&UTXO_COMMITMENT_SNAPSHOT_TABLE),
                 "commitment_height_index" => Some(&COMMITMENT_HEIGHT_INDEX_TABLE),
                 "prune_utxo_snapshot" => Some(&PRUNE_UTXO_SNAPSHOT_TABLE),

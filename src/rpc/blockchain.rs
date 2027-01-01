@@ -2126,6 +2126,7 @@ impl BlockchainRpc {
                     None,
                     None,
                 )?;
+                storage.note_chain_coins_changed();
                 reorg::record_snapshot_coin_delta(storage, delta, None)?;
                 reorg::rewind_snapshot_height(storage, 0)?;
                 tree.remove(reorg::SNAPSHOT_REORG_ROLLBACK_KEY)?;

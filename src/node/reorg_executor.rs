@@ -112,6 +112,7 @@ fn abort_disconnected_reorg(
     chain_view_held: bool,
 ) -> Result<()> {
     restore_disconnected_coins(tree, codec, disconnected_undos, live_muhash.as_deref_mut())?;
+    storage.note_chain_coins_changed();
     if chain_view_held {
         crate::node::chain_view::clear();
     }
@@ -164,6 +165,7 @@ fn abort_connected_reorg(
                 None,
                 muhash.as_deref_mut(),
             )?;
+            storage.note_chain_coins_changed();
             if rollback.connect_delta_recorded {
                 record_snapshot_coin_delta(
                     storage,
@@ -1529,6 +1531,7 @@ pub fn try_activate_heavier_fork(
                 live_muhash.as_mut(),
             ) {
                 Ok(undos) => {
+                    storage.note_chain_coins_changed();
                     let window_start = disconnected_undos.len();
                     disconnected_undos.extend(undos);
                     if let Err(error) = storage.chain().remember_export_count_before_reorg() {
@@ -1567,6 +1570,7 @@ pub fn try_activate_heavier_fork(
                         &disconnected_undos,
                         live_muhash.as_mut(),
                     )?;
+                    storage.note_chain_coins_changed();
                     if chain_view_held {
                         crate::node::chain_view::clear();
                     }
@@ -1927,6 +1931,7 @@ pub fn try_activate_heavier_fork(
                     &disconnected_undos,
                     live_muhash.as_mut(),
                 )?;
+                storage.note_chain_coins_changed();
                 if chain_view_held {
                     crate::node::chain_view::clear();
                 }
@@ -1993,6 +1998,7 @@ pub fn try_activate_heavier_fork(
                 Some((new_height, new_tip_hash)),
                 live_muhash.as_mut(),
             )?;
+            storage.note_chain_coins_changed();
             rollback.connect_committed = true;
             record_snapshot_coin_delta(
                 storage,

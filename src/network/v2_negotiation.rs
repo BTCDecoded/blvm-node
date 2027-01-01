@@ -14,6 +14,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Ellswift public key length.
 pub const ELLSWIFT_LEN: usize = 64;
+/// Handshake and application packets cannot exceed the v1 payload cap.
+const V2_MAX_CONTENTS: usize = blvm_protocol::p2p_framing::MAX_PROTOCOL_PAYLOAD;
+/// Decoy packets before the version packet. BIP324 does not need an unbounded loop.
+const V2_MAX_DECOYS: usize = 1024;
+/// Handshake must finish or the socket is dropped.
+const V2_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The offer is off. Ordinary connections stay on the v1 reader.
 pub fn offer_v2() -> bool {
@@ -96,12 +102,17 @@ where
     if !offer_v2() {
         return Ok(None);
     }
-    let (session, _) = if initiating {
-        handshake_initiator(stream, magic, garbage, version).await?
-    } else {
-        handshake_responder(stream, magic, garbage, version).await?
+    let handshake = async {
+        let (session, _) = if initiating {
+            handshake_initiator(stream, magic, garbage, version).await?
+        } else {
+            handshake_responder(stream, magic, garbage, version).await?
+        };
+        Ok(Some(session))
     };
-    Ok(Some(session))
+    tokio::time::timeout(V2_HANDSHAKE_TIMEOUT, handshake)
+        .await
+        .map_err(|_| anyhow!("v2 handshake timed out"))?
 }
 
 /// Initiator handshake on a byte stream. Returns the session and the responder's version contents.
@@ -222,13 +233,14 @@ where
     S: AsyncRead + Unpin,
 {
     let mut first = true;
-    loop {
+    for _ in 0..=V2_MAX_DECOYS {
         let aad: &[u8] = if first { garbage } else { &[] };
         first = false;
         if let Some(contents) = read_packet_ignore(stream, session, aad).await? {
             return Ok(contents);
         }
     }
+    Err(anyhow!("v2 decoy packet limit exceeded"))
 }
 
 async fn read_packet_ignore<S>(
@@ -247,6 +259,9 @@ where
     let contents_len = session
         .decrypt_length(&enc_len)
         .map_err(|err| anyhow!("v2 packet: {err}"))?;
+    if contents_len > V2_MAX_CONTENTS {
+        return Err(anyhow!("v2 contents exceed the message cap"));
+    }
     let mut body = vec![0u8; 1 + contents_len + 16];
     stream
         .read_exact(&mut body)

@@ -45,6 +45,8 @@ pub mod rkyv_codec;
 pub mod serialization_cache;
 #[cfg(feature = "utxo-commitments")]
 pub mod tip_commitment;
+#[cfg(feature = "utxo-commitments")]
+pub(crate) mod tip_smt_store;
 pub mod txindex;
 pub mod utxo_value_codec;
 pub mod utxostore;
@@ -125,8 +127,12 @@ pub struct Storage {
     pruning_manager: Option<Arc<pruning::PruningManager>>,
     #[cfg(feature = "utxo-commitments")]
     commitment_store: Arc<commitment_store::CommitmentStore>,
-    pub(crate) coin_count: Mutex<Option<(u64, [u8; 32], bool, u64)>>,
-    pub(crate) snapshot_coin_count: Mutex<Option<(u64, [u8; 32], u64)>>,
+    pub(crate) coin_count: Mutex<Option<(u64, [u8; 32], bool, u64, u64)>>,
+    pub(crate) snapshot_coin_count: Mutex<Option<(u64, [u8; 32], u64, u64)>>,
+    pub(crate) coin_skip: Mutex<Option<std::sync::Arc<chain_coins::CoinSkipIndex>>>,
+    pub(crate) snapshot_coin_skip: Mutex<Option<std::sync::Arc<chain_coins::CoinSkipIndex>>>,
+    pub(crate) coin_skip_fill: Mutex<()>,
+    pub(crate) coin_skip_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     #[cfg(feature = "utxo-commitments")]
     pub(crate) tip_commitment_cache: tip_commitment::TipCommitmentCache,
 }
@@ -259,7 +265,17 @@ impl Storage {
                 Arc::clone(&db),
                 block_reader,
             )?);
-            let utxostore = Arc::new(utxostore::UtxoStore::new(Arc::clone(&db))?);
+            let coin_skip_epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+                chain_coins::load_coin_skip_epoch(db.as_ref()),
+            ));
+            let utxostore = Arc::new(utxostore::UtxoStore::new_with_skip_epoch(
+                Arc::clone(&db),
+                std::sync::Arc::clone(&coin_skip_epoch),
+                #[cfg(feature = "utxo-compression")]
+                false,
+                #[cfg(feature = "utxo-compression")]
+                1,
+            )?);
             let chainstate = chainstate::ChainState::new(Arc::clone(&db))?;
             let txindex = Arc::new(txindex::TxIndex::new(Arc::clone(&db))?);
             #[cfg(feature = "utxo-commitments")]
@@ -275,6 +291,10 @@ impl Storage {
                 commitment_store,
                 coin_count: Mutex::new(None),
                 snapshot_coin_count: Mutex::new(None),
+                coin_skip: Mutex::new(None),
+                snapshot_coin_skip: Mutex::new(None),
+                coin_skip_fill: Mutex::new(()),
+                coin_skip_epoch,
                 #[cfg(feature = "utxo-commitments")]
                 tip_commitment_cache: tip_commitment::TipCommitmentCache::new(),
             });
@@ -687,7 +707,17 @@ impl Storage {
                 storage_config,
                 consensus_network,
             )?;
-            let utxostore = Arc::new(utxostore::UtxoStore::new(Arc::clone(&db))?);
+            let coin_skip_epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+                chain_coins::load_coin_skip_epoch(db.as_ref()),
+            ));
+            let utxostore = Arc::new(utxostore::UtxoStore::new_with_skip_epoch(
+                Arc::clone(&db),
+                std::sync::Arc::clone(&coin_skip_epoch),
+                #[cfg(feature = "utxo-compression")]
+                false,
+                #[cfg(feature = "utxo-compression")]
+                1,
+            )?);
             let chainstate = chainstate::ChainState::new(Arc::clone(&db))?;
 
             let txindex = if let Some(indexing) = indexing_config {
@@ -717,6 +747,10 @@ impl Storage {
                 commitment_store,
                 coin_count: Mutex::new(None),
                 snapshot_coin_count: Mutex::new(None),
+                coin_skip: Mutex::new(None),
+                snapshot_coin_skip: Mutex::new(None),
+                coin_skip_fill: Mutex::new(()),
+                coin_skip_epoch,
                 #[cfg(feature = "utxo-commitments")]
                 tip_commitment_cache: tip_commitment::TipCommitmentCache::new(),
             })
@@ -851,14 +885,27 @@ impl Storage {
             storage_config,
             consensus_network,
         )?;
+        let coin_skip_epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+            chain_coins::load_coin_skip_epoch(db.as_ref()),
+        ));
         let utxostore = if let Some(compression) = &compression_config {
-            Arc::new(utxostore::UtxoStore::new_with_compression(
+            Arc::new(utxostore::UtxoStore::new_with_skip_epoch(
                 Arc::clone(&db),
+                std::sync::Arc::clone(&coin_skip_epoch),
+                #[cfg(feature = "utxo-compression")]
                 compression.utxo_compression_enabled,
+                #[cfg(feature = "utxo-compression")]
                 compression.utxo_compression_level,
             )?)
         } else {
-            Arc::new(utxostore::UtxoStore::new(Arc::clone(&db))?)
+            Arc::new(utxostore::UtxoStore::new_with_skip_epoch(
+                Arc::clone(&db),
+                std::sync::Arc::clone(&coin_skip_epoch),
+                #[cfg(feature = "utxo-compression")]
+                false,
+                #[cfg(feature = "utxo-compression")]
+                1,
+            )?)
         };
         let chainstate = chainstate::ChainState::new(Arc::clone(&db))?;
 
@@ -890,6 +937,10 @@ impl Storage {
             commitment_store,
             coin_count: Mutex::new(None),
             snapshot_coin_count: Mutex::new(None),
+            coin_skip: Mutex::new(None),
+            snapshot_coin_skip: Mutex::new(None),
+            coin_skip_fill: Mutex::new(()),
+            coin_skip_epoch,
             #[cfg(feature = "utxo-commitments")]
             tip_commitment_cache: tip_commitment::TipCommitmentCache::new(),
         })
@@ -1195,6 +1246,11 @@ impl Storage {
     /// The tree name should be unique and descriptive (e.g., "payment_states", "vaults").
     pub fn open_tree(&self, name: &str) -> Result<Arc<dyn database::Tree>> {
         Ok(Arc::from(self.db.open_tree(name)?))
+    }
+
+    /// Drop skip indexes built before this coin-table write.
+    pub(crate) fn note_chain_coins_changed(&self) {
+        chain_coins::bump_coin_skip_epoch(self.db.as_ref(), &self.coin_skip_epoch);
     }
 
     /// Return the filesystem root that this storage was opened from, if it is file-backed.

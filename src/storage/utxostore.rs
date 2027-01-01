@@ -34,6 +34,7 @@ pub struct UtxoStore {
     utxos: Arc<dyn Tree>,
     spent_outputs: Arc<dyn Tree>,
     value_codec: crate::storage::utxo_value_codec::ValueCodec,
+    skip_epoch: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(feature = "utxo-compression")]
     compression_enabled: bool,
     #[cfg(feature = "utxo-compression")]
@@ -58,6 +59,38 @@ impl UtxoStore {
         #[cfg(feature = "utxo-compression")] compression_enabled: bool,
         #[cfg(feature = "utxo-compression")] compression_level: u32,
     ) -> Result<Self> {
+        Self::open(
+            db,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(feature = "utxo-compression")]
+            compression_enabled,
+            #[cfg(feature = "utxo-compression")]
+            compression_level,
+        )
+    }
+
+    pub(crate) fn new_with_skip_epoch(
+        db: Arc<dyn Database>,
+        skip_epoch: Arc<std::sync::atomic::AtomicU64>,
+        #[cfg(feature = "utxo-compression")] compression_enabled: bool,
+        #[cfg(feature = "utxo-compression")] compression_level: u32,
+    ) -> Result<Self> {
+        Self::open(
+            db,
+            skip_epoch,
+            #[cfg(feature = "utxo-compression")]
+            compression_enabled,
+            #[cfg(feature = "utxo-compression")]
+            compression_level,
+        )
+    }
+
+    fn open(
+        db: Arc<dyn Database>,
+        skip_epoch: Arc<std::sync::atomic::AtomicU64>,
+        #[cfg(feature = "utxo-compression")] compression_enabled: bool,
+        #[cfg(feature = "utxo-compression")] compression_level: u32,
+    ) -> Result<Self> {
         let utxos = Arc::from(db.open_tree("utxos")?);
         let spent_outputs = Arc::from(db.open_tree("spent_outputs")?);
         let value_codec = crate::storage::utxo_value_codec::ValueCodec::for_database(db.as_ref());
@@ -67,6 +100,7 @@ impl UtxoStore {
             utxos,
             spent_outputs,
             value_codec,
+            skip_epoch,
             #[cfg(feature = "utxo-compression")]
             compression_enabled,
             #[cfg(feature = "utxo-compression")]
@@ -106,9 +140,14 @@ impl UtxoStore {
             batch.put(key, value);
         }
         batch.commit()?;
+        self.note_coins_changed();
         #[cfg(test)]
         REPLACEMENT_BATCHES.with(|calls| calls.set(calls.get() + 1));
         Ok(())
+    }
+
+    fn note_coins_changed(&self) {
+        crate::storage::chain_coins::bump_coin_skip_epoch(self.db.as_ref(), &self.skip_epoch);
     }
 
     fn encode_stored_utxo(&self, value: Vec<u8>) -> Result<Vec<u8>> {
@@ -157,6 +196,7 @@ impl UtxoStore {
             }
         }
         batch.commit()?;
+        self.note_coins_changed();
         Ok(())
     }
 
@@ -254,6 +294,7 @@ impl UtxoStore {
         let data_to_store = value;
 
         self.utxos.insert(&key, &data_to_store)?;
+        self.note_coins_changed();
         Ok(())
     }
 
@@ -264,7 +305,9 @@ impl UtxoStore {
         crate::storage::database::commit_keyed(&[
             (self.utxos.as_ref(), key.as_slice(), None),
             (self.utxos.as_ref(), legacy.as_slice(), None),
-        ])
+        ])?;
+        self.note_coins_changed();
+        Ok(())
     }
 
     /// Get a UTXO by outpoint

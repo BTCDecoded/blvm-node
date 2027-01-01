@@ -158,11 +158,21 @@ impl NetworkManager {
             .as_ref()
             .map(Arc::clone)
             .ok_or_else(|| anyhow::anyhow!("storage is required to serve a UTXO chunk"))?;
+        let request_bytes = data.len() as u64;
         let response = tokio::task::spawn_blocking(move || {
             crate::network::protocol_extensions::handle_get_utxo_chunk(message, storage)
         })
         .await
-        .map_err(|e| anyhow::anyhow!("UTXO chunk join: {e}"))??;
+        .map_err(|e| anyhow::anyhow!("UTXO chunk join: {e}"))?;
+        let response = match response {
+            Ok(response) => response,
+            Err(e) => {
+                self.bandwidth_protection()
+                    .record_utxo_chunk_bandwidth(peer_addr, request_bytes)
+                    .await;
+                return Err(e);
+            }
+        };
         let wire = ProtocolParser::serialize_message(&ProtocolMessage::UtxoChunk(response))?;
         let response_bytes = wire.len() as u64;
         self.send_to_peer(peer_addr, wire).await?;
