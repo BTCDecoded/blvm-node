@@ -1249,6 +1249,9 @@ pub(crate) async fn download_headers(
     // same parent hash once cumulative work reaches nMinimumChainWork.
     let presync_anchor = (current_height, last_hash);
 
+    // Kept across batches: presync stores nothing for the clock check to read back.
+    let mut pending_times: Vec<crate::network::header_time::PendingHeaderTime> = Vec::new();
+
     while current_height <= end_height {
         if !super::headers_presync::header_walk_accepts_peer_height(current_height, age_cap) {
             warn!(
@@ -1360,8 +1363,7 @@ pub(crate) async fn download_headers(
                         Vec::with_capacity(headers.len())
                     };
                 let mut pending_work: Vec<(u64, u64, u64)> = Vec::with_capacity(headers.len());
-                let mut pending_times: Vec<crate::network::header_time::PendingHeaderTime> =
-                    Vec::with_capacity(headers.len());
+                crate::network::header_time::keep_median_ancestors(&mut pending_times, &last_hash);
                 let mut peer_fault = false;
                 let mut stop_for_age = false;
                 let now = crate::utils::current_timestamp();
@@ -1540,7 +1542,6 @@ pub(crate) async fn download_headers(
                         last_hash = batch_start_hash;
                         batch_entries.clear();
                         pending_work.clear();
-                        pending_times.clear();
                         current_peer_idx =
                             remove_header_peer(&mut peer_addrs, &peer_addr, current_peer_idx);
                         consecutive_failures += 1;
@@ -2473,6 +2474,16 @@ mod n13_tests {
         assert!(
             body.contains("last_hash"),
             "IBD clock walk must use the parent hash"
+        );
+        let pending_times = body
+            .find("let mut pending_times")
+            .expect("IBD download must keep unstored header times");
+        let batch_loop = body
+            .find("while current_height <= end_height")
+            .expect("IBD download must loop over batches");
+        assert!(
+            pending_times < batch_loop,
+            "header times must outlive a batch, because presync stores nothing"
         );
     }
 }
