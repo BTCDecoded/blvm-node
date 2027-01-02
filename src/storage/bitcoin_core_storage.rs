@@ -11,11 +11,14 @@ use std::path::Path;
 pub struct BitcoinCoreStorage;
 
 impl BitcoinCoreStorage {
-    /// Detect and initialize storage from Bitcoin Core data
+    /// Detect Bitcoin Core data in the requested directory.
+    ///
+    /// Only `data_dir` is inspected. Default home paths are resolved by the
+    /// caller when no datadir was given; an explicit store must stay on that path.
     #[cfg(feature = "rocksdb")]
     pub fn detect_and_open(
         data_dir: &Path,
-        network: CoreDataNetwork,
+        _network: CoreDataNetwork,
     ) -> Result<Option<DatabaseBackend>> {
         if Self::has_blvm_database(data_dir) {
             return Ok(None);
@@ -23,13 +26,6 @@ impl BitcoinCoreStorage {
 
         if BitcoinCoreDetection::is_core_layout_at(data_dir) {
             let chainstate = data_dir.join("chainstate");
-            if BitcoinCoreDetection::detect_db_format(&chainstate).is_ok() {
-                return Ok(Some(DatabaseBackend::RocksDB));
-            }
-        }
-
-        if let Some(core_dir) = BitcoinCoreDetection::detect_data_dir(network)? {
-            let chainstate = core_dir.join("chainstate");
             if BitcoinCoreDetection::detect_db_format(&chainstate).is_ok() {
                 return Ok(Some(DatabaseBackend::RocksDB));
             }

@@ -147,9 +147,10 @@ fn open_commitment_store(db: &Arc<dyn Database>) -> Result<Arc<commitment_store:
 impl Storage {
     /// Create a new storage instance with explicit Bitcoin network for Core data detection.
     ///
-    /// Pass the runtime network (mainnet / testnet / regtest) so that existing Bitcoin Core
-    /// data directories are detected for the correct network variant.  All callers that know
-    /// the network at construction time should prefer this over [`Storage::new`].
+    /// Pass the runtime network (mainnet / testnet / regtest) so that a Bitcoin Core
+    /// layout at `data_dir` is opened for the correct network variant. Default home
+    /// Core paths are not consulted. All callers that know the network at construction
+    /// time should prefer this over [`Storage::new`].
     pub fn new_with_network<P: AsRef<Path>>(
         data_dir: P,
         network: blvm_protocol::types::Network,
@@ -178,13 +179,12 @@ impl Storage {
     /// Attempts to use the default backend, and gracefully
     /// falls back to alternatives if the primary fails.
     ///
-    /// If existing node data is detected, will use RocksDB to read it.
+    /// If `data_dir` itself is a Bitcoin Core layout, this opens that directory.
     ///
     /// **Prefer [`Storage::new_with_network`] whenever the runtime network is known.**
-    /// This function defaults to [`CoreDataNetwork::Mainnet`] for Bitcoin Core data detection,
-    /// which means testnet/regtest Core datadirs will never be auto-detected when called
-    /// through this path.  Only use `Storage::new` for tests or when the network is
-    /// genuinely unavailable at construction time.
+    /// This function treats a Core layout at `data_dir` as mainnet. Only use
+    /// `Storage::new` for tests or when the network is genuinely unavailable at
+    /// construction time.
     pub fn new<P: AsRef<Path>>(data_dir: P) -> Result<Self> {
         #[cfg(feature = "rocksdb")]
         {
@@ -224,13 +224,7 @@ impl Storage {
             && backend == DatabaseBackend::RocksDB
         {
             info!("Existing node data detected, opening with RocksDB backend");
-            let core_dir = if BitcoinCoreDetection::is_core_layout_at(data_dir.as_ref()) {
-                data_dir.as_ref().to_path_buf()
-            } else if let Some(d) = BitcoinCoreDetection::detect_data_dir(core_network)? {
-                d
-            } else {
-                data_dir.as_ref().to_path_buf()
-            };
+            let core_dir = data_dir.as_ref().to_path_buf();
             let db = Arc::from(BitcoinCoreStorage::open_bitcoin_core_database(
                 &core_dir,
                 core_network,
