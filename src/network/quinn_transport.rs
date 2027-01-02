@@ -13,7 +13,13 @@ use anyhow::Result;
 #[cfg(feature = "quinn")]
 use std::net::SocketAddr;
 #[cfg(feature = "quinn")]
+use std::time::Duration;
+#[cfg(feature = "quinn")]
 use tracing::{debug, info};
+
+/// How long an inbound QUIC handshake may stall.
+#[cfg(feature = "quinn")]
+pub const QUINN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Certificate verifier that accepts any server certificate.
 ///
@@ -208,36 +214,53 @@ pub struct QuinnListener {
 }
 
 #[cfg(feature = "quinn")]
-#[async_trait::async_trait]
-impl TransportListener for QuinnListener {
-    type Connection = QuinnConnection;
-
-    async fn accept(&mut self) -> Result<(Self::Connection, TransportAddr)> {
-        // Accept incoming QUIC connection
-        let conn = self
-            .endpoint
+impl QuinnListener {
+    /// Take the next inbound QUIC attempt without waiting for the handshake.
+    pub async fn next_incoming(&mut self) -> Result<quinn::Incoming> {
+        self.endpoint
             .accept()
             .await
-            .ok_or_else(|| anyhow::anyhow!("Endpoint closed"))?;
+            .ok_or_else(|| anyhow::anyhow!("Endpoint closed"))
+    }
 
-        // Wait for connection handshake
-        let conn = conn.await?;
-
-        // Extract peer address from connection
+    /// Finish one inbound handshake into a transport connection.
+    pub async fn finish_handshake(
+        incoming: quinn::Incoming,
+        max_message_length: usize,
+    ) -> Result<(QuinnConnection, TransportAddr)> {
+        let conn = incoming.await?;
         let peer_addr = conn.remote_address();
         let transport_addr = TransportAddr::Quinn(peer_addr);
-
         debug!("Accepted Quinn connection from {}", peer_addr);
-
         Ok((
             QuinnConnection {
                 conn,
                 peer_addr: transport_addr.clone(),
                 connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                max_message_length: self.max_message_length,
+                max_message_length,
             },
             transport_addr,
         ))
+    }
+
+    pub fn max_message_length(&self) -> usize {
+        self.max_message_length
+    }
+}
+
+#[cfg(feature = "quinn")]
+#[async_trait::async_trait]
+impl TransportListener for QuinnListener {
+    type Connection = QuinnConnection;
+
+    async fn accept(&mut self) -> Result<(Self::Connection, TransportAddr)> {
+        let incoming = self.next_incoming().await?;
+        tokio::time::timeout(
+            QUINN_HANDSHAKE_TIMEOUT,
+            Self::finish_handshake(incoming, self.max_message_length),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Quinn handshake timed out"))?
     }
 
     fn local_addr(&self) -> Result<SocketAddr> {

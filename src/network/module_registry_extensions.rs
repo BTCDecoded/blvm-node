@@ -168,9 +168,11 @@ pub async fn handle_get_module(
                 }
             };
 
-            // If payment confirmed, decrypt module; otherwise serve encrypted
+            // Without encryption a paid module must never return the plaintext binary,
+            // whether or not the payment id is confirmed.
             #[cfg(not(feature = "module-encryption"))]
-            if payment_confirmed {
+            {
+                let _ = payment_confirmed;
                 return Err(anyhow::anyhow!(
                     "Paid module {} cannot be served without module encryption",
                     message.name
@@ -564,5 +566,24 @@ mod tests {
         });
         let err = payment_state_releases(&unbound, "mod-a", &hash_a, Some(1000)).unwrap_err();
         assert!(err.to_string().contains("module_name"), "{err}");
+    }
+
+    #[cfg(not(feature = "module-encryption"))]
+    #[test]
+    fn paid_get_module_fails_closed_without_module_encryption() {
+        let src = include_str!("module_registry_extensions.rs");
+        let payment = src
+            .find("if let Some(ref payment_id) = message.payment_id")
+            .expect("paid GetModule checks payment_id");
+        let closed = src
+            .find("cannot be served without module encryption")
+            .expect("paid GetModule fails closed without encryption");
+        let decrypt = src
+            .find("module_binary = Some(decrypted)")
+            .expect("encrypted serve path");
+        assert!(
+            payment < closed && closed < decrypt,
+            "without encryption a paid GetModule must fail before any binary is served"
+        );
     }
 }
