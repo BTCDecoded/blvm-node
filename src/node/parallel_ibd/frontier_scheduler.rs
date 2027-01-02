@@ -46,6 +46,15 @@ pub const MIN_GLOBAL_INFLIGHT_FLOOR: u64 = 32 * 1024 * 1024;
 /// Target wire pipeline depth per peer (seconds of modeled throughput).
 pub const WIRE_PIPELINE_SECS: f64 = 2.0;
 
+/// Minimum wire pipeline byte floor (1 MiB) so small early-era blocks (`<= 64 KiB`) always
+/// pipeline multi-block `GetData` batches instead of collapsing to 1-block stop-and-wait per RTT.
+/// Large late-era blocks (`> 1 MiB`) still use `min_block_bytes` as their floor (1 block on slow peers).
+const MIN_SMALL_BLOCK_PIPELINE_BYTES: u64 = 1024 * 1024;
+
+/// Blocks smaller than this delivered with only 1 block in flight are RTT-dominated, not
+/// bandwidth-limited; never let them collapse `PeerModel::rate_bps` to `MIN_RATE_BPS`.
+const SMALL_UNPIPELINED_BLOCK_BYTES: u32 = 64 * 1024;
+
 /// Steady-state duplicate-byte budget for frontier hedging (5% of valid received bytes).
 pub const DEFAULT_HEDGE_RATE_FRACTION: f64 = 0.05;
 
@@ -288,7 +297,9 @@ impl PeerModel {
 
     #[inline]
     fn target_pipeline_bytes_capped(&self, min_block_bytes: u32, peer_byte_cap: u64) -> u64 {
-        let floor = u64::from(min_block_bytes).max(1);
+        let floor = u64::from(min_block_bytes)
+            .max(MIN_SMALL_BLOCK_PIPELINE_BYTES)
+            .min(peer_byte_cap.max(u64::from(min_block_bytes).max(1)));
         let cap = peer_byte_cap.max(floor);
         let raw = (self.rate_bps * WIRE_PIPELINE_SECS) as u64;
         raw.clamp(floor, cap)
@@ -1454,14 +1465,24 @@ impl FrontierScheduler {
         }
 
         // Update sustained delivery rate from inter-arrival window while pipe is active.
-        let sample_rate = (f64::from(actual_bytes) / (elapsed_since_activity_ms as f64 / 1000.0))
-            .clamp(MIN_RATE_BPS, MAX_RATE_BPS);
+        // An unpipelined tiny block (< 64 KiB) is RTT-dominated (e.g. 350 B / 160 ms = 2 KB/s),
+        // not bandwidth-limited: allow it to raise the estimate if faster, never collapse it.
+        let raw_sample_rate =
+            (f64::from(actual_bytes) / (elapsed_since_activity_ms as f64 / 1000.0))
+                .clamp(MIN_RATE_BPS, MAX_RATE_BPS);
+        let sample_rate = if was_single_inflight && actual_bytes < SMALL_UNPIPELINED_BLOCK_BYTES {
+            raw_sample_rate.max(pm.rate_bps)
+        } else {
+            raw_sample_rate
+        };
         if pm.has_rate_sample {
             pm.rate_bps =
                 (0.75 * pm.rate_bps + 0.25 * sample_rate).clamp(MIN_RATE_BPS, MAX_RATE_BPS);
-        } else {
+        } else if !(was_single_inflight && actual_bytes < SMALL_UNPIPELINED_BLOCK_BYTES) {
             pm.rate_bps = sample_rate;
             pm.has_rate_sample = true;
+        } else {
+            pm.rate_bps = sample_rate;
         }
 
         pm.last_activity_ms = now_ms;
@@ -2314,6 +2335,51 @@ mod tests {
         sched.on_peer_connected(PeerId(2), PeerRole::Permanent, Some(20.0), 20);
         assert_eq!(sched.effective_peer_inflight_cap(), 256 * 1024 * 1024);
         assert_eq!(sched.effective_peer_block_cap(), MAX_PEER_INFLIGHT_BLOCKS);
+        sched.check_invariants();
+    }
+
+    #[test]
+    fn small_blocks_over_wan_rtt_do_not_collapse_pipeline_to_stop_and_wait() {
+        let mut sched = FrontierScheduler::new(1, 5_000, FrontierConfig::default(), 0);
+        sched.on_peer_connected(PeerId(1), PeerRole::Permanent, Some(160.0), 0);
+
+        // First tick sends an initial pipelined batch of small early-era blocks.
+        let initial = sched.on_tick(0);
+        let initial_sent: usize = initial
+            .iter()
+            .map(|a| match a {
+                SchedulerAction::SendGetData { heights, .. } => heights.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(
+            initial_sent >= 16,
+            "cold-start lone peer must pipeline >= 16 early blocks, got {initial_sent}"
+        );
+
+        // Simulate 350-byte blocks arriving after 160 ms WAN RTT across multiple waves.
+        let mut t = 160u64;
+        let mut next_h = 1u64;
+        for _wave in 0..8 {
+            let mut delivered = 0u64;
+            while next_h <= 5_000 && sched.slot_state(next_h) == SlotState::InFlight {
+                let _ = sched.on_block_received(PeerId(1), next_h, 350, t);
+                next_h += 1;
+                delivered += 1;
+            }
+            assert!(
+                delivered >= 16,
+                "small blocks over 160 ms RTT collapsed pipeline to {delivered} blocks/wave"
+            );
+            sched.on_tip_advanced(next_h, t);
+            let _ = sched.on_tick(t);
+            assert!(
+                sched.peers[&PeerId(1)].inflight_blocks >= 16,
+                "lone peer must stay pipelined (>= 16 in flight), got {}",
+                sched.peers[&PeerId(1)].inflight_blocks
+            );
+            t += 160;
+        }
         sched.check_invariants();
     }
 }
