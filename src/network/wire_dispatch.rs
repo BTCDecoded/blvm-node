@@ -1058,11 +1058,21 @@ impl NetworkManager {
                 }
                 if let Some(storage) = self.storage().as_ref() {
                     let max = self.protocol_limits().max_headers_results.max(1);
-                    match storage.blocks().build_headers_response(
-                        &getheaders.block_locator_hashes,
-                        &getheaders.hash_stop,
-                        max,
-                    ) {
+                    let block_height = storage.chain().get_height().ok().flatten().unwrap_or(0);
+                    let header_height = storage.blocks().highest_stored_height().ok().flatten();
+                    // A syncing node meets many new peers, and a full reply to each fills a home
+                    // upload link. An empty one keeps the peer from marking us unresponsive.
+                    let reply =
+                        if crate::node::run_loop::node_is_in_ibd(block_height, header_height) {
+                            Ok(Vec::new())
+                        } else {
+                            storage.blocks().build_headers_response(
+                                &getheaders.block_locator_hashes,
+                                &getheaders.hash_stop,
+                                max,
+                            )
+                        };
+                    match reply {
                         Ok(headers) => {
                             debug!(
                                 "GetHeaders from {}: sending {} header(s) (locator_len={})",
