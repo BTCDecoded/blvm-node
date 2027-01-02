@@ -24,6 +24,41 @@ const MAX_COMPACT_RELAY_ITEMS: usize = 50_000;
 /// Maximum unsolicited full or completed compact blocks queued for the main loop.
 const UNSOLICITED_BLOCK_QUEUE_CAP: usize = 16;
 
+/// Empty `headers` until the active chain meets the network minimum chain work.
+///
+/// A missing tip withholds the reply. On a network whose floor is zero, a present
+/// tip is enough. Missing work on a network with a nonzero floor withholds the
+/// reply. This does not use [`crate::node::run_loop::node_is_in_ibd`], so
+/// `getblockchaininfo` still reports initial block download when blocks are one
+/// behind headers.
+pub(crate) fn getheaders_withheld_below_minimum_work(
+    tip_present: bool,
+    chain_work: Option<blvm_consensus::pow::U256>,
+    network_name: &str,
+) -> bool {
+    if !tip_present {
+        return true;
+    }
+    let floor = crate::config::minimum_chain_work_for_network(network_name);
+    if floor == 0 {
+        return false;
+    }
+    match chain_work {
+        Some(work) => work < blvm_consensus::pow::U256::from_u128(floor),
+        None => true,
+    }
+}
+
+fn network_name_for_headers(network: blvm_protocol::types::Network) -> &'static str {
+    match network {
+        blvm_protocol::types::Network::Mainnet => "mainnet",
+        blvm_protocol::types::Network::Testnet => "testnet3",
+        blvm_protocol::types::Network::Testnet4 => "testnet4",
+        blvm_protocol::types::Network::Signet => "signet",
+        blvm_protocol::types::Network::Regtest => "regtest",
+    }
+}
+
 /// `fee_sats / vsize` meets the BIP133 filter. The comparison keeps the remainder below 1 sat/vB.
 pub(crate) fn fee_rate_meets_filter(fee_sats: u64, vsize: u64, min_sat_per_kvb: u64) -> bool {
     vsize > 0 && fee_sats.saturating_mul(1000) / vsize >= min_sat_per_kvb
@@ -675,13 +710,7 @@ impl NetworkManager {
                 .consensus_network()
                 .unwrap_or(blvm_protocol::types::Network::Mainnet),
         );
-        let network_name = match network {
-            blvm_protocol::types::Network::Mainnet => "mainnet",
-            blvm_protocol::types::Network::Testnet => "testnet3",
-            blvm_protocol::types::Network::Testnet4 => "testnet4",
-            blvm_protocol::types::Network::Signet => "signet",
-            blvm_protocol::types::Network::Regtest => "regtest",
-        };
+        let network_name = network_name_for_headers(network);
         let floor = crate::config::minimum_chain_work_for_network(network_name);
         if floor == 0 {
             return true;
@@ -1058,20 +1087,34 @@ impl NetworkManager {
                 }
                 if let Some(storage) = self.storage().as_ref() {
                     let max = self.protocol_limits().max_headers_results.max(1);
-                    let block_height = storage.chain().get_height().ok().flatten().unwrap_or(0);
-                    let header_height = storage.blocks().highest_stored_height().ok().flatten();
-                    // A syncing node meets many new peers, and a full reply to each fills a home
-                    // upload link. An empty one keeps the peer from marking us unresponsive.
-                    let reply =
-                        if crate::node::run_loop::node_is_in_ibd(block_height, header_height) {
-                            Ok(Vec::new())
-                        } else {
-                            storage.blocks().build_headers_response(
-                                &getheaders.block_locator_hashes,
-                                &getheaders.hash_stop,
-                                max,
-                            )
-                        };
+                    let chain_info = storage.chain().load_chain_info().ok().flatten();
+                    let chain_work = chain_info.as_ref().and_then(|info| {
+                        storage.chain().get_chainwork(&info.tip_hash).ok().flatten()
+                    });
+                    let network = crate::network::header_work::network_for_header_work(
+                        self.protocol_engine()
+                            .map(|engine| engine.get_protocol_version()),
+                        storage
+                            .chain()
+                            .consensus_network()
+                            .unwrap_or(blvm_protocol::types::Network::Mainnet),
+                    );
+                    // Core serves headers once the active chain meets minimum chain work.
+                    // A one-block lag behind the header tip is not initial sync, and a
+                    // missing block must not keep a synced node silent.
+                    let reply = if getheaders_withheld_below_minimum_work(
+                        chain_info.is_some(),
+                        chain_work,
+                        network_name_for_headers(network),
+                    ) {
+                        Ok(Vec::new())
+                    } else {
+                        storage.blocks().build_headers_response(
+                            &getheaders.block_locator_hashes,
+                            &getheaders.hash_stop,
+                            max,
+                        )
+                    };
                     match reply {
                         Ok(headers) => {
                             debug!(
