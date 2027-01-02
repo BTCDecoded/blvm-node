@@ -1946,15 +1946,82 @@ async fn headers_served_at(header_height: u64, block_height: u64) -> usize {
     }
 }
 
+#[test]
+fn getheaders_is_withheld_until_minimum_chain_work() {
+    use blvm_consensus::pow::U256;
+
+    let floor = crate::config::minimum_chain_work_for_network("mainnet");
+    assert!(getheaders_withheld_below_minimum_work(
+        false, None, "mainnet"
+    ));
+    assert!(getheaders_withheld_below_minimum_work(
+        true,
+        Some(U256::from_u128(floor - 1)),
+        "mainnet"
+    ));
+    assert!(getheaders_withheld_below_minimum_work(
+        true, None, "mainnet"
+    ));
+    assert!(!getheaders_withheld_below_minimum_work(
+        true,
+        Some(U256::from_u128(floor)),
+        "mainnet"
+    ));
+    // Regtest has a zero floor, so a present tip is enough even with no stored work.
+    assert!(!getheaders_withheld_below_minimum_work(
+        true, None, "regtest"
+    ));
+    assert!(getheaders_withheld_below_minimum_work(
+        false, None, "regtest"
+    ));
+}
+
 #[tokio::test]
-async fn getheaders_gets_an_empty_reply_while_blocks_are_behind_headers() {
-    assert_eq!(headers_served_at(20, 0).await, 0);
-    assert_eq!(headers_served_at(20, 19).await, 0);
+async fn getheaders_is_served_when_blocks_are_one_behind_headers() {
+    // The wired fixture is regtest, whose minimum chain work is zero.
+    assert_eq!(headers_served_at(20, 19).await, 20);
+    assert_eq!(headers_served_at(20, 0).await, 20);
 }
 
 #[tokio::test]
 async fn getheaders_is_served_at_the_tip() {
     assert_eq!(headers_served_at(20, 20).await, 20);
+}
+
+#[tokio::test]
+async fn getblockchaininfo_still_reports_ibd_when_blocks_are_one_behind() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(Storage::new(temp.path()).unwrap());
+    let header = BlockHeader {
+        version: 1,
+        prev_block_hash: [0u8; 32],
+        merkle_root: [0u8; 32],
+        timestamp: 1_231_006_505,
+        bits: 0x1d00ffff,
+        nonce: 0,
+    };
+    storage.chain().initialize(&header).unwrap();
+    let mut prev = storage.chain().get_tip_hash().unwrap().unwrap();
+    for height in 1..=3 {
+        let mut child = header.clone();
+        child.prev_block_hash = prev;
+        child.nonce = height;
+        storage.chain().update_tip(&prev, &child, height).unwrap();
+        prev = storage.chain().get_tip_hash().unwrap().unwrap();
+    }
+    for height in 0..=4 {
+        storage
+            .blocks()
+            .store_height(height, &[height as u8; 32])
+            .unwrap();
+    }
+    let info = crate::rpc::blockchain::BlockchainRpc::with_dependencies(storage)
+        .get_blockchain_info()
+        .await
+        .unwrap();
+    assert_eq!(info["blocks"], 3);
+    assert_eq!(info["headers"], 4);
+    assert_eq!(info["initialblockdownload"], true);
 }
 
 #[tokio::test(flavor = "multi_thread")]
