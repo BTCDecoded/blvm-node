@@ -8585,10 +8585,22 @@ pub(crate) fn should_mark_block_invalid(err: &anyhow::Error) -> bool {
     if invalid.reason.contains("missing ancestor header")
         || invalid.reason.contains("relative lock time unavailable")
         || invalid.reason.contains("prev_block_hash does not match")
+        || is_block_identity_failure(&invalid.reason)
     {
         return false;
     }
     true
+}
+
+/// Commitment or malleation failure: the bytes are not the block the header names.
+/// Core reports these as `BLOCK_MUTATED` and does not set `BLOCK_FAILED_VALID`.
+fn is_block_identity_failure(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    reason.contains("merkle root does not match")
+        || reason.contains("cve-2012-2459")
+        || reason.contains("duplicate transaction detected")
+        || reason.contains("invalid witness commitment")
+        || reason.contains("unexpected witness data")
 }
 
 /// Validation needed an ancestor header or median time that storage did not return.
