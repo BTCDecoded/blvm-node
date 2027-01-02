@@ -1902,6 +1902,61 @@ async fn empty_locator_getheaders_does_not_take_an_ibd_slot() {
     }
 }
 
+/// Asks a node with headers through `header_height` and blocks through `block_height` for
+/// everything after genesis, and returns how many headers it sends.
+async fn headers_served_at(header_height: u64, block_height: u64) -> usize {
+    use crate::network::protocol::GetHeadersMessage;
+
+    let mut node = wired().await;
+    let mut indexed = Vec::new();
+    let mut prev_block_hash = [0u8; 32];
+    for height in 0..=header_height {
+        let header = BlockHeader {
+            version: 4,
+            prev_block_hash,
+            merkle_root: [1u8; 32],
+            timestamp: 1_700_000_000 + height,
+            bits: 0x207fffff,
+            nonce: height,
+        };
+        prev_block_hash = blvm_consensus::block::block_header_hash(&header);
+        indexed.push((prev_block_hash, header, height));
+    }
+    node.storage.blocks().store_headers_batch(&indexed).unwrap();
+    node.storage.chain().initialize(&indexed[0].1).unwrap();
+    let (tip_hash, tip_header, _) = indexed[block_height as usize].clone();
+    let mut info = node.storage.chain().load_chain_info().unwrap().unwrap();
+    info.tip_hash = tip_hash;
+    info.tip_header = tip_header;
+    info.height = block_height;
+    node.storage.chain().store_chain_info(&info).unwrap();
+
+    let msg = ProtocolMessage::GetHeaders(GetHeadersMessage {
+        version: 70015,
+        block_locator_hashes: vec![indexed[0].0],
+        hash_stop: [0u8; 32],
+    });
+    node.manager
+        .dispatch_protocol_message(node.peer, &msg, Vec::new())
+        .await
+        .unwrap();
+    match ProtocolParser::parse_message(&node.incoming.recv().await.unwrap()).unwrap() {
+        ProtocolMessage::Headers(HeadersMessage { headers }) => headers.len(),
+        other => panic!("expected headers, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn getheaders_gets_an_empty_reply_while_blocks_are_behind_headers() {
+    assert_eq!(headers_served_at(20, 0).await, 0);
+    assert_eq!(headers_served_at(20, 19).await, 0);
+}
+
+#[tokio::test]
+async fn getheaders_is_served_at_the_tip() {
+    assert_eq!(headers_served_at(20, 20).await, 20);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn unsolicited_header_without_proof_is_not_stored() {
     use crate::network::protocol::HeadersMessage;
