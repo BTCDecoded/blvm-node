@@ -83,40 +83,46 @@ impl QuinnRpcServer {
         let connection_slots =
             Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_RPC_CONNECTIONS));
 
-        while let Some(conn) = endpoint.accept().await {
-            let incoming = match conn.await {
-                Ok(c) => c,
-                Err(e) => {
-                    warn!("Failed to accept QUIC connection: {}", e);
-                    continue;
-                }
-            };
+        const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-            let remote_addr = incoming.remote_address();
-            let Ok(permit) = Arc::clone(&connection_slots).try_acquire_owned() else {
-                debug!(
-                    "HTTP/3 RPC connection rejected (concurrent cap) from {}",
-                    remote_addr
-                );
-                incoming.close(0u32.into(), b"busy");
-                continue;
-            };
-            if let Some(limiter) = rpc_server.connection_limiter() {
-                let mut guard = limiter.lock().await;
-                if !guard.check_connection(remote_addr.ip()) {
+        while let Some(conn) = endpoint.accept().await {
+            let rpc_server = Arc::clone(&rpc_server);
+            let connection_slots = Arc::clone(&connection_slots);
+            tokio::spawn(async move {
+                let incoming = match tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, conn).await {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(e)) => {
+                        warn!("Failed to accept QUIC connection: {}", e);
+                        return;
+                    }
+                    Err(_) => {
+                        warn!("QUIC handshake timed out");
+                        return;
+                    }
+                };
+
+                let remote_addr = incoming.remote_address();
+                let Ok(permit) = connection_slots.try_acquire_owned() else {
                     debug!(
-                        "HTTP/3 RPC connection rejected (rate limit) from {}",
+                        "HTTP/3 RPC connection rejected (concurrent cap) from {}",
                         remote_addr
                     );
-                    incoming.close(0u32.into(), b"rate");
-                    continue;
+                    incoming.close(0u32.into(), b"busy");
+                    return;
+                };
+                if let Some(limiter) = rpc_server.connection_limiter() {
+                    let mut guard = limiter.lock().await;
+                    if !guard.check_connection(remote_addr.ip()) {
+                        debug!(
+                            "HTTP/3 RPC connection rejected (rate limit) from {}",
+                            remote_addr
+                        );
+                        incoming.close(0u32.into(), b"rate");
+                        return;
+                    }
                 }
-            }
 
-            let rpc_server = Arc::clone(&rpc_server);
-            debug!("New HTTP/3 RPC connection from {}", remote_addr);
-
-            tokio::spawn(async move {
+                debug!("New HTTP/3 RPC connection from {}", remote_addr);
                 let _permit = permit;
                 Self::handle_h3_connection(incoming, rpc_server, remote_addr).await;
             });
@@ -299,6 +305,28 @@ impl QuinnRpcServer {
         stream.send_response(resp).await?;
         stream.send_data(Bytes::from(body)).await?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "quinn"))]
+mod tests {
+    #[test]
+    fn quinn_rpc_accept_spawns_the_handshake() {
+        let src = include_str!("quinn_server.rs");
+        let body = src
+            .split("while let Some(conn) = endpoint.accept().await")
+            .nth(1)
+            .expect("RPC accept loop");
+        let spawn = body
+            .find("tokio::spawn")
+            .expect("handshake must leave the accept loop");
+        let timeout = body
+            .find("QUIC_HANDSHAKE_TIMEOUT")
+            .expect("handshake must be timed");
+        assert!(
+            spawn < timeout,
+            "one stalled RPC handshake must not block the next accept"
+        );
     }
 }
 

@@ -11,6 +11,8 @@ use crate::utils::current_timestamp;
 use anyhow::Result;
 use std::net::SocketAddr;
 use std::sync::Arc;
+#[cfg(feature = "quinn")]
+use std::time::Duration;
 use tracing::{error, info, warn};
 
 /// Initialize Quinn transport if enabled and store in NetworkManager
@@ -287,134 +289,159 @@ pub(crate) async fn start_quinn_listener(
 
             tokio::spawn(async move {
                 loop {
-                    match quinn_listener.accept().await {
-                        Ok((conn, addr)) => {
-                            info!("New Quinn connection from {:?}", addr);
-                            let socket_addr = match addr {
-                                TransportAddr::Quinn(addr) => addr,
-                                _ => {
-                                    error!("Invalid transport address for Quinn");
-                                    continue;
-                                }
-                            };
-
-                            let ip = socket_addr.ip();
-                            {
-                                let bans = ban_list.read().await;
-                                if bans.get(&std::net::SocketAddr::new(ip, 0)).is_some_and(
-                                    |&until| {
-                                        until == u64::MAX
-                                            || crate::utils::current_timestamp() < until
-                                    },
-                                ) {
-                                    warn!(
-                                        "Rejecting banned inbound Quinn connection from {}",
-                                        socket_addr
-                                    );
-                                    continue;
-                                }
-                            }
-                            if !dos_protection.check_connection(ip).await {
-                                warn!(
-                                    "Connection rate limit exceeded for IP {}, rejecting Quinn connection",
-                                    ip
-                                );
-                                if dos_protection.should_auto_ban(ip).await {
-                                    warn!(
-                                        "Auto-banning IP {} for repeated connection rate violations",
-                                        ip
-                                    );
-                                    let ban_duration = dos_protection.ban_duration_seconds();
-                                    let unban_timestamp = current_timestamp() + ban_duration;
-                                    let mut ban_list_guard = ban_list.write().await;
-                                    ban_list_guard.insert(
-                                        std::net::SocketAddr::new(socket_addr.ip(), 0),
-                                        unban_timestamp,
-                                    );
-                                    dos_protection.forget_connection_violation(ip).await;
-                                }
-                                drop(conn);
-                                continue;
-                            }
-
-                            let Some(inbound_slot) = InboundIpSlot::reserve(&inbound_slots, ip)
-                            else {
-                                warn!(
-                                    "Per-IP inbound cap reached for {}, rejecting Quinn connection",
-                                    ip
-                                );
-                                drop(conn);
-                                continue;
-                            };
-                            let quinn_transport_addr = TransportAddr::Quinn(socket_addr);
-
-                            let (current_connections, inbound_allowed, evicted_victim, peer_slot) = {
-                                let mut pm = peer_manager.lock().await;
-                                let count = pm.peer_count();
-                                let (allowed, victim) = pm.admit_inbound();
-                                let slot = allowed
-                                    .then(|| InboundPeerSlot::hold(Arc::clone(&peer_manager)));
-                                (count, allowed, victim, slot)
-                            };
-                            if let Some(victim) = evicted_victim {
-                                info!(
-                                    "Inbound table full: evicted inbound peer {:?} to accept Quinn {}",
-                                    victim, socket_addr
-                                );
-                                let _ = peer_tx.send(NetworkMessage::PeerDisconnected(victim));
-                            }
-                            if !inbound_allowed
-                                || !dos_protection
-                                    .check_active_connections(current_connections)
-                                    .await
-                            {
-                                warn!(
-                                    "Active connection limit exceeded, rejecting Quinn connection from {}",
-                                    socket_addr
-                                );
-                                drop(peer_slot);
-                                drop(conn);
-                                continue;
-                            }
-                            let Some(peer_slot) = peer_slot else {
-                                drop(conn);
-                                continue;
-                            };
-                            let _ = peer_tx
-                                .send(NetworkMessage::PeerConnected(quinn_transport_addr.clone()));
-
-                            let peer_tx_clone = peer_tx.clone();
-                            let peer_manager_clone = Arc::clone(&peer_manager);
-                            tokio::spawn(async move {
-                                let peer_slot = peer_slot;
-                                let quinn_addr = TransportAddr::Quinn(socket_addr);
-                                let quinn_addr_clone = quinn_addr.clone();
-                                let mut peer = peer::Peer::from_transport_connection(
-                                    conn,
-                                    socket_addr,
-                                    quinn_addr,
-                                    peer_tx_clone.clone(),
-                                );
-                                peer.set_inbound_slot(inbound_slot);
-
-                                let mut pm = peer_manager_clone.lock().await;
-                                if let Err(e) = pm.add_inbound_peer(quinn_addr_clone.clone(), peer)
-                                {
-                                    warn!("Failed to add Quinn peer {}: {}", socket_addr, e);
-                                    let _ = peer_tx_clone.send(NetworkMessage::PeerDisconnected(
-                                        quinn_addr_clone.clone(),
-                                    ));
-                                    return;
-                                }
-                                peer_slot.consume();
-                                info!("Successfully added Quinn peer {}", socket_addr);
-                                drop(pm);
-                            });
-                        }
+                    let incoming = match quinn_listener.next_incoming().await {
+                        Ok(incoming) => incoming,
                         Err(e) => {
                             warn!("Failed to accept Quinn connection (continuing): {}", e);
+                            continue;
                         }
-                    }
+                    };
+                    let max_message_length = quinn_listener.max_message_length();
+                    let peer_tx = peer_tx.clone();
+                    let peer_manager = Arc::clone(&peer_manager);
+                    let dos_protection = Arc::clone(&dos_protection);
+                    let ban_list = Arc::clone(&ban_list);
+                    let inbound_slots = Arc::clone(&inbound_slots);
+                    tokio::spawn(async move {
+                        let accepted = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            crate::network::quinn_transport::QuinnListener::finish_handshake(
+                                incoming,
+                                max_message_length,
+                            ),
+                        )
+                        .await;
+                        let (conn, addr) = match accepted {
+                            Ok(Ok(pair)) => pair,
+                            Ok(Err(e)) => {
+                                warn!("Failed to accept Quinn connection (continuing): {}", e);
+                                return;
+                            }
+                            Err(_) => {
+                                warn!("Quinn handshake timed out");
+                                return;
+                            }
+                        };
+                        info!("New Quinn connection from {:?}", addr);
+                        let socket_addr = match addr {
+                            TransportAddr::Quinn(addr) => addr,
+                            _ => {
+                                error!("Invalid transport address for Quinn");
+                                return;
+                            }
+                        };
+
+                        let ip = socket_addr.ip();
+                        {
+                            let bans = ban_list.read().await;
+                            if bans
+                                .get(&std::net::SocketAddr::new(ip, 0))
+                                .is_some_and(|&until| {
+                                    until == u64::MAX || crate::utils::current_timestamp() < until
+                                })
+                            {
+                                warn!(
+                                    "Rejecting banned inbound Quinn connection from {}",
+                                    socket_addr
+                                );
+                                return;
+                            }
+                        }
+                        if !dos_protection.check_connection(ip).await {
+                            warn!(
+                                "Connection rate limit exceeded for IP {}, rejecting Quinn connection",
+                                ip
+                            );
+                            if dos_protection.should_auto_ban(ip).await {
+                                warn!(
+                                    "Auto-banning IP {} for repeated connection rate violations",
+                                    ip
+                                );
+                                let ban_duration = dos_protection.ban_duration_seconds();
+                                let unban_timestamp = current_timestamp() + ban_duration;
+                                let mut ban_list_guard = ban_list.write().await;
+                                ban_list_guard.insert(
+                                    std::net::SocketAddr::new(socket_addr.ip(), 0),
+                                    unban_timestamp,
+                                );
+                                dos_protection.forget_connection_violation(ip).await;
+                            }
+                            drop(conn);
+                            return;
+                        }
+
+                        let Some(inbound_slot) = InboundIpSlot::reserve(&inbound_slots, ip) else {
+                            warn!(
+                                "Per-IP inbound cap reached for {}, rejecting Quinn connection",
+                                ip
+                            );
+                            drop(conn);
+                            return;
+                        };
+                        let quinn_transport_addr = TransportAddr::Quinn(socket_addr);
+
+                        let (current_connections, inbound_allowed, evicted_victim, peer_slot) = {
+                            let mut pm = peer_manager.lock().await;
+                            let count = pm.peer_count();
+                            let (allowed, victim) = pm.admit_inbound();
+                            let slot =
+                                allowed.then(|| InboundPeerSlot::hold(Arc::clone(&peer_manager)));
+                            (count, allowed, victim, slot)
+                        };
+                        if let Some(victim) = evicted_victim {
+                            info!(
+                                "Inbound table full: evicted inbound peer {:?} to accept Quinn {}",
+                                victim, socket_addr
+                            );
+                            let _ = peer_tx.send(NetworkMessage::PeerDisconnected(victim));
+                        }
+                        if !inbound_allowed
+                            || !dos_protection
+                                .check_active_connections(current_connections)
+                                .await
+                        {
+                            warn!(
+                                "Active connection limit exceeded, rejecting Quinn connection from {}",
+                                socket_addr
+                            );
+                            drop(peer_slot);
+                            drop(conn);
+                            return;
+                        }
+                        let Some(peer_slot) = peer_slot else {
+                            drop(conn);
+                            return;
+                        };
+                        let _ = peer_tx
+                            .send(NetworkMessage::PeerConnected(quinn_transport_addr.clone()));
+
+                        let peer_tx_clone = peer_tx.clone();
+                        let peer_manager_clone = Arc::clone(&peer_manager);
+                        tokio::spawn(async move {
+                            let peer_slot = peer_slot;
+                            let quinn_addr = TransportAddr::Quinn(socket_addr);
+                            let quinn_addr_clone = quinn_addr.clone();
+                            let mut peer = peer::Peer::from_transport_connection(
+                                conn,
+                                socket_addr,
+                                quinn_addr,
+                                peer_tx_clone.clone(),
+                            );
+                            peer.set_inbound_slot(inbound_slot);
+
+                            let mut pm = peer_manager_clone.lock().await;
+                            if let Err(e) = pm.add_inbound_peer(quinn_addr_clone.clone(), peer) {
+                                warn!("Failed to add Quinn peer {}: {}", socket_addr, e);
+                                let _ = peer_tx_clone.send(NetworkMessage::PeerDisconnected(
+                                    quinn_addr_clone.clone(),
+                                ));
+                                return;
+                            }
+                            peer_slot.consume();
+                            info!("Successfully added Quinn peer {}", socket_addr);
+                            drop(pm);
+                        });
+                    });
                 }
             });
         }
@@ -889,6 +916,34 @@ mod inbound_accept_order_tests {
         assert!(
             reserve < active,
             "per-IP cap must be checked before active connection checks"
+        );
+    }
+
+    #[cfg(feature = "quinn")]
+    #[test]
+    fn quinn_listener_takes_incoming_before_handshake() {
+        let src = include_str!("startup.rs");
+        let body = src
+            .split("pub(crate) async fn start_quinn_listener")
+            .nth(1)
+            .expect("start_quinn_listener");
+        let body = body
+            .split("pub(crate) async fn start_iroh_listener")
+            .next()
+            .unwrap_or(body);
+        let incoming = body
+            .find("next_incoming")
+            .expect("Quinn accept loop must take Incoming without waiting");
+        let handshake = body
+            .find("finish_handshake")
+            .expect("Quinn handshake must run after Incoming is taken");
+        assert!(
+            incoming < handshake,
+            "one stalled handshake must not block the next Incoming"
+        );
+        assert!(
+            body.contains("tokio::spawn"),
+            "Quinn handshake must run off the accept loop"
         );
     }
 }
