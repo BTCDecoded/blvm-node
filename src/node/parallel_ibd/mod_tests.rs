@@ -4985,6 +4985,24 @@ mod invalid_block_marking_c2_tests {
             reason: "prev_block_hash does not match parent".to_string(),
         });
         assert!(!should_mark_block_invalid(&bad_prev));
+
+        // Identity / malleation: reject the bytes, do not poison the header hash.
+        for reason in [
+            "Block merkle root does not match transactions",
+            "block merkle root does not match transactions",
+            "Duplicate transaction detected (CVE-2012-2459)",
+            "Invalid witness commitment in coinbase transaction",
+            "unexpected witness data",
+        ] {
+            let identity_err = anyhow::Error::new(ConsensusBlockInvalid {
+                height: 101,
+                reason: reason.to_string(),
+            });
+            assert!(
+                !should_mark_block_invalid(&identity_err),
+                "identity failure must not mark the header invalid: {reason}"
+            );
+        }
     }
 
     #[test]
